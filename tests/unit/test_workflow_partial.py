@@ -50,6 +50,43 @@ def test_later_stage_failure_keeps_generated_image(tmp_path, monkeypatch):
     assert result["error_state"]
 
 
+def test_explicit_local_placeholder_is_marked_in_workflow_step(tmp_path, monkeypatch):
+    engine = WorkflowEngine(
+        output_dir=str(tmp_path),
+        width=1024,
+        height=1536,
+        use_semantic_segmentation=False,
+        provider="local_placeholder",
+    )
+    image_path = tmp_path / "placeholder.png"
+    Image.new("RGBA", (1024, 1536), (255, 255, 255, 255)).save(image_path)
+
+    def fake_generate(**kwargs):
+        return GenerationResult(
+            success=True,
+            image_path=str(image_path),
+            provider="local_placeholder",
+            model="local-placeholder-v1",
+            prompt=kwargs.get("prompt", ""),
+            width=1024,
+            height=1536,
+            metadata={"local_placeholder": True},
+        )
+
+    monkeypatch.setattr(engine.router, "generate", fake_generate)
+    monkeypatch.setattr(engine, "_optimize_image", lambda img: img)
+    monkeypatch.setattr(engine.qa_engine, "assess_image", lambda img: type(
+        "QAResult", (), {"score": 100, "valid": True, "issues": []})())
+    monkeypatch.setattr(engine, "_step_layering", lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        RuntimeError("test stop")))
+
+    result = engine.run(prompt="离线测试")
+
+    generate = result["steps"]["generate"]
+    assert generate["provider"] == "local_placeholder"
+    assert generate["local_placeholder"] is True
+
+
 def test_failure_before_generation_has_no_partial(tmp_path, monkeypatch):
     engine = WorkflowEngine(
         output_dir=str(tmp_path),

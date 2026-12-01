@@ -209,42 +209,52 @@ def validate_psd_roundtrip(filepath: str, manifest: Dict[str, Any],
         errors.append(f"canvas mismatch: expected {expected_size}, got {psd.size}")
 
     groups = manifest.get("groups") or []
-    expected_group_names = [group.get("psd_name") or group.get("id") for group in
-                            sorted(groups, key=lambda item: item.get("order", 0))]
-    actual_group_names = [layer.name for layer in psd if layer.is_group()]
-    if actual_group_names != expected_group_names:
-        errors.append(f"group structure mismatch: expected {expected_group_names}, got {actual_group_names}")
-
-    group_by_name = {}
-    for group in groups:
-        group_by_name[group.get("psd_name") or group.get("id")] = group
-        group_by_name[group.get("name_zh", group.get("id"))] = group
-        group_by_name[group.get("id")] = group
+    group_by_id = {group.get("id"): group for group in groups}
     expected_layers = manifest.get("layers") or []
     draw_order = manifest.get("draw_order", [layer.get("id") for layer in expected_layers])
     by_id = {layer.get("id"): layer for layer in expected_layers}
-    actual_entries = []
-    for group in psd:
-        if not group.is_group():
+    expected_segments = []
+    for layer_id in draw_order:
+        layer = by_id.get(layer_id)
+        if layer is None:
             continue
-        spec = group_by_name.get(group.name)
+        group_id = layer.get("group")
+        group = group_by_id.get(group_id, {})
+        name = group.get("psd_name") or group.get("id") or group_id
+        if not expected_segments or expected_segments[-1][0] != group_id:
+            expected_segments.append((group_id, name, []))
+        expected_segments[-1][2].append(layer_id)
+    expected_segments.extend(
+        (group.get("id"), group.get("psd_name") or group.get("id"), [])
+        for group in sorted(groups, key=lambda item: item.get("order", 0))
+        if not any(layer.get("group") == group.get("id") for layer in expected_layers)
+    )
+    actual_groups = [layer for layer in psd if layer.is_group()]
+    expected_group_sequence = [segment[1] for segment in expected_segments]
+    actual_group_names = [layer.name for layer in actual_groups]
+    if actual_group_names != expected_group_sequence:
+        errors.append(
+            f"group structure mismatch: expected {expected_group_sequence}, got {actual_group_names}"
+        )
+    if any(not layer.is_group() for layer in psd):
+        errors.append("unexpected root-level PSD layer")
+    actual_entries = []
+    for index, group in enumerate(actual_groups):
+        expected_segment = expected_segments[index] if index < len(expected_segments) else (None, None, [])
+        spec = group_by_id.get(expected_segment[0])
         if spec and group.visible != bool(spec.get("visible", True)):
             errors.append(f"group visibility mismatch: {group.name}")
-        for layer in group:
-            actual_entries.append((group.name, layer))
-    actual_order = [layer.name for _, layer in actual_entries]
-    # PSD 的叠放顺序是「组顺序 + 组内顺序」：组按 GROUP_ORDER 排列，
-    # 组内保持 manifest 的 draw_order。拿扁平 draw_order 直接比会误报
-    # 所有跨组层（实测 31 层 fixture 里 5 组全部错位），而实际画出顺序是对的。
-    group_rank = {
-        spec.get("id"): index
-        for index, spec in enumerate(sorted(groups, key=lambda item: item.get("order", 0)))
-    }
-    expected_order = sorted(
-        list(draw_order),
-        key=lambda layer_id: group_rank.get(
-            (by_id.get(layer_id) or {}).get("group"), len(group_rank)),
-    )
+        children = list(group)
+        names = [layer.name for layer in children]
+        if names != expected_segment[2]:
+            errors.append(f"group members mismatch: {group.name}")
+        for layer in children:
+            if layer.is_group():
+                errors.append(f"unexpected nested PSD group: {layer.name}")
+            else:
+                actual_entries.append((index, group.name, layer))
+    actual_order = [layer.name for _, _, layer in actual_entries]
+    expected_order = list(draw_order)
     if actual_order != expected_order:
         errors.append(f"layer order mismatch: expected {expected_order}, got {actual_order}")
 
@@ -254,15 +264,15 @@ def validate_psd_roundtrip(filepath: str, manifest: Dict[str, Any],
     else:
         source_by_id = {layer.get("id"): Path(path) for layer, path in
                         zip([by_id.get(name, {}) for name in draw_order], layer_files)}
-    for group_name, layer in actual_entries:
+    for group_index, group_name, layer in actual_entries:
         expected = by_id.get(layer.name)
         if expected is None:
             errors.append(f"unexpected PSD layer: {layer.name}")
             continue
         expected_group = expected.get("group")
-        expected_spec = group_by_name.get(expected_group, {})
+        expected_spec = group_by_id.get(expected_group, {})
         expected_name = expected_spec.get("psd_name") or expected_spec.get("id", expected_group)
-        if group_name != expected_name:
+        if group_index >= len(expected_segments) or expected_segments[group_index][0] != expected_group:
             errors.append(f"group mismatch for layer {layer.name}: expected {expected_name}, got {group_name}")
         if layer.visible != bool(expected.get("visible", True)):
             errors.append(f"layer visibility mismatch: {layer.name}")

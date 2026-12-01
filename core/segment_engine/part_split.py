@@ -1493,8 +1493,9 @@ def split_eye_details(
     lum = _luminance(rgb)
 
     for side in ("L", "R"):
-        iris_key = next((k for k in (f"irides_{side}", f"eye_iris_{side}")
-                         if k in result), None)
+        iris_key = next((k for k in result
+                         if k.rsplit("_", 1)[0] in ("irides", "eye_iris")
+                         and _side_suffix(k) == side), None)
         if iris_key is None:
             continue
         iris = np.asarray(result[iris_key], dtype=bool)
@@ -1541,7 +1542,7 @@ def split_eye_details(
                 result.pop(iris_key, None)
                 result[f"eye_pupil_{side}"] = pupil
                 # 虹膜余量沿用原键名，避免打断下游的 irides_* 绑定。
-                result[f"irides_{side}"] = base & ~pupil
+                result[iris_key] = base & ~pupil
                 if has_highlight:
                     result[f"eye_highlight_{side}"] = highlight
             else:
@@ -1551,7 +1552,9 @@ def split_eye_details(
 
     # 上下睫毛：只在已有 eyelash 掩码上按眼睛中心线分区
     for side in ("L", "R"):
-        lash_key = f"eyelash_{side}"
+        lash_key = next((k for k in result
+                         if k.rsplit("_", 1)[0] == "eyelash"
+                         and _side_suffix(k) == side), None)
         lash = result.get(lash_key)
         if lash is None:
             continue

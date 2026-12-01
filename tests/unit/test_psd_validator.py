@@ -1,4 +1,5 @@
 from PIL import Image
+from psd_tools import PSDImage
 
 from core.psd.creator import PSDCreator
 from core.psd.validator import read_psd_layer_order, validate_psd_roundtrip
@@ -62,3 +63,32 @@ def test_psd_order_reader_flattens_manifest_groups_in_draw_order(tmp_path):
     expected = [name for name in LayerComposer.STANDARD_LAYER_ORDER
                 if name in {"hair_back", "face", "eyebrows", "mouth"}]
     assert actual == expected
+
+
+def test_roundtrip_validator_rejects_layer_order_drift_across_groups(tmp_path):
+    from core.psd.validator import validate_psd_roundtrip
+
+    psd = PSDImage.new("RGBA", (4, 4))
+    for group_name, layer_name in (("first", "a"), ("second", "c"), ("first", "b")):
+        group = psd.create_group(name=group_name)
+        group.append(psd.create_pixel_layer(Image.new("RGBA", (4, 4), "red"), name=layer_name))
+    path = tmp_path / "drift.psd"
+    psd.save(path)
+    manifest = {
+        "canvas": {"width": 4, "height": 4},
+        "groups": [
+            {"id": "first", "psd_name": "first", "order": 1},
+            {"id": "second", "psd_name": "second", "order": 2},
+        ],
+        "draw_order": ["a", "b", "c"],
+        "layers": [
+            {"id": "a", "file": "a.png", "group": "first"},
+            {"id": "b", "file": "b.png", "group": "first"},
+            {"id": "c", "file": "c.png", "group": "second"},
+        ],
+    }
+
+    checked = validate_psd_roundtrip(str(path), manifest)
+
+    assert checked["valid"] is False
+    assert any("layer order mismatch" in error for error in checked["errors"])

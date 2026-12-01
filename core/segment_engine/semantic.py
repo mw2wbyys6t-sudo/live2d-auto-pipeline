@@ -370,6 +370,7 @@ class SemanticSegmenter:
         exported_layers: List[Dict] = []
         for idx, (part_name, info) in enumerate(ordered.items()):
             exported_layers.append({
+                **info,
                 "index": idx,
                 "name": part_name,
                 "part_name": part_name,

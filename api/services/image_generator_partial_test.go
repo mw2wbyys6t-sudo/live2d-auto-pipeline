@@ -1,6 +1,7 @@
 package services
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,5 +160,25 @@ func TestBuildWorkflowResponseFallsBackToRequestedSize(t *testing.T) {
 	}
 	if resp.SizeDowngraded {
 		t.Fatal("没有降尺寸证据时不得标记降尺寸")
+	}
+}
+
+func TestBuildWorkflowResponseMarksLocalPlaceholder(t *testing.T) {
+	for _, genStep := range []map[string]interface{}{
+		{"provider": "local_placeholder"},
+		{"provider": "offline", "local_placeholder": true},
+	} {
+		t.Run(fmt.Sprint(genStep), func(t *testing.T) {
+			cfg := &config.Config{Output: config.OutputConfig{BaseDir: t.TempDir()}}
+			py := &pythonWorkflowResult{Steps: map[string]interface{}{"generate": genStep}}
+			resp := buildWorkflowResponse(cfg, models.GenerateRequest{Width: 512, Height: 512},
+				py, filepath.Join(cfg.Output.BaseDir, "placeholder.png"))
+			if !resp.Fallback {
+				t.Fatal("本地占位图必须以 fallback=true 返回")
+			}
+			if !strings.Contains(resp.FallbackReason, "占位图") {
+				t.Fatalf("占位图响应必须说明这是非真实生成结果，实际原因 %q", resp.FallbackReason)
+			}
+		})
 	}
 }

@@ -21,6 +21,7 @@ import { execSync } from 'node:child_process';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { assessAuditReport } from './security-audit-report.mjs';
 
 const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -68,12 +69,8 @@ function main() {
     report = null;
   }
   if (report) {
-    const counts = report?.metadata?.vulnerabilities ?? {};
-    const prodHigh = (counts.high ?? 0) + (counts.critical ?? 0);
-    if (prodHigh > 0) {
-      const names = Object.keys(report.vulnerabilities ?? {}).join(', ');
-      fail(`生产依赖存在 ${prodHigh} 个 high/critical 漏洞：${names || '(见 npm audit)'}`);
-    }
+    const assessment = assessAuditReport(report);
+    if (!assessment.ok) fail(assessment.error);
   }
 
   // 3) 构建期（devDependencies）命中只提示，不阻断 —— 目前没有修复版本可升。

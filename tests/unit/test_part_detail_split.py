@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from core.segment_engine.part_split import (
     SplitNote,
@@ -22,7 +23,8 @@ def _codes(warnings) -> set:
 # 眼部：瞳孔 / 高光 / 上下睫毛
 # ---------------------------------------------------------------------------
 
-def test_iris_splits_into_pupil_with_conservation() -> None:
+@pytest.mark.parametrize("side", ["L", "R", "left", "right"])
+def test_iris_splits_into_pupil_with_conservation(side: str) -> None:
     h, w = 60, 60
     iris = np.zeros((h, w), dtype=bool)
     iris[20:40, 20:40] = True
@@ -30,11 +32,12 @@ def test_iris_splits_into_pupil_with_conservation() -> None:
     img[20:40, 20:40] = (90, 90, 120)      # 虹膜底色
     img[27:33, 27:33] = (20, 20, 30)       # 中央瞳芯（暗）
 
-    masks, _warnings = split_eye_details({"irides_L": iris}, img)
+    masks, _warnings = split_eye_details({f"irides_{side}": iris}, img)
 
-    assert "eye_pupil_L" in masks
-    assert "irides_L" in masks
-    pupil, rest = masks["eye_pupil_L"], masks["irides_L"]
+    canonical_side = "L" if side in ("L", "left") else "R"
+    assert f"eye_pupil_{canonical_side}" in masks
+    assert f"irides_{side}" in masks
+    pupil, rest = masks[f"eye_pupil_{canonical_side}"], masks[f"irides_{side}"]
     assert not (pupil & rest).any(), "瞳孔与虹膜余量不得重叠"
     assert int((pupil | rest).sum()) == int(iris.sum()), "拆分必须守恒"
 
@@ -67,19 +70,21 @@ def test_specular_highlight_is_split_out() -> None:
     assert int(masks["eye_highlight_L"].sum()) == 9
 
 
-def test_eyelash_splits_into_upper_and_lower() -> None:
+@pytest.mark.parametrize("side", ["L", "R", "left", "right"])
+def test_eyelash_splits_into_upper_and_lower(side: str) -> None:
     h, w = 60, 60
     lash = np.zeros((h, w), dtype=bool)
     lash[10:20, 20:40] = True   # 上睫毛
     lash[40:50, 20:40] = True   # 下睫毛
     img = np.zeros((h, w, 3), dtype=np.uint8)
 
-    masks, _warnings = split_eye_details({"eyelash_L": lash}, img)
+    masks, _warnings = split_eye_details({f"eyelash_{side}": lash}, img)
 
-    assert "eyelash_L" not in masks
-    assert masks["eyelash_upper_L"][15, 25]
-    assert masks["eyelash_lower_L"][45, 25]
-    assert int(masks["eyelash_upper_L"].sum() + masks["eyelash_lower_L"].sum()) == int(lash.sum())
+    canonical_side = "L" if side in ("L", "left") else "R"
+    assert f"eyelash_{side}" not in masks
+    assert masks[f"eyelash_upper_{canonical_side}"][15, 25]
+    assert masks[f"eyelash_lower_{canonical_side}"][45, 25]
+    assert int(masks[f"eyelash_upper_{canonical_side}"].sum() + masks[f"eyelash_lower_{canonical_side}"].sum()) == int(lash.sum())
 
 
 def test_thin_eyelash_is_not_forced_apart() -> None:

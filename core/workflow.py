@@ -325,24 +325,27 @@ class WorkflowEngine:
             try:
                 import json
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                group_rank = {
-                    group["id"]: int(group.get("order", 0))
-                    for group in manifest.get("groups", [])
-                }
                 layer_rank = {
                     name: index for index, name
                     in enumerate(LayerComposer.STANDARD_LAYER_ORDER)
                 }
-                layer_group = {
-                    layer["id"]: group_rank.get(layer.get("group"), len(group_rank))
-                    for layer in manifest.get("layers", [])
-                }
-                psd_standard = sorted(
-                    (name for name in layer_group if name in layer_rank),
-                    key=lambda name: (layer_group[name], layer_rank[name]),
-                )
+                manifest_layers = {layer["id"]: layer for layer in manifest.get("layers", [])}
+                manifest_order = manifest.get(
+                    "draw_order", [layer["id"] for layer in manifest.get("layers", [])])
+                psd_standard = [
+                    name for name in manifest_order
+                    if name in layer_rank and name in manifest_layers
+                ]
                 psd_order = read_psd_layer_order(psd_path) or None
                 issues.extend(check_layer_order(psd_standard, psd_order=psd_order))
+                if psd_order is not None and psd_order != manifest_order:
+                    issues.append({
+                        "code": "manifest_psd_draw_order_mismatch",
+                        "layer": "",
+                        "expected": list(manifest_order),
+                        "actual": psd_order,
+                        "message": "PSD 实际叶图层顺序与 manifest draw_order 不一致",
+                    })
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 log.warning(f"PSD 层序契约读取失败: {exc}")
         return issues
@@ -767,6 +770,8 @@ class WorkflowEngine:
                     "elapsed": gen_result.elapsed_seconds,
                     "candidates": self.candidates,
                 }
+                if gen_result.metadata and gen_result.metadata.get("local_placeholder"):
+                    generate_step["local_placeholder"] = True
                 # 上游可能偷偷降尺寸（免密通道约 0.6MP 上限）。记下**真实**
                 # 像素，响应与界面才不会再拿请求尺寸冒充产物尺寸。
                 if gen_result.width and gen_result.height:

@@ -473,6 +473,11 @@ func buildWorkflowResponse(cfg *config.Config, req models.GenerateRequest,
 		if v, ok := genStep["height"].(float64); ok && v > 0 {
 			resp.Height = int(v)
 		}
+		placeholder, _ := genStep["local_placeholder"].(bool)
+		if provider, _ := genStep["provider"].(string); placeholder || provider == "local_placeholder" {
+			resp.Fallback = true
+			resp.FallbackReason = "使用本地离线占位图；这不是 AI 生成的人物。配置图像服务后可重新生成。"
+		}
 		if downgraded, ok := genStep["size_downgraded"].(bool); ok {
 			resp.SizeDowngraded = downgraded
 		}

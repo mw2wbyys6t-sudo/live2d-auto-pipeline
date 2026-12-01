@@ -227,7 +227,13 @@ class Motion3Builder:
 
     def sample_times(self) -> List[float]:
         steps = int(round(self.duration * self.fps))
-        return [round(i / self.fps, 6) for i in range(steps + 1)]
+        times = [round(i / self.fps, 6) for i in range(steps + 1)]
+        end = round(self.duration, 6)
+        if times[-1] < end:
+            times.append(end)
+        elif times[-1] > end:
+            times[-1] = end
+        return times
 
     def wave_at(self, time: float, harmonics: Sequence[tuple],
                 phase: float = 0.0) -> float:
@@ -409,7 +415,13 @@ class Motion3Builder:
         if duration <= 0:
             raise ValueError("duration 必须为正")
         steps = int(round(duration * self.fps))
-        return [round(i / self.fps, 6) for i in range(steps + 1)]
+        times = [round(i / self.fps, 6) for i in range(steps + 1)]
+        end = round(duration, 6)
+        if times[-1] < end:
+            times.append(end)
+        elif times[-1] > end:
+            times[-1] = end
+        return times
 
     @staticmethod
     def _frame_value(frames: Sequence[tuple], frac: float) -> float:

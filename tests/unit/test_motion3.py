@@ -204,6 +204,29 @@ def test_rest_value_is_the_key_closest_to_zero():
     assert Motion3Builder.rest_value([0.2, 0.8]) == 0.2
 
 
+@pytest.mark.parametrize("duration", [4.01, 4.02])
+def test_keyframed_curve_ends_exactly_at_declared_duration(duration):
+    doc = Motion3Builder(fps=24.0).build_keyframed(
+        {"ParamA": [0.0, 1.0]},
+        defaults=None,
+        tracks={"ParamA": [(0.0, 0.0), (1.0, 1.0)]},
+        loop=False,
+        duration=duration,
+    )
+
+    assert doc["Meta"]["Duration"] == duration
+    assert points_of(doc["Curves"][0])[-1][0] == duration
+
+
+@pytest.mark.parametrize("duration", [4.01, 4.02])
+def test_idle_curve_ends_exactly_at_declared_duration(duration):
+    doc = Motion3Builder(fps=24.0, duration=duration).build_idle(
+        {"ParamA": [0.0, 1.0]})
+
+    assert doc["Meta"]["Duration"] == duration
+    assert points_of(doc["Curves"][0])[-1][0] == duration
+
+
 def test_meta_counts_are_self_consistent_with_curves():
     """Meta 的 P/S 必须与解码结果一致：内核按这两个数分配缓冲，错了就是崩。"""
     doc = Motion3Builder(duration=4.0).build_idle(

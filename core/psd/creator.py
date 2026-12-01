@@ -156,14 +156,16 @@ class PSDCreator:
                 ) from exc
         draw_order = manifest.get("draw_order", [layer.get("id") for layer in layers])
         by_id = {layer["id"]: layer for layer in layers}
-        if len(by_id) != len(layers) or set(draw_order) != set(by_id):
+        if (len(by_id) != len(layers) or len(draw_order) != len(by_id)
+                or len(set(draw_order)) != len(draw_order) or set(draw_order) != set(by_id)):
             raise ValueError("manifest layer IDs and draw_order must be unique and complete")
         ordered = [by_id[layer_id] for layer_id in draw_order]
-        files = []
-        names = []
         for layer in ordered:
             if layer.get("group") not in group_ids:
                 raise ValueError(f"unknown group for layer {layer.get('id')!r}")
+        files = []
+        names = []
+        for layer in ordered:
             path = (layers_path / layer["file"]).resolve()
             if path.parent != layers_path.resolve() or not path.is_file():
                 raise ValueError(f"invalid or missing layer file: {layer.get('file')}")
@@ -180,18 +182,50 @@ class PSDCreator:
 
             # PSD layer order is back-to-front; frompil appends to its parent.
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-            group_layers = {}
+            layer_groups = []
+            run_groups = []
             if manifest:
                 from psd_tools.api.layers import Group
-                for spec in sorted(manifest["groups"], key=lambda item: item.get("order", 0)):
+                groups_by_id = {spec["id"]: spec for spec in manifest["groups"]}
+                manifest_by_id = {item["id"]: item for item in manifest["layers"]}
+                for layer_name in display_names or []:
+                    layer_groups.append(manifest_by_id[layer_name]["group"])
+                runs = []
+                for group_id in layer_groups:
+                    if not runs or runs[-1][0] != group_id:
+                        runs.append((group_id, 1))
+                    else:
+                        runs[-1] = (group_id, runs[-1][1] + 1)
+                run_specs = []
+                for group_id, count in runs:
+                    spec = groups_by_id[group_id]
+                    run_specs.append((group_id, spec, count))
+                empty_specs = [
+                    spec for spec in sorted(manifest["groups"], key=lambda item: item.get("order", 0))
+                    if spec["id"] not in layer_groups
+                ]
+                run_groups = []
+                for group_id, spec, count in run_specs:
                     group = Group.new(
                         psd,
                         name=spec.get("psd_name") or spec["id"],
                         open_folder=True,
                     )
                     group.visible = bool(spec.get("visible", True))
-                    group_layers[spec["id"]] = group
+                    run_groups.append((group, count))
+                for spec in empty_specs:
+                    group = Group.new(
+                        psd,
+                        name=spec.get("psd_name") or spec["id"],
+                        open_folder=True,
+                    )
+                    group.visible = bool(spec.get("visible", True))
+                    run_groups.append((group, 0))
+                for group, _ in reversed(run_groups):
+                    psd.insert(0, group)
             manifest_by_id = {item["id"]: item for item in manifest["layers"]} if manifest else {}
+            run_index = 0
+            remaining_in_run = run_groups[0][1] if run_groups else 0
             for idx, lf in enumerate(layer_files):
                 img = Image.open(lf).convert('RGBA')
                 layer_name = (display_names[idx]
@@ -213,7 +247,14 @@ class PSDCreator:
                     img = canvas_layer
                 elif not manifest and img.size != (w, h):
                     img = img.resize((w, h), Image.LANCZOS)
-                parent = group_layers[manifest_by_id[layer_name]["group"]] if manifest else psd
+                if manifest:
+                    while remaining_in_run == 0 and run_index + 1 < len(run_groups):
+                        run_index += 1
+                        remaining_in_run = run_groups[run_index][1]
+                    parent = run_groups[run_index][0]
+                    remaining_in_run -= 1
+                else:
+                    parent = psd
                 layer = self._PixelLayer.frompil(img, parent, name=layer_name)
                 if manifest:
                     layer.visible = bool(manifest_by_id[layer_name].get("visible", True))
