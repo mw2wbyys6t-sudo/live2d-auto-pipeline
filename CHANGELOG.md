@@ -4,6 +4,72 @@
 
 ---
 
+## [v0.10.12-beta.3] — 2026-12-01 — 分层衔接、PSD 层序与占位图标记
+
+> 本版仍是 `0.10.12` 的 beta，安装包装法与 beta.1/beta.2 相同；以下只写已经跑到
+> 测试证据的改动，未验证的部分单列。
+
+### 1. 眼部细分真正接上正常入口
+
+上游语义分层产出的是 `irides_left` / `irides_right` / `eyelash_left` 这类长后缀名，
+而细分逻辑只认 `irides_L` / `irides_R`。结果是从正常入口进来的眼睛**永远走不到**
+瞳孔、高光、上下睫毛的拆分。现在左右侧判定统一复用 `_side_suffix`，长短后缀都能
+命中；虹膜余量保留输入键名，避免打断下游 `irides_*` 绑定。
+
+### 2. 分层元数据不再被后端重组丢掉
+
+`semantic.py` / `sam2_gd.py` / `l2d_sam.py` 三个后端在导出时手工重组字典，遮挡补全
+（`completed_pixels` / `completion_method` / `completion_confidence`）、拆分降级
+（`split_warnings` / `split_limited`）、来源与置信度等字段被漏掉，质量证据到了 PSD
+阶段已经不存在。现在导出字典以 `**info` 打底，公共字段保持原有覆盖优先级。
+
+### 3. PSD 层序：分组按绘制顺序，并用合成像素验收
+
+`core/psd/creator.py` 之前按「组顺序 + 组内顺序」落盘：同一语义组在绘制顺序里出现
+两次时会生成两个同名组，但组的相对位置没有按 `draw_order` 重排，于是前后遮挡可能
+与 manifest 不一致。现在创建完分组后按绘制顺序重新插入，空组仍留在末尾。
+
+验证方式也改了：`validate_psd_roundtrip` 直接比对「实际组段 + 叶层顺序」，不再把
+manifest 按组权重排序后比较（旧口径会掩盖跨组错位）。`core/workflow.py` 的层序契约
+同样改为直接比较 PSD 叶层顺序与 `draw_order`。
+
+新增的回归用例会用半透明图层做**实际合成像素**比对，覆盖：同组前后、跨组前后、
+双向 `draw_order`、交错组（A→B→A）。
+
+**已知限制**：PSD 树无法同时表达「任意交错绘制顺序」和「每个语义组只出现一次」。
+同一语义组在绘制顺序里被打断时，会产生多个同名组；这是保留绘制顺序的代价。
+
+### 4. 显式占位图不再冒充真实立绘
+
+`--provider local_placeholder` 是自己选的离线兜底，但之前 Python 工作流只把 provider
+名写进 `steps.generate`，Go API 也没有据此设置 `fallback`，前端「离线占位图 —— 这不是
+AI 生成的人物」横幅因此不会出现。现在工作流在 metadata 标记时写入
+`steps.generate.local_placeholder`，Go 响应把 `fallback` 与原因一起返回，并随历史记录
+落盘。
+
+### 5. 动作末帧对齐实际时长
+
+`Motion3Builder.sample_times` 与分段采样的末帧取 `round(duration*fps)/fps`，在时长
+不是帧长整数倍时会**提前结束**（例如 1.0s @ 30fps 得 1.0，而 1.02s 得 1.0）。现在
+末帧显式对齐 `duration`，避免动作循环边界上少一帧。
+
+### 6. 安全审计脚本失败即失败
+
+`web/scripts/security-audit.mjs` 原先直接读 `report.metadata.vulnerabilities`，
+`npm audit` 返回错误对象或缺字段时会抛类型错误或误判为通过。逻辑抽到
+`security-audit-report.mjs` 的 `assessAuditReport`，缺元数据一律 fail closed，
+并补了 4 条 Node 测试。
+
+### 7. 验证状态
+
+- Python：PSD 创建/回读、分层细分、动作、占位图相关 **72 项通过**。
+- Node：安全审计 helper **4 项通过**；Go 两文件 `gofmt` 干净。
+- **未验证**：本机 Go 模块缓存损坏（`golang.org/x/sys`、`golang.org/x/net` 缺生成
+  文件），`go test ./services` 无法编译，新增的 Go 用例只能由 CI 复核；
+  本版没有重新生成真实角色 PSD 并目视验收，遮挡补画质量仍按既有结论保留。
+
+---
+
 ## [v0.10.12] — 2026-11-21 — 装一次就不用再手动升级
 
 > 本节只写**已经当场实测成立**的事，以及**明确还没成立**的事。
