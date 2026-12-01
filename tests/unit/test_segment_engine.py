@@ -534,12 +534,21 @@ class TestSynthesisedFaceGeometry:
     def test_closed_eye_image_keeps_the_original_lash_line(self):
         """闭眼图里的上睫毛线必须是原画自己的像素，不能是凭空造的。
 
-        判据是逐字节相同：闭眼图取的就是眼球层的暗色描边行。
+        判据是逐字节相同：闭眼图取的就是眼球层的暗色描边行。眼球被
+        ``split_eye_details`` 拆成虹膜余量 / 瞳孔 / 高光后，睫毛线会落在瞳孔
+        子层里，所以要按绘制顺序合成整只眼睛再比对，不能只比母层。
         """
         with tempfile.TemporaryDirectory() as tmpdir:
-            _, layers, _ = self._compose(tmpdir)
+            _, layers, order = self._compose(tmpdir)
             lid = np.array(Image.open(layers["eyelid_left"]["path"]).convert("RGBA"))
-            eye = np.array(Image.open(layers["irides_left"]["path"]).convert("RGBA"))
+            eye_names = [n for n in order if n.startswith(
+                ("irides_", "eye_pupil_", "eye_highlight_")) and n.endswith(("left", "_L"))]
+            eye = np.zeros_like(lid, dtype=np.float64)
+            for name in eye_names:
+                src = np.array(Image.open(layers[name]["path"]).convert("RGBA")).astype(np.float64)
+                alpha = src[..., 3:4] / 255.0
+                eye = src * alpha + eye * (1 - alpha)
+        eye = eye.astype(np.uint8)
         eye_solid = eye[..., 3] == 255
         assert eye_solid.any()
         # 闭眼图里那些"与眼球层逐字节相同"的像素就是保留下来的睫毛线

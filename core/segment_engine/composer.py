@@ -87,14 +87,22 @@ class LayerComposer:
         # 否则它们会落到"未列出→按字母序追加到最后"，被画到头发和衣服之上。
         "eyes", "eyes_left", "eyes_right",
         "eyewhite_left", "eyewhite_right",
+        # split_eye_details 输出的是 L/R 后缀，两套命名都要登记：
+        # 未登记的层会排到最后，被画到头发和衣服之上。
         "irides_left", "irides_right",
+        "irides_L", "irides_R",
         # P1 眼细节（split_eye_details）：瞳孔在虹膜之前/同层，高光压在最上层。
         "eye_pupil_left", "eye_pupil_right",
+        "eye_pupil_L", "eye_pupil_R",
         "eye_highlight_left", "eye_highlight_right",
+        "eye_highlight_L", "eye_highlight_R",
         "eyelash_left", "eyelash_right",
+        "eyelash_L", "eyelash_R",
         # 上下睫毛（split_eye_details）：上睫毛在上、下睫毛贴下眼睑。
         "eyelash_upper_left", "eyelash_upper_right",
+        "eyelash_upper_L", "eyelash_upper_R",
         "eyelash_lower_left", "eyelash_lower_right",
+        "eyelash_lower_L", "eyelash_lower_R",
         # 眼泪：合成层，画在眼睛之上。静止时**不可见**（不透明度 0），
         # 由 ParamTears × ParamTearsL/R 淡入。
         "tear_left", "tear_right",
@@ -270,10 +278,15 @@ class LayerComposer:
     #: （实测左眼 40px 宽）。所以改成"闭眼图"：形状与颜色都在眼睛**内部**取，
     #: 绝不借用眼睛外的像素。
     EYELID_SOURCES = (
+        # 眼球细节拆分后，瞳孔/高光被移出 irides_*，闭眼图的睫毛线证据仍要取自
+        # 同一整只眼睛，否则 iris 只剩亮部，「暗且各通道接近」的睫毛判据全部落空，
+        # 闭眼图会直接合成失败。
         ("eyelid_left",
-         ("irides_left", "eyewhite_left", "eyes_left", "eye_left")),
+         ("irides_left", "eyewhite_left", "eyes_left", "eye_left",
+          "eye_pupil_left", "eye_pupil_L", "eye_highlight_left", "eye_highlight_L")),
         ("eyelid_right",
-         ("irides_right", "eyewhite_right", "eyes_right", "eye_right")),
+         ("irides_right", "eyewhite_right", "eyes_right", "eye_right",
+          "eye_pupil_right", "eye_pupil_R", "eye_highlight_right", "eye_highlight_R")),
     )
     #: 睫毛线：眼球层里"暗且各通道接近"的像素（描边/睫毛），虹膜是蓝的会被排除。
     EYELID_LASH_LUM = 110
