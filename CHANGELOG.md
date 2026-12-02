@@ -8,6 +8,22 @@
 
 > 本版仍是 `0.10.12` 的 beta，安装包装法与 beta.1/beta.2 相同；以下只写已经跑到
 > 测试证据的改动，未验证的部分单列。
+>
+> **发布信息**
+>
+> | 项 | 值 |
+> | --- | --- |
+> | 标签 | `v0.10.12-beta.3`（annotated tag，指向 `c68218f`） |
+> | 版本号 | 仍为 `0.10.12`，本次不升版本号，仅打 beta 标签 |
+> | 提交范围 | `8d82884` → `c68218f`，共 4 个提交、21 个文件、+654 / −81 |
+> | 安装包 | `Pygmalion.Studio_0.10.12_x64-setup.exe`（307,734,065 字节） |
+> | SHA-256 | `261b7cf305030f606e013b68225b2b5af269d3b52c3a9d8b2def03e0a79a3394` |
+> | 下载 | https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases/tag/v0.10.12-beta.3 |
+> | 发布 CI | tag run `46679054724` 全绿；Tauri 安装包 run `46679055081` 成功 |
+>
+> **一句话总览**：本版没有新增功能，全部是让已有链路「说真话」的修复——眼睛细分
+> 能不能真的跑起来、PSD 画出来是不是和 manifest 一致、占位图有没有被当成真人立绘、
+> 动作有没有少一帧、安全审计失败时会不会误报通过。
 
 ### 1. 眼部细分真正接上正常入口
 
@@ -69,13 +85,74 @@ AI 生成的人物」横幅因此不会出现。现在工作流在 metadata 标�
 `security-audit-report.mjs` 的 `assessAuditReport`，缺元数据一律 fail closed，
 并补了 4 条 Node 测试。
 
-### 7. 验证状态
+### 7. 完整改动清单
 
-- Python：PSD 创建/回读、分层细分与眼睑合成、层序契约、动作、占位图相关 **182 项通过**。
-- Node：安全审计 helper **4 项通过**；Go 两文件 `gofmt` 干净。
-- **未验证**：本机 Go 模块缓存损坏（`golang.org/x/sys`、`golang.org/x/net` 缺生成
-  文件），`go test ./services` 无法编译，新增的 Go 用例只能由 CI 复核；
-  本版没有重新生成真实角色 PSD 并目视验收，遮挡补画质量仍按既有结论保留。
+| 模块 | 文件 | 改了什么 |
+| --- | --- | --- |
+| 眼部细分 | `core/segment_engine/part_split.py` | `split_eye_details` 用 `_side_suffix` 匹配虹膜/睫毛键，兼容 `_left/_right`；虹膜余量写回原键名；睫毛拆出 `eyelash_upper_*` / `eyelash_lower_*` |
+| 层序与眼睑 | `core/segment_engine/composer.py` | `EYELID_SOURCES` 纳入瞳孔/高光子层；`STANDARD_LAYER_ORDER` 补齐 `_L/_R` 后缀的虹膜、瞳孔、高光、睫毛层 |
+| 分层元数据 | `core/segment_engine/semantic.py`、`sam2_gd.py`、`l2d_sam.py` | 导出字典以 `**info` 打底，保留补全/降级/来源/置信度字段 |
+| PSD 创建 | `core/psd/creator.py` | 校验 `draw_order` 唯一且完整；按连续组段创建分组，再按绘制顺序 `psd.insert(0, …)` 重排；空组保留在末尾 |
+| PSD 回读 | `core/psd/validator.py` | 直接比对「组段 + 组内叶层顺序」，移除按组权重重排的旧口径；新增根层非组、嵌套组、组可见性、组成员检查 |
+| 工作流契约 | `core/workflow.py` | 层序契约改为直接比较 PSD 叶层顺序与 `draw_order`，新增 `manifest_psd_draw_order_mismatch`；`steps.generate.local_placeholder` 透传 |
+| API | `api/services/image_generator.go` | 占位图 provider 或标记命中时返回 `fallback` 与中文原因 |
+| 动作 | `live2d_builder/motion/motion3.py` | 两处 `sample_times` 末帧显式对齐 `duration` |
+| 安全审计 | `web/scripts/security-audit.mjs`、新增 `security-audit-report.mjs` | 抽出 `assessAuditReport`，错误/缺元数据时 fail closed |
+| 测试 | `tests/unit/test_psd_creator.py` 等 7 个文件、`image_generator_partial_test.go`、`security-audit.test.mjs` | 见下节 |
+
+### 8. 测试与验证证据
+
+**本机全量回归**（Python 3.14）：
+
+```
+python -m pytest tests -q -p no:cacheprovider
+1984 passed, 74 skipped, 2 warnings in 2070.07s (0:34:30)
+```
+
+两条 warning 均为单色图触发 KMeans 的 `ConvergenceWarning`，与本次改动无关。
+
+**本次新增/收紧的定点用例**：
+
+- `test_psd_creator.py`：8 个新增测试函数（参数化会展开为更多实例），全部做**实际
+  合成像素**比对——同组正反双向、跨组双向、交错组 `A→B→A`、空组保留、重复
+  `draw_order` 拒绝、合成遮挡。
+- `test_psd_validator.py`：组段顺序、组内顺序、根层/嵌套组/可见性异常。
+- `test_workflow_partial.py`：显式 `local_placeholder` 必须写进工作流步骤。
+- `test_part_detail_split.py`：参数化覆盖 `L/R` 与 `left/right` 两套后缀。
+- `test_segment_engine.py`：睫毛线测试改为按 `order` 合成整只眼睛后逐字节比对。
+- `test_motion3.py`：非整帧时长（1.02s @ 30fps）末帧必须等于 `duration`。
+- `security-audit.test.mjs`：正常报告、错误对象、缺统计、high/critical 命中 4 条。
+- `image_generator_partial_test.go`：`TestBuildWorkflowResponseMarksLocalPlaceholder`。
+
+**CI / 发布验证**：
+
+| 检查 | 结果 |
+| --- | --- |
+| Python Tests 3.11 / 3.12 | success |
+| Go API Build & Test | success |
+| Next.js Build | success |
+| Build Windows NSIS Installer | success |
+| Create Release | success |
+| Tauri 构建 | success |
+
+### 9. 升级、回退与已知限制
+
+**升级**：直接覆盖安装 beta.3 即可。本版没有数据格式或目录结构迁移，历史作品与
+manifest 保持可读；beta.2 生成的作品不需要重新生成。
+
+**回退**：安装 beta.2 或 `v0.10.12` 覆盖即可。已生成的 PSD 不会因回退损坏；但本次
+修复前导出的 PSD 仍可能带着旧的层序问题，需要用 beta.3 重新导出才能得到正确遮挡。
+
+**已知限制**（本版未成立，不做夸大）：
+
+1. PSD 树无法同时表达「任意交错绘制顺序」和「每个语义组只出现一次」。同一语义组在
+   绘制顺序里被打断时会生成多个同名组——这是保留绘制顺序的代价。
+2. 本机 Go 模块缓存损坏（`golang.org/x/sys`、`golang.org/x/net` 缺生成文件），
+   `go test ./services` 无法本地编译；新增 Go 用例的结论来自 CI，不是本机复现。
+3. 本版没有重新生成真实角色 PSD 并目视验收；遮挡补画质量仍按既有结论保留，未重新评估。
+4. 尚未在 Cubism Editor 中打开本版导出的 PSD 做人工检查。
+5. `v0.10.12-beta.3` 的 Release 页面当前由 GitHub 自动生成说明，只列出了合并的 PR，
+   **不包含本次直接提交到 main 的改动**；本文件即是对应的详细更新日志。
 
 ---
 
