@@ -2065,12 +2065,12 @@ def test_shoulder_body_lean_and_lift_grids_match_enabled_and_fallback():
             keys = values if name == "ShoulderLift_R" else values[1:]
             before = _grid_by_keys(enabled[name], keys)
             after = _grid_by_keys(fallback[name], keys)
-            assert before.points == pytest.approx(after.points), (name, keys)
+            _assert_points(before.points, after.points)
 
     for values in (rest, body_pose, lift_pose):
         before = _grid_by_keys(enabled["ShoulderLift_R"], values)
         after = _grid_by_keys(fallback["ShoulderLift_R"], values)
-        assert before.points == pytest.approx(after.points), values
+        _assert_points(before.points, after.points)
 
     # 该用例确实经过身体倾摆与抬肩，而不是只比较静止网格。
     rest_grid = _grid_by_keys(enabled["ShoulderLift_R"], rest)
