@@ -52,6 +52,8 @@ class ExportLayerInputs:
     # 实际读到的 draw_index 表；fallback 路径为空 dict。
     draw_index: Dict[str, float] = field(default_factory=dict)
     layer_opacity: Dict[str, float] = field(default_factory=dict)
+    # schema 1.2 的关节测量记录，按 arm_L/arm_R 索引；旧清单没有该字段。
+    joints: Dict[str, dict] = field(default_factory=dict)
     # draw_index 与权威层序表冲突、被表纠正过：如实报告，不静默改用户的顺序。
     normalized: bool = False
     # 分层清单对本批部件的结论：False = 连 ``REQUIRED_FOR_PREVIEW`` 都不齐。
@@ -141,6 +143,7 @@ def load_export_inputs(layers_dir: str) -> ExportLayerInputs:
         unknown=unknown,
         draw_index=draw_index,
         layer_opacity=ordered_opacity,
+        joints=dict((readiness or {}).get("joints") or {}),
         normalized=ordered_names != guide_names,
         parts_ready=None if readiness is None else bool(readiness.get("preview_ready")),
         missing_preview=missing,
@@ -208,8 +211,10 @@ def read_parts_readiness(layers_dir: str) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("preview_ready"), bool):
         return None
+    joints = data.get("joints")
     return {
         "preview_ready": data["preview_ready"],
+        "joints": joints if isinstance(joints, dict) else {},
         "missing_preview": list(data.get("missing_preview") or []),
         "source": str(data.get("source") or ""),
         # 1.1 schema 的 readiness 三态：缺字段时保持 None（未知），不猜 False。

@@ -1208,12 +1208,21 @@ def _split_at_midheight(
 
 def split_limb_segments(
     part_masks: Dict[str, np.ndarray],
+    joint_records: Optional[Dict[str, Dict]] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
     """把 ``arm_L`` / ``arm_R`` 在肘部（高度中点）拆成上臂与小臂。
 
     摆臂时上臂跟着肩膀走、小臂再叠一层惯性，两段共用一块网格只能二选一。
-    手臂太矮或两段面积过小时不拆，原层原样保留。
+    手臂太矮、两段面积过小或找不到合法肘点时不拆，原层原样保留。
+
+    ``joint_records`` 是可选的诊断输出：只有实际拆出上下两层的手臂才写入
+    记录；几何扫描 rejected 时仍保留 δ=0 的两层及失败原因，供后续稳定化
+    复核和 manifest 审计。没有合法肘点时保留整臂且不产生子层记录；直接
+    调用 ``plan_elbow_overlap`` 仍可取得 ``elbow_pivot_unavailable`` 诊断。
     """
+    # 局部导入避免 part_split ↔ segment_engine 包初始化之间的循环依赖。
+    from core.segment_engine.joint_seam import elbow_pivot, plan_elbow_overlap
+
     result: Dict[str, np.ndarray] = {}
     warnings: List[str] = []
 
@@ -1231,12 +1240,33 @@ def split_limb_segments(
             continue
 
         upper, lower = split
+        source = np.asarray(mask, dtype=bool)
+        rows = np.flatnonzero(source.any(axis=1))
+        if rows.size == 0:  # 理论上已由 _split_at_midheight 排除，保留防御。
+            result[key] = mask
+            continue
+        top, bottom = int(rows.min()), int(rows.max())
+        cut_y = top + (bottom - top + 1) // 2
+        pivot_info = elbow_pivot(source, cut_y)
+        if pivot_info is None:
+            # 没有合法肘点就不产生子层或关节记录，原始整臂继续走肩臂绑定。
+            result[key] = mask
+            continue
+
+        pivot, contact_width = pivot_info
+        upper, lower, record = plan_elbow_overlap(
+            key, source, upper, lower, cut_y,
+            pivot=pivot, contact_width=contact_width,
+        )
         side = key.rsplit("_", 1)[-1]
         result[f"arm_upper_{side}"] = upper
         result[f"arm_lower_{side}"] = lower
+        if joint_records is not None:
+            joint_records[key] = record
         warnings.append(
             f"{key} 按肘部拆成 arm_upper_{side} / arm_lower_{side}"
-            f"（{int(upper.sum())}px / {int(lower.sum())}px）")
+            f"（{int(upper.sum())}px / {int(lower.sum())}px，"
+            f"接缝 {record['status']}，overlap={record['overlap_px']}px）")
 
     return result, warnings
 
@@ -1366,6 +1396,7 @@ def split_skirt_inner(
 def refine_part_masks(
     part_masks: Dict[str, np.ndarray],
     image_rgb: Optional[np.ndarray] = None,
+    joint_records: Optional[Dict[str, Dict]] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
     """对已分好的部件做几何细化：刘海分束 / 后侧发再分束 / 手臂分段 / 裙内层。
 
@@ -1379,7 +1410,7 @@ def refine_part_masks(
     result, warnings = split_hair_bangs_strands(part_masks)
     result, more = split_hair_side_strands(result)
     warnings.extend(more)
-    result, more = split_limb_segments(result)
+    result, more = split_limb_segments(result, joint_records=joint_records)
     warnings.extend(more)
     result, more = split_leg_segments(result)
     warnings.extend(more)

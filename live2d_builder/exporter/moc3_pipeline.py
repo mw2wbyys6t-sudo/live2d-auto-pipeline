@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -35,6 +36,7 @@ from live2d_builder.exporter.moc3_model import (
     RotationKeyform,
     UnsupportedRig,
     WarpDeformerSpec,
+    _mesh_axes,
     compile_static_rig,
     resolve_pixels_per_unit,
 )
@@ -794,7 +796,8 @@ def _resolve_warp_members(specs: List[MeshSpec],
 
 
 def _body_lean_rect(entries: List[Dict],
-                    members_by_name: Dict[str, List[MeshSpec]]) -> Optional[tuple]:
+                    members_by_name: Dict[str, List[MeshSpec]],
+                    parents: Optional[Dict[str, str]] = None) -> Optional[tuple]:
     """所有「随躯干倾摆」的网格合起来的 (x0, y0, x1, y1) —— 倾摆的**共享尺度**。
 
     倾摆量按 ``宽度 × 深度`` 算，而深度是「该点离胯部多远 / 躯干总高」。每个变形器各用
@@ -811,13 +814,20 @@ def _body_lean_rect(entries: List[Dict],
     **零重叠的硬接**，腰带下缘只要平移一点，腰线就裂开一道贯通的缝（``ParamBreath = 1``
     时实测整条腰横穿背景）。锚点钉在腰带下缘以后，腰带在该处位移为 0，缝不再开。
     """
-    lean = [
-        (str(entry.get("profile") or ""),
-         _rest_rect(members_by_name[str(entry.get("name") or "")]))
-        for entry in entries
-        if str(entry.get("profile") or "") in BODY_LEAN_PROFILES
-        and str(entry.get("name") or "") in members_by_name
-    ]
+    lean = []
+    for entry in entries:
+        profile = str(entry.get("profile") or "")
+        name = str(entry.get("name") or "")
+        if profile not in BODY_LEAN_PROFILES or name not in members_by_name:
+            continue
+        members = members_by_name[name]
+        if profile in {"lift", "lift_lean"} and parents is not None:
+            # 肘 rotation 是 ShoulderLift 的子孙。共享身体尺度的横向范围与
+            # 顶部必须仍覆盖整条手臂，否则 enabled 会改变身体倾摆位移；
+            # torso 的胯部锚点在下面仍只取 torso 自己的静止矩形。
+            members = rect_covering_descendants(
+                name, members_by_name, parents)
+        lean.append((profile, _rest_rect(members)))
     if not lean:
         return None
     torso = [r for profile, r in lean if profile == "torso"] or [r for _p, r in lean]
@@ -1141,8 +1151,8 @@ def _torso_deform(points, rect, mesh_rect, values, options):
 def _lift_lean_deform(points, rect, mesh_rect, values, options):
     """肩部抬落 **叠加** 躯干的侧倾/前后倾/摆动/呼吸。
 
-    抬落按这条变形器自己的成员高度算（保持既有幅度：``ParamShoulderL = 1`` 抬 47.76px、
-    右侧 64.80px），倾摆按**共享尺度**算 —— 于是手臂与躯干在同一高度上位移逐点相同。
+    抬落按这条变形器及其合法子孙的静止高度算（肘链拆分前后覆盖同一条肩臂），
+    倾摆按**共享尺度**算 —— 于是手臂与躯干在同一高度上位移逐点相同。
     倾摆沿 y 线性，2 行控制网格能精确表示，不会因网格更粗而失真。
     """
     width, height, bottom = _torso_depth(mesh_rect, options)
@@ -1160,6 +1170,82 @@ def _lift_deform(points, rect, mesh_rect, values, options):
     height = max(1e-6, float(mesh_rect[3]) - float(mesh_rect[1]))
     dy = -SHOULDER_LIFT * height * values.get("lift", 0.0)
     return [(x, y + dy) for x, y in points]
+
+
+#: 前臂参数满幅时，手腕附近的最大局部旋转角。只是平滑 warp 的经验上限，
+#: 不是硬切 rotation 的接缝安全角度，也不随父矩形宽高缩放。
+ELBOW_BEND_MAX_DEGREES = 25.0
+
+
+def _smoothstep(value: float) -> float:
+    """C1 连续的 0→1 权重；两端一阶导数均为 0，避免线性折点。"""
+    value = min(1.0, max(0.0, float(value)))
+    return value * value * (3.0 - 2.0 * value)
+
+
+def _elbow_bend_deform(points, rect, mesh_rect, values, options):
+    """绕固定肘点的连续前臂弯曲场。
+
+    ``t=smoothstep((y-pivot_y)/(bottom-pivot_y))``；肘点及以上 ``t=0``，
+    末端角度最大。每个点使用随 y 连续变化的角度绕肘旋转，因此不是独立
+    刚体前臂，也不会在肘线产生线性权重折点。调用方必须保证 pivot 与 points
+    处于同一坐标系；生产构建在 options 中提供由图像坐标换算出的
+    ``elbow_pivot_model``，直接调用本函数时则使用 ``elbow_pivot``。
+    """
+    pivot = options.get("elbow_pivot_model") or options.get("elbow_pivot")
+    if pivot is None:
+        return list(points)
+    px, py = float(pivot[0]), float(pivot[1])
+    bottom = float(mesh_rect[3])
+    forearm_span = max(1e-6, bottom - py)
+    bend = float(values.get("bend", 0.0))
+    max_angle = math.radians(ELBOW_BEND_MAX_DEGREES)
+    out = []
+    for x, y in points:
+        depth = (float(y) - py) / forearm_span
+        weight = _smoothstep(depth)
+        angle = max_angle * bend * weight
+        if angle == 0.0:
+            out.append((x, y))
+            continue
+        dx, dy = float(x) - px, float(y) - py
+        cosine, sine = math.cos(angle), math.sin(angle)
+        out.append((px + cosine * dx - sine * dy,
+                     py + sine * dx + cosine * dy))
+    return out
+
+
+def _elbow_aligned_rect(rect: tuple, pivot_y: float, n_rows: int) -> tuple:
+    """Extend the frame so one uniform lattice row lies exactly on the elbow.
+
+    Bilinear interpolation between a fixed row above the elbow and a moving
+    row below would otherwise move the measured pivot itself. Only the frame
+    is extended (never shrunk below its member bounds), and ``mesh_rect`` for
+    the deformation span stays unchanged. If no row alignment can be found,
+    the original covering rect is returned.
+    """
+    x0, y0, x1, y1 = (float(v) for v in rect)
+    if not (math.isfinite(pivot_y) and y0 < pivot_y < y1):
+        return rect
+    tolerance = max(1e-6, (y1 - y0) * 1e-6)
+    candidates = []
+    for upper_rows in range(1, n_rows):
+        lower_rows = n_rows - upper_rows
+        # Keep bottom fixed and extend the top upward.
+        step = (y1 - pivot_y) / lower_rows
+        top = pivot_y - upper_rows * step
+        if top <= y0 + tolerance and top < pivot_y:
+            top = min(y0, top)
+            candidates.append((max(0.0, y0 - top), (x0, top, x1, y1)))
+        # Keep top fixed and extend the bottom downward.
+        step = (pivot_y - y0) / upper_rows
+        bottom = pivot_y + lower_rows * step
+        if bottom >= y1 - tolerance and bottom > pivot_y:
+            bottom = max(y1, bottom)
+            candidates.append((max(0.0, bottom - y1), (x0, y0, x1, bottom)))
+    if not candidates:
+        return rect
+    return min(candidates, key=lambda item: item[0])[1]
 
 
 def _mouth_cavity_deform(points, rect, mesh_rect, values, options):
@@ -1388,6 +1474,7 @@ DEFORMER_PROFILES: Dict[str, tuple] = {
     "torso": (("angle_x", "angle_y", "sway", "breath"), _torso_deform),
     "lift": (("lift",), _lift_deform),
     "lift_lean": (("lift", "angle_x", "angle_y", "sway", "breath"), _lift_lean_deform),
+    "elbow_bend": (("bend",), _elbow_bend_deform),
 }
 
 
@@ -1715,9 +1802,6 @@ def build_deformers(specs: List[MeshSpec],
     **单键形**并记入 ``deformers_static``（结构存在、不随参数动），不冒充会动的追踪。
     """
     members_by_name = _resolve_warp_members(specs, entries)
-    # 躯干倾摆的共享尺度：所有「会随身体 X/Y 轴倾摆」的变形器（躯干本身 + 挂在手臂上的
-    # 肩部抬落）按同一块范围算位移，否则相邻两块网格会互相滑开（见 _body_lean_rect）。
-    body_rect = _body_lean_rect(entries, members_by_name)
     linked: Dict[str, str] = {}
     for name, members in members_by_name.items():
         for mesh in members:
@@ -1732,6 +1816,9 @@ def build_deformers(specs: List[MeshSpec],
     # 留痕（未声明 / 自父 / 成环 / 超过链深上限），不静默退回扁平林。
     parents, edge_notes = legal_deformer_parents(entries)
     skipped.extend(edge_notes)
+    # 必须在 parents 裁定之后计算：lift/lift_lean 的共享身体尺度要沿合法
+    # under 边覆盖肘链子孙，而 torso 仍只用自己的直接成员。
+    body_rect = _body_lean_rect(entries, members_by_name, parents)
     for entry in entries:
         name = str(entry.get("name") or "")
         dtype = str(entry.get("type"))
@@ -1752,18 +1839,62 @@ def build_deformers(specs: List[MeshSpec],
             # :func:`rect_covering_descendants`（#72 的产物侧修法 —— 画留在父级网格
             # 之内，Core / 自研播放器 / 离线尺子才读同一个数）。没有 warp 子孙时
             # 这份并集就是 members 本身，今天的根级产物一个字节都不变。
-            rect = _member_rect(rect_covering_descendants(name, members_by_name, parents))
+            covering = rect_covering_descendants(
+                name, members_by_name, parents)
+            rect = _member_rect(covering)
             # 成员网格**静止姿态**的并集范围（不含键形摆动）。形变量要按它算，
             # 否则嘴/眼会被含键形的外包框放大好几倍（见 _open_down_grids）。
-            mesh_rect = _rest_rect(members)
+            # 肩链是唯一例外：肘 rotation 拆走小臂后，抬落幅度与倾摆尺度仍须
+            # 按子孙并集计算，保持拆分前整条肩臂的手感。其他 profile 不许跟着
+            # 扩大，否则 HeadRig / BodySway 的既有形变会被整体改掉。
             profile = str(entry.get("profile") or "")
+            if profile in {"lift", "lift_lean"}:
+                mesh_rect = _rest_rect(covering)
+            else:
+                mesh_rect = _rest_rect(members)
             param_ids = _profile_parameter_ids(entry)
             if profile == "hair_sway":
                 # 自适应分割数：长发/宽发束按自身尺寸补足控制点，作者表的值是下限。
                 n_rows, n_cols = adaptive_hair_grid(mesh_rect, n_rows, n_cols)
             options = dict(entry)
+            missing_elbow_pivot = False
             if profile in BODY_LEAN_PROFILES and body_rect is not None:
                 options["body_rect"] = body_rect
+            if profile == "elbow_bend":
+                # 作者条目里的 elbow_pivot 与 bone_positions 都是图像坐标。
+                # 通用 build_deformers 默认调用方也传图像坐标点；build_rig_spec
+                # 已把 MeshSpec 转成画布中心坐标，会显式标记
+                # points_coordinates="model" 并换算 pivot。
+                side = str(entry.get("joint_side") or "")
+                if not side:
+                    match = re.search(r"_(L|R)$", name)
+                    side = match.group(1) if match else ""
+                bone_name = f"ForearmBack_{side}" if side else ""
+                pivot = entry.get("elbow_pivot")
+                if pivot is None and bone_name:
+                    pivot = (bone_positions or {}).get(bone_name)
+                valid_pivot = None
+                if pivot is not None:
+                    try:
+                        px, py = float(pivot[0]), float(pivot[1])
+                        if math.isfinite(px) and math.isfinite(py):
+                            valid_pivot = (px, py)
+                    except (TypeError, ValueError, IndexError, OverflowError):
+                        valid_pivot = None
+                if valid_pivot is not None:
+                    options["elbow_pivot"] = valid_pivot
+                    if entry.get("points_coordinates") == "model":
+                        options["elbow_pivot_model"] = to_model_xy(
+                            valid_pivot[0], valid_pivot[1], width, height)
+                    else:
+                        options["elbow_pivot_model"] = valid_pivot
+                    # 肘点必须落在某条均匀控制网格行上，否则相邻行的双线性
+                    # 插值仍会移动实测肘点。只扩展静止 frame，不改 mesh_rect
+                    # 的前臂长度，也不影响肩链或其他 profile。
+                    rect = _elbow_aligned_rect(
+                        rect, float(options["elbow_pivot_model"][1]), n_rows - 1)
+                else:
+                    missing_elbow_pivot = True
             if profile == "lift_lean" and any(
                     pid not in (parameters_by_id or {}) for pid in param_ids[1:]):
                 # 身体轴参数不全：退回「只抬肩」，别把抬肩一起丢掉
@@ -1803,6 +1934,9 @@ def build_deformers(specs: List[MeshSpec],
                 if profile == "neck_band":
                     n_rows = max(n_rows, NECK_BAND_ROWS_MIN)
                 skipped.append(f"{name}(头部信息不全：缺 Head 关节 / head_span / 角度参数)")
+                axes, grids = (), [DeformerGrid(0.0, _lattice(rect, n_cols, n_rows))]
+            elif missing_elbow_pivot:
+                skipped.append(f"{name}(缺有效 elbow_pivot：保持静止网格)")
                 axes, grids = (), [DeformerGrid(0.0, _lattice(rect, n_cols, n_rows))]
             elif profile in DEFORMER_PROFILES and param_ids:
                 if profile == "neck_band":
@@ -2256,6 +2390,81 @@ def uv_for_vertex(
     return u0 + nx * (u1 - u0), v0 + ny * (v1 - v0)
 
 
+# ElbowBend 已接管对应前臂参数；只有这条同轴旋转不能再由同一网格的
+# 键形重复驱动。其他轴（包括 LA/RA 与 ParamBodyAngleZ）必须保留。
+_ELBOW_DUPLICATE_AXES = {
+    "L": frozenset(("ParamArmLB",)),
+    "R": frozenset(("ParamArmRB",)),
+}
+
+
+def _strip_elbow_duplicate_axes(
+    mesh: MeshSpec,
+    side: str,
+    parameters_by_id: Dict[str, ParameterSpec],
+) -> MeshSpec:
+    """Remove only the arm axes duplicated by a landed ElbowBend warp.
+
+    Mesh keyforms are a flattened Cartesian product, not independent shapes.
+    Deleting an axis requires selecting its default-value slice and rebuilding
+    the remaining row-major sequence (first axis stride 1).  Dropping the whole
+    band would also drop body/head follow; filtering ids without rebuilding
+    vertices would make the declared band size inconsistent.
+    """
+    axes = _mesh_axes(mesh)
+    remove = _ELBOW_DUPLICATE_AXES.get(side, frozenset())
+    kept = [(pid, tuple(keys)) for pid, keys in axes if pid not in remove]
+    if len(kept) == len(axes):
+        return mesh
+
+    defaults = []
+    for pid, keys in axes:
+        spec = parameters_by_id.get(pid)
+        default = float(spec.default) if spec is not None else float(keys[0])
+        defaults.append(min(
+            range(len(keys)),
+            key=lambda index: abs(float(keys[index]) - default)))
+
+    old_shapes = list(mesh.keyform_shapes)
+    new_shapes: List[KeyformShape] = []
+    for flat in range(math.prod(len(keys) for _pid, keys in kept)):
+        rest = flat
+        kept_indices = {}
+        for pid, keys in kept:
+            index = rest % len(keys)
+            rest //= len(keys)
+            kept_indices[pid] = index
+        old_flat = 0
+        stride = 1
+        for (pid, _keys), default_index in zip(axes, defaults):
+            index = kept_indices.get(pid, default_index)
+            old_flat += index * stride
+            stride *= len(_keys)
+        old_shape = old_shapes[old_flat]
+        key_value = (float(flat) if mesh.keyform_axes or len(kept) != 1
+                     else float(kept[0][1][flat]))
+        new_shapes.append(replace(old_shape, key_value=key_value))
+
+    if not kept:
+        return replace(
+            mesh, keyform_parameter_id="", keyform_shapes=[], keyform_axes=())
+    if mesh.keyform_axes:
+        # 原本就是显式多轴带：即使只剩一轴也保留 axes 表示，避免下游对
+        # “轴还在不在”的直接读取因表示法切换而丢失。
+        return replace(
+            mesh,
+            keyform_parameter_id="",
+            keyform_shapes=new_shapes,
+            keyform_axes=tuple(kept),
+        )
+    return replace(
+        mesh,
+        keyform_parameter_id=kept[0][0],
+        keyform_shapes=new_shapes,
+        keyform_axes=(),
+    )
+
+
 def build_rig_spec(
     builder_result: Dict[str, Any],
     atlas_uvs: Dict[str, Dict[str, float]],
@@ -2467,10 +2676,43 @@ def build_rig_spec(
     if not keyformed:
         log.info("本次导出没有可烘焙的参数键形（无蒙皮权重或无 Z 轴参数）")
 
+    # 此处 MeshSpec.vertices 已由图像坐标转成画布中心坐标；给肘 warp 条目
+    # 标记输入空间，build_deformers 会把图像坐标的 elbow_pivot 换算到同一原点。
+    deformer_entries = [
+        {**entry, "points_coordinates": "model"}
+        if entry.get("profile") == "elbow_bend" else entry
+        for entry in deformer_entries
+    ]
     deformer_specs, uncompiled, static = build_deformers(
         specs, list(deformer_entries), width, height,
         parameters_by_id=params_by_id, bone_positions=bone_positions,
         head_span=head_span, head_bottom=head_bottom)
+    # 已由 ElbowBend warp 驱动的小臂/袖口/手不能再叠一层 ParamArmLB/RB
+    # 网格旋转键形；否则同一参数会被施加两次。必须在 build_deformers 写入
+    # mesh.deformer_id 之后按实际落地的成员清理，其他骨骼/头部路径不变。
+    elbow_bound = {
+        mesh.mesh_id: side
+        for deformer in deformer_specs
+        if isinstance(deformer, WarpDeformerSpec)
+        and deformer.deformer_id.startswith("ElbowBend_")
+        and deformer.axes
+        for side in (deformer.deformer_id.rsplit("_", 1)[-1],)
+        if side in _ELBOW_DUPLICATE_AXES
+        and any(pid in _ELBOW_DUPLICATE_AXES[side]
+                for pid, _keys in deformer.axes_spec)
+        for mesh in specs
+        if mesh.deformer_id == deformer.deformer_id
+    }
+    if elbow_bound:
+        specs[:] = [
+            _strip_elbow_duplicate_axes(mesh, elbow_bound[mesh.mesh_id], params_by_id)
+            if mesh.mesh_id in elbow_bound else mesh
+            for mesh in specs
+        ]
+        keyformed = [
+            name for name in keyformed
+            if any(mesh.mesh_id == name and mesh.keyform_shapes for mesh in specs)
+        ]
     warps = [d for d in deformer_specs if isinstance(d, WarpDeformerSpec)]
     rotations = [d for d in deformer_specs if isinstance(d, RotationDeformerSpec)]
     if deformer_specs:

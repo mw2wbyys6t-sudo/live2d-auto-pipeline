@@ -1967,6 +1967,224 @@ def test_the_rect_union_follows_the_landed_parents_only():
     assert _covers(_rect_of(deformers[0]), hair) == []
 
 
+@pytest.mark.parametrize("profile", ["lift", "lift_lean"])
+def test_shoulder_lift_uses_descendant_rest_rect_for_its_own_scale(profile):
+    """肘链拆出后，抬肩幅度仍按整段肩臂的静止高度，而不是只剩上臂的高度。"""
+    from live2d_builder.exporter.moc3_pipeline import _member_rect
+
+    upper = _patch("arm_upper_R", 60.0, 0.0, 80.0, 40.0)
+    lower = _patch("arm_lower_R", 55.0, 40.0, 85.0, 100.0)
+    hand = _patch("hand_R", 50.0, 100.0, 90.0, 130.0)
+    arm_params = [
+        ParameterSpec("ParamShoulderR", -1.0, 1.0, 0.0),
+        ParameterSpec("ParamBodyAngleX", -10.0, 10.0, 0.0),
+        ParameterSpec("ParamBodyAngleY", -10.0, 10.0, 0.0),
+        ParameterSpec("ParamBodySway", -10.0, 10.0, 0.0),
+        ParameterSpec("ParamBreath", 0.0, 1.0, 0.5),
+    ]
+    if profile == "lift":
+        parameter_ids = ["ParamShoulderR"]
+        params = arm_params[:1]
+        rest_values, raised_values = [0.0], [1.0]
+    else:
+        parameter_ids = [p.parameter_id for p in arm_params]
+        params = arm_params
+        rest_values = [0.0, 0.0, 0.0, 0.0, 0.5]
+        raised_values = [1.0, 0.0, 0.0, 0.0, 0.5]
+
+    elbow_param = ParameterSpec("ParamArmRB", -1.0, 1.0, 0.0)
+    params = list(params) + [elbow_param]
+    elbow = _entry(
+        "ElbowBend_R", ["ParamArmRB"], "elbow_bend",
+        ["arm_lower_R", "hand_R"], rows=4, cols=2, under="ShoulderLift_R")
+    elbow["elbow_pivot"] = [70.0, 40.0]
+    entries = [
+        _entry("ShoulderLift_R", parameter_ids, profile, ["arm_upper_R"]),
+        elbow,
+    ]
+    deformers, notes, _static = _build([upper, lower, hand], entries, params)
+    assert notes == [], notes
+    by_id = {d.deformer_id: d for d in deformers}
+    shoulder = by_id["ShoulderLift_R"]
+
+    covering = [upper, lower, hand]
+    assert _rect_of(shoulder, params) == pytest.approx(_member_rect(covering))
+    rest = _grid_by_keys(shoulder, rest_values)
+    raised = _grid_by_keys(shoulder, raised_values)
+    for before, after in zip(rest.points, raised.points):
+        assert after[0] == pytest.approx(before[0])
+        assert after[1] - before[1] == pytest.approx(-SHOULDER_LIFT * 130.0)
+
+
+def test_shoulder_body_lean_and_lift_grids_match_enabled_and_fallback():
+    """拆出肘 warp 后，共享 body_rect 与肩部网格尺度都不能改变。"""
+    params = [
+        ParameterSpec("ParamShoulderR", -1.0, 1.0, 0.0),
+        ParameterSpec("ParamBodyAngleX", -10.0, 10.0, 0.0),
+        ParameterSpec("ParamBodyAngleY", -10.0, 10.0, 0.0),
+        ParameterSpec("ParamBodySway", -10.0, 10.0, 0.0),
+        ParameterSpec("ParamBreath", 0.0, 1.0, 0.5),
+    ]
+    param_ids = [p.parameter_id for p in params]
+    params.append(ParameterSpec("ParamArmRB", -1.0, 1.0, 0.0))
+    rest = [0.0, 0.0, 0.0, 0.0, 0.5]
+    body_pose = [0.0, 0.0, 10.0, 0.0, 0.5]
+    lift_pose = [1.0, 0.0, 0.0, 0.0, 0.5]
+
+    def build_case(enabled):
+        # 每次重新创建 MeshSpec：build_deformers 会就地改写 deformer_id。
+        torso = _patch("clothes_top", -20.0, 120.0, 20.0, 160.0)
+        upper = _patch("arm_upper_R", 60.0, 0.0, 80.0, 40.0)
+        lower = _patch("arm_lower_R", 55.0, 40.0, 85.0, 100.0)
+        hand = _patch("hand_R", 50.0, 100.0, 90.0, 130.0)
+        shoulder_targets = ["arm_upper_R"] if enabled else [
+            "arm_upper_R", "arm_lower_R", "hand_R"]
+        entries = [
+            _entry("BodySway", param_ids[1:], "torso", ["clothes_top"],
+                   rows=3, cols=2),
+            _entry("ShoulderLift_R", param_ids, "lift_lean",
+                    shoulder_targets, rows=2, cols=2),
+        ]
+        if enabled:
+            elbow = _entry(
+                "ElbowBend_R", ["ParamArmRB"], "elbow_bend",
+                ["arm_lower_R", "hand_R"], rows=4, cols=2,
+                under="ShoulderLift_R")
+            elbow["elbow_pivot"] = [70.0, 40.0]
+            entries.append(elbow)
+        warps, notes, _static = _build(
+            [torso, upper, lower, hand], entries, params)
+        assert notes == [], notes
+        return {w.deformer_id: w for w in warps}
+
+    enabled = build_case(True)
+    fallback = build_case(False)
+    for name in ("ShoulderLift_R", "BodySway"):
+        for values in (rest, body_pose):
+            # BodySway 只有后四个参数；_grid_by_keys 按各自 axes 取键。
+            keys = values if name == "ShoulderLift_R" else values[1:]
+            before = _grid_by_keys(enabled[name], keys)
+            after = _grid_by_keys(fallback[name], keys)
+            assert before.points == pytest.approx(after.points), (name, keys)
+
+    for values in (rest, body_pose, lift_pose):
+        before = _grid_by_keys(enabled["ShoulderLift_R"], values)
+        after = _grid_by_keys(fallback["ShoulderLift_R"], values)
+        assert before.points == pytest.approx(after.points), values
+
+    # 该用例确实经过身体倾摆与抬肩，而不是只比较静止网格。
+    rest_grid = _grid_by_keys(enabled["ShoulderLift_R"], rest)
+    lean_grid = _grid_by_keys(enabled["ShoulderLift_R"], body_pose)
+    lift_grid = _grid_by_keys(enabled["ShoulderLift_R"], lift_pose)
+    assert lean_grid.points != rest_grid.points
+    assert lift_grid.points != rest_grid.points
+
+
+def test_elbow_bend_is_identity_at_rest_and_more_at_the_wrist():
+    from live2d_builder.exporter.moc3_pipeline import (
+        _elbow_bend_deform,
+        _smoothstep,
+    )
+
+    points = [(70.0, 20.0), (70.0, 40.0), (70.0, 55.0), (70.0, 130.0)]
+    mesh_rect = (50.0, 40.0, 90.0, 130.0)
+    options = {"elbow_pivot": (70.0, 40.0)}
+
+    rest = _elbow_bend_deform(points, mesh_rect, mesh_rect, {"bend": 0.0}, options)
+    assert rest == points
+
+    posed = _elbow_bend_deform(points, mesh_rect, mesh_rect, {"bend": 1.0}, options)
+    assert posed[0] == pytest.approx(points[0])
+    assert posed[1] == pytest.approx(points[1])
+    near_elbow_move = math.dist(posed[2], points[2])
+    wrist_move = math.dist(posed[3], points[3])
+    assert near_elbow_move > 0.0
+    assert wrist_move > near_elbow_move * 10.0
+
+    # smoothstep 在肘线两侧连续，端点导数为 0；线性权重会在那里留下折点。
+    assert _smoothstep(-1.0) == 0.0 and _smoothstep(2.0) == 1.0
+    epsilon = 1e-4
+    assert (_smoothstep(epsilon) - _smoothstep(0.0)) / epsilon == pytest.approx(
+        0.0, abs=1e-3)
+    assert (_smoothstep(1.0) - _smoothstep(1.0 - epsilon)) / epsilon == pytest.approx(
+        0.0, abs=1e-3)
+    assert _smoothstep(0.5 - 1e-7) == pytest.approx(0.5, abs=1e-6)
+    assert _smoothstep(0.5 + 1e-7) == pytest.approx(0.5, abs=1e-6)
+
+
+@pytest.mark.parametrize("pivot_source", ["model_entry", "image_bone"])
+def test_elbow_bend_build_converts_image_pivot_and_binds_param(pivot_source):
+    lower = _patch("arm_lower_R", 55.0, 40.0, 85.0, 130.0)
+    param = ParameterSpec("ParamArmRB", -1.0, 1.0, 0.0)
+    entry = _entry(
+        "ElbowBend_R", ["ParamArmRB"], "elbow_bend",
+        ["arm_lower_R"], rows=4, cols=2)
+    # 图像坐标 (170,140) 在 200x200 画布中对应模型坐标 (70,40)。
+    if pivot_source == "model_entry":
+        entry["elbow_pivot"] = [170.0, 140.0]
+        entry["points_coordinates"] = "model"
+        bones = {"ForearmBack_R": (999.0, 999.0)}
+    else:
+        # 通用 build_deformers 默认 points 也是图像坐标，与 bone_positions 同空间。
+        lower = _patch("arm_lower_R", 155.0, 140.0, 185.0, 230.0)
+        bones = {"ForearmBack_R": (170.0, 140.0)}
+
+    deformers, notes, static = build_deformers(
+        [lower], [entry], 200.0, 200.0,
+        {param.parameter_id: param}, bones)
+
+    assert notes == [] and static == []
+    elbow = next(d for d in deformers if d.deformer_id == "ElbowBend_R")
+    assert [pid for pid, _keys in elbow.axes_spec] == ["ParamArmRB"]
+    rest = _grid_by_keys(elbow, [0.0])
+    bent = _grid_by_keys(elbow, [1.0])
+    assert rest.points != bent.points
+    assert any(math.dist(a, b) > 1.0 for a, b in zip(rest.points, bent.points))
+    pivot_y = 40.0 if pivot_source == "model_entry" else 140.0
+    pivot_rows = [
+        index for index, point in enumerate(rest.points)
+        if point[1] == pytest.approx(pivot_y, abs=1e-6)
+    ]
+    assert pivot_rows, "肘点必须精确落在一条控制网格行上"
+    for index in pivot_rows:
+        assert bent.points[index] == pytest.approx(rest.points[index])
+
+
+def test_head_rig_mesh_rect_stays_direct_members_while_frame_covers_descendants(
+        monkeypatch):
+    """只有 lift/lift_lean 改用子孙静止并集；HeadRig 的形变尺度仍只看直接成员。"""
+    from live2d_builder.exporter import moc3_pipeline as pipeline
+
+    face = _patch("face", 0.0, 120.0, 40.0, 200.0)
+    hair = _patch("hair_front", -50.0, -260.0, 50.0, 40.0)
+    observed = []
+
+    def record_mesh_rect(points, rect, mesh_rect, values, options):
+        observed.append(mesh_rect)
+        return list(points)
+
+    monkeypatch.setitem(
+        pipeline.DEFORMER_PROFILES, "head_xy",
+        (("angle_x", "angle_y"), record_mesh_rect))
+    params = [
+        ParameterSpec("ParamAngleX", -30.0, 30.0, 0.0),
+        ParameterSpec("ParamAngleY", -30.0, 30.0, 0.0),
+    ]
+    entries = [
+        _entry("HeadRig", ["ParamAngleX", "ParamAngleY"], "head_xy", ["face"]),
+        _entry("HairFrontSwing", [], "", ["hair_front"], under="HeadRig"),
+    ]
+    deformers, notes, _static = pipeline.build_deformers(
+        [face, hair], entries, 400.0, 400.0,
+        {p.parameter_id: p for p in params}, {"Head": (200.0, 60.0)},
+        head_span=(300.0, 200.0))
+    assert notes == [], notes
+    by_id = {d.deformer_id: d for d in deformers}
+    assert observed and all(rect == pipeline._rest_rect([face])
+                            for rect in observed)
+    assert _covers(_rect_of(by_id["HeadRig"], params), hair) == []
+
+
 # ----------------------------------------------------------------------
 # 头发摆链的「自适应分割数」：控制网格按发束静止尺寸补足分辨率
 # ----------------------------------------------------------------------

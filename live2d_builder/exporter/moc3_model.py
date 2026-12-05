@@ -1078,6 +1078,29 @@ def _pivot_to_offset(origin, unit: float, total_angle: float) -> tuple:
     return (px - (px * cos - py * sin), py - (px * sin + py * cos))
 
 
+def _pivot_to_parent_warp_offset(origin_st, rect, total_angle: float) -> tuple:
+    """rotation 位于非均匀父 warp 内时的 origin 平移量。
+
+    ``origin_st`` 是相对父 warp 静止矩形的归一坐标。旧实现直接把它当作
+    模型像素代入 ``(I − R)``，只在父矩形宽高相等时成立。肩臂矩形通常是
+    窄而高的，肘部因此绕错点并与上臂分离。先还原成相对矩形 min 的像素
+    向量，再把结果分别除以宽高写回 ``(s,t)``。官方 Core 已在 400×800
+    父网格的 -30/0/30 与预旋几何逐像素核对。
+    """
+    x0, y0, x1, y1 = (float(value) for value in rect)
+    width = x1 - x0
+    height = y1 - y0
+    if width <= 0 or height <= 0:
+        raise UnsupportedRig("父 warp 静止矩形宽高必须为正，无法换算 rotation 枢轴")
+    px = float(origin_st[0]) * width
+    py = float(origin_st[1]) * height
+    theta = math.radians(float(total_angle))
+    cos, sin = math.cos(theta), math.sin(theta)
+    dx = px - (px * cos - py * sin)
+    dy = py - (px * sin + py * cos)
+    return dx / width, dy / height
+
+
 def _write_deformers(doc: Moc3Container, spec: RigSpec,
                      warps: List[WarpDeformerSpec],
                      rotations: List[RotationDeformerSpec],
@@ -1159,13 +1182,13 @@ def _write_deformers(doc: Moc3Container, spec: RigSpec,
                 total_angle = float(deformer.base_angle) + float(keyform.angle)
                 if isinstance(parent, WarpDeformerSpec):
                     # 父级是 warp：origin 的口径换成**父 warp 的归一 (s,t)**（无量纲，
-                    # 不再除 ppu）。官方 Core 实测（2026-11-10，
-                    # ``probe_rot_child_space.py``）：网格顶点仍是模型单位，只有
-                    # origin 走 (s,t)；用 (I − R)·st 写出去的 30° 与「顶点预旋 30°」
-                    # 逐字节一致，单位口径则整块跑出画面。
+                    # 不再除 ppu）。旋转必须在父矩形的各向异性尺度还原后的像素空间
+                    # 计算，再分别归一到 s/t；直接对 (s,t) 做等距旋转只适用于正方形
+                    # 父矩形。网格顶点仍是模型单位，只有 origin 走 (s,t)。
                     rect = reference_rect(parent, param_by_id or {})
                     (sx, sy), = to_grid_st([keyform.origin], rect)
-                    offset = _pivot_to_offset((sx, sy), 1.0, total_angle)
+                    offset = _pivot_to_parent_warp_offset(
+                        (sx, sy), rect, total_angle)
                 else:
                     offset = _pivot_to_offset(keyform.origin, unit, total_angle)
                 origin_xs.append(offset[0])

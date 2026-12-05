@@ -10,7 +10,7 @@ import math
 
 import pytest
 
-from live2d_builder.bones.deformers import BoneHierarchy
+from live2d_builder.bones.deformers import BoneHierarchy, DeformerHierarchy
 from live2d_builder.mesh.generator import MeshGenerator
 
 
@@ -306,6 +306,64 @@ class TestBonePivots:
 
         for layer, bone in tree["layer_assignments"].items():
             assert bone in positions, f"{layer} 绑到 {bone}，但该骨骼没有枢轴"
+
+    def test_elbow_pivot_overrides_lower_arm_centroid(self):
+        positions = BoneHierarchy().get_bone_positions(
+            {"arm_lower_R": (999.0, 999.0)},
+            joint_positions={"ForearmBack_R": (400.5, 319.8)},
+        )
+
+        assert positions["ForearmBack_R"] == (400.5, 319.8)
+        # 另一侧仍走质心，显式关节点不能误覆盖无关骨骼。
+        other = BoneHierarchy().get_bone_positions(
+            {"arm_lower_L": (111.0, 222.0)},
+            joint_positions={"ForearmBack_R": (400.5, 319.8)},
+        )
+        assert other["ForearmBack_L"] == (111.0, 222.0)
+
+    def test_boundary_pivot_estimation_uses_two_arm_bounds(self):
+        """旧 manifest 没有 joint 点时，平滑 warp 用相邻上下臂边界估计。"""
+        names = ["000_arm_upper_R", "001_arm_lower_R", "cuff_R", "hand_R"]
+        meshes = {
+            "000_arm_upper_R": {"vertices": [
+                [80, 40], [120, 40], [80, 100], [120, 100]]},
+            "001_arm_lower_R": {"vertices": [
+                [85, 100], [115, 100], [85, 180], [115, 180]]},
+            "cuff_R": {"vertices": [[85, 170], [115, 170], [85, 190], [115, 190]]},
+            "hand_R": {"vertices": [[85, 185], [115, 185], [85, 220], [115, 220]]},
+        }
+        out = DeformerHierarchy().build({}, meshes, layer_names=names)
+        elbow = next(d for d in out["deformers"] if d["name"] == "ElbowBend_R")
+
+        assert elbow["elbow_pivot_source"] == "layer_bounds"
+        assert elbow["elbow_pivot"] == pytest.approx([100.0, 100.0])
+        assert elbow["targets"] == [
+            "001_arm_lower_R", "cuff_R", "hand_R"]
+
+    def test_build_threads_elbow_pivot_into_the_bone_tree(self):
+        tree = BoneHierarchy().build(
+            ["arm_lower_R"], centroids={"arm_lower_R": (999.0, 999.0)},
+            joint_positions={"ForearmBack_R": (400.5, 319.8)},
+        )
+
+        forearm = next(
+            bone for bone in tree["flat"] if bone["name"] == "ForearmBack_R")
+        assert (forearm["x"], forearm["y"]) == (400.5, 319.8)
+
+    @pytest.mark.parametrize("point", [
+        None, [1.0], [1.0, 2.0, 3.0], [math.nan, 2.0],
+        [1.0, math.inf], ["1.0", 2.0], {"x": 1.0, "y": 2.0},
+    ])
+    def test_invalid_elbow_pivot_is_ignored_without_changing_other_bones(
+            self, point):
+        centroids = {"arm_lower_R": (100.0, 200.0), "arm_upper_R": (90.0, 120.0)}
+        hierarchy = BoneHierarchy()
+        expected = hierarchy.get_bone_positions(centroids)
+
+        positions = hierarchy.get_bone_positions(
+            centroids, joint_positions={"ForearmBack_R": point})
+
+        assert positions == expected
 
 
 class TestHeadAssemblyExclusion:

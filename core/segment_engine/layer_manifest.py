@@ -28,7 +28,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from core.segment_engine.part_split import DERIVED_PARTS
 
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
 
 MANIFEST_FILENAME = "layer_manifest.json"
 
@@ -488,6 +488,8 @@ class LayerEntry:
     provenance: str = "unknown"
     source_mask: Optional[str] = None
     parent_group: Optional[str] = None
+    #: 关联到顶层 ``joints`` 的 id；普通层和旧产物为 None。
+    joint_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -513,6 +515,7 @@ class LayerEntry:
             "provenance": self.provenance,
             "source_mask": self.source_mask,
             "parent_group": self.parent_group or self.group,
+            "joint_id": self.joint_id,
         }
 
 
@@ -536,6 +539,9 @@ class LayerManifest:
     schema_version: str = SCHEMA_VERSION
     created_at: str = ""
     order_source: str = "static"
+    #: 完整关节记录，按 ``joint_id``（当前为源部件 arm_L/arm_R）索引。
+    #: 放在末尾以保持既有位置参数调用的顺序。
+    joints: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def _ordered_entries(self) -> Tuple[List[LayerEntry], str]:
         if self.layers and all(entry.depth is not None for entry in self.layers):
@@ -547,6 +553,13 @@ class LayerManifest:
 
     def to_dict(self) -> Dict[str, Any]:
         ordered, order_source = self._ordered_entries()
+        joint_seam: Dict[str, List[str]] = {
+            "passed": [], "rejected": [], "unknown": [],
+        }
+        for joint_id, record in sorted(self.joints.items()):
+            status = record.get("status") if isinstance(record, dict) else None
+            bucket = status if status in joint_seam else "unknown"
+            joint_seam[bucket].append(str(joint_id))
         return {
             "schema_version": self.schema_version,
             "created_at": self.created_at,
@@ -566,6 +579,11 @@ class LayerManifest:
             "derived_parts": list(self.derived_parts),
             "sided_coverage": {key: dict(value)
                                for key, value in self.sided_coverage.items()},
+            "joints": {
+                str(key): dict(value) if isinstance(value, dict) else value
+                for key, value in self.joints.items()
+            },
+            "joint_seam": joint_seam,
             "warnings": list(self.warnings),
         }
 
@@ -597,6 +615,7 @@ def build_manifest(
     manual_required: List[str] = []
     derived_parts: List[str] = []
     standard_ranks = _standard_order_ranks()
+    joints: Dict[str, Dict[str, Any]] = {}
 
     for layer in layers:
         raw = str(layer.get("name") or "").strip()
@@ -626,6 +645,19 @@ def build_manifest(
 
         path = str(layer.get("path") or "")
         confidence = layer.get("confidence")
+        joint = layer.get("joint")
+        layer_joint_id = layer.get("joint_id")
+        if isinstance(joint, dict):
+            joint_id = str(
+                joint.get("joint_id") or layer_joint_id or raw)
+            layer_joint_id = layer_joint_id or joint_id
+            # 保存完整记录，但不让同一条关节因上下两层重复而互相覆盖成
+            # 不同内容；后到记录与先到记录不一致时保留诊断并显式告警。
+            if joint_id in joints and joints[joint_id] != joint:
+                extra_warnings.append(
+                    f"关节 {joint_id} 在多个图层上的记录不一致，保留首条记录")
+            else:
+                joints[joint_id] = dict(joint)
         depth_value = layer.get("depth")
         depth = float(depth_value) if isinstance(depth_value, (int, float)) else None
         provenance = str(layer.get("provenance") or (
@@ -680,6 +712,10 @@ def build_manifest(
                 provenance=provenance,
                 source_mask=str(layer.get("source_mask") or raw),
                 parent_group=str(layer.get("parent_group") or spec["group"]),
+                joint_id=(
+                    str(layer_joint_id)
+                    if layer_joint_id is not None else None
+                ),
             )
         )
         emitted.add(_qualified(canonical, side))
@@ -840,6 +876,7 @@ def build_manifest(
         not_applicable=not_applicable,
         derived_parts=derived_parts,
         sided_coverage=sided_coverage,
+        joints=joints,
         created_at=datetime.now(timezone.utc).isoformat(),
         order_source=order_source,
     )
@@ -869,10 +906,14 @@ def is_hollow(missing_preview: Iterable[str]) -> bool:
 
 
 def validate_manifest(data: Dict[str, Any]) -> List[str]:
-    """Return contract violations; empty list means valid."""
+    """Return contract violations; empty list means valid.
+
+    1.1 旧清单没有 ``joints`` / ``joint_id``，仍可读取和校验；只有写出的
+    新清单固定使用 :data:`SCHEMA_VERSION`。缺关节证据不等于接缝通过。
+    """
     errors: List[str] = []
-    if data.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"schema_version 应为 {SCHEMA_VERSION}")
+    if data.get("schema_version") not in {"1.1", SCHEMA_VERSION}:
+        errors.append(f"schema_version 应为 {SCHEMA_VERSION}（兼容 1.1）")
 
     canvas = data.get("canvas") or {}
     if not isinstance(canvas.get("width"), int) or canvas.get("width", 0) <= 0:

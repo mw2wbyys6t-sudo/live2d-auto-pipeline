@@ -7,8 +7,10 @@ deformers used for hair swing, body sway, and eye tracking.
 
 from __future__ import annotations
 
+import math
+import numbers
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
@@ -25,6 +27,26 @@ from live2d_builder.layer_naming import (
 )
 
 log = get_logger("rigging.deformers")
+
+
+def _finite_joint_point(point: object) -> Optional[Tuple[float, float]]:
+    """Return ``(x, y)`` only for a finite pair of real numeric coordinates."""
+    if isinstance(point, (str, bytes, bytearray)):
+        return None
+    try:
+        if len(point) != 2:  # type: ignore[arg-type]
+            return None
+        x, y = point[0], point[1]  # type: ignore[index]
+        if (isinstance(x, bool) or isinstance(y, bool)
+                or not isinstance(x, numbers.Real)
+                or not isinstance(y, numbers.Real)):
+            return None
+        x, y = float(x), float(y)
+    except (TypeError, ValueError, OverflowError, IndexError, KeyError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return x, y
 
 
 # ======================================================================
@@ -318,6 +340,7 @@ class BoneHierarchy:
         self,
         layer_names: List[str],
         centroids: Optional[Dict[str, Tuple[float, float]]] = None,
+        joint_positions: Optional[Dict[str, Tuple[float, float]]] = None,
     ) -> Dict:
         """Build the bone tree, keeping only bones that have matching layers.
 
@@ -329,6 +352,9 @@ class BoneHierarchy:
             layer_names: List of available layer names (lower-case normalised).
             centroids:  Optional dict of layer_name -> (x, y) centroid used
                         to compute bone positions.
+            joint_positions: Optional explicit bone_name -> (x, y) joint
+                        coordinates. Applied after centroids and structural
+                        completion; invalid points are ignored.
 
         Returns:
             dict with ``tree`` (nested), ``flat`` (list), and ``layer_assignments``.
@@ -375,8 +401,9 @@ class BoneHierarchy:
             if b["parent"] and b["parent"] in by_name:
                 by_name[b["parent"]]["children"].append(b["name"])
 
-        # Compute positions
-        positions = self.get_bone_positions(centroids or {})
+        # Compute positions; explicit measured joints win over layer centroids.
+        positions = self.get_bone_positions(
+            centroids or {}, joint_positions=joint_positions)
         for b in flat:
             pos = positions.get(b["name"], (0.0, 0.0))
             b["x"] = round(pos[0], 2)
@@ -552,6 +579,7 @@ class BoneHierarchy:
     def get_bone_positions(
         self,
         centroids: Optional[Dict[str, Tuple[float, float]]] = None,
+        joint_positions: Optional[Dict[str, Tuple[float, float]]] = None,
     ) -> Dict[str, Tuple[float, float]]:
         """骨骼枢轴，**图像坐标**（左上原点、y 向下）。
 
@@ -562,15 +590,13 @@ class BoneHierarchy:
 
         没有质心时退回比例模型（同样按"画布中心为原点"）；一旦有质心，就
         全部换到图像坐标，并由子骨骼补出 ``Head/Root/Body/Chest`` 这些没有
-        自己图层的结构骨骼。
+        自己图层的结构骨骼。最后才应用 ``joint_positions``，因此显式肘点不会
+        再被 ``arm_lower_*`` / ``hand_*`` 的质心或结构补全覆盖。
         """
-        if not centroids:
-            return dict(self._proportion_positions())
-
         positions = dict(self._proportion_positions())
         span = self._centroid_span(centroids)
         measured: set = set()
-        for layer_name, (cx, cy) in centroids.items():
+        for layer_name, (cx, cy) in (centroids or {}).items():
             norm = self._normalise(layer_name)
             bone, _reason = self.resolve_bone(norm, (cx, cy), span)
             if bone in positions:
@@ -587,6 +613,23 @@ class BoneHierarchy:
         for bone, source in (("Body", "Waist"), ("Chest", "Torso"), ("Root", "Waist")):
             if bone not in measured and source in measured:
                 positions[bone] = positions[source]
+
+        # 显式关节证据最后覆盖。只接受有限的二元实数；损坏的 manifest 不能让
+        # NaN/Inf 进 moc3，也不能因一个坏点中止整个骨骼构建。
+        try:
+            joint_items = (joint_positions or {}).items()
+        except AttributeError:
+            log.warning("joint_positions 不是 bone -> point 映射，已忽略")
+            joint_items = ()
+        for bone, point in joint_items:
+            if bone not in positions:
+                log.warning(f"忽略未知骨骼的关节点 {bone!r}")
+                continue
+            resolved = _finite_joint_point(point)
+            if resolved is None:
+                log.warning(f"忽略无效关节点 {bone!r}={point!r}")
+                continue
+            positions[str(bone)] = resolved
 
         return positions
 
@@ -658,6 +701,385 @@ def normalise_layer_name(name: str) -> str:
     norm = norm.lower().replace(" ", "_").replace("-", "_")
     norm = re.sub(r"^\d+_", "", norm)
     return norm
+
+
+_ELBOW_SIDES = {
+    "l": "L", "left": "L", "arm_l": "L", "arm_left": "L",
+    "r": "R", "right": "R", "arm_r": "R", "arm_right": "R",
+}
+_ELBOW_UPPER_BASES = (
+    "arm_upper", "upper_arm", "arm_upper_back", "upper_arm_back",
+)
+_ELBOW_LOWER_BASES = (
+    "arm_lower", "lower_arm", "forearm",
+    "arm_lower_back", "lower_arm_back", "forearm_back",
+)
+_ELBOW_TERMINAL_BASES = ("cuff", "hand")
+
+
+def _sided_layer_targets(bases: Iterable[str], side: str) -> List[str]:
+    """Author both short and long side spellings for every arm alias."""
+    suffixes = ("L", "left") if side == "L" else ("R", "right")
+    return [f"{base}_{suffix}" for base in bases for suffix in suffixes]
+
+
+def _elbow_side_token(value: object) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    return _ELBOW_SIDES.get(normalise_layer_name(value))
+
+
+def _arm_joint_source_side(value: object) -> Optional[str]:
+    """Parse an arm source id such as ``arm_R`` / ``000_arm_right``."""
+    if not isinstance(value, str):
+        return None
+    parts = normalise_layer_name(value).split("_")
+    if len(parts) != 2 or parts[0] != "arm":
+        return None
+    return _ELBOW_SIDES.get(parts[1])
+
+
+def _authoritative_arm_key(value: object) -> Optional[str]:
+    """Only the exact manifest keys ``arm_L`` / ``arm_R`` are authoritative."""
+    if not isinstance(value, str):
+        return None
+    raw = value
+    if raw in {"arm_L", "arm_R"}:
+        return raw[-1]
+    return None
+
+
+def _arm_layer_binding(value: object) -> Optional[Tuple[str, str]]:
+    """Return ``(upper|lower, L|R)`` for a same-side arm layer alias."""
+    if not isinstance(value, str):
+        return None
+    parts = normalise_layer_name(value).split("_")
+    # ``forearm_R`` / ``forearm_left`` 只有两段；base 是否属于上下臂由下面的
+    # 精确集合裁定，因此两段不会把泛化的 ``arm_R`` 误当成上臂或下臂。
+    if len(parts) < 2:
+        return None
+    side = _ELBOW_SIDES.get(parts[-1])
+    if side is None:
+        return None
+    base = "_".join(parts[:-1])
+    if base in _ELBOW_UPPER_BASES:
+        return "upper", side
+    if base in _ELBOW_LOWER_BASES:
+        return "lower", side
+    return None
+
+
+def _arm_side_from_name(value: object) -> Optional[str]:
+    """Parse the side of an arm/cuff/hand target, including ``sleeve``."""
+    if not isinstance(value, str):
+        return None
+    parts = normalise_layer_name(value).split("_")
+    if len(parts) < 2:
+        return None
+    return _ELBOW_SIDES.get(parts[-1])
+
+
+def _elbow_target_bases() -> Dict[str, Tuple[str, ...]]:
+    return {
+        "upper": _ELBOW_UPPER_BASES,
+        "lower": _ELBOW_LOWER_BASES,
+        "terminal": _ELBOW_TERMINAL_BASES,
+    }
+
+
+def _elbow_target_role(norm: str, side: str) -> Optional[str]:
+    """Classify a shoulder/elbow target without claiming generic ``arm_L``."""
+    parsed_side = _arm_side_from_name(norm)
+    if parsed_side != side:
+        return None
+    parts = norm.split("_")
+    base = "_".join(parts[:-1])
+    for role, bases in _elbow_target_bases().items():
+        if base in bases:
+            return role
+    if base == "sleeve" or norm in {
+            f"upper_arm_back_{'left' if side == 'L' else 'right'}",
+            f"arm_{'left' if side == 'L' else 'right'}"}:
+        return "upper"
+    if norm in {f"arm_{side.lower()}", f"arm_{'left' if side == 'L' else 'right'}"}:
+        return "upper"
+    return None
+
+
+def resolve_elbow_joints(
+    joints: Optional[Dict[str, Dict]],
+    available_layers: Optional[Iterable[object]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Resolve elbow evidence for hard-seam diagnostics and smooth warps.
+
+    ``arm_L`` / ``arm_R`` are the only authoritative manifest keys. Alias
+    entries cannot enable a joint on their own, but still participate in
+    duplicate detection: multiple records pointing at one side make it
+    ambiguous instead of allowing dict order to choose a winner.
+
+    ``enabled`` / ``pivot`` retain the original meaning: a passed hard-seam
+    record whose pivot and same-side upper/lower bindings are valid. Pipeline
+    bone overrides still consume only those points. ``warp_enabled`` is the
+    separate smooth-warp decision: unknown/rejected status does not block a
+    warp, but conflicts, cross-side ownership and missing upper/lower layers
+    do. ``warp_pivot`` is the measured point when available; when it is None
+    the deformer stage may estimate one from the two layer bounds.
+    """
+    states: Dict[str, Dict[str, Any]] = {}
+    entries: Dict[str, List[Tuple[str, object, bool]]] = {
+        "L": [], "R": [],
+    }
+    mapping = joints if isinstance(joints, dict) else {}
+
+    for raw_key in sorted(mapping, key=lambda value: str(value)):
+        key = str(raw_key)
+        record = mapping[raw_key]
+        key_side = _arm_joint_source_side(key)
+        authoritative = _authoritative_arm_key(key) is not None
+        if key_side is not None:
+            entries[key_side].append((key, record, authoritative))
+        if not isinstance(record, dict):
+            continue
+
+        # 非规范键也可能通过记录里的 arm 身份字段制造重复别名；错误侧 key
+        # 下的 arm_R 记录也必须让 R 侧看见重复，不能被 key 分支直接忽略。
+        declared_sides = {
+            _arm_joint_source_side(record.get("joint_id")),
+            _arm_joint_source_side(record.get("source")),
+        }
+        for layer_name in (record.get("upper_layer"), record.get("lower_layer")):
+            binding = _arm_layer_binding(layer_name)
+            if binding is not None:
+                declared_sides.add(binding[1])
+        declared_sides.discard(None)
+        if key_side is not None or declared_sides:
+            side_token = _elbow_side_token(record.get("side"))
+            if side_token is not None:
+                declared_sides.add(side_token)
+        for side in sorted(declared_sides):
+            if side == key_side:
+                continue  # 同一 key/记录只占一个候选，不自己跟自己冲突。
+            entries[side].append((key, record, False))
+
+    available_bindings = None
+    if available_layers is not None:
+        available_bindings = {
+            binding
+            for layer in available_layers
+            if (binding := _arm_layer_binding(layer)) is not None
+        }
+
+    for side in ("L", "R"):
+        joint_id = f"arm_{side}"
+        candidates = entries[side]
+
+        def state(enabled: bool = False, reason_code: str = "",
+                  reason: str = "", pivot: Optional[Tuple[float, float]] = None,
+                  record: Optional[Dict] = None, *,
+                  warp_enabled: bool = False,
+                  warp_reason_code: str = "",
+                  warp_reason: str = "",
+                  warp_pivot: Optional[Tuple[float, float]] = None) -> Dict[str, Any]:
+            return {
+                "enabled": enabled,
+                "reason_code": reason_code,
+                "reason": reason,
+                "pivot": pivot,
+                "record": record,
+                "warp_enabled": warp_enabled,
+                "warp_reason_code": warp_reason_code,
+                "warp_reason": warp_reason,
+                "warp_pivot": warp_pivot,
+            }
+
+        def missing_arm_layers() -> List[str]:
+            if available_bindings is None:
+                return []
+            return [
+                role for role in ("upper", "lower")
+                if (role, side) not in available_bindings
+            ]
+
+        if not candidates:
+            missing_roles = missing_arm_layers()
+            warp_reason = (
+                f"缺少上下臂层: {', '.join(missing_roles)}"
+                if missing_roles else ""
+            )
+            states[side] = state(
+                reason_code="missing_elbow_joint_evidence",
+                reason=f"没有 {joint_id} 的关节记录（旧产物或未测量）",
+                warp_enabled=not missing_roles,
+                warp_reason_code="missing_elbow_layers" if missing_roles else "",
+                warp_reason=warp_reason,
+            )
+            continue
+        if len(candidates) > 1:
+            keys = sorted(key for key, _record, _authoritative in candidates)
+            states[side] = state(
+                reason_code="joint_conflict",
+                reason=f"{joint_id} 有重复或互相冲突的关节记录: {', '.join(keys)}",
+                warp_reason_code="joint_conflict",
+                warp_reason=f"{joint_id} 有重复或互相冲突的关节记录",
+            )
+            continue
+
+        key, record, authoritative = candidates[0]
+        if not authoritative:
+            states[side] = state(
+                reason_code="invalid_elbow_joint_record",
+                reason=f"关节记录键 {key!r} 不是权威的 {joint_id}",
+                warp_reason_code="invalid_elbow_joint_record",
+                warp_reason=f"关节记录键 {key!r} 不是权威的 {joint_id}",
+            )
+            continue
+        if not isinstance(record, dict):
+            states[side] = state(
+                reason_code="invalid_elbow_joint_record",
+                reason=f"{joint_id} 的关节记录不是对象",
+                warp_reason_code="invalid_elbow_joint_record",
+                warp_reason=f"{joint_id} 的关节记录不是对象",
+            )
+            continue
+
+        # 身份与层绑定字段只接受字符串或缺省；None 表示未声明，可由标准
+        # 层名补齐，数字/对象等脏值则是无效记录，不能在归一化时抛异常。
+        invalid_fields = [
+            field for field in (
+                "joint_id", "source", "side", "upper_layer", "lower_layer")
+            if record.get(field) is not None
+            and not isinstance(record.get(field), str)
+        ]
+        if invalid_fields:
+            reason = (f"{joint_id} 的关节记录字段类型无效: "
+                      f"{', '.join(invalid_fields)}")
+            states[side] = state(
+                reason_code="invalid_elbow_joint_record",
+                reason=reason,
+                record=record,
+                warp_reason_code="invalid_elbow_joint_record",
+                warp_reason=reason,
+            )
+            continue
+
+        identity_values = (
+            ("joint_id", record.get("joint_id"), _arm_joint_source_side),
+            ("source", record.get("source"), _arm_joint_source_side),
+            ("side", record.get("side"), _elbow_side_token),
+        )
+        identity_mismatch = False
+        for field, value, parser in identity_values:
+            if value in (None, ""):
+                continue
+            if parser(value) != side:
+                states[side] = state(
+                    reason_code="missing_elbow_joint_evidence",
+                    reason=f"{joint_id} 的 {field}={value!r} 与当前侧不一致",
+                    record=record,
+                    warp_reason_code="joint_cross_side",
+                    warp_reason=f"{joint_id} 的 {field}={value!r} 与当前侧不一致",
+                )
+                identity_mismatch = True
+                break
+        if identity_mismatch:
+            continue
+
+        pivot = _finite_joint_point(record.get("pivot"))
+        upper_value = record.get("upper_layer")
+        lower_value = record.get("lower_layer")
+        upper_binding = _arm_layer_binding(upper_value)
+        lower_binding = _arm_layer_binding(lower_value)
+
+        # 平滑 warp 不要求 status=passed，但记录里只要明确写了层归属，就必须
+        # 与当前侧一致。缺省字段可由实际层名补齐；错误侧/无法识别的归属会阻止
+        # warp，不能靠 bbox 估计掩盖冲突。
+        warp_binding_error = ""
+        warp_binding_reason = ""
+        for field, value, binding in (
+            ("upper_layer", upper_value, upper_binding),
+            ("lower_layer", lower_value, lower_binding),
+        ):
+            if value in (None, ""):
+                continue
+            if binding == ("upper" if field == "upper_layer" else "lower", side):
+                continue
+            if binding is not None and binding[1] != side:
+                warp_binding_error = "joint_cross_side"
+            else:
+                warp_binding_error = "invalid_elbow_joint_record"
+            warp_binding_reason = (
+                f"{joint_id} 的 {field}={value!r} 不能归属当前侧上下臂"
+            )
+            break
+
+        missing_roles = missing_arm_layers()
+        if warp_binding_error:
+            warp_ok = False
+        elif missing_roles:
+            warp_ok = False
+            warp_binding_error = "missing_elbow_layers"
+            warp_binding_reason = f"缺少上下臂层: {', '.join(missing_roles)}"
+        else:
+            warp_ok = True
+
+        def warp_kwargs() -> Dict[str, Any]:
+            return {
+                "warp_enabled": warp_ok,
+                "warp_reason_code": "" if warp_ok else warp_binding_error,
+                "warp_reason": "" if warp_ok else warp_binding_reason,
+                "warp_pivot": pivot if warp_ok else None,
+            }
+
+        status = record.get("status")
+        if status == "rejected":
+            states[side] = state(
+                reason_code="seam_rejected",
+                reason=str(record.get("reason") or record.get("reason_code")
+                           or "接缝验证未通过"),
+                record=record,
+                **warp_kwargs(),
+            )
+            continue
+        if status != "passed":
+            states[side] = state(
+                reason_code="missing_elbow_joint_evidence",
+                reason=f"{joint_id} 的状态为 {status!r}，不能证明肘部接缝安全",
+                record=record,
+                **warp_kwargs(),
+            )
+            continue
+
+        if pivot is None:
+            states[side] = state(
+                reason_code="invalid_elbow_pivot",
+                reason=f"{joint_id} 的 pivot 不是有限二元数值",
+                record=record,
+                **warp_kwargs(),
+            )
+            continue
+
+        if upper_binding != ("upper", side) or lower_binding != ("lower", side):
+            states[side] = state(
+                reason_code="missing_elbow_joint_evidence",
+                reason="upper_layer/lower_layer 不是当前侧的 arm_upper/arm_lower",
+                record=record,
+                **warp_kwargs(),
+            )
+            continue
+
+        if missing_roles:
+            states[side] = state(
+                reason_code="missing_elbow_layers",
+                reason=f"缺少上下臂层: {', '.join(missing_roles)}",
+                record=record,
+                **warp_kwargs(),
+            )
+            continue
+
+        states[side] = state(
+            enabled=True, pivot=pivot, record=record, **warp_kwargs())
+
+    return states
 
 
 # ======================================================================
@@ -944,26 +1366,46 @@ class DeformerHierarchy:
         # 没有独立的肩部图层，只能抬整条上臂（Live2D 里肩参数本来也会带上臂）。
         # 幅度刻意小（上臂高度的 12%），避免看起来像"举手"。
         #
-        # 袖口 / 手必须跟手臂挂在**同一条**变形器上：它们是小臂末端的独立图层，
-        # 不跟着抬就会在腕口裂开。实测（singer，ParamShoulderL=1）手臂抬 38.40px、
-        # cuff_L / hand_L 位移 0px；ParamShoulderR=1 时手臂 56.88px、cuff_R / hand_R
-        # 0px。同一条变形器让三者共用同一个网格范围，位移逐点相同。
+        # 无法确定肘点或层归属冲突时，小臂 / 袖口 / 手继续跟上臂挂在**同一条**
+        # 肩 warp 上，避免腕口裂开；可创建平滑肘 warp 时由下级 ElbowBend_* 认领，
+        # 并通过 under 继承肩部抬落。父 warp 的静止矩形与 lift/lift_lean 尺度按
+        # 子孙并集计算，所以拆出肘链不会改变抬肩幅度或让腕口越出父网格。
         #
         # 躯干的四个倾摆轴也要挂进来：手臂画在身子两侧，只有衣服倾摆而手臂不动，
         # 肩窝处就会错开（实测 ``ParamBodyAngleY = 10`` 时上身衣服横移 14.67px、
-        # 手臂 0px）。抬落仍按这条变形器自己的成员高度算，幅度不变。
+        # 手臂 0px）。
         {"name": "ShoulderLift_L", "parent": "ArmBack_L", "rows": 2, "cols": 2,
          "type": "warp", "profile": "lift_lean", "under": "ArmRotation_L",
          "parameters": ["ParamShoulderL", "ParamBodyAngleX", "ParamBodyAngleY",
                         "ParamBodySway", "ParamBreath"],
-         "targets": ["arm_L", "upper_arm_back_left", "sleeve_L",
-                     "cuff_L", "hand_L"]},
+         # 肘 warp 可用时，build() 按侧排除小臂/袖口/手；否则全部留在肩 warp。
+         "targets": _sided_layer_targets(_ELBOW_UPPER_BASES, "L") + [
+             "arm_L", "arm_left", "sleeve_L", "sleeve_left"] +
+             _sided_layer_targets(
+                 _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "L")},
         {"name": "ShoulderLift_R", "parent": "ArmBack_R", "rows": 2, "cols": 2,
          "type": "warp", "profile": "lift_lean", "under": "ArmRotation_R",
          "parameters": ["ParamShoulderR", "ParamBodyAngleX", "ParamBodyAngleY",
                         "ParamBodySway", "ParamBreath"],
-         "targets": ["arm_R", "upper_arm_back_right", "sleeve_R",
-                     "cuff_R", "hand_R"]},
+         "targets": _sided_layer_targets(_ELBOW_UPPER_BASES, "R") + [
+             "arm_R", "arm_right", "sleeve_R", "sleeve_right"] +
+             _sided_layer_targets(
+                 _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "R")},
+        # 平滑肘 warp：肘点及以上权重为 0，越靠近手腕旋转越大。它直接拥有
+        # 小臂/袖口/手，不再创建独立的 ForearmRotation_*。是否落地由 build()
+        # 根据层归属与可确定的 pivot 决定，和硬缝 passed 诊断状态分开。
+        {"name": "ElbowBend_L", "parent": "ForearmBack_L",
+         "under": "ShoulderLift_L", "rows": 4, "cols": 2,
+         "type": "warp", "profile": "elbow_bend",
+         "parameters": ["ParamArmLB"], "joint_side": "L",
+         "targets": _sided_layer_targets(
+             _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "L")},
+        {"name": "ElbowBend_R", "parent": "ForearmBack_R",
+         "under": "ShoulderLift_R", "rows": 4, "cols": 2,
+         "type": "warp", "profile": "elbow_bend",
+         "parameters": ["ParamArmRB"], "joint_side": "R",
+         "targets": _sided_layer_targets(
+             _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "R")},
     ]
 
     # ---- rotation 变形器 ----
@@ -990,16 +1432,15 @@ class DeformerHierarchy:
 
     #: 手臂刚体转动：绕肩关节（ArmBack_*）转整条手臂链。
     #:
-    #: 为什么做成**空成员的父级**：手臂三层（上臂 / 袖口 / 手）刻意挂在同一条
-    #: ``ShoulderLift_*`` 上（见该条目的注释 —— 拆开会在腕口裂缝），所以 rotation
-    #: 不能去抢成员，只能挂在它**上面**当父级，靠 ``under`` 链旋转整棵子树。
-    #: 这正是 ``_cross_type_edge`` 注释里 2026-11-10 用官方 Core 逐像素验收过的
-    #: 「rotation 父 = warp」边（静止帧与 ±30° 都逐字节命中）。
+    #: 为什么做成**空成员的父级**：肩转要带动整个肩臂子树，不应与肩 warp 或
+    #: 肘 rotation 抢直接成员，所以挂在 ``ShoulderLift_*`` 上面当父级，靠
+    #: ``under`` 链旋转整棵子树。这正是 ``_cross_type_edge`` 注释里 2026-11-10
+    #: 用官方 Core 逐像素验收过的「rotation 父 = warp」边（静止帧与 ±30°
+    #: 都逐字节命中）。
     #:
     #: 参数绑定走 ``moc3_pipeline._driving_rotation_parameter``：枢轴 == ArmBack_*
-    #: → ``ParamArmLA/RA``。**前臂（ParamArmLB/RB）不在这里**：要让它生效必须把
-    #: 小臂/袖口/手从 ShoulderLift_* 里拆出来另挂一条 rotation，而那正是上面
-    #: 那条注释记着的「腕口被拉开」事故，属独立改动。
+    #: → ``ParamArmLA/RA``。前臂 ``ParamArmLB/RB`` 由上面的 ElbowBend_* warp
+    #: 承担；无法确定平滑 warp 时，小臂/袖口/手仍留在肩 warp。
     #:
     #: ``requires_deformer``：手臂图层不存在时 ShoulderLift_* 不会建，这条空转的
     #: rotation 也不该建 —— 否则 model3.json 里会多一个「有参数、拨了没画面」的滑块。
@@ -1012,6 +1453,26 @@ class DeformerHierarchy:
         "name": "ArmRotation_R", "parent": "ArmBack_R", "type": "rotation",
         "pivot_bone": "ArmBack_R", "allow_empty_targets": True, "targets": [],
         "requires_deformer": "ShoulderLift_R",
+    }
+
+    #: 历史硬切前臂 rotation 定义保留供诊断/旧测试参考，但**不进入默认表**。
+    #: 交付路径已改为 DEFAULT_WARP_DEFORMERS 中的 ElbowBend_*；不要把这两个
+    #: 条目重新加入 DEFAULT_ROTATION_DEFORMERS。
+    FOREARM_ROTATION_L: Dict = {
+        "name": "ForearmRotation_L", "parent": "ForearmBack_L", "type": "rotation",
+        "pivot_bone": "ForearmBack_L", "under": "ShoulderLift_L",
+        "targets": ["arm_lower_L", "arm_lower_left", "forearm_L", "forearm_left",
+                    "cuff_L", "cuff_left", "hand_L", "hand_left"],
+        "requires_deformer": "ShoulderLift_L",
+        "joint_side": "L",
+    }
+    FOREARM_ROTATION_R: Dict = {
+        "name": "ForearmRotation_R", "parent": "ForearmBack_R", "type": "rotation",
+        "pivot_bone": "ForearmBack_R", "under": "ShoulderLift_R",
+        "targets": ["arm_lower_R", "arm_lower_right", "forearm_R", "forearm_right",
+                    "cuff_R", "cuff_right", "hand_R", "hand_right"],
+        "requires_deformer": "ShoulderLift_R",
+        "joint_side": "R",
     }
 
     #: 腿部两节转动：髋（Leg_*）与膝（Calf_*）。
@@ -1062,6 +1523,7 @@ class DeformerHierarchy:
         bone_tree: Dict,
         meshes: Dict,
         layer_names: Optional[List[str]] = None,
+        joints: Optional[Dict[str, Dict]] = None,
     ) -> Dict:
         """Create warp/rotation deformers for all relevant parts.
 
@@ -1069,9 +1531,15 @@ class DeformerHierarchy:
             bone_tree: Output of :meth:`BoneHierarchy.build`.
             meshes:    Dict of mesh dicts (used to infer deformer bounds).
             layer_names: Optional override of available layer names.
+            joints:    Optional manifest top-level joint records. A valid,
+                       unambiguous same-side record can supply the smooth
+                       elbow pivot regardless of its hard-seam status. Old
+                       manifests may instead estimate the pivot from upper
+                       and lower mesh bounds. Conflicts/cross-side ownership
+                       and missing arm layers keep the whole arm in ShoulderLift.
 
         Returns:
-            dict with ``deformers`` (list) and ``by_name`` (dict).
+            dict with ``deformers`` (list), ``by_name`` and ``rotation_skipped``.
         """
         available = set(layer_names or [])
         if not available and meshes:
@@ -1088,23 +1556,170 @@ class DeformerHierarchy:
         # 一块网格只能挂一个变形器：先声明的先占用，后面的关键词不再抢。
         claimed: set = set()
 
+        # 硬缝 passed 状态只用于骨骼覆盖/诊断；平滑 warp 有独立的可用性判定。
+        # 冲突、跨侧归属和缺上下臂仍会阻止 warp，不能靠估计绕开这些歧义。
+        resolved_elbows = resolve_elbow_joints(
+            joints, available_layers=available_norm)
+        elbow_states = {
+            side: {
+                "hard_enabled": state["enabled"],
+                "hard_reason_code": state["reason_code"],
+                "hard_reason": state["reason"],
+                **state,
+            }
+            for side, state in resolved_elbows.items()
+        }
+
+        def _layer_rest_bounds(original_name: str) -> Optional[Tuple[float, float, float, float]]:
+            """Estimate an image-space elbow from two arm-layer vertex bounds."""
+            mesh = (meshes or {}).get(original_name)
+            if not isinstance(mesh, dict):
+                mesh = (meshes or {}).get(normalise_layer_name(original_name))
+            if not isinstance(mesh, dict):
+                return None
+            try:
+                vertices = mesh.get("vertices")
+                if vertices is None:
+                    return None
+                points = [(float(x), float(y)) for x, y in vertices]
+            except (TypeError, ValueError, OverflowError):
+                return None
+            finite = [(x, y) for x, y in points
+                      if math.isfinite(x) and math.isfinite(y)]
+            if len(finite) < 3:
+                return None
+            xs, ys = zip(*finite)
+            return min(xs), min(ys), max(xs), max(ys)
+
+        def _estimated_elbow_pivot(
+                side: str, record: Optional[Dict] = None
+        ) -> Optional[Tuple[float, float]]:
+            """Return adjacent upper/lower boundary midpoint in image coordinates.
+
+            The cut is the upper layer's bottom edge (y down). x is the midpoint
+            of the two layers' overlapping horizontal extent; if the boxes do
+            not overlap, use the lower layer centre rather than inventing an
+            intersection. Degenerate/non-finite bounds do not enable a warp.
+            """
+            upper_name = lower_name = ""
+            # 记录点名了合法上下层时优先使用它，避免同 side 的 arm_R 与
+            # arm_upper_R 同时存在时按名字排序挑错参照框。
+            if isinstance(record, dict):
+                for field, role in (("upper_layer", "upper"),
+                                    ("lower_layer", "lower")):
+                    value = record.get(field)
+                    # 缺字段可按标准层名估计；None / 数字等非法类型不能进入
+                    # 字符串归一化。明确声明的非法身份已由 resolve 拒绝，这里
+                    # 仍独立防御，避免旧调用或手工 state 触发 AttributeError。
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    norm = normalise_layer_name(value)
+                    original = original_by_norm.get(norm)
+                    if original and _elbow_target_role(norm, side) == role:
+                        if role == "upper":
+                            upper_name = original
+                        else:
+                            lower_name = original
+            candidates: Dict[str, List[Tuple[int, str]]] = {"upper": [], "lower": []}
+            for norm, original in original_by_norm.items():
+                role = _elbow_target_role(norm, side)
+                if role not in candidates:
+                    continue
+                base = norm.rsplit("_", 1)[0]
+                if role == "upper":
+                    priority = 0 if base in {"arm_upper", "upper_arm"} else 1
+                else:
+                    priority = 0 if base in {"arm_lower", "forearm"} else 1
+                candidates[role].append((priority, original))
+            if not upper_name and candidates["upper"]:
+                upper_name = sorted(candidates["upper"])[0][1]
+            if not lower_name and candidates["lower"]:
+                lower_name = sorted(candidates["lower"])[0][1]
+            if not upper_name or not lower_name:
+                return None
+            upper = _layer_rest_bounds(upper_name)
+            lower = _layer_rest_bounds(lower_name)
+            if upper is None or lower is None:
+                return None
+            ux0, uy0, ux1, uy1 = upper
+            lx0, ly0, lx1, ly1 = lower
+            if min(ux1 - ux0, uy1 - uy0, lx1 - lx0, ly1 - ly0) <= 1e-6:
+                return None
+            overlap_x0 = max(ux0, lx0)
+            overlap_x1 = min(ux1, lx1)
+            if overlap_x1 > overlap_x0:
+                x = (overlap_x0 + overlap_x1) / 2.0
+            else:
+                x = (lx0 + lx1) / 2.0
+            # 两层相邻边界优先；若已有少量重叠，取接触区中线，避免把 pivot
+            # 放到重叠带的最下缘而把 upper 的一部分误判成可动前臂。
+            candidates = [uy1, ly0]
+            overlap_y0 = max(uy0, ly0)
+            overlap_y1 = min(uy1, ly1)
+            if overlap_y1 > overlap_y0 and overlap_x1 > overlap_x0:
+                y = (overlap_y0 + overlap_y1) / 2.0
+            else:
+                y = sum(candidates) / 2.0
+            if not all(math.isfinite(v) for v in (x, y)):
+                return None
+            return x, y
+
+        def _warp_availability(spec: Dict) -> Tuple[bool, str, str, Optional[Tuple[float, float]]]:
+            side = str(spec.get("joint_side") or "")
+            state = elbow_states.get(side) or {}
+            if not state.get("warp_enabled"):
+                return (False, str(state.get("warp_reason_code") or "elbow_pivot_unavailable"),
+                        str(state.get("warp_reason") or "无法确定肘点或层归属"), None)
+            pivot = state.get("warp_pivot")
+            source = "joint"
+            if pivot is None:
+                pivot = _estimated_elbow_pivot(side, state.get("record"))
+                source = "layer_bounds"
+            if pivot is None:
+                return (False, "elbow_pivot_unavailable",
+                        "没有有效 joint pivot，且无法从上下臂包围盒估计肘点", None)
+            return True, source, "", pivot
+
+        warp_skipped: List[Dict] = []
+
         def _matched_targets(spec: Dict) -> List[str]:
             """目标里真的存在的层名（**大小写不敏感**），并支持关键词扩展。
 
             以前这里拿原始目标去比 ``available_norm``（已小写化），于是
             ``arm_L`` / ``sleeve_L`` 这种带大写侧别的目标永远命中不了，整个变形器
             被静默跳过——实测肩部抬落的变形器因此根本没建出来。
-            这里保留原始写法返回，下游 ``build_deformers`` 用 ``_norm`` 匹配网格。
+            返回值必须是**真实输入层名**（可能带 ``000_`` 前缀），而不是作者表
+            里的 target 字面量；下游网格 id 与 ``build_deformers`` 的匹配保留
+            原始名字，claimed 则始终使用去前缀后的 norm。
 
             ``target_keywords`` / ``exclude_keywords`` 是给不同分层器的命名兜底的：
             只写死 ``hair_back`` 时，K-means 的 ``头发_后``、PSD 的 ``000_hair``
             一个都命中不了。关键词命中后仍然返回**原始层名**。
             """
             matched: List[str] = []
+            reserved_side = str(spec.get("joint_side") or "")
+            warp_available = True
+            if spec.get("profile") == "elbow_bend":
+                warp_available = _warp_availability(spec)[0]
             for target in spec["targets"]:
                 norm = normalise_layer_name(target)
+                # 肩 warp 只在该侧平滑肘 warp 真正可创建时让出小臂末端；
+                # 未启用侧必须在这里接住它们，不能被另一侧或诊断状态影响。
+                if (spec["name"].startswith("ShoulderLift_")
+                        and norm in available_norm):
+                    side = spec["name"].rsplit("_", 1)[-1]
+                    role = _elbow_target_role(norm, side)
+                    if role in {"lower", "terminal"}:
+                        elbow_spec = next(
+                            (item for item in self.DEFAULT_WARP_DEFORMERS
+                             if item.get("profile") == "elbow_bend"
+                             and str(item.get("joint_side")) == side), None)
+                        if elbow_spec is not None and _warp_availability(elbow_spec)[0]:
+                            continue
+                if reserved_side and not warp_available:
+                    continue
                 if norm in available_norm and norm not in claimed:
-                    matched.append(target)
+                    matched.append(original_by_norm[norm])
                     claimed.add(norm)
 
             keywords = spec.get("target_keywords") or ()
@@ -1124,8 +1739,25 @@ class DeformerHierarchy:
         self._by_name = {}
 
         for spec in self.DEFAULT_WARP_DEFORMERS:
+            if spec.get("profile") == "elbow_bend":
+                available, code_or_source, detail, pivot = _warp_availability(spec)
+                if not available:
+                    warp_skipped.append({
+                        "name": spec["name"],
+                        "reason_code": code_or_source,
+                        "reason": detail,
+                        "targets": list(spec["targets"]),
+                    })
+                    continue
             targets = _matched_targets(spec)
             if not targets:
+                if spec.get("profile") == "elbow_bend":
+                    warp_skipped.append({
+                        "name": spec["name"],
+                        "reason_code": "elbow_targets_missing",
+                        "reason": "上下臂记录可用，但没有匹配到小臂/袖口/手目标",
+                        "targets": list(spec["targets"]),
+                    })
                 continue
             d = self.create_warp_deformer(
                 name=spec["name"],
@@ -1141,11 +1773,27 @@ class DeformerHierarchy:
                 under=spec.get("under", ""),
                 axis_layer=spec.get("axis_layer", ""),
             )
+            if spec.get("profile") == "elbow_bend" and pivot is not None:
+                d["elbow_pivot"] = [float(pivot[0]), float(pivot[1])]
+                d["elbow_pivot_source"] = code_or_source
             self._deformers.append(d)
             self._by_name[d["name"]] = d
 
         rotation_skipped: List[Dict] = []
         for spec in self.DEFAULT_ROTATION_DEFORMERS:
+            joint_side = str(spec.get("joint_side") or "")
+            if joint_side and not elbow_states[joint_side]["hard_enabled"]:
+                state = elbow_states[joint_side]
+                reason_code = state["hard_reason_code"]
+                detail = state["hard_reason"]
+                rotation_skipped.append({
+                    "name": spec["name"],
+                    "reason_code": reason_code,
+                    "reason": detail,
+                    "targets": list(spec["targets"]),
+                    "available_sample": sorted(available_norm)[:6],
+                })
+                continue
             targets = _matched_targets(spec)
             # 空成员的父级 rotation 靠 under 链起作用：它要转的那棵子树没建出来时，
             # 建它只会得到一个「有参数、拨了没画面」的滑块，直接不建并留痕。
@@ -1192,7 +1840,8 @@ class DeformerHierarchy:
 
         log.info(f"Created {len(self._deformers)} deformers")
         return {"deformers": self._deformers, "by_name": self._by_name,
-                "rotation_skipped": rotation_skipped}
+                "rotation_skipped": rotation_skipped,
+                "warp_skipped": warp_skipped}
 
     def create_warp_deformer(
         self,

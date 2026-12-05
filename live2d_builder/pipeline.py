@@ -20,7 +20,11 @@ from core.logger import get_logger
 from live2d_builder.mesh.edge_bleed import EDGE_BLEED_PX, bleed_layers
 from live2d_builder.mesh.generator import MeshGenerator
 from live2d_builder.mesh.uv_unwrapper import UVUnwrapper
-from live2d_builder.bones.deformers import BoneHierarchy, DeformerHierarchy
+from live2d_builder.bones.deformers import (
+    BoneHierarchy,
+    DeformerHierarchy,
+    resolve_elbow_joints,
+)
 from live2d_builder.blendshapes.parameters import ParameterSet, STANDARD_PARAMETERS
 from live2d_builder.blendshapes.expressions import ExpressionBuilder
 from live2d_builder.layer_naming import (
@@ -90,6 +94,9 @@ class Live2DBuilder:
         # 避免「内核拒绝的产物照样进 zip」。
         self._moc3_result: Dict[str, Any] = {}
         self._bone_positions: Dict[str, Any] = {}
+        self._joints: Dict[str, Dict[str, Any]] = {}
+        self._elbow_states: Dict[str, Dict[str, Any]] = {}
+        self._joint_positions: Dict[str, Tuple[float, float]] = {}
         self._centroids: Dict[str, Tuple[float, float]] = {}
         self._uv_data: Dict[str, Dict] = {}
         self._bone_tree: Dict[str, Any] = {}
@@ -142,6 +149,7 @@ class Live2DBuilder:
         layers: Dict[str, Image.Image],
         part_masks: Optional[Dict[str, np.ndarray]] = None,
         layer_opacity: Optional[Dict[str, float]] = None,
+        joints: Optional[Dict[str, Dict]] = None,
     ) -> Dict[str, Any]:
         """Run the full build pipeline.
 
@@ -152,12 +160,30 @@ class Live2DBuilder:
             layer_opacity: 静止姿态下每层的不透明度。腮红/眼泪这类"淡入"表情层
                         为 0（静止不可见，由参数键形抬到 1）；缺省视为全部 1.0。
                         导出端据此从浏览器预览里剔除静止不可见的层。
+            joints:     schema 1.2 manifest 的顶层关节记录（arm_L/arm_R）。
+                        原始记录交给变形器做证据校验，通过的肘点同时覆盖骨骼
+                        与蒙皮权重；None / 旧清单为空，保持原有肩臂绑定。
 
         Returns:
             dict with paths to all generated files and intermediate data.
         """
         t0 = time.time()
         log.section(f"Building Live2D model: {self.character_name}")
+        # 同一实例可能被重复用于导出。所有逐次构建状态必须先清空，尤其
+        # 不能让上一次 passed joints 的肘点、骨骼树或变形器残留到本次。
+        self._meshes = {}
+        self._uv_data = {}
+        self._bone_positions = {}
+        self._bone_tree = {}
+        self._deformer_tree = {}
+        self._centroids = {}
+        self._physics3 = {}
+        self._moc3_result = {}
+        self._layer_opacity = {}
+        self._mesh_skipped = []
+        self._joints = {}
+        self._elbow_states = {}
+        self._joint_positions = {}
         # 每层沿轮廓外扩 1px：网格轮廓落在最外侧像素中心，不吃这一圈的话每个
         # 部件沿轮廓少画约 1px，相邻部件之间漏出背景 —— 实测躯干 477/506/833
         # 三行整行丢失，静止就是一条细亮缝，动画里随部件位移时隐时现。
@@ -169,6 +195,15 @@ class Live2DBuilder:
         # 见 _generate_meshes 的说明。
         self._layer_opacity: Dict[str, float] = {
             str(k): float(v) for k, v in (layer_opacity or {}).items()
+        }
+        # 损坏的 joints 类型不能中断旧作品导出；共享解析器负责冲突与侧别校验。
+        self._joints = dict(joints) if isinstance(joints, dict) else {}
+        self._elbow_states = resolve_elbow_joints(
+            self._joints, available_layers=layers.keys())
+        self._joint_positions = {
+            f"ForearmBack_{side}": state["pivot"]
+            for side, state in self._elbow_states.items()
+            if state["enabled"] and state["pivot"] is not None
         }
 
         # Step 1: Meshes
@@ -227,6 +262,7 @@ class Live2DBuilder:
             "expressions": expr_list,
             "physics3": self._physics3,
             "layer_opacity": dict(layer_opacity or {}),
+            "joints": self._joints,
         }
         export_result = self.exporter.export(
             builder_result=builder_result,
@@ -346,6 +382,7 @@ class Live2DBuilder:
             "validation": validation,
             "compatibility": compatibility,
             "moc3": summarize_for_meta(moc3_result),
+            "joints": self._joints,
             "mesh_guide": str(mesh_guide),
             "build_meta": str(meta_path),
             "elapsed_seconds": round(elapsed, 2),
@@ -470,13 +507,31 @@ class Live2DBuilder:
         log.info(f"UV layout: {npages} page(s), utilisation {util:.1f}%")
         return result["uvs"]
 
+    @staticmethod
+    def _elbow_joint_positions(
+        joints: Optional[Dict[str, Dict[str, Any]]],
+        available_layers: Optional[object] = None,
+    ) -> Dict[str, Tuple[float, float]]:
+        """从共享证据解析结果生成前臂骨骼覆盖。"""
+        states = resolve_elbow_joints(
+            joints, available_layers=available_layers)
+        return {
+            f"ForearmBack_{side}": state["pivot"]
+            for side, state in states.items()
+            if state["enabled"] and state["pivot"] is not None
+        }
+
     def _build_bones(
         self,
         layers: Dict[str, Image.Image],
         centroids: Dict[str, Tuple[float, float]],
     ) -> Dict[str, Any]:
         """Build the 32-bone hierarchy adapting to available layer groups."""
-        return self.bones.build(list(layers.keys()), centroids=centroids)
+        return self.bones.build(
+            list(layers.keys()),
+            centroids=centroids,
+            joint_positions=self._joint_positions,
+        )
 
     def _assign_bone_weights(self) -> None:
         """Attach per-vertex skinning weights to every generated mesh.
@@ -488,8 +543,12 @@ class Live2DBuilder:
         try:
             if not self._meshes or not self._bone_tree:
                 return
-            # 与 _build_bones 同一套枢轴：质心优先，缺失的骨骼才落到比例模型默认值。
-            bone_positions = self.bones.get_bone_positions(self._centroids or {})
+            # 与 _build_bones 同一套质心和显式肘点；两处不能各算一份，
+            # 否则骨骼树的旋转中心与蒙皮权重使用的枢轴会错开。
+            bone_positions = self.bones.get_bone_positions(
+                self._centroids or {},
+                joint_positions=self._joint_positions,
+            )
             # 留给导出阶段用：骨骼枢轴是烘焙参数旋转键形所必需的
             self._bone_positions = bone_positions
             assignments = self._bone_tree.get("layer_assignments", {})
@@ -521,7 +580,12 @@ class Live2DBuilder:
         layer_names: List[str],
     ) -> Dict[str, Any]:
         """Create warp/rotation deformers for hair, body, and eyes."""
-        return self.deformers.build(bone_tree, meshes, layer_names=layer_names)
+        return self.deformers.build(
+            bone_tree,
+            meshes,
+            layer_names=layer_names,
+            joints=self._joints,
+        )
 
     def _setup_parameters(self) -> Dict[str, Any]:
         """Return the standard parameter set (28 Cubism4 params + 2 custom)."""
@@ -648,11 +712,13 @@ class RiggingPipeline:
         output_dir: str,
         character_name: str = "character",
         layer_opacity: Optional[Dict[str, float]] = None,
+        joints: Optional[Dict[str, Dict]] = None,
     ) -> Dict[str, Any]:
         """Run the rigging pipeline (backward-compatible entry point)."""
         builder = Live2DBuilder(
             output_dir=output_dir,
             character_name=character_name,
         )
-        result = builder.build(layers, layer_opacity=layer_opacity)
+        result = builder.build(
+            layers, layer_opacity=layer_opacity, joints=joints)
         return result

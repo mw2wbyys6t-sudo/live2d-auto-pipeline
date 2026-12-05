@@ -40,6 +40,37 @@ def points_of(curve):
     return [(segments[0], segments[1])] + [p[-1] for _t, p in decode(segments)]
 
 
+WAVE_TRACK_IDS = (
+    "ParamArmRA", "ParamArmRB", "ParamShoulderR",
+    "ParamAngleZ", "ParamAngleX", "ParamBodyAngleX",
+)
+
+
+def _wave_document(include_elbow=True, fps=120.0):
+    """所有键形都用 0..1，便于直接把采样值当归一化位置断言。"""
+    parameter_ids = WAVE_TRACK_IDS if include_elbow else tuple(
+        pid for pid in WAVE_TRACK_IDS if pid != "ParamArmRB")
+    drivable = {pid: [0.0, 1.0] for pid in parameter_ids}
+    document = Motion3Builder(fps=fps).build_action_set(drivable)["wave"]
+    return document
+
+
+def _wave_points(document, parameter_id):
+    curve = next(c for c in document["Curves"] if c["Id"] == parameter_id)
+    return points_of(curve)
+
+
+def _local_peaks(points, minimum=0.55):
+    """线性采样曲线的局部极大值；忽略回位后 0.5 的平台。"""
+    peaks = []
+    for i in range(1, len(points) - 1):
+        value = points[i][1]
+        if (value >= minimum and value > points[i - 1][1]
+                and value >= points[i + 1][1]):
+            peaks.append(points[i])
+    return peaks
+
+
 def test_segments_are_type_prefixed_linear_triples():
     """每段以类型 0（线性）开头，段长 3 浮点 —— 官方布局。"""
     doc = Motion3Builder(duration=6.0, fps=30.0).build_idle(
@@ -286,6 +317,92 @@ def test_exported_file_is_indented_like_the_editor(tmp_path):
     assert re.search(r"\d[eE][+-]\d", text) is None
     # 淡入淡出走 Editor 默认值，与官方 Haru 的 model3.json 写法一致
     assert entry["FadeInTime"] == 0.5 and entry["FadeOutTime"] == 0.5
+
+
+def test_wave_shoulder_has_anticipation_first_peak_and_overshoot():
+    """肩臂不是直接抬到最高点：0.10s 预备，0.45s 首峰，0.53s 回落。"""
+    document = _wave_document()
+    assert document["Meta"]["Duration"] == pytest.approx(4.2)
+    assert document["Meta"]["Loop"] is False
+    shoulder = _wave_points(document, "ParamArmRA")
+
+    prep_time, prep_value = min(shoulder, key=lambda point: abs(point[0] - 0.10))
+    assert prep_time == pytest.approx(0.10, abs=1 / 120)
+    assert prep_value == pytest.approx(0.42, abs=0.005)
+
+    peaks = _local_peaks(shoulder, minimum=0.85)
+    assert peaks, "肩臂没有形成抬起峰值"
+    first_peak_time, first_peak_value = peaks[0]
+    assert first_peak_time == pytest.approx(0.45, abs=1 / 120)
+    assert first_peak_value == pytest.approx(0.95, abs=0.005)
+
+    dip_time, dip_value = min(shoulder, key=lambda point: abs(point[0] - 0.53))
+    assert dip_time == pytest.approx(0.53, abs=1 / 120)
+    assert dip_value == pytest.approx(0.89, abs=0.005)
+    # 回落后再轻抬一次，随后进入 0.90..0.94 的保持段，而不是机械地反复挥动。
+    assert any(0.60 <= t <= 0.75 and 0.93 <= v <= 0.95 for t, v in shoulder)
+    hold = [v for t, v in shoulder if 1.8 <= t <= 2.5]
+    assert hold and all(0.895 <= v <= 0.945 for v in hold)
+    release = min(shoulder, key=lambda point: abs(point[0] - 3.55))
+    assert release[0] == pytest.approx(3.55, abs=1 / 120)
+    assert release[1] == pytest.approx(0.50, abs=0.005)
+
+
+def test_wave_elbow_lags_shoulder_and_three_swings_decay():
+    document = _wave_document()
+    shoulder_peaks = _local_peaks(
+        _wave_points(document, "ParamArmRA"), minimum=0.85)
+    elbow_peaks = _local_peaks(
+        _wave_points(document, "ParamArmRB"), minimum=0.55)
+
+    assert len(elbow_peaks) == 3, elbow_peaks
+    elbow_peak_values = [v for _t, v in elbow_peaks]
+    # 峰值关键帧可能不在采样网格上，线性采样后的极大值会略低于 0.82。
+    assert elbow_peak_values == pytest.approx(
+        [0.82, 0.72, 0.62], abs=0.015)
+    assert elbow_peak_values[0] > elbow_peak_values[1] > elbow_peak_values[2]
+    assert elbow_peaks[0][0] - shoulder_peaks[0][0] == pytest.approx(
+        0.12, abs=0.015)
+    assert elbow_peaks[0][0] == pytest.approx(0.57, abs=1 / 120)
+    assert elbow_peaks[1][0] > elbow_peaks[0][0]
+    assert elbow_peaks[2][0] > elbow_peaks[1][0]
+
+    # 肘部先结束摆动；肩部保持抬起，直到约 3.55s 才最后回位。
+    elbow = _wave_points(document, "ParamArmRB")
+    elbow_settled = [v for t, v in elbow if 1.8 <= t <= 3.5]
+    assert elbow_settled and all(v == pytest.approx(0.5, abs=0.005)
+                                 for v in elbow_settled)
+    shoulder_hold = [v for t, v in _wave_points(document, "ParamArmRA")
+                     if 1.8 <= t <= 2.5]
+    assert shoulder_hold and all(v > 0.89 for v in shoulder_hold)
+
+
+def test_wave_counterweight_is_small_and_every_track_returns_to_half():
+    document = _wave_document()
+    curves = {c["Id"]: points_of(c) for c in document["Curves"]}
+    for parameter_id in ("ParamAngleZ", "ParamAngleX", "ParamBodyAngleX"):
+        values = [v for _t, v in curves[parameter_id]]
+        displacement = max(abs(v - 0.5) for v in values)
+        assert 0.01 < displacement <= 0.08, (
+            f"{parameter_id} 的反向配重幅度过小或喧宾夺主: {displacement}")
+
+    for parameter_id, points in curves.items():
+        assert points[-1][0] == pytest.approx(4.2)
+        assert points[-1][1] == pytest.approx(0.5, abs=1e-6), parameter_id
+        assert points[0] == pytest.approx((0.0, 0.5), abs=1e-6), parameter_id
+
+
+def test_wave_without_elbow_parameter_keeps_shoulder_only_track():
+    document = _wave_document(include_elbow=False)
+    curve_ids = {c["Id"] for c in document["Curves"]}
+    assert "ParamArmRA" in curve_ids
+    assert "ParamArmRB" not in curve_ids
+    assert all(c["Segments"] for c in document["Curves"])
+    assert document["Meta"]["CurveCount"] == len(document["Curves"])
+
+    shoulder = _wave_points(document, "ParamArmRA")
+    assert max(v for _t, v in shoulder) == pytest.approx(0.95, abs=0.005)
+    assert shoulder[-1][1] == pytest.approx(0.5)
 
 
 def test_invalid_builder_parameters_are_rejected():

@@ -73,7 +73,7 @@ func TestBothExportScriptsRefuseHollowLayering(t *testing.T) {
 	stage := exportStagePythonCode("/root", "/root/layers", "/root/out", "char", "job-1")
 	for name, code := range map[string]string{
 		"生产导出脚本": stage,
-		"导出桥脚本":   bridgeExportLive2DScript,
+		"导出桥脚本":  bridgeExportLive2DScript,
 	} {
 		// 必须断言"闸门那一行"，不能只断言标识符出现过：
 		// inputs.parts_hollow 同样出现在 build_meta 的落盘块里，只查子串的话
@@ -93,7 +93,7 @@ func TestBothExportScriptsRecordPartsVerdict(t *testing.T) {
 	stage := exportStagePythonCode("/root", "/root/layers", "/root/out", "char", "job-1")
 	for name, code := range map[string]string{
 		"生产导出脚本": stage,
-		"导出桥脚本":   bridgeExportLive2DScript,
+		"导出桥脚本":  bridgeExportLive2DScript,
 	} {
 		for _, key := range []string{
 			`meta["parts"]`,
@@ -112,14 +112,13 @@ func TestBothExportScriptsRecordPartsVerdict(t *testing.T) {
 
 func TestBothExportScriptsPassRestOpacityToBuilder(t *testing.T) {
 	stage := exportStagePythonCode("/root", "/root/layers", "/root/out", "char", "job-1")
-	const call = "builder.build(layers, layer_opacity=inputs.layer_opacity)"
+	const call = "builder.build(layers, layer_opacity=inputs.layer_opacity, joints=inputs.joints)"
 	for name, code := range map[string]string{
 		"生产导出脚本": stage,
-		"导出桥脚本":   bridgeExportLive2DScript,
+		"导出桥脚本":  bridgeExportLive2DScript,
 	} {
 		if !strings.Contains(code, call) {
 			t.Errorf("%s没有把目录中的 rest_opacity 交给 Builder", name)
 		}
 	}
 }
-

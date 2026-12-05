@@ -398,13 +398,29 @@ class LayerComposer:
         # 几何细化（刘海分束 / 后侧发再分束 / 手臂分段 / 裙内层）必须排在
         # split_garment_details 之后：裙摆、腰带、袖口已经切走，剩余面积才是
         # 细化阈值的真实分母。深度前后拆分仍排在最后，作用于细化后的外层。
-        part_masks, refine_warnings = refine_part_masks(part_masks, img_arr)
+        # 手臂源掩码必须在肘部初切前留档：稳定化会闭运算/去碎块，复核裂缝
+        # 时只能对照原始手臂，不能把稳定化新长出来的像素当成原画证据。
+        arm_source_masks = {
+            key: np.asarray(part_masks[key], dtype=bool).copy()
+            for key in ("arm_L", "arm_R")
+            if key in part_masks
+        }
+        joint_records: Dict[str, Dict] = {}
+        part_masks, refine_warnings = refine_part_masks(
+            part_masks, img_arr, joint_records=joint_records)
         depth_warnings: List[str] = []
         if depth_map is not None:
             part_masks, depth_warnings = split_depth_parts(part_masks, depth_map)
         # 拆分之后统一收拾一遍：接回被切碎的缎带、丢掉看不见的碎层。
         # 必须放在所有 split_* 之后 —— 碎片是拆分本身产生的。
         part_masks = self._stabilize_masks(part_masks, (h, w))
+        self._review_elbow_joints(part_masks, joint_records, arm_source_masks)
+        joints_by_layer = {
+            layer_name: record
+            for record in joint_records.values()
+            for layer_name in (record.get("upper_layer"), record.get("lower_layer"))
+            if layer_name
+        }
         all_split_notes = (split_warnings + eye_warnings + hair_warnings
                            + refine_warnings + depth_warnings)
         for message in all_split_notes:
@@ -552,6 +568,12 @@ class LayerComposer:
                 "provenance": ("amodal_completion" if completed
                                else "amodal_untrusted" if completion_rejected else None),
             }
+            joint = joints_by_layer.get(part)
+            if joint is not None:
+                # 层条目只带 id 与内部完整记录；build_manifest 会把完整记录
+                # 收到顶层 joints，避免上下两层各复制一份逐角度诊断。
+                layers[part]["joint_id"] = joint.get("joint_id")
+                layers[part]["joint"] = joint
             log.debug(
                 f"  layer {part:14s} pixels={layers[part]['pixel_count']:>7d} "
                 f"bbox={bbox} completed={completed}"
@@ -1400,6 +1422,68 @@ class LayerComposer:
             if stats[idx, cv2.CC_STAT_AREA] >= min_px:
                 keep |= labels == idx
         return keep
+
+    def _review_elbow_joints(
+        self,
+        part_masks: Dict[str, np.ndarray],
+        joint_records: Dict[str, Dict],
+        arm_source_masks: Dict[str, np.ndarray],
+    ) -> None:
+        """稳定化后复核肘关节；任一子层被删除/清空都撤销接缝证据。
+
+        复核直接更新 ``joint_records`` 中的原字典，使后续按层建立的索引和
+        manifest 收集共享同一份最终状态。几何扫描只读取最终两掩码和拆分前
+        原始手臂，不修改它们。
+        """
+        if not joint_records:
+            return
+        # 局部导入与 part_split 的延迟导入同理，避免包初始化环。
+        from core.segment_engine.joint_seam import evaluate_elbow
+
+        diagnostic_keys = ("delta_max_px", "last_attempt", "overlap_exhausted")
+        for source_name, record in joint_records.items():
+            upper_name = record.get("upper_layer")
+            lower_name = record.get("lower_layer")
+            upper = part_masks.get(upper_name)
+            lower = part_masks.get(lower_name)
+            if (upper is None or lower is None
+                    or not np.asarray(upper, dtype=bool).any()
+                    or not np.asarray(lower, dtype=bool).any()):
+                if record.get("reason_code"):
+                    record["pre_stabilization_reason_code"] = record["reason_code"]
+                record["status"] = "rejected"
+                record["reason_code"] = "layer_removed_by_stabilization"
+                record["reason"] = (
+                    "稳定化后上臂或小臂层缺失/为空，不能创建肘关节")
+                record["overlap_bbox"] = None
+                log.warning(f"肘关节 {source_name}: {record['reason']}")
+                continue
+
+            pivot = record.get("pivot")
+            source = arm_source_masks.get(source_name)
+            if pivot is None or source is None:
+                # 正常切分不会走到这里；缺少复核上下文时绝不能保留 passed。
+                record["status"] = "rejected"
+                record["reason_code"] = "elbow_review_context_missing"
+                record["reason"] = "缺少原始手臂掩码或合法肘点，无法复核接缝"
+                continue
+
+            previous_diagnostics = {
+                key: record[key] for key in diagnostic_keys if key in record
+            }
+            overlap_px = int(record.get("overlap_px") or 0)
+            reviewed = evaluate_elbow(
+                source_name, upper, lower, pivot, source,
+                overlap_px=overlap_px,
+            )
+            reviewed.update(previous_diagnostics)
+            record.clear()
+            record.update(reviewed)
+            if record["status"] != "passed":
+                log.warning(
+                    f"肘关节 {source_name} 稳定化复核未通过: "
+                    f"{record.get('first_failure_reason') or record.get('reason_code')}"
+                )
 
     def _stabilize_masks(
         self,

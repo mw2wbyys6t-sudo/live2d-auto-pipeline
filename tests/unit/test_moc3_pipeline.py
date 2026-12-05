@@ -1,10 +1,17 @@
 """桥接层：管线数据 -> RigSpec 的坐标/UV/参数映射。"""
 import json
+from dataclasses import replace
 
 import pytest
 
 from live2d_builder.exporter import moc3_pipeline
-from live2d_builder.exporter.moc3_model import ParameterSpec
+from live2d_builder.exporter.moc3_model import (
+    KeyformShape,
+    MeshSpec,
+    ParameterSpec,
+    RigSpec,
+    _mesh_axes,
+)
 from live2d_builder.exporter.moc3_pipeline import (
     build_rig_spec,
     ensure_front_facing,
@@ -540,6 +547,99 @@ def test_uncompilable_deformers_are_reported_not_dropped_silently():
     assert spec.meshes[0].deformer_id == ""
     assert spec.uncompiled_deformers == [
         "Orphan(没有可挂的成员网格)", "Weird(type=glue)"]
+
+
+def test_elbow_member_keeps_body_axis_and_only_drops_same_side_arm_axes():
+    """ElbowBend 只接管同側手臂轴；多轴网格带必须按默认臂角切片重建。"""
+    body_keys = (-10.0, 0.0, 10.0)
+    arm_keys = (-30.0, 0.0, 30.0)
+    # 轴序故意让手臂轴步长为 3、身体轴步长为 1，覆盖“删除非首轴”的重建。
+    axes = (("ParamBodyAngleZ", body_keys), ("ParamArmRB", arm_keys))
+    vertices = [[[float(index), 0.0] for _vertex in range(4)]
+                for index in range(9)]
+    shapes = [KeyformShape(float(index), points)
+              for index, points in enumerate(vertices)]
+    mesh = MeshSpec(
+        mesh_id="arm_lower_R", vertices=_mesh()["vertices"],
+        triangles=[[0, 1, 2], [0, 2, 3]], uvs=[[0, 0]] * 4,
+        keyform_shapes=shapes, keyform_axes=axes)
+    params = {
+        "ParamBodyAngleZ": ParameterSpec("ParamBodyAngleZ", -10, 10, 0),
+        "ParamArmRB": ParameterSpec("ParamArmRB", -30, 30, 0),
+        "ParamArmRA": ParameterSpec("ParamArmRA", -30, 30, 0),
+        "ParamArmLB": ParameterSpec("ParamArmLB", -30, 30, 0),
+    }
+
+    stripped = moc3_pipeline._strip_elbow_duplicate_axes(mesh, "R", params)
+
+    assert [pid for pid, _keys in _mesh_axes(stripped)] == ["ParamBodyAngleZ"]
+    assert len(stripped.keyform_shapes) == 3
+    RigSpec(meshes=[stripped], parameters=list(params.values())).validate()
+    # 若同一带还有 LA/RA，它们不是 ElbowBend 的直接重复轴，不能一并删除。
+    shoulder_axes = (axes[0], ("ParamArmRA", arm_keys), axes[1])
+    shoulder = replace(
+        mesh, keyform_axes=shoulder_axes,
+        keyform_shapes=[
+            KeyformShape(float(i), [[float(i), 0.0]] * 4)
+            for i in range(27)])
+    shoulder_stripped = moc3_pipeline._strip_elbow_duplicate_axes(
+        shoulder, "R", params)
+    assert [pid for pid, _keys in _mesh_axes(shoulder_stripped)] == [
+        "ParamBodyAngleZ", "ParamArmRA"]
+    assert len(shoulder_stripped.keyform_shapes) == 9
+    RigSpec(meshes=[shoulder_stripped],
+            parameters=list(params.values())).validate()
+    # 原展平序 index = i_body + 3*i_arm；臂角默认 0 => i_arm=1。
+    assert [shape.vertices[0][0] for shape in stripped.keyform_shapes] == [
+        3.0, 4.0, 5.0]
+    assert [shape.key_value for shape in stripped.keyform_shapes] == [0.0, 1.0, 2.0]
+    assert [pid for pid, _keys in stripped.keyform_axes] == ["ParamBodyAngleZ"]
+    assert stripped.keyform_parameter_id == ""
+
+    # 左臂轴不能被右臂 warp 误删；没有手臂轴时原对象原样返回。
+    left = replace(mesh, keyform_axes=(
+        ("ParamBodyAngleZ", body_keys), ("ParamArmLB", arm_keys)))
+    assert moc3_pipeline._strip_elbow_duplicate_axes(left, "R", params) is left
+
+
+def test_build_rig_spec_elbow_cleanup_preserves_body_and_warp_rb():
+    """端到端接线：落地的 ElbowBend_R 有 RB，成员保留 Body、不含 LB/RB 网格轴。"""
+    body = {"Id": "ParamBodyAngleZ", "Min": -10, "Max": 10, "Value": 0}
+    arm = {"Id": "ParamArmRB", "Min": -30, "Max": 30, "Value": 0}
+
+    def build(deformers):
+        mesh = _layer_mesh(["ForearmBack_R"])
+        result = _result({"arm_lower_R": mesh}, deformers=deformers,
+                         params=[body, arm])
+        result["bone_positions"]["ForearmBack_R"] = (64.0, 32.0)
+        return build_rig_spec(result, {"arm_lower_R": _uv()})
+
+    fallback = build([])
+    fallback_member = next(
+        m for m in fallback.meshes if m.mesh_id == "arm_lower_R")
+    assert [pid for pid, _keys in _mesh_axes(fallback_member)] == [
+        "ParamBodyAngleZ"]
+
+    entry = {
+        "name": "ElbowBend_R", "type": "warp", "parent": "ForearmBack_R",
+        "grid_rows": 4, "grid_cols": 2, "profile": "elbow_bend",
+        "parameters": ["ParamArmRB"], "joint_side": "R",
+        "targets": ["arm_lower_R"], "elbow_pivot": [64.0, 32.0],
+    }
+    spec = build([entry])
+    bound = next(d for d in spec.deformers if d.deformer_id == "ElbowBend_R")
+    member = next(m for m in spec.meshes if m.mesh_id == "arm_lower_R")
+
+    assert [pid for pid, _keys in bound.axes_spec] == ["ParamArmRB"]
+    assert member.deformer_id == "ElbowBend_R"
+    # ForearmBack 是 Body 的后代，fallback 原本会生成 BodyZ 单轴带；清理
+    # 只移除手臂重复驱动，不能把这份身体跟随一起清空。
+    assert [pid for pid, _keys in _mesh_axes(member)] == ["ParamBodyAngleZ"]
+    assert len(member.keyform_shapes) == len(fallback_member.keyform_shapes)
+    assert [shape.vertices for shape in member.keyform_shapes] == [
+        shape.vertices for shape in fallback_member.keyform_shapes]
+    assert "ParamArmRB" not in [pid for pid, _keys in _mesh_axes(member)]
+    assert "ParamArmLB" not in [pid for pid, _keys in _mesh_axes(member)]
 
 
 def test_missing_atlas_placement_is_rejected():

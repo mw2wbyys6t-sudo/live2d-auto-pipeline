@@ -81,10 +81,11 @@ def _rebuild(tmp_path: Path) -> dict:
     (layers_dir / "layer_guide.json").write_text(
         json.dumps({"layers": entries}, ensure_ascii=False), encoding="utf-8")
 
-    layers, opacity = srv._load_layers_for_export(str(layers_dir))
+    layers, opacity, joints = srv._load_layers_for_export(str(layers_dir))
     out_dir = tmp_path / "out"
     out_dir.mkdir()
-    result = srv._build_live2d_model(layers, str(out_dir), NAME, opacity)
+    result = srv._build_live2d_model(
+        layers, str(out_dir), NAME, opacity, joints=joints)
     return result
 
 

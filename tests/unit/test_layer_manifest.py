@@ -102,6 +102,24 @@ def _layer(name: str, pixel_count: int = 1000) -> dict:
     }
 
 
+def _joint_record(joint_id: str = "arm_L", status: str = "passed") -> dict:
+    side = joint_id.rsplit("_", 1)[-1]
+    return {
+        "joint_id": joint_id,
+        "source": joint_id,
+        "upper_layer": f"arm_upper_{side}",
+        "lower_layer": f"arm_lower_{side}",
+        "pivot": [69.5, 80.0],
+        "cut_y": 80,
+        "contact_width_px": 20,
+        "overlap_px": 4,
+        "overlap_bbox": [60, 80, 79, 83],
+        "status": status,
+        "reason_code": None if status == "passed" else "seam_angle_failed",
+        "per_angle": {"0": {"passed": status == "passed"}},
+    }
+
+
 RIG_COMPLETE = [
     "hair_back",
     "hair_bangs",
@@ -243,6 +261,92 @@ def test_unsided_limbs_are_reported_as_missing_rig_parts() -> None:
     assert "arm:L" in manifest.missing_required
     assert "arm:R" in manifest.missing_required
     assert any("手臂未区分左右" in w for w in manifest.warnings)
+
+
+def test_manifest_12_collects_full_joints_without_copying_into_layers() -> None:
+    passed = _joint_record("arm_L", "passed")
+    rejected = _joint_record("arm_R", "rejected")
+    layers = []
+    for record in (passed, rejected):
+        for layer_name in (record["upper_layer"], record["lower_layer"]):
+            layer = _layer(layer_name)
+            layer["joint_id"] = record["joint_id"]
+            layer["joint"] = record
+            layers.append(layer)
+    layers.append(_layer("cuff_L"))
+
+    data = build_manifest(
+        layers, source=SOURCE_SEMANTIC, canvas=(200, 200)).to_dict()
+
+    assert data["schema_version"] == "1.2" == SCHEMA_VERSION
+    assert set(data["joints"]) == {"arm_L", "arm_R"}
+    assert data["joints"]["arm_L"] == passed
+    assert data["joints"]["arm_R"] == rejected
+    assert data["joint_seam"] == {
+        "passed": ["arm_L"],
+        "rejected": ["arm_R"],
+        "unknown": [],
+    }
+    entries = {entry["id"]: entry for entry in data["layers"]}
+    for record in (passed, rejected):
+        for layer_name in (record["upper_layer"], record["lower_layer"]):
+            assert entries[layer_name]["joint_id"] == record["joint_id"]
+            assert "joint" not in entries[layer_name]
+    assert entries["cuff_L"]["joint_id"] is None
+    assert "joint" not in entries["cuff_L"]
+    assert validate_manifest(data) == []
+
+
+def test_manifest_without_joints_has_empty_top_level_contract() -> None:
+    data = build_manifest(
+        [_layer("arm_L")], source=SOURCE_SEMANTIC, canvas=(200, 200)).to_dict()
+
+    assert data["joints"] == {}
+    assert data["joint_seam"] == {
+        "passed": [], "rejected": [], "unknown": []}
+    assert data["layers"][0]["joint_id"] is None
+
+
+def test_joint_seam_summary_classifies_missing_status_as_unknown() -> None:
+    record = _joint_record("arm_L", "passed")
+    record.pop("status")
+    layer = _layer("arm_upper_L")
+    layer.update({"joint_id": "arm_L", "joint": record})
+
+    data = build_manifest(
+        [layer], source=SOURCE_SEMANTIC, canvas=(200, 200)).to_dict()
+
+    assert data["joint_seam"]["unknown"] == ["arm_L"]
+    assert data["joint_seam"]["passed"] == []
+
+
+def test_legacy_manifest_11_without_joint_fields_remains_valid(tmp_path: Path) -> None:
+    legacy = {
+        "schema_version": "1.1",
+        "canvas": {"width": 100, "height": 100},
+        "layers": [{
+            "id": "face",
+            "name_zh": "面部",
+            "group": "head_face",
+            "z": 1,
+            "file": "face.png",
+            "source_mask": "face",
+            "parent_group": "head_face",
+        }],
+        "rig_ready": False,
+        "quality_ready": False,
+        "preview_ready": True,
+    }
+    (tmp_path / MANIFEST_FILENAME).write_text(
+        json.dumps(legacy), encoding="utf-8")
+
+    loaded = load_manifest(str(tmp_path))
+
+    assert loaded["schema_version"] == "1.1"
+    assert "joints" not in loaded
+    assert "joint_seam" not in loaded
+    assert "joint_id" not in loaded["layers"][0]
+    assert validate_manifest(loaded) == []
 
 
 def test_manifest_roundtrip_and_validation(tmp_path: Path) -> None:

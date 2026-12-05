@@ -2005,14 +2005,15 @@ def _load_layers_for_export(layers_dir: str):
         name: Image.open(path).convert("RGBA")
         for name, path in inputs.paths.items()
     }
-    return layers, dict(inputs.layer_opacity)
+    return layers, dict(inputs.layer_opacity), dict(inputs.joints)
 
 
-def _build_live2d_model(layers, output_dir: str, name: str, layer_opacity=None):
+def _build_live2d_model(layers, output_dir: str, name: str, layer_opacity=None,
+                        joints=None):
     from live2d_builder.pipeline import Live2DBuilder
 
     builder = Live2DBuilder(output_dir=output_dir, character_name=name or "character")
-    return builder.build(layers, layer_opacity=layer_opacity)
+    return builder.build(layers, layer_opacity=layer_opacity, joints=joints)
 
 
 def runtime_readiness(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -2092,7 +2093,7 @@ async def export_live2d(req: ExportLive2DRequest, background_tasks: BackgroundTa
             return err("非法角色 ID", 400)
 
         try:
-            layers, layer_opacity = await _to_thread_bounded(
+            layers, layer_opacity, joints = await _to_thread_bounded(
                 _load_layers_for_export, EXPORT_LOAD_TIMEOUT, source_dir
             )
         except asyncio.TimeoutError:
@@ -2119,6 +2120,7 @@ async def export_live2d(req: ExportLive2DRequest, background_tasks: BackgroundTa
                 str(export_dir),
                 req.character_id,
                 layer_opacity,
+                joints,
             )
         except asyncio.TimeoutError:
             return err(

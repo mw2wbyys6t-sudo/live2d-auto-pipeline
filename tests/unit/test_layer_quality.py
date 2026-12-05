@@ -9,9 +9,11 @@
 
 import io
 import contextlib
+import json
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from core.segment_engine import layer_quality as LQ
 from core.segment_engine.semantic import SemanticLayerer
@@ -43,6 +45,247 @@ def clean_parts():
         "legs": rect(80, 185, 120, 199),
         "accessories": rect(95, 120, 105, 150),
     }
+
+
+def _overlapping_arm_masks():
+    upper = rect(20, 20, 60, 60)
+    lower = rect(30, 30, 70, 70)
+    return {"arm_upper_R": upper, "arm_lower_R": lower}
+
+
+def _arm_rgba(mask, color=(200, 100, 50, 255)):
+    pixels = np.zeros((H, W, 4), dtype=np.uint8)
+    pixels[mask] = color
+    return pixels
+
+
+def _elbow_joint(status="passed", bbox=(30, 30, 59, 59)):
+    return {
+        "joint_id": "arm_R",
+        "source": "arm_R",
+        "upper_layer": "arm_upper_R",
+        "lower_layer": "arm_lower_R",
+        "status": status,
+        "overlap_bbox": None if bbox is None else list(bbox),
+    }
+
+
+class TestElbowJointOverlap:
+    def test_passed_bbox_and_identical_rgba_exempt_only_this_pair(self, tmp_path):
+        masks = _overlapping_arm_masks()
+        joints = {"arm_R": _elbow_joint()}
+        upper_pixels = _arm_rgba(masks["arm_upper_R"])
+        lower_pixels = _arm_rgba(masks["arm_lower_R"])
+        Image.fromarray(upper_pixels, "RGBA").save(tmp_path / "arm_upper_R.png")
+        Image.fromarray(lower_pixels, "RGBA").save(tmp_path / "arm_lower_R.png")
+        (tmp_path / "layer_manifest.json").write_text(
+            json.dumps({"schema_version": "1.2", "joints": joints}),
+            encoding="utf-8",
+        )
+
+        ordinary = LQ.check_overlap(masks)
+        assert len(ordinary) == 1 and "arm_upper_R" in ordinary[0]
+        assert LQ.check_overlap(masks, joints) == []
+        assert LQ.joint_overlap_evidence(tmp_path, joints) == []
+
+        # score() 必须从 manifest 读取 joints，并把目录交给 RGBA 证据检查。
+        scored = LQ.score(tmp_path, require=())
+        assert "error" not in scored
+        assert "pairwise_overlap" not in scored["defects"]
+        assert "joint_overlap_evidence" not in scored["defects"]
+
+    @pytest.mark.parametrize("mode", ["no_joints", "rejected"])
+    def test_missing_or_rejected_joint_does_not_exempt_high_iou(self, mode):
+        masks = _overlapping_arm_masks()
+        if mode == "no_joints":
+            joints = None
+        else:
+            joints = {"arm_R": _elbow_joint(status="rejected", bbox=None)}
+
+        found = LQ.check_overlap(masks, joints)
+
+        assert len(found) == 1
+        assert "arm_upper_R" in found[0] and "arm_lower_R" in found[0]
+
+    def test_out_of_bbox_intersection_reports_overlap_and_evidence(self, tmp_path):
+        masks = _overlapping_arm_masks()
+        # 实际交集为 [30,30,59,59]；这个 bbox 漏掉了左上部分。
+        joints = {"arm_R": _elbow_joint(bbox=(40, 40, 59, 59))}
+        Image.fromarray(_arm_rgba(masks["arm_upper_R"]), "RGBA").save(
+            tmp_path / "arm_upper_R.png")
+        Image.fromarray(_arm_rgba(masks["arm_lower_R"]), "RGBA").save(
+            tmp_path / "arm_lower_R.png")
+
+        evidence = LQ.joint_overlap_evidence(tmp_path, joints)
+        scored = LQ.score_masks(
+            masks, require=(), joints=joints, layers_dir=tmp_path)
+
+        assert len(LQ.check_overlap(masks, joints)) == 1
+        assert any(("不一致" in message or "超出" in message)
+                   for message in evidence)
+        assert "pairwise_overlap" in scored["defects"]
+        assert "joint_overlap_evidence" in scored["defects"]
+
+    @pytest.mark.parametrize("channel", ["rgb", "alpha"])
+    def test_rgba_conflict_is_an_evidence_defect(self, tmp_path, channel):
+        masks = _overlapping_arm_masks()
+        joints = {"arm_R": _elbow_joint()}
+        upper_pixels = _arm_rgba(masks["arm_upper_R"])
+        lower_pixels = _arm_rgba(masks["arm_lower_R"])
+        if channel == "rgb":
+            lower_pixels[30, 30, :3] = (1, 2, 3)
+        else:
+            # 仍然 > 0，保证它属于实际 alpha 交集，而不是变成空掩码。
+            lower_pixels[30, 30, 3] = 20
+        Image.fromarray(upper_pixels, "RGBA").save(tmp_path / "arm_upper_R.png")
+        Image.fromarray(lower_pixels, "RGBA").save(tmp_path / "arm_lower_R.png")
+
+        evidence = LQ.joint_overlap_evidence(tmp_path, joints)
+        scored = LQ.score_masks(
+            masks, require=(), joints=joints, layers_dir=tmp_path)
+
+        assert any("RGBA 不一致" in message for message in evidence)
+        assert "joint_overlap_evidence" in scored["defects"]
+        # 单独证明 evidence 缺陷使计数 +1，而不是仅由 verdict 间接体现。
+        without_evidence = LQ.score_masks(
+            masks, require=(), joints=joints, layers_dir=None)
+        assert "joint_overlap_evidence" not in without_evidence["defects"]
+        assert scored["defect_count"] == without_evidence["defect_count"] + 1
+        assert scored["defect_count"] == sum(
+            len(items) for items in scored["defects"].values())
+
+    def test_zero_delta_empty_intersection_does_not_require_bbox_or_pixels(
+        self, tmp_path
+    ):
+        upper = rect(20, 20, 40, 60)
+        lower = rect(40, 20, 80, 60)  # x=40 不属于 upper，交集为空
+        masks = {"arm_upper_R": upper, "arm_lower_R": lower}
+        joints = {"arm_R": _elbow_joint(bbox=None)}
+        Image.fromarray(_arm_rgba(upper), "RGBA").save(
+            tmp_path / "arm_upper_R.png")
+        Image.fromarray(_arm_rgba(lower), "RGBA").save(
+            tmp_path / "arm_lower_R.png")
+
+        assert LQ.check_overlap(masks, joints) == []
+        assert LQ.joint_overlap_evidence(tmp_path, joints) == []
+        scored = LQ.score_masks(
+            masks, require=(), joints=joints, layers_dir=tmp_path)
+        assert "joint_overlap_evidence" not in scored["defects"]
+        assert "pairwise_overlap" not in scored["defects"]
+
+    def test_another_layer_pair_is_not_whitelisted(self):
+        masks = _overlapping_arm_masks()
+        masks["sleeve_R"] = masks.pop("arm_lower_R")
+        joints = {"arm_R": _elbow_joint()}
+
+        assert len(LQ.check_overlap(masks, joints)) == 1
+
+    @pytest.mark.parametrize("mutation", [
+        "joint_id", "upper_layer", "lower_layer",
+    ])
+    def test_mismatched_joint_identity_or_layers_is_not_evidence(
+        self, tmp_path, mutation
+    ):
+        masks = _overlapping_arm_masks()
+        record = _elbow_joint()
+        if mutation == "joint_id":
+            record["joint_id"] = "arm_L"
+        else:
+            record[mutation] = record[mutation].replace("_R", "_L")
+        joints = {"arm_R": record}
+        Image.fromarray(_arm_rgba(masks["arm_upper_R"]), "RGBA").save(
+            tmp_path / "arm_upper_R.png")
+        Image.fromarray(_arm_rgba(masks["arm_lower_R"]), "RGBA").save(
+            tmp_path / "arm_lower_R.png")
+
+        assert len(LQ.check_overlap(masks, joints)) == 1
+        errors = LQ.joint_overlap_evidence(tmp_path, joints)
+        assert any("不一致" in message for message in errors)
+
+    def test_oversized_bbox_is_rejected_and_small_rounding_error_is_accepted(
+        self, tmp_path
+    ):
+        masks = _overlapping_arm_masks()
+        Image.fromarray(_arm_rgba(masks["arm_upper_R"]), "RGBA").save(
+            tmp_path / "arm_upper_R.png")
+        Image.fromarray(_arm_rgba(masks["arm_lower_R"]), "RGBA").save(
+            tmp_path / "arm_lower_R.png")
+
+        # 实际交集 [30,30,59,59]；仅允许 2px 的稳定化/取整误差。
+        rounded = {"arm_R": _elbow_joint(bbox=(28, 32, 61, 57))}
+        assert LQ.check_overlap(masks, rounded) == []
+        assert LQ.joint_overlap_evidence(tmp_path, rounded) == []
+
+        # 即使画布内且包含实际交集，也不能用全画布大框豁免普通重叠。
+        oversized = {"arm_R": _elbow_joint(bbox=(0, 0, 100, 100))}
+        assert len(LQ.check_overlap(masks, oversized)) == 1
+        assert LQ.joint_overlap_evidence(tmp_path, oversized)
+
+        # 超大到越出画布：同样不得成为整图豁免。
+        outside = {"arm_R": _elbow_joint(bbox=(0, 0, 250, 199))}
+        assert len(LQ.check_overlap(masks, outside)) == 1
+        assert LQ.joint_overlap_evidence(tmp_path, outside)
+
+    def test_numeric_prefixed_layer_names_are_accepted(self, tmp_path):
+        masks = {
+            "000_arm_upper_R": rect(20, 20, 60, 60),
+            "001_arm_lower_R": rect(30, 30, 70, 70),
+        }
+        record = _elbow_joint()
+        joints = {"arm_R": record}
+        Image.fromarray(_arm_rgba(masks["000_arm_upper_R"]), "RGBA").save(
+            tmp_path / "000_arm_upper_R.png")
+        Image.fromarray(_arm_rgba(masks["001_arm_lower_R"]), "RGBA").save(
+            tmp_path / "001_arm_lower_R.png")
+
+        assert LQ.check_overlap(masks, joints) == []
+        assert LQ.joint_overlap_evidence(tmp_path, joints) == []
+
+    def test_missing_rgba_file_has_explicit_evidence_error(self, tmp_path):
+        errors = LQ.joint_overlap_evidence(
+            tmp_path, {"arm_R": _elbow_joint()})
+
+        assert any("无法读取" in message and "arm_R" in message
+                   for message in errors)
+
+    def test_passed_with_intersection_but_missing_bbox_is_evidence_error(
+        self, tmp_path
+    ):
+        masks = _overlapping_arm_masks()
+        Image.fromarray(_arm_rgba(masks["arm_upper_R"]), "RGBA").save(
+            tmp_path / "arm_upper_R.png")
+        Image.fromarray(_arm_rgba(masks["arm_lower_R"]), "RGBA").save(
+            tmp_path / "arm_lower_R.png")
+
+        errors = LQ.joint_overlap_evidence(
+            tmp_path, {"arm_R": _elbow_joint(bbox=None)})
+
+        assert any("缺少 overlap_bbox" in message for message in errors)
+
+    def test_mismatched_png_sizes_are_explicit_evidence_error(self, tmp_path):
+        masks = _overlapping_arm_masks()
+        Image.fromarray(_arm_rgba(masks["arm_upper_R"]), "RGBA").save(
+            tmp_path / "arm_upper_R.png")
+        Image.fromarray(np.zeros((H - 1, W, 4), dtype=np.uint8), "RGBA").save(
+            tmp_path / "arm_lower_R.png")
+
+        errors = LQ.joint_overlap_evidence(
+            tmp_path, {"arm_R": _elbow_joint()})
+
+        assert any("尺寸不一致" in message for message in errors)
+
+    def test_corrupt_manifest_is_safe_and_does_not_approve_overlap(self, tmp_path):
+        masks = _overlapping_arm_masks()
+        Image.fromarray(_arm_rgba(masks["arm_upper_R"]), "RGBA").save(
+            tmp_path / "arm_upper_R.png")
+        Image.fromarray(_arm_rgba(masks["arm_lower_R"]), "RGBA").save(
+            tmp_path / "arm_lower_R.png")
+        (tmp_path / "layer_manifest.json").write_text("{not json", encoding="utf-8")
+
+        assert LQ.load_joints(tmp_path) == {}
+        scored = LQ.score(tmp_path, require=())
+        assert "error" not in scored
+        assert "pairwise_overlap" in scored["defects"]
 
 
 class TestCanonicalNaming:

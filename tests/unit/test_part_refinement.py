@@ -132,20 +132,136 @@ def test_flat_side_strand_stays_whole() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_arm_is_split_at_the_elbow() -> None:
+def test_arm_is_split_at_the_elbow_with_declared_overlap() -> None:
     h, w = 200, 200
     arm = _rect(h, w, 60, 80, 20, 140)
+    records = {}
 
-    masks, warnings = split_limb_segments({"arm_L": arm})
+    masks, warnings = split_limb_segments({"arm_L": arm}, joint_records=records)
 
     assert "arm_L" not in masks
     assert "arm_upper_L" in masks and "arm_lower_L" in masks
-    upper_rows = np.where(masks["arm_upper_L"].any(axis=1))[0]
-    lower_rows = np.where(masks["arm_lower_L"].any(axis=1))[0]
-    assert upper_rows.max() < lower_rows.min()
-    assert int((masks["arm_upper_L"] | masks["arm_lower_L"]).sum()) == int(arm.sum())
-    assert not (masks["arm_upper_L"] & masks["arm_lower_L"]).any()
+    upper = masks["arm_upper_L"]
+    lower = masks["arm_lower_L"]
+    assert upper.any() and lower.any()
+    assert np.flatnonzero(upper.any(axis=1)).min() < 80
+    assert np.flatnonzero(lower.any(axis=1)).max() >= 80
+
+    # 并集必须逐像素守恒；交集只能来自 plan 声明的 [cut, cut+δ) 延伸带。
+    # δ 是延伸高度（像素行），不是交集面积：实心矩形的交集面积还取决于宽度。
+    assert np.array_equal(upper | lower, arm)
+    record = records["arm_L"]
+    cut_y = int(record["cut_y"])
+    overlap_px = int(record["overlap_px"])
+    allowed_band = np.zeros_like(arm)
+    allowed_band[cut_y:cut_y + overlap_px, :] = True
+    expected_overlap = lower & arm & allowed_band
+    actual_overlap = upper & lower
+    assert np.array_equal(actual_overlap, expected_overlap)
+    ys, xs = np.nonzero(actual_overlap)
+    expected_bbox = None if xs.size == 0 else [
+        int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+    assert record["overlap_bbox"] == expected_bbox
+    assert record["status"] in {"passed", "rejected"}
+    if record["status"] == "rejected":
+        assert record["reason_code"]
     assert any("肘部" in message for message in warnings)
+
+
+def test_rejected_seam_keeps_record_and_delta_zero_fallback_layers() -> None:
+    h, w = 200, 200
+    arm = np.zeros((h, w), dtype=bool)
+    for y in range(20, 160):
+        inset = abs(y - 90) // 12
+        arm[y, 60 + inset:140 - inset] = True
+    records = {}
+
+    masks, _warnings = split_limb_segments({"arm_R": arm}, joint_records=records)
+
+    record = records["arm_R"]
+    assert record["status"] == "rejected"
+    assert record["reason_code"] == "seam_angle_failed"
+    assert record["overlap_px"] == 0
+    assert set(masks) == {"arm_upper_R", "arm_lower_R"}
+    upper, lower = masks["arm_upper_R"], masks["arm_lower_R"]
+    assert np.array_equal(upper | lower, arm)
+    assert not (upper & lower).any()
+
+
+def test_joint_records_and_legacy_call_without_records() -> None:
+    h, w = 200, 200
+    arm = _rect(h, w, 60, 80, 20, 140)
+    records = {}
+
+    split_limb_segments({"arm_L": arm}, joint_records=records)
+
+    assert set(records) == {"arm_L"}
+    record = records["arm_L"]
+    assert record["joint_id"] == "arm_L"
+    assert record["source"] == "arm_L"
+    assert record["upper_layer"] == "arm_upper_L"
+    assert record["lower_layer"] == "arm_lower_L"
+    assert record["pivot"] is not None
+
+    # 旧的两参数调用仍可独立工作，不要求调用方接收诊断字典。
+    legacy_masks, legacy_warnings = split_limb_segments({"arm_L": arm})
+    assert set(legacy_masks) == {"arm_upper_L", "arm_lower_L"}
+    assert any("肘部" in message for message in legacy_warnings)
+
+
+def test_arm_without_legal_pivot_stays_whole_without_child_record() -> None:
+    h, w = 200, 200
+    # 3px 接触宽度低于肘点的 4px 下限；每半段 180px，能先通过面积门槛。
+    narrow = _rect(h, w, 80, 83, 20, 140)
+    records = {}
+
+    masks, warnings = split_limb_segments({"arm_R": narrow}, joint_records=records)
+
+    assert set(masks) == {"arm_R"}
+    assert np.array_equal(masks["arm_R"], narrow)
+    assert records == {}
+    assert not warnings
+
+
+def test_composer_review_rejects_joint_when_a_layer_disappears() -> None:
+    h, w = 200, 200
+    arm = _rect(h, w, 60, 80, 20, 140)
+    records = {}
+    masks, _ = split_limb_segments({"arm_L": arm}, joint_records=records)
+    composer = LayerComposer()
+
+    composer._review_elbow_joints(
+        {"arm_upper_L": masks["arm_upper_L"]}, records, {"arm_L": arm})
+
+    record = records["arm_L"]
+    assert record["status"] == "rejected"
+    assert record["reason_code"] == "layer_removed_by_stabilization"
+    assert record["overlap_bbox"] is None
+
+
+def test_composer_attaches_joint_id_and_full_record_only_to_arm_layers(tmp_path) -> None:
+    h, w = 200, 200
+    arm = _rect(h, w, 50, 110, 20, 180)
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    rgba[arm] = (210, 160, 130, 255)
+    image = Image.fromarray(rgba, "RGBA")
+    composer = LayerComposer()
+
+    layers = composer.compose({"arm_L": arm}, image, str(tmp_path))
+
+    assert "arm_upper_L" in layers and "arm_lower_L" in layers
+    upper_info = layers["arm_upper_L"]
+    lower_info = layers["arm_lower_L"]
+    assert upper_info["joint_id"] == lower_info["joint_id"] == "arm_L"
+    assert upper_info["joint"] is lower_info["joint"]
+    joint = upper_info["joint"]
+    assert joint["joint_id"] == "arm_L"
+    assert joint["status"] in {"passed", "rejected"}
+    assert set(joint["per_angle"]) == {-30, -20, -10, 0, 10, 20, 30}
+    for name, info in layers.items():
+        if name not in {"arm_upper_L", "arm_lower_L"}:
+            assert "joint_id" not in info
+            assert "joint" not in info
 
 
 def test_short_arm_is_not_split() -> None:

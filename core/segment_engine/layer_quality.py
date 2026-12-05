@@ -20,6 +20,9 @@ must produce zero defects or the metric is just a machine that complains.
 
 from __future__ import annotations
 
+import json
+import re
+from functools import partial
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -75,6 +78,29 @@ def load_masks(layers_dir: Path) -> Dict[str, np.ndarray]:
         alpha = np.asarray(Image.open(png).convert("RGBA"))[..., 3]
         masks[png.stem] = alpha > 0
     return masks
+
+
+def load_joints(layers_dir: Path) -> Dict[str, dict]:
+    """Read top-level joint evidence without making quality scoring fragile.
+
+    Missing/corrupt manifests and old 1.1 manifests simply have no joints;
+    that means "not approved", never "passed".
+    """
+    manifest_path = Path(layers_dir) / "layer_manifest.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    joints = data.get("joints")
+    if not isinstance(joints, dict):
+        return {}
+    return {
+        str(joint_id): record
+        for joint_id, record in joints.items()
+        if isinstance(record, dict)
+    }
 
 
 def foreground_of(image: Image.Image) -> Optional[np.ndarray]:
@@ -317,8 +343,102 @@ def check_duplicates(masks: Dict[str, np.ndarray]) -> Tuple[List[str], List[str]
     return bad, notes
 
 
-def check_overlap(masks: Dict[str, np.ndarray]) -> List[str]:
-    """Pairwise IoU that is high but not a duplicate (partial collisions)."""
+def _normalized_layer_name(name: object) -> str:
+    """Strip emitted numeric prefixes such as ``000_arm_upper_R``."""
+    text = str(name or "").strip()
+    return re.sub(r"^\d+_", "", text)
+
+
+def _elbow_pair(a: str, b: str) -> Optional[Tuple[str, str, str]]:
+    """Return ``(side, upper_name, lower_name)`` for the exact arm pair."""
+    for upper, lower in ((a, b), (b, a)):
+        normalized_upper = _normalized_layer_name(upper)
+        normalized_lower = _normalized_layer_name(lower)
+        prefix = "arm_upper_"
+        if not normalized_upper.startswith(prefix):
+            continue
+        side = normalized_upper[len(prefix):]
+        if (side and normalized_lower == f"arm_lower_{side}"
+                and "/" not in side and "\\" not in side):
+            return side, upper, lower
+    return None
+
+
+def _valid_elbow_record(record: object, joint_id: str,
+                        upper_name: str, lower_name: str) -> Optional[str]:
+    """Validate identity and layer bindings before any exemption/evidence."""
+    if not isinstance(record, dict):
+        return f"关节 {joint_id} 的记录不是对象，按无效证据处理"
+    if record.get("status") != "passed":
+        return ""
+    if str(record.get("joint_id") or "") != joint_id:
+        return (
+            f"关节键 {joint_id} 与记录 joint_id "
+            f"{record.get('joint_id')!r} 不一致"
+        )
+    expected_upper = _normalized_layer_name(upper_name)
+    expected_lower = _normalized_layer_name(lower_name)
+    recorded_upper = _normalized_layer_name(record.get("upper_layer"))
+    recorded_lower = _normalized_layer_name(record.get("lower_layer"))
+    if recorded_upper != expected_upper or recorded_lower != expected_lower:
+        return (
+            f"关节 {joint_id} 的层声明 "
+            f"{record.get('upper_layer')!r}/{record.get('lower_layer')!r} "
+            f"与实际层 {upper_name!r}/{lower_name!r} 不一致"
+        )
+    return None
+
+
+def _overlap_bbox_error(joint_id: str, bbox: object,
+                        xs: np.ndarray, ys: np.ndarray,
+                        canvas_width: int,
+                        canvas_height: int) -> Optional[str]:
+    """Check canvas bounds and close agreement with the actual intersection.
+
+    Coordinates are closed intervals.  A passed joint may exempt only the
+    measured overlap, not an arbitrary canvas-sized box that happens to contain
+    it.  Keep a 2px tolerance for mask stabilization / raster rounding.
+    """
+    if bbox is None:
+        return f"关节 {joint_id} 已 passed，但实际有交集且缺少 overlap_bbox"
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return f"关节 {joint_id} 的 overlap_bbox 无效（应为 [x0, y0, x1, y1]）"
+    try:
+        x0, y0, x1, y1 = (float(value) for value in bbox)
+    except (TypeError, ValueError, OverflowError):
+        return f"关节 {joint_id} 的 overlap_bbox 含非数值坐标: {bbox!r}"
+    if not all(np.isfinite(value) for value in (x0, y0, x1, y1)):
+        return f"关节 {joint_id} 的 overlap_bbox 含非有限坐标: {bbox!r}"
+    if not all(value.is_integer() for value in (x0, y0, x1, y1)):
+        return f"关节 {joint_id} 的 overlap_bbox 坐标必须为整数: {bbox!r}"
+    if x0 > x1 or y0 > y1:
+        return f"关节 {joint_id} 的 overlap_bbox 坐标顺序无效: {bbox!r}"
+    if x0 < 0 or y0 < 0 or x1 >= canvas_width or y1 >= canvas_height:
+        return (
+            f"关节 {joint_id} 的 overlap_bbox {list(bbox)} 超出 "
+            f"{canvas_width}x{canvas_height} 画布边界"
+        )
+
+    actual = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+    tolerance = 2
+    if any(abs(declared - measured) > tolerance
+           for declared, measured in zip((x0, y0, x1, y1), actual)):
+        return (
+            f"关节 {joint_id} 的 overlap_bbox {list(bbox)} 与实际交集 bbox "
+            f"{actual} 不一致（允许 {tolerance}px 误差）"
+        )
+    return None
+
+
+def check_overlap(masks: Dict[str, np.ndarray],
+                  joints: Optional[Dict[str, dict]] = None) -> List[str]:
+    """Pairwise IoU that is high but not a duplicate (partial collisions).
+
+    A passed elbow joint may exempt only its matching upper/lower arm pair and
+    only while the declared bbox closely matches the actual intersection.
+    Pixel equality is checked separately by :func:`joint_overlap_evidence`;
+    geometry alone must not hide conflicting RGBA pixels.
+    """
     hidden = _rest_invisible_parts()
     names = sorted(masks)
     # 同上：面积预计算，避免 O(n²) 次全数组归约。
@@ -334,12 +454,149 @@ def check_overlap(masks: Dict[str, np.ndarray]) -> List[str]:
             smaller = min(sa, sb)
             if not smaller:
                 continue
-            inter = int((ma & mb).sum())
+            inter_mask = ma & mb
+            inter = int(inter_mask.sum())
             iou = _iou_from_counts(inter, sa, sb)
             dup = inter / smaller
             if iou > IOU_MAX and dup <= DUP_CONTAINMENT:
+                pair = _elbow_pair(a, b)
+                if pair is not None and isinstance(joints, dict):
+                    side, upper_name, lower_name = pair
+                    joint_id = f"arm_{side}"
+                    record = joints.get(joint_id)
+                    record_error = _valid_elbow_record(
+                        record, joint_id, upper_name, lower_name)
+                    if record_error is None:
+                        ys, xs = np.nonzero(inter_mask)
+                        bbox_error = _overlap_bbox_error(
+                            joint_id, record.get("overlap_bbox"), xs, ys,
+                            ma.shape[1], ma.shape[0],
+                        )
+                        if bbox_error is None:
+                            continue
                 bad.append(f"{a} ∩ {b} IoU {iou:.2f} 超过上限 {IOU_MAX}")
     return bad
+
+
+def _find_layer_png(layers_path: Path, logical_name: str,
+                    recorded_name: object = None) -> Optional[Path]:
+    """Resolve canonical or numeric-prefixed layer names to an existing PNG."""
+    candidates = []
+    for raw_name in (recorded_name, logical_name):
+        normalized = _normalized_layer_name(raw_name)
+        if normalized:
+            candidates.append(layers_path / f"{normalized}.png")
+        text = str(raw_name or "").strip()
+        if text and text != normalized:
+            candidates.append(layers_path / f"{text}.png")
+    for path in candidates:
+        if path.is_file():
+            return path
+
+    # Some emitted files use ``000_arm_upper_R.png`` while the joint record
+    # stores the logical name.  Match by the same prefix stripping as geometry.
+    expected = _normalized_layer_name(logical_name)
+    matches = sorted(
+        path for path in layers_path.glob("*.png")
+        if _normalized_layer_name(path.stem) == expected
+    )
+    return matches[0] if matches else None
+
+
+def joint_overlap_evidence(layers_dir: Path,
+                            joints: Dict[str, dict]) -> List[str]:
+    """Validate RGBA evidence for passed elbow overlaps.
+
+    Only actual intersecting pixels are compared.  A zero-delta split can
+    legitimately have an empty intersection and a ``None`` bbox, so it needs
+    neither bbox containment nor pixel equality.  Rejected/unknown records are
+    not evidence and are left to the ordinary overlap check.
+    """
+    errors: List[str] = []
+    layers_path = Path(layers_dir)
+    if not isinstance(joints, dict):
+        return errors
+
+    for raw_joint_id, record in sorted(joints.items(), key=lambda item: str(item[0])):
+        joint_id = str(raw_joint_id)
+        prefix = "arm_"
+        if not joint_id.startswith(prefix):
+            continue
+        side = joint_id[len(prefix):]
+        if not side or "/" in side or "\\" in side:
+            continue
+
+        upper_name = f"arm_upper_{side}"
+        lower_name = f"arm_lower_{side}"
+        record_error = _valid_elbow_record(
+            record, joint_id, upper_name, lower_name)
+        if record_error == "":
+            # rejected/unknown 不是通过证据，交给普通 overlap 检查。
+            continue
+        if record_error is not None:
+            if isinstance(record, dict) and record.get("status") == "passed":
+                errors.append(record_error)
+            continue
+
+        upper_path = _find_layer_png(
+            layers_path, upper_name, record.get("upper_layer"))
+        lower_path = _find_layer_png(
+            layers_path, lower_name, record.get("lower_layer"))
+        if upper_path is None or lower_path is None:
+            missing = upper_name if upper_path is None else lower_name
+            errors.append(
+                f"关节 {joint_id} 无法读取上下臂 RGBA 图层：缺少 {missing}.png")
+            continue
+        try:
+            with Image.open(upper_path) as image:
+                upper = np.asarray(image.convert("RGBA"))
+            with Image.open(lower_path) as image:
+                lower = np.asarray(image.convert("RGBA"))
+        except Exception as exc:
+            errors.append(f"关节 {joint_id} 无法读取上下臂 RGBA 图层: {exc}")
+            continue
+
+        if upper.shape[:2] != lower.shape[:2]:
+            errors.append(
+                f"关节 {joint_id} 上下臂尺寸不一致: "
+                f"{upper_name} {upper.shape[:2]} vs "
+                f"{lower_name} {lower.shape[:2]}"
+            )
+            continue
+
+        canvas_height, canvas_width = upper.shape[:2]
+        inter_mask = (upper[..., 3] > 0) & (lower[..., 3] > 0)
+        if not inter_mask.any():
+            # δ=0 / 硬切后的空交集是合法状态；没有像素需要相等。
+            continue
+
+        ys, xs = np.nonzero(inter_mask)
+        bbox_error = _overlap_bbox_error(
+            joint_id, record.get("overlap_bbox"), xs, ys,
+            canvas_width, canvas_height,
+        )
+        if bbox_error is not None:
+            errors.append(bbox_error)
+
+        upper_pixels = upper[inter_mask]
+        lower_pixels = lower[inter_mask]
+        different = np.any(upper_pixels != lower_pixels, axis=1)
+        different_count = int(different.sum())
+        if different_count:
+            rgb_different = int(np.any(
+                upper_pixels[different, :3] != lower_pixels[different, :3],
+                axis=1,
+            ).sum())
+            alpha_different = int(
+                (upper_pixels[different, 3] != lower_pixels[different, 3]).sum()
+            )
+            errors.append(
+                f"关节 {joint_id} 实际交集 {int(inter_mask.sum())}px 中 "
+                f"{different_count}px 的 RGBA 不一致"
+                f"（RGB {rgb_different}px，alpha {alpha_different}px）"
+            )
+
+    return errors
 
 
 def check_fragmentation(masks: Dict[str, np.ndarray]) -> List[str]:
@@ -473,19 +730,24 @@ def unexplained_regions(masks: Dict[str, np.ndarray],
 def score(layers_dir: Path,
           require: Tuple[str, ...] = REQUIRED_PARTS,
           foreground: Optional[np.ndarray] = None) -> Dict[str, object]:
-    masks = load_masks(layers_dir)
+    layers_path = Path(layers_dir)
+    masks = load_masks(layers_path)
     if not masks:
-        return {"error": f"no layer PNGs in {layers_dir}"}
+        return {"error": f"no layer PNGs in {layers_path}"}
     if foreground is not None:
         shape = next(iter(masks.values())).shape
         if tuple(foreground.shape) != tuple(shape):
             return {"error": f"轮廓图尺寸 {foreground.shape} 与图层 {shape} 不一致"}
-    return score_masks(masks, require, foreground)
+    joints = load_joints(layers_path)
+    return score_masks(masks, require, foreground,
+                       joints=joints, layers_dir=layers_path)
 
 
 def score_masks(masks: Dict[str, np.ndarray],
                 require: Tuple[str, ...] = REQUIRED_PARTS,
-                foreground: Optional[np.ndarray] = None) -> Dict[str, object]:
+                foreground: Optional[np.ndarray] = None,
+                joints: Optional[Dict[str, dict]] = None,
+                layers_dir: Optional[Path] = None) -> Dict[str, object]:
     """The checks, applied to an in-memory mask set (see :func:`selftest`)."""
     total = int(next(iter(masks.values())).size)
     defects: Dict[str, List[str]] = {}
@@ -493,9 +755,15 @@ def score_masks(masks: Dict[str, np.ndarray],
     if required_missing:
         defects["required_parts"] = required_missing
     for name, fn in CHECKS:
+        if name == "pairwise_overlap":
+            fn = partial(check_overlap, joints=joints)
         found = fn(masks)
         if found:
             defects[name] = found
+    if layers_dir is not None and joints:
+        evidence_errors = joint_overlap_evidence(Path(layers_dir), joints)
+        if evidence_errors:
+            defects["joint_overlap_evidence"] = evidence_errors
     dup_defects, amodal_notes = check_duplicates(masks)
     if dup_defects:
         defects["duplicate_layers"] = dup_defects

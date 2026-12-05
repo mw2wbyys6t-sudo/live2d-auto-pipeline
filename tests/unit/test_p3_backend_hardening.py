@@ -120,7 +120,7 @@ def test_export_download_zip_unique_named_and_cleaned_up(ws_client, tmp_path, mo
     # 跳过重构建：只验证打包/命名/清理链路。
     # 必须给出就绪标记 —— 打包闸门会（正确地）拒绝没有内核验收结论的产物，
     # 那是另一条测试的责任，不该在这里顺带触发。
-    def fake_build(layers_, output_dir, name, layer_opacity=None):
+    def fake_build(layers_, output_dir, name, layer_opacity=None, joints=None):
         received["layer_opacity"] = layer_opacity
         return {
             "model3_json": "",

@@ -507,6 +507,34 @@ class WorkflowEngine:
         self._assert_layering_usable(layer_result, optimized_img.size)
         return (layer_result.get("output_dir", layers_output), layer_result)
 
+    @staticmethod
+    def _joints_from_layer_result(layer_result: Dict[str, Any]) -> Dict[str, Any]:
+        """Collect full joint records before layer_manifest.json is written.
+
+        Composer returns each arm's ``joint`` inside its layer info; adapters
+        normally spread that info into the exported layer dict, while some
+        callers may keep it under ``layer["info"]``.  Accept both layouts and
+        dedupe the same record attached to upper and lower layers.
+        """
+        joints: Dict[str, Any] = {}
+        for layer in (layer_result or {}).get("layers") or []:
+            if not isinstance(layer, dict):
+                continue
+            infos = [layer]
+            nested_info = layer.get("info")
+            if isinstance(nested_info, dict):
+                infos.append(nested_info)
+            for info in infos:
+                joint = info.get("joint")
+                if not isinstance(joint, dict):
+                    continue
+                joint_id = str(
+                    joint.get("joint_id") or info.get("joint_id") or ""
+                ).strip()
+                if joint_id and joint_id not in joints:
+                    joints[joint_id] = joint
+        return joints
+
     def _record_layering_step(self, result: Dict, layers_output: str,
                               layer_result: Dict,
                               image: Optional[Image.Image] = None) -> Dict[str, Any]:
@@ -530,7 +558,10 @@ class WorkflowEngine:
             "composite_preview": layer_result.get("composite_preview"),
             "method": layer_result.get("method", "kmeans"),
         })
-        step["quality"] = self._score_layering_quality(layers_output, image)
+        step["quality"] = self._score_layering_quality(
+            layers_output, image,
+            joints=self._joints_from_layer_result(layer_result),
+        )
         if image is not None:
             from core.qa.layer_reconstruction import verify_reconstruction
             layer_arrays = {}
@@ -598,7 +629,8 @@ class WorkflowEngine:
         return {"manifest": step, "psd": psd_result}
 
     def _score_layering_quality(self, layers_output: str,
-                                image: Optional[Image.Image]) -> Dict[str, Any]:
+                                image: Optional[Image.Image],
+                                joints: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Internal-consistency score of the layers just written.
 
         Never fatal: a missing directory or a mask-set the checks disagree with
@@ -608,12 +640,20 @@ class WorkflowEngine:
         from core.segment_engine import layer_quality as lq
 
         try:
-            masks = lq.load_masks(Path(layers_output))
+            layers_path = Path(layers_output)
+            masks = lq.load_masks(layers_path)
             if not masks:
                 return {"ok": False, "error": f"没有可度量的图层 PNG: {layers_output}",
                         "reasons": ["分层目录里没有部件 PNG"]}
-            scored = lq.score_masks(masks, lq.REQUIRED_PARTS,
-                                    lq.foreground_of(image) if image else None)
+            # 首次评分发生在 manifest 写出之前：优先使用本次内存记录；
+            # 只有调用方未提供任何关节时，才回退到磁盘上的旧 manifest。
+            if not joints:
+                joints = lq.load_joints(layers_path)
+            scored = lq.score_masks(
+                masks, lq.REQUIRED_PARTS,
+                lq.foreground_of(image) if image else None,
+                joints=joints, layers_dir=layers_path,
+            )
         except Exception as exc:  # pragma: no cover - fs / optional cv2 boundary
             log.warning(f"分层质量度量未完成: {exc}")
             return {"ok": False, "error": str(exc)}
@@ -926,6 +966,7 @@ class WorkflowEngine:
                     character_name=(self._character_card.name if self._character_card
                                     else "generated_character"),
                     layer_opacity=layer_opacity,
+                    joints=self._joints_from_layer_result(layer_result),
                 )
                 result["steps"]["rigging"] = {
                     "output_dir": rig_output,

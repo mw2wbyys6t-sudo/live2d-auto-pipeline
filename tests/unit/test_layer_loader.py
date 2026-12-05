@@ -355,6 +355,58 @@ def test_manifest_readiness_flags_reach_the_loader(tmp_path):
     assert inputs.derived_parts == ["leg_L"]
 
 
+def test_manifest_12_joints_reach_export_inputs(tmp_path):
+    """schema 1.2 的完整关节记录必须原样交给导出构建器。"""
+    _write_layer(tmp_path, "arm_R")
+    joints = {
+        "arm_R": {
+            "status": "passed",
+            "joint_id": "arm_R",
+            "source": "arm_R",
+            "pivot": [400.5, 319.8],
+        },
+        "arm_L": {"status": "rejected", "pivot": [10.0, 20.0]},
+    }
+    _write_manifest(tmp_path, {
+        "schema_version": "1.2",
+        "preview_ready": True,
+        "missing_preview": [],
+        "joints": joints,
+    })
+
+    inputs = load_export_inputs(str(tmp_path))
+
+    assert inputs.joints == joints
+    assert inputs.joints["arm_R"]["pivot"] == [400.5, 319.8]
+
+
+def test_legacy_manifest_without_joints_defaults_to_empty(tmp_path):
+    """1.1 旧清单没有 joints 字段：回退为空，不影响导出。"""
+    _write_layer(tmp_path, "arm_R")
+    _write_manifest(tmp_path, {
+        "schema_version": "1.1",
+        "preview_ready": True,
+        "missing_preview": [],
+    })
+
+    inputs = load_export_inputs(str(tmp_path))
+
+    assert inputs.joints == {}
+
+
+@pytest.mark.parametrize("joints", [None, [], "arm_R"])
+def test_manifest_joints_must_be_a_dict(tmp_path, joints):
+    """损坏的 joints 类型按无证据处理，不能让旧作品导出失败。"""
+    _write_layer(tmp_path, "arm_R")
+    _write_manifest(tmp_path, {
+        "preview_ready": True,
+        "missing_preview": [],
+        "joints": joints,
+    })
+
+    assert load_export_inputs(str(tmp_path)).joints == {}
+
+
 def test_manifest_says_usable_export_inputs_agree(tmp_path):
     """第三向：清单说齐了就得报齐，否则闸门只会永远红。"""
     _write_layer(tmp_path, "hair_back")
