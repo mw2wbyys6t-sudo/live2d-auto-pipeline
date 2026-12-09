@@ -1,6 +1,6 @@
 import { KeyboardEvent, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { AlertTriangle, Info, Link2, Link2Off, Loader2, Wand2, XCircle } from 'lucide-react';
+import { AlertTriangle, Info, Link2, Link2Off, Loader2, RefreshCw, Wand2, XCircle } from 'lucide-react';
 import { useWorkbench } from '../../../lib/workbench-context';
 import { codePointLength, isGenerateShortcut, sliceCodePoints } from '../../../lib/ime';
 import { apiClient, type ProviderStatusItem } from '../../../lib/api-client';
@@ -48,6 +48,7 @@ export default function PromptPanel() {
     appendPromptTag,
     generation,
     generate,
+    retryGenerate,
     cancelGenerate,
     setStage,
   } = useWorkbench();
@@ -338,17 +339,37 @@ export default function PromptPanel() {
 
       <section className="space-y-2">
         {generation.error && (
-          <p className="flex items-start gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-600">
-            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            {generation.error}
-          </p>
+          <div className="space-y-2 rounded-xl border border-rose-400/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-600">
+            <p className="flex items-start gap-1.5">
+              <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{generation.error}</span>
+            </p>
+            {generation.interrupted && (
+              <p className="leading-relaxed text-rose-600/90">
+                请先在左侧作品列表确认是否已有产物；重新生成会创建新任务，不会覆盖旧任务 ID。
+              </p>
+            )}
+            {generation.retryableRequest && (
+              <button
+                onClick={() => void retryGenerate()}
+                className="btn-soft w-full py-1.5 text-[11px]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> 按原参数重新生成
+              </button>
+            )}
+          </div>
         )}
         {generation.message && !generation.error && (
-          <p className="text-[11px] text-haze-500">{generation.message}</p>
+          <p className="text-[11px] leading-relaxed text-haze-500">{generation.message}</p>
+        )}
+        {!generation.running && generation.waitingStopped && generation.retryableRequest && (
+          <button onClick={() => void retryGenerate()} className="btn-ghost w-full py-2 text-xs">
+            <RefreshCw className="h-3.5 w-3.5" /> 重新生成（新任务 ID）
+          </button>
         )}
         {generation.running ? (
           <button onClick={cancelGenerate} className="btn-danger w-full py-2.5 text-sm">
-            <Loader2 className="h-4 w-4 animate-spin" /> 停止生成
+            <Loader2 className="h-4 w-4 animate-spin" /> 停止等待（后端可能继续）
           </button>
         ) : (
           <button onClick={() => void generate()} disabled={!prompt.trim()} className="btn-primary w-full py-2.5 text-sm">

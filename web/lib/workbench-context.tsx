@@ -14,16 +14,20 @@ import type {
   ExportFormat,
   ExportJob,
   GenerationRequest,
+  GenerationResult,
   GenerationStep,
+  GenerationTaskRecord,
   LayerInfo,
   SegmentationMethod,
 } from '../types';
 import { canvasPresetOf, canvasSize, type CanvasPresetId } from './catalog';
 import {
+  APIError,
   apiClient,
   getBackendWsUrl,
   modelUrlFromPath,
   outputUrlFromPath,
+  progressMessageToStep,
   type ImportResult,
   type SegmentResult,
 } from './api-client';
@@ -42,6 +46,16 @@ import {
   type StageId,
   type Workpiece,
 } from './workbench';
+import {
+  clearActiveGeneration,
+  clearInvalidActiveGeneration,
+  createGenerationTaskId,
+  INTERRUPTED_GENERATION_MESSAGE,
+  pollGenerationTaskRecovery,
+  readActiveGeneration,
+  requestWithNewTaskId,
+  writeActiveGeneration,
+} from './generation-task-recovery';
 
 export interface SourceUpload {
   file: File;
@@ -66,6 +80,14 @@ export interface GenerationState {
   steps: GenerationStep[];
   message: string;
   error: string | null;
+  /** 当前 HTTP/轮询正在等待的任务 ID；停止等待后仍保留供查询。 */
+  taskId?: string;
+  /** 失败、中断或停止等待后可原参数重试的请求。 */
+  retryableRequest?: GenerationRequest;
+  interrupted?: boolean;
+  /** 用户主动停止本地等待，不代表后端任务已取消。 */
+  waitingStopped?: boolean;
+  recovered?: boolean;
 }
 
 export interface SegmentationState {
@@ -141,6 +163,7 @@ interface WorkbenchValue {
 
   generation: GenerationState;
   generate: () => Promise<void>;
+  retryGenerate: () => Promise<void>;
   cancelGenerate: () => void;
 
   layers: LayerInfo[];
@@ -277,6 +300,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     error: null,
   });
   const abortRef = useRef<AbortController | null>(null);
+  const generationRunRef = useRef(0);
+  const generationTaskRef = useRef('');
+  const generationRequestRef = useRef<GenerationRequest | null>(null);
+  const generationSettledRef = useRef(false);
+  const generationRunningRef = useRef(false);
+  const localGenerationStartedRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const [layers, setLayers] = useState<LayerInfo[]>([]);
   const [layersLoading, setLayersLoading] = useState(false);
@@ -388,6 +418,40 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       if (adopted && adopted.id !== cur.id) setCurrentId(adopted.id);
     }
   }, []);
+
+  const stageRef = useRef<StageId>('generate');
+  stageRef.current = stage;
+
+  const completeGeneration = useCallback(
+    (result: GenerationResult, prompt: string, recovered: boolean) => {
+      if (generationSettledRef.current) return;
+      generationSettledRef.current = true;
+      generationRunningRef.current = false;
+      const taskId = generationTaskRef.current;
+      const requestPrompt = generationRequestRef.current?.prompt || prompt;
+      const work = workFromResult(result, result.promptUser || requestPrompt);
+      if (work) {
+        upsertWork(work);
+        setCurrentId(work.id);
+        if (stageRef.current === 'generate') setStage(work.layersDir ? 'layers' : 'generate');
+      }
+      setGeneration((prev) => ({
+        ...prev,
+        running: false,
+        error: null,
+        interrupted: false,
+        waitingStopped: false,
+        recovered,
+        retryableRequest: undefined,
+        message: recovered ? '已恢复上次生成结果' : '生成完成',
+        steps: finishSteps(prev.steps, 'done'),
+      }));
+      generationRequestRef.current = null;
+      clearActiveGeneration(taskId);
+      void refreshWorks();
+    },
+    [upsertWork, refreshWorks, setStage],
+  );
 
   // ---------- 首次加载：后端历史 + 草稿 ----------
   useEffect(() => {
@@ -648,13 +712,99 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     [upsertWork, setStage, setSourceFileState],
   );
 
-  // ---------- 生成 ----------
+  // ---------- 生成 / 恢复 ----------
+  const executeGeneration = useCallback(
+    async (sourceRequest: GenerationRequest) => {
+      if (generationRunningRef.current) return;
+      const request = { ...sourceRequest, prompt: sourceRequest.prompt.trim() };
+      if (!request.prompt) return;
+
+      const runId = ++generationRunRef.current;
+      localGenerationStartedRef.current = true;
+      const taskId = request.taskId?.trim() || createGenerationTaskId();
+      request.taskId = taskId;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      generationTaskRef.current = taskId;
+      generationRequestRef.current = request;
+      generationSettledRef.current = false;
+      generationRunningRef.current = true;
+      writeActiveGeneration({ taskId, request });
+      setGeneration({
+        running: true,
+        steps: makeInitialSteps(),
+        message: '已提交生成任务…',
+        error: null,
+        taskId,
+        retryableRequest: request,
+        interrupted: false,
+        waitingStopped: false,
+        recovered: false,
+      });
+
+      const isCurrent = () => generationRunRef.current === runId && mountedRef.current;
+      try {
+        const result = await apiClient.generateStream(
+          request,
+          (step) => {
+            if (!isCurrent() || controller.signal.aborted) return;
+            setGeneration((prev) => {
+              if (!prev.running || prev.taskId !== taskId) return prev;
+              return {
+                ...prev,
+                steps: mergeStep(prev.steps, step),
+                message: step.message || prev.message,
+              };
+            });
+          },
+          controller.signal,
+        );
+        if (!isCurrent() || controller.signal.aborted) return;
+        completeGeneration(result, request.prompt, false);
+      } catch (err) {
+        if (!isCurrent()) return;
+        if (controller.signal.aborted && !(err instanceof APIError && err.status === 408)) {
+          generationRunningRef.current = false;
+          setGeneration((prev) => ({
+            ...prev,
+            running: false,
+            error: null,
+            interrupted: false,
+            waitingStopped: true,
+            message: `已停止等待，后端可能仍在生成；任务 ID：${taskId}。刷新页面可查询/恢复。`,
+            steps: finishSteps(prev.steps, 'pending'),
+          }));
+          return;
+        }
+        generationRunningRef.current = false;
+        const errorTaskId =
+          err && typeof err === 'object' && 'data' in err
+            ? (err as { data?: { data?: { task_id?: unknown }; task_id?: unknown } }).data
+                ?.data?.task_id ??
+              (err as { data?: { task_id?: unknown } }).data?.task_id
+            : undefined;
+        if (typeof errorTaskId === 'string' && errorTaskId) generationTaskRef.current = errorTaskId;
+        setGeneration((prev) => ({
+          ...prev,
+          running: false,
+          message: '',
+          error: err instanceof Error ? err.message : '生成失败',
+          retryableRequest: request,
+          interrupted: false,
+          waitingStopped: false,
+          steps: finishSteps(prev.steps, 'error'),
+        }));
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+      }
+    },
+    [completeGeneration],
+  );
+
   const generate = useCallback(async () => {
+    if (generationRunningRef.current) return;
     const text = prompt.trim();
-    if (!text || generation.running) return;
-    setGeneration({ running: true, steps: makeInitialSteps(), message: '已提交生成任务…', error: null });
-    const controller = new AbortController();
-    abortRef.current = controller;
+    if (!text) return;
     const { width, height } = canvasSize(canvasPreset);
     const request: GenerationRequest = {
       prompt: text,
@@ -671,54 +821,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       candidates: candidates > 1 ? candidates : undefined,
       normalizeCanvas,
     };
-    try {
-      const result = await apiClient.generateStream(
-        request,
-        (step) => {
-          setGeneration((prev) => {
-            if (!prev.running) return prev;
-            return {
-              ...prev,
-              steps: mergeStep(prev.steps, step),
-              message: step.message || prev.message,
-            };
-          });
-        },
-        controller.signal,
-      );
-      const work = workFromResult(result, result.promptUser || text);
-      if (work) {
-        upsertWork(work);
-        setCurrentId(work.id);
-        if (stage === 'generate') setStage(work.layersDir ? 'layers' : 'generate');
-      }
-      setGeneration((prev) => ({
-        ...prev,
-        running: false,
-        message: '生成完成',
-        steps: finishSteps(prev.steps, 'done'),
-      }));
-      void refreshWorks();
-    } catch (err) {
-      if (controller.signal.aborted) {
-        setGeneration((prev) => ({
-          ...prev,
-          running: false,
-          message: '已取消',
-          steps: finishSteps(prev.steps, 'pending'),
-        }));
-        return;
-      }
-      setGeneration((prev) => ({
-        ...prev,
-        running: false,
-        message: '',
-        error: err instanceof Error ? err.message : '生成失败',
-        steps: finishSteps(prev.steps, 'error'),
-      }));
-    } finally {
-      abortRef.current = null;
-    }
+    await executeGeneration(request);
   }, [
     prompt,
     negativePrompt,
@@ -731,15 +834,183 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     engine,
     imageModel,
     lora,
-    generation.running,
-    stage,
-    setStage,
-    upsertWork,
-    refreshWorks,
+    executeGeneration,
   ]);
 
+  const retryGenerate = useCallback(async () => {
+    const request = generationRequestRef.current || generation.retryableRequest;
+    if (!request || generationRunningRef.current) return;
+    // 旧 ID 可能已 failed/interrupted；即使旧任务仍在后端执行，也绝不复用。
+    await executeGeneration(requestWithNewTaskId(request, createGenerationTaskId()));
+  }, [generation.retryableRequest, executeGeneration]);
+
   const cancelGenerate = useCallback(() => {
+    if (!generationRunningRef.current) return;
+    // 先递增 run，确保 fetch abort 的 catch 不会把“停止等待”覆盖成普通失败。
+    generationRunRef.current += 1;
+    generationRunningRef.current = false;
     abortRef.current?.abort();
+    abortRef.current = null;
+    const taskId = generationTaskRef.current;
+    setGeneration((prev) => ({
+      ...prev,
+      running: false,
+      error: null,
+      interrupted: false,
+      waitingStopped: true,
+      message: `已停止等待，后端可能仍在生成；任务 ID：${taskId || '未知'}。刷新页面可查询/恢复。`,
+      steps: finishSteps(prev.steps, 'pending'),
+    }));
+  }, []);
+
+  // 挂载恢复：只 GET 既有任务，不重新 POST。StrictMode 第二次 effect 会接管
+  // 同一 taskId；第一次的 cancelled/ref 检查保证只有一个轮询能结算结果。
+  useEffect(() => {
+    if (!hydrated || localGenerationStartedRef.current) return;
+    const stored = readActiveGeneration();
+    if (!stored) return;
+    const { taskId, request } = stored;
+    const runId = ++generationRunRef.current;
+    const controller = new AbortController();
+    let cancelled = false;
+    const isCurrent = () => !cancelled && !controller.signal.aborted && generationRunRef.current === runId;
+
+    generationTaskRef.current = taskId;
+    generationRequestRef.current = request;
+    generationSettledRef.current = false;
+    generationRunningRef.current = true;
+    abortRef.current = controller;
+    setGeneration({
+      running: true,
+      steps: makeInitialSteps(),
+      message: '正在恢复上次生成任务…',
+      error: null,
+      taskId,
+      retryableRequest: request,
+      interrupted: false,
+      waitingStopped: false,
+      recovered: true,
+    });
+
+    void pollGenerationTaskRecovery({
+      taskId,
+      getTask: (id) => apiClient.getGenerationTask(id),
+      signal: controller.signal,
+      onActive: (task) => {
+        if (!isCurrent()) return;
+        const step = progressMessageToStep(task.stage, task.progress, task.message);
+        setGeneration((prev) => ({
+          ...prev,
+          running: true,
+          error: null,
+          recovered: true,
+          taskId,
+          steps: mergeStep(prev.steps, step),
+          message: task.message || '正在恢复生成进度…',
+        }));
+      },
+      onQueryError: () => {
+        if (!isCurrent()) return;
+        setGeneration((prev) => ({
+          ...prev,
+          message: '暂时无法查询任务状态，将每 2 秒自动重试；请保持页面打开。',
+        }));
+      },
+    }).then((outcome) => {
+      if (!isCurrent()) return;
+      generationRunningRef.current = false;
+      switch (outcome.kind) {
+        case 'succeeded': {
+          try {
+            const result = apiClient.mapGenerationTaskResult(outcome.task);
+            completeGeneration(result, request.prompt, true);
+          } catch (err) {
+            setGeneration((prev) => ({
+              ...prev,
+              running: false,
+              error: err instanceof Error ? err.message : '恢复生成结果失败，请先在作品列表确认',
+              retryableRequest: request,
+              steps: finishSteps(prev.steps, 'error'),
+            }));
+          }
+          break;
+        }
+        case 'failed':
+          clearActiveGeneration(taskId);
+          setGeneration((prev) => ({
+            ...prev,
+            running: false,
+            message: '',
+            error: outcome.task.error_safe || outcome.task.message || '生成失败',
+            retryableRequest: request,
+            interrupted: false,
+            waitingStopped: false,
+            steps: finishSteps(prev.steps, 'error'),
+          }));
+          break;
+        case 'interrupted':
+          clearActiveGeneration(taskId);
+          setGeneration((prev) => ({
+            ...prev,
+            running: false,
+            message: '',
+            error:
+              outcome.task.error_safe ||
+              outcome.task.message ||
+              INTERRUPTED_GENERATION_MESSAGE,
+            retryableRequest: request,
+            interrupted: true,
+            waitingStopped: false,
+            steps: finishSteps(prev.steps, 'error'),
+          }));
+          break;
+        case 'not_found':
+          clearActiveGeneration(taskId);
+          setGeneration((prev) => ({
+            ...prev,
+            running: false,
+            message: '上次任务记录已不存在，可重新生成。',
+            error: null,
+            taskId: undefined,
+            steps: finishSteps(prev.steps, 'pending'),
+          }));
+          break;
+        case 'invalid_status':
+          clearActiveGeneration(taskId);
+          setGeneration((prev) => ({
+            ...prev,
+            running: false,
+            error: `无法识别的任务状态：${outcome.task.status}`,
+            retryableRequest: request,
+            steps: finishSteps(prev.steps, 'error'),
+          }));
+          break;
+        case 'cancelled':
+          break;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (abortRef.current === controller) abortRef.current = null;
+    };
+    // hydrated 只在首屏历史加载完成后翻转一次；恢复不能因 prompt/stage 变化重启。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated]);
+
+  // 存储损坏单独清理，且不依赖恢复请求；没有活动记录时不产生任何 GET/POST。
+  useEffect(() => {
+    if (hydrated) clearInvalidActiveGeneration();
+  }, [hydrated]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      generationRunRef.current += 1;
+      generationRunningRef.current = false;
+    };
   }, []);
 
   // ---------- 图层编辑 ----------
@@ -1267,6 +1538,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       appendPromptTag,
       generation,
       generate,
+      retryGenerate,
       cancelGenerate,
       layers,
       layersLoading,
@@ -1323,6 +1595,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       appendPromptTag,
       generation,
       generate,
+      retryGenerate,
       cancelGenerate,
       layers,
       layersLoading,

@@ -78,6 +78,8 @@ export type SegmentationMethod = 'kmeans' | 'semantic';
 
 export interface GenerationRequest {
   prompt: string;
+  /** 客户端预生成的幂等任务 ID；发送到后端时映射为 client_task_id。 */
+  taskId?: string;
   negativePrompt?: string;
   /** 界面上的偏好标记，不透传给后端；真正生效的引擎见 engine。 */
   provider?: ProviderId;
@@ -123,6 +125,28 @@ export interface GenerationStep {
   message?: string;
   startedAt?: string;
   finishedAt?: string;
+}
+
+export type GenerationTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'interrupted';
+
+/** GET /api/generate/tasks/:id 的原始任务快照（字段保持后端 snake_case）。 */
+export interface GenerationTaskRecord {
+  id: string;
+  status: GenerationTaskStatus;
+  stage: string;
+  progress: number;
+  message: string;
+  error_safe: string;
+  created_at: string;
+  updated_at: string;
+  request?: Record<string, unknown> | null;
+  /** 成功结果可能省略 steps；恢复时仍按现有 GenerationResult 映射处理。 */
+  result?: Record<string, unknown> | null;
 }
 
 export interface GenerationResult {

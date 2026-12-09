@@ -245,7 +245,9 @@ type CharacterListResponse struct {
 
 // GenerateRequest 增强版生成请求（含角色一致性）
 type GenerateRequest struct {
-	Prompt         string `json:"prompt" binding:"required"`
+	Prompt string `json:"prompt" binding:"required"`
+	// ClientTaskID 是客户端生成的幂等任务 ID；留空时由服务端生成。
+	ClientTaskID   string `json:"client_task_id,omitempty"`
 	Width          int    `json:"width,omitempty"`
 	Height         int    `json:"height,omitempty"`
 	Seed           int    `json:"seed,omitempty"`
@@ -358,4 +360,3 @@ type CreateWorkRequest struct {
 
 // 导出响应没有固定结构体：Handler 直接把 Python 构建结果（含摊平后的
 // runtime_ready / blocker）放进 models.Response.Data。
-

@@ -4,7 +4,7 @@ import { promptExcerpt } from '../../../lib/workbench';
 import StageHeader from '../StageHeader';
 
 export default function GenerateStage() {
-  const { current, generation, setStage, setInspector, generate } = useWorkbench();
+  const { current, generation, setStage, setInspector, generate, retryGenerate } = useWorkbench();
   const imageUrl = current?.imageUrl || '';
 
   return (
@@ -31,7 +31,11 @@ export default function GenerateStage() {
         actions={
           imageUrl ? (
             <>
-              <button onClick={() => void generate()} disabled={generation.running} className="btn-ghost">
+              <button
+                onClick={() => void (generation.retryableRequest ? retryGenerate() : generate())}
+                disabled={generation.running}
+                className="btn-ghost"
+              >
                 <RefreshCw className="h-3.5 w-3.5" /> 重新生成
               </button>
               <a href={imageUrl} download={`${current?.characterId || 'character'}-${Date.now()}.png`} className="btn-mint">
@@ -76,6 +80,12 @@ export default function GenerateStage() {
               ))}
             </ul>
             {generation.message && <p className="text-[10px] text-haze-600">{generation.message}</p>}
+            {generation.taskId && (
+              <p className="text-[10px] text-haze-600">
+                任务 ID：<span className="select-all tabular-nums">{generation.taskId}</span>
+                ；刷新页面可恢复进度。
+              </p>
+            )}
           </div>
         ) : imageUrl ? (
           <div className="relative flex h-full w-full items-center justify-center p-4">
@@ -95,6 +105,29 @@ export default function GenerateStage() {
                 <span className="font-medium">立绘已生成，但后续处理失败。</span>
                 {current.incompleteReason ? ` ${current.incompleteReason}` : ''}
                 <span> 可以先用这张图；分层与模型需要重试。</span>
+              </div>
+            )}
+            {generation.error && (
+              <div className="absolute left-3 right-3 top-3 z-20 rounded-xl border border-rose-400/35 bg-ink-950/95 px-3 py-2 text-[11px] leading-relaxed text-rose-600 backdrop-blur">
+                <p>{generation.error}</p>
+                {generation.interrupted && (
+                  <p className="mt-1">请先在作品列表确认结果，再重新生成。</p>
+                )}
+                {generation.retryableRequest && (
+                  <button onClick={() => void retryGenerate()} className="btn-soft mt-2 py-1 text-[11px]">
+                    <RefreshCw className="h-3.5 w-3.5" /> 重新生成（原参数 / 新任务）
+                  </button>
+                )}
+              </div>
+            )}
+            {generation.waitingStopped && generation.message && (
+              <div className="absolute left-3 right-3 top-3 z-20 rounded-xl border border-amber-400/35 bg-ink-950/95 px-3 py-2 text-[11px] leading-relaxed text-amber-700 backdrop-blur">
+                <p>{generation.message}</p>
+                {generation.retryableRequest && (
+                  <button onClick={() => void retryGenerate()} className="btn-soft mt-2 py-1 text-[11px]">
+                    <RefreshCw className="h-3.5 w-3.5" /> 重新生成（新任务 ID）
+                  </button>
+                )}
               </div>
             )}
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -121,6 +154,17 @@ export default function GenerateStage() {
           </div>
         ) : (
           <div className="flex max-w-sm flex-col items-center px-8 text-center">
+            {(generation.error || generation.waitingStopped) && (
+              <div className="mb-4 w-full rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-left text-[11px] leading-relaxed text-rose-600">
+                <p>{generation.error || generation.message}</p>
+                {generation.interrupted && <p className="mt-1">请先在作品列表确认结果，再重新生成。</p>}
+                {generation.retryableRequest && (
+                  <button onClick={() => void retryGenerate()} className="btn-soft mt-2 py-1 text-[11px]">
+                    <RefreshCw className="h-3.5 w-3.5" /> 重新生成（原参数 / 新任务）
+                  </button>
+                )}
+              </div>
+            )}
             <div className="ring-gradient mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-sakura-500/20 to-iris-500/20">
               <Wand2 className="h-7 w-7 text-sakura-600" />
             </div>

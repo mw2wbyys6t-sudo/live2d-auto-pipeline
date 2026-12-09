@@ -6,11 +6,19 @@ import type {
   GenerationRequest,
   GenerationResult,
   GenerationStep,
+  GenerationTaskRecord,
   GpuProbeReport,
   PipelineStatus,
   SystemStatus,
 } from '../types';
 import { APP_VERSION } from './brand';
+import {
+  buildGenerationPayload,
+  createGenerationTaskId,
+  isCurrentGenerationProgress,
+} from './generation-task-recovery';
+
+export { buildGenerationPayload } from './generation-task-recovery';
 
 // Use empty string (relative paths) so requests go through Next.js rewrites
 // which proxies /api/* to the Go backend. This avoids CORS issues and works
@@ -19,6 +27,8 @@ const DEFAULT_BASE_URL =
   typeof window !== 'undefined'
     ? (window as unknown as { __LIVE2D_API_URL__?: string }).__LIVE2D_API_URL__ || ''
     : (process.env.NEXT_PUBLIC_API_URL || '');
+
+export const GENERATION_STREAM_TIMEOUT_MS = 31 * 60_000;
 
 export class APIError extends Error {
   constructor(
@@ -328,24 +338,7 @@ export class APIClient {
   // ---------- generation ----------
 
   private buildGenerationPayload(req: GenerationRequest) {
-    // Map frontend camelCase to Go snake_case
-    return {
-      prompt: req.prompt,
-      negative_prompt: req.negativePrompt,
-      width: req.width,
-      height: req.height,
-      seed: req.seed ?? 0,
-      character_id: req.characterId,
-      use_semantic: req.segmentationMethod === 'semantic' || req.characterConsistency,
-      export_live2d: true,
-      deploy_desktop: false,
-      // 引擎留空即不传：后端按优先级自动选择，保持旧行为。
-      provider: req.engine || undefined,
-      model: req.model?.trim() || undefined,
-      lora: req.lora?.trim() || undefined,
-      candidates: req.candidates && req.candidates > 1 ? req.candidates : undefined,
-      normalize_canvas: req.normalizeCanvas,
-    };
+    return buildGenerationPayload(req);
   }
 
   async generateImage(req: GenerationRequest): Promise<GenerationResult> {
@@ -365,7 +358,7 @@ export class APIClient {
 
   async generateCharacter(req: GenerationRequest): Promise<GenerationResult> {
     // v0.10.1: Full pipeline generation via /api/generate/character (image→QA→segment→rig→Live2D)
-    const payload = this.buildGenerationPayload(req);
+    const payload = buildGenerationPayload(req);
     const res = await this.request<unknown>('/api/generate/character', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -373,18 +366,47 @@ export class APIClient {
     return this.mapGenerationResult(extractData<any>(res));
   }
 
+  async getGenerationTask(id: string): Promise<GenerationTaskRecord> {
+    const res = await this.request<unknown>(
+      `/api/generate/tasks/${encodeURIComponent(id)}`,
+      undefined,
+      15_000,
+    );
+    const task = extractData<GenerationTaskRecord>(res);
+    if (!task || typeof task !== 'object' || typeof task.status !== 'string') {
+      throw new APIError('任务查询响应格式无效', 502, res);
+    }
+    return task;
+  }
+
+  /** 任务快照中的 result 与当次 HTTP 成功响应使用同一套 snake_case 映射。 */
+  mapGenerationTaskResult(task: GenerationTaskRecord): GenerationResult {
+    if (!task.result || typeof task.result !== 'object') {
+      throw new APIError('任务已成功，但缺少可展示的结果', 502, task);
+    }
+    return this.mapGenerationResult(task.result);
+  }
+
   async generateStream(
     req: GenerationRequest,
     onProgress: (step: GenerationStep) => void,
     externalSignal?: AbortSignal,
+    onTaskId?: (taskId: string) => void,
   ): Promise<GenerationResult> {
     // v0.10.1: POST /api/generate/character 是同步接口；进度来自后端在生成
     // 期间向 /api/ws 广播的 {type:"progress"} 消息（此前该通道无人订阅，
     // onProgress 从未被调用，进度条全程静止）。WS 不可用时静默退化为
     // 一次性请求，只是没有过程反馈。
-    const payload = this.buildGenerationPayload(req);
+    const taskId = req.taskId?.trim() || createGenerationTaskId();
+    if (!req.taskId) onTaskId?.(taskId);
+    const payload = buildGenerationPayload({ ...req, taskId });
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10 * 60_000);
+    let timedOut = false;
+    // Python 生成超时可能为 30 分钟；前端必须晚于后端的结构化失败响应。
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, GENERATION_STREAM_TIMEOUT_MS);
     // M10：外部 signal（页面「停止」按钮）必须真正联动中断 HTTP 请求。
     // 此前调用方的 AbortController.abort() 只改了本地 UI 状态，fetch 不带
     // signal，后端任务照跑、请求照等 —— 是假取消。
@@ -404,11 +426,12 @@ export class APIClient {
         try {
           const msg = JSON.parse(ev.data) as {
             type?: string;
+            task_id?: string;
             stage?: string;
             progress?: number;
             message?: string;
           };
-          if (msg.type !== 'progress') return;
+          if (!isCurrentGenerationProgress(msg, taskId)) return;
           onProgress(progressMessageToStep(msg.stage || '', msg.progress ?? 0, msg.message));
         } catch { /* 忽略坏帧 */ }
       };
@@ -424,15 +447,23 @@ export class APIClient {
       });
       if (!res.ok) {
         let errMsg = `生成请求失败：${res.status} ${res.statusText}`;
+        let errData: unknown;
         try {
-          const errData = await res.json();
-          if (errData.error) errMsg = errData.error;
+          errData = await res.json();
+          const wrapper = errData as { error?: string; message?: string };
+          if (wrapper.error) errMsg = wrapper.error;
+          else if (wrapper.message) errMsg = wrapper.message;
         } catch { /* ignore */ }
-        throw new APIError(errMsg, res.status);
+        throw new APIError(errMsg, res.status, errData);
       }
       const data = await res.json();
       const result = extractData<any>(data);
       return this.mapGenerationResult(result);
+    } catch (err) {
+      if (timedOut && controller.signal.aborted) {
+        throw new APIError('生成等待超过 31 分钟，已停止本地等待；可通过任务 ID 查询结果', 408);
+      }
+      throw err;
     } finally {
       clearTimeout(timeout);
       externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -1248,7 +1279,7 @@ export interface LayersIndex {
  * 覆盖 GenerateCharacter 的粗粒度阶段与导出 StageTracker 的 Python 阶段名；
  * 未识别的阶段退回 generating（仅更新 message，不推进步骤）。
  */
-function progressMessageToStep(
+export function progressMessageToStep(
   stage: string,
   progress: number,
   message?: string,

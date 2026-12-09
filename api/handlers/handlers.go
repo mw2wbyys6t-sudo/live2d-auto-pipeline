@@ -27,18 +27,22 @@ import (
 const Version = "v0.10.12-go"
 
 type Handler struct {
-	cfg            *config.Config
-	imageGenerator *services.ImageGenerator
-	pythonBridge   *services.PythonBridge
-	nativeBridge   *services.NativeBridge
-	cache          *services.RequestCache
-	charSvc        *services.CharacterService
-	chatSvc        *services.ChatService
-	wsHub          *services.WSHub
-	modelDL        *services.ModelDownloader
-	capMgr         *services.CapabilityManager
-	settings       *services.SettingsService
-	startTime      time.Time
+	cfg             *config.Config
+	imageGenerator  *services.ImageGenerator
+	pythonBridge    *services.PythonBridge
+	nativeBridge    *services.NativeBridge
+	cache           *services.RequestCache
+	charSvc         *services.CharacterService
+	chatSvc         *services.ChatService
+	wsHub           *services.WSHub
+	modelDL         *services.ModelDownloader
+	capMgr          *services.CapabilityManager
+	settings        *services.SettingsService
+	generationTasks *services.GenerationTaskStore
+	// generateCharacter 是生成器调用的最小注入点；生产环境固定走
+	// imageGenerator.GenerateWithCharacter，测试可用确定性结果覆盖失败分支。
+	generateCharacter func(models.GenerateRequest) (*models.GenerateImageResponse, error)
+	startTime         time.Time
 }
 
 func NewHandler(cfg *config.Config, imageGenerator *services.ImageGenerator, cache *services.RequestCache) *Handler {
@@ -57,6 +61,21 @@ func NewHandler(cfg *config.Config, imageGenerator *services.ImageGenerator, cac
 	h.nativeBridge = services.NewNativeBridge(cfg, h.wsHub)
 	// 设置服务复用同一个 PythonBridge：Key 的读写都经保险库，Go 不落明文。
 	h.settings = services.NewSettingsService(cfg, h.pythonBridge)
+
+	// 生成任务持久化与崩溃恢复。扫描失败不阻止服务启动，但后续写入若仍失败，
+	// GenerateCharacter 会按存储故障返回 500，避免「HTTP 成功却无法恢复/查询」。
+	taskStore, err := services.NewGenerationTaskStore(cfg)
+	if err != nil {
+		log.Printf("[warn] 初始化生成任务存储失败（任务查询将不可用）: %v", err)
+	} else {
+		h.generationTasks = taskStore
+	}
+	h.generateCharacter = func(req models.GenerateRequest) (*models.GenerateImageResponse, error) {
+		if h.imageGenerator == nil {
+			return nil, errors.New("图像生成器未初始化")
+		}
+		return h.imageGenerator.GenerateWithCharacter(req)
+	}
 
 	// 启动缓存清理守护进程
 	if cache != nil {
@@ -228,6 +247,67 @@ func (h *Handler) GenerateCharacter(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "参数错误: " + err.Error()})
 		return
 	}
+	originalReq := req
+	if req.ClientTaskID == "" {
+		req.ClientTaskID = services.NewGenerationTaskID()
+	}
+	taskID := req.ClientTaskID
+	if !services.ValidGenerationTaskID(taskID) {
+		c.JSON(http.StatusBadRequest, models.Response{
+			Success: false,
+			Error:   "client_task_id 只能包含字母、数字、下划线和短横线，长度为 1-80",
+		})
+		return
+	}
+	// request 保存默认尺寸/角色提示词展开前的请求，但补上服务端解析出的
+	// 实际任务 ID，保证查询记录与 WS/HTTP 使用同一标识。
+	originalReq.ClientTaskID = taskID
+	c.Header("X-Task-ID", taskID)
+	if h.generationTasks == nil {
+		c.JSON(http.StatusInternalServerError, models.Response{
+			Success: false,
+			Error:   "生成任务存储不可用，请稍后重试",
+			Data:    gin.H{"task_id": taskID},
+		})
+		return
+	}
+
+	// Start 先落盘 queued，再占用当前进程 active；succeeded 直接重放。
+	replayed, err := h.generationTasks.Start(taskID, originalReq)
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrTaskActive), errors.Is(err, services.ErrTaskRequestMismatch):
+			message := services.ErrTaskActive.Error()
+			if errors.Is(err, services.ErrTaskRequestMismatch) {
+				message = services.ErrTaskRequestMismatch.Error()
+			}
+			c.JSON(http.StatusConflict, models.Response{
+				Success: false,
+				Error:   message,
+				Data:    gin.H{"task_id": taskID},
+			})
+		case errors.Is(err, services.ErrInvalidTaskID):
+			c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "非法任务 ID"})
+		default:
+			log.Printf("[error] 创建生成任务 %s 失败: %v", taskID, err)
+			c.JSON(http.StatusInternalServerError, models.Response{
+				Success: false,
+				Error:   "生成任务状态保存失败，请稍后重试",
+				Data:    gin.H{"task_id": taskID},
+			})
+		}
+		return
+	}
+	if replayed != nil {
+		c.Header("X-Task-Replayed", "true")
+		c.JSON(http.StatusOK, models.Response{
+			Success: true,
+			Message: "角色生成成功（已完成任务重放）",
+			Data:    replayed.Result,
+		})
+		return
+	}
+
 	if req.Width <= 0 {
 		req.Width = 1024
 	}
@@ -238,8 +318,7 @@ func (h *Handler) GenerateCharacter(c *gin.Context) {
 		req.UseSemantic = true
 	}
 
-	taskID := fmt.Sprintf("gen_%d", time.Now().UnixNano())
-	h.wsHub.BroadcastProgress(taskID, "starting", 5, "开始生成...")
+	h.reportGenerationProgress(taskID, "starting", 5, "开始生成...")
 
 	// 角色一致性会把设定文本拼进 req.Prompt；历史记录要留下用户原文。
 	userPrompt := req.Prompt
@@ -248,49 +327,124 @@ func (h *Handler) GenerateCharacter(c *gin.Context) {
 		if prompt, err := h.charSvc.GetGenerationPrompt(req.CharacterID, req.Prompt); err == nil {
 			req.Prompt = prompt
 		}
-		h.wsHub.BroadcastProgress(taskID, "generating", 25, "角色一致性已应用...")
+		h.reportGenerationProgress(taskID, "generating", 25, "角色一致性已应用...")
 	}
 
-	h.wsHub.BroadcastProgress(taskID, "generating", 40, "正在生成图片...")
-	result, err := h.imageGenerator.GenerateWithCharacter(req)
+	h.reportGenerationProgress(taskID, "generating", 40, "正在生成图片...")
+	generate := h.generateCharacter
+	if generate == nil {
+		generate = func(req models.GenerateRequest) (*models.GenerateImageResponse, error) {
+			return h.imageGenerator.GenerateWithCharacter(req)
+		}
+	}
+	result, err := generate(req)
 	if err != nil {
-		if errors.Is(err, services.ErrInvalidEngineSelection) {
-			// 参数错，重试无用；把具体原因原样告诉调用方（文案由 services 生成，
-			// 不含本机路径或上游原文）。
-			h.wsHub.BroadcastProgress(taskID, "error", 0, err.Error())
-			c.JSON(http.StatusBadRequest, models.Response{
-				Success: false,
-				Error:   err.Error(),
-			})
-			return
-		}
-		if errors.Is(err, services.ErrNoImageEngine) {
-			// 不是「稍后重试」能好的故障：把该做什么直接说出来，
-			// WS 与 HTTP 两条通道用同一句文案。
+		status := http.StatusInternalServerError
+		safeMessage := services.GenerationTaskGenericFailure
+		httpMessage := "角色生成服务暂不可用，请稍后重试"
+		logInternal := true
+		switch {
+		case errors.Is(err, services.ErrInvalidEngineSelection):
+			// 参数错，重试无用；文案由 services 生成，不含本机路径或上游原文。
+			status = http.StatusBadRequest
+			safeMessage = err.Error()
+			httpMessage = safeMessage
+			logInternal = false
+		case errors.Is(err, services.ErrNoImageEngine):
+			// 不是「稍后重试」能好的故障：把该做什么直接说出来。
+			status = http.StatusBadRequest
+			safeMessage = noImageEngineMsg
+			httpMessage = noImageEngineMsg
+			logInternal = false
 			log.Printf("[info] 生成被拒：无可用图像引擎")
-			h.wsHub.BroadcastProgress(taskID, "error", 0, noImageEngineMsg)
-			c.JSON(http.StatusBadRequest, models.Response{
-				Success: false,
-				Error:   noImageEngineMsg,
-			})
-			return
+		case errors.Is(err, services.ErrPythonTimeout):
+			safeMessage = "生成超时，请稍后重试"
+			httpMessage = safeMessage
 		}
-		// 异常详情只进日志；推给浏览器/返回给客户端的是固定文案，
-		// 避免上游错误原文（可能含内部 URL/路径）经 WS 或 HTTP 外泄。
-		log.Printf("[error] 角色生成: %v", err)
-		h.wsHub.BroadcastProgress(taskID, "error", 0, "生成服务暂不可用，请稍后重试")
-		c.JSON(http.StatusInternalServerError, models.Response{
+		if logInternal {
+			// 异常详情只进日志；WS、HTTP 与任务查询均不返回内部原文。
+			log.Printf("[error] 角色生成: %v", err)
+		}
+		if h.wsHub != nil {
+			h.wsHub.BroadcastProgress(taskID, "error", 0, safeMessage)
+		}
+		if finishErr := h.generationTasks.Finish(taskID, services.GenerationTaskFailed,
+			"error", 0, safeMessage, safeMessage, nil); finishErr != nil {
+			log.Printf("[error] 保存生成任务 %s 失败状态: %v", taskID, finishErr)
+		}
+		c.JSON(status, models.Response{
 			Success: false,
-			Error:   "角色生成服务暂不可用，请稍后重试",
+			Error:   httpMessage,
+			Data:    gin.H{"task_id": taskID},
 		})
 		return
 	}
-	h.wsHub.BroadcastProgress(taskID, "done", 100, "生成完成！")
+	if result == nil {
+		result = &models.GenerateImageResponse{Success: false}
+	}
 	if result.PromptUser == "" {
 		result.PromptUser = userPrompt
 	}
+	if h.wsHub != nil {
+		h.wsHub.BroadcastProgress(taskID, "done", 100, "生成完成！")
+	}
+	if finishErr := h.generationTasks.Finish(taskID, services.GenerationTaskSucceeded,
+		"done", 100, "生成完成", "", result); finishErr != nil {
+		log.Printf("[error] 保存生成任务 %s 成功结果: %v", taskID, finishErr)
+		// 生成产物已经存在时不能把它误报为未发生；任务落盘异常单独提示，
+		// 用户仍可从作品列表确认结果。
+		services.RecordLatestGeneration(h.cfg, result)
+		c.JSON(http.StatusInternalServerError, models.Response{
+			Success: false,
+			Error:   "生成已完成，但任务结果保存失败；请先在作品列表确认产物",
+			Data:    gin.H{"task_id": taskID},
+		})
+		return
+	}
+	// RecordLatestGeneration 无返回值且内部尽力而为；它的失败不影响任务成功。
 	services.RecordLatestGeneration(h.cfg, result)
 	c.JSON(http.StatusOK, models.Response{Success: true, Message: "角色生成成功", Data: result})
+}
+
+// reportGenerationProgress 同时维护 WS 与可恢复任务快照。任务盘写入失败只
+// 记日志，不中断实际生成；终态由 GenerateCharacter 通过 Finish 强制写入。
+func (h *Handler) reportGenerationProgress(taskID, stage string, progress int, message string) {
+	if h.wsHub != nil {
+		h.wsHub.BroadcastProgress(taskID, stage, progress, message)
+	}
+	if h.generationTasks == nil {
+		return
+	}
+	if err := h.generationTasks.Update(taskID, stage, progress, message); err != nil {
+		log.Printf("[warn] 更新生成任务 %s 进度失败: %v", taskID, err)
+	}
+}
+
+// GetGenerationTask 查询持久化任务状态，供页面刷新/断线恢复后轮询。
+func (h *Handler) GetGenerationTask(c *gin.Context) {
+	id := c.Param("id")
+	if !services.ValidGenerationTaskID(id) {
+		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "非法任务 ID"})
+		return
+	}
+	if h.generationTasks == nil {
+		c.JSON(http.StatusInternalServerError, models.Response{Success: false, Error: "生成任务存储不可用"})
+		return
+	}
+	task, err := h.generationTasks.Get(id)
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrInvalidTaskID):
+			c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "非法任务 ID"})
+		case errors.Is(err, services.ErrGenerationTaskNotFound):
+			c.JSON(http.StatusNotFound, models.Response{Success: false, Error: "生成任务不存在"})
+		default:
+			log.Printf("[error] 查询生成任务 %s: %v", id, err)
+			c.JSON(http.StatusInternalServerError, models.Response{Success: false, Error: "任务查询暂不可用，请稍后重试"})
+		}
+		return
+	}
+	c.JSON(http.StatusOK, models.Response{Success: true, Data: task})
 }
 
 // Chat 非流式聊天
@@ -971,7 +1125,8 @@ func (h *Handler) GetAPIInfo(c *gin.Context) {
 				{"method": "GET", "path": "/api/status", "desc": "系统状态"},
 				{"method": "GET", "path": "/api/info", "desc": "API信息"},
 				{"method": "POST", "path": "/api/generate", "desc": "生成图片（兼容旧版）"},
-				{"method": "POST", "path": "/api/generate/character", "desc": "生成角色（含一致性）"},
+				{"method": "POST", "path": "/api/generate/character", "desc": "生成角色（含一致性，支持 client_task_id 幂等）"},
+				{"method": "GET", "path": "/api/generate/tasks/:id", "desc": "查询生成任务状态与结果"},
 				{"method": "GET", "path": "/api/characters", "desc": "角色列表"},
 				{"method": "POST", "path": "/api/characters", "desc": "创建角色"},
 				{"method": "GET", "path": "/api/characters/:id", "desc": "获取角色详情"},

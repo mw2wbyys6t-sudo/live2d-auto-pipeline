@@ -318,6 +318,7 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		// 生成 & 导出
 		api.POST("/generate", h.GenerateImage)
 		api.POST("/generate/character", h.GenerateCharacter) // v0.10: 角色一致性生成
+		api.GET("/generate/tasks/:id", h.GetGenerationTask)  // 生成任务恢复/轮询
 		api.POST("/psd-plan", h.CreatePSDPlan)
 		api.POST("/see-through", h.RunSeeThrough)
 		api.POST("/export/live2d", h.ExportLive2D)
