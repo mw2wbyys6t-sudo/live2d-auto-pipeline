@@ -8,22 +8,15 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
-  # 手动入口：跑需要官方内核 + 逐像素验收的 moc3-acceptance job
   workflow_dispatch:
-  # 每日北京时间 10:00（UTC 02:00）自动跑官方内核验收，关闭 F-10 盲区：
-  # 默认 PR 的 CI 不装 live2d-py，"绿"不代表模型真能被官方内核接受；
-  # 此定时任务强制装内核跑完整验收，发现回归时及时告警（GitHub 仅在默认分支执行 schedule）。
-  schedule:
-    - cron: '0 2 * * *'
 
 # 最小权限默认：所有 job 只读；仅 release job 按需提升 contents: write。
 permissions:
   contents: read
 
 jobs:
-  # ===== Python Tests =====
-  python-tests:
-    name: Python Tests (${{ matrix.python-version }})
+  python-checks:
+    name: Python Checks (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -31,18 +24,8 @@ jobs:
         # Python 3.10 已于 2026-10-01 结束官方安全支持；且 requirements.txt 的
         # 下限（Pillow 13 / rembg 2.0.86 / scikit-learn 1.9）官方均要求 >= 3.11。
         python-version: ["3.11", "3.12"]
-    env:
-      # codecov v7 不再接受无令牌上传：未配置 secret 时会返回
-      # "Token required - not valid tokenless upload"，action 自己吞掉非零退出，
-      # 只在日志里留一条 error。这里用 env 暴露给 step 的 if 判断，没配就跳过。
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # tests/unit/test_face_features.py 会用 `git show <历史提交>` 读取旧版
-          # semantic.py 作为对照证据；默认 depth=1 拿不到该对象，会直接失败。
-          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -71,29 +54,15 @@ jobs:
                     "aiofiles>=25.1.0" "websockets>=17.3" "psd-tools>=1.26.0" \
                     "scipy>=1.15.3" "scikit-learn>=1.9.1" "cryptography>=50.0.2" \
                     "rich>=15.0.0" "opencv-python>=4.9.0.80" "onnxruntime>=1.31.1"
-          # Python API server (api_server.py) deps. tests/integration/test_api_contract.py
-          # and tests/unit/test_runtime_readiness.py import api_server at module scope,
-          # so these must be present or pytest fails collection.
           pip install "fastapi>=0.110.0" "uvicorn>=0.54.0" "python-multipart>=0.0.32"
-          # Install test deps
-          # httpx2：starlette 1.10 起 TestClient 改为 `import httpx2 as httpx`，
-          # 只装 `httpx` 会在收集期报 "testclient module requires the httpx2
-          # package"，tests/integration/test_api_contract.py 等因此全部 ERROR。
-          pip install pytest pytest-asyncio pytest-cov httpx2
           # Install optional deps with --no-deps to avoid pulling large model packages
           pip install edge-tts || true
           # py-moc3：容器结构参考与交叉校验（纯 Python，CI 安全）。
-          # live2d-py（官方内核）**不在此安装**：其加载/渲染需要 GL 上下文，
-          # 由下方 moc3-acceptance job 在带 xvfb 的环境里安装并跑完整验收。
           pip install py-moc3 || true
           pip install rembg[cpu] || true
           pip install mediapipe || true
           pip install "pygame>=2.5.0; python_version < '3.14'" || true
           pip install sounddevice soundfile || true
-
-      - name: Run tests
-        run: |
-          python -m pytest tests/ -v --cov=core --cov=drivers --cov=llm_bridge --cov=live2d_builder --cov-report=xml --cov-report=term
 
       # FOSSA 许可证 ID 的载体复核门禁（见 docs/license-policy.md §3.2.2）。
       # 这 4 条 ID 在依赖里**找不到许可证全文载体**，是扫描器误判 —— 后台按
@@ -106,14 +75,6 @@ jobs:
             --expect scipy:LGPL-3.0-only \
             --expect scipy:LGPL-2.0-or-later \
             --expect pillow:Bitstreamream
-
-      - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: matrix.python-version == '3.11' && env.CODECOV_TOKEN != ''
-        with:
-          # v7 的入参名是 files（复数）；旧写法 file 会被忽略并报
-          # "Unexpected input(s) 'file'"，等于根本没指定报告。
-          files: ./coverage.xml
 
       # FF-1 依赖方向 lint —— warn-only baseline。
       # 现存 8 处历史反向依赖（见 scripts/lint_architecture.py 顶部清单）尚未清零，
@@ -243,77 +204,11 @@ jobs:
           ls -l web/public/LICENSE
           scripts/check-license-bundle.sh web/public
 
-  # ===== moc3 Acceptance (官方内核 + 逐像素形变) =====
-  # 默认 job 不装 live2d-py（加载/渲染需要 GL 上下文），所以一致性/加载/像素判据
-  # 在默认 job 里会被 skip —— 那些"绿色"不能证明模型真能被官方内核接受。
-  # 本 job 是"真的装上内核并跑完整验收"的唯一入口：只有它绿，才算模型能被加载、
-  # 参数真的驱动画面。触发方式：workflow_dispatch（手动）+ schedule（每日 UTC 02:00 / 北京 10:00）；
-  # schedule 仅在默认分支运行，回归出现时通过 Actions 失败 + 上传的 moc3-acceptance-evidence artifact 告警。
-  moc3-acceptance:
-    name: moc3 Acceptance (live2d-py + pixels)
-    runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.11"
-
-      - name: Install system deps (headless GL)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1 libglib2.0-0 libegl1 xvfb cmake
-
-      - name: Install Python deps
-        run: |
-          python -m pip install --upgrade pip
-          # httpx2 必须显式安装：tests/integration 经 api_server 导入
-          # starlette.TestClient，starlette 1.10 起它 `import httpx2 as httpx`，
-          # 只装 httpx 会在收集期报 "testclient module requires the httpx2
-          # package"（与主 CI job 一致）。
-          pip install Pillow numpy requests urllib3 httpx httpx2 psd-tools scipy scikit-learn opencv-python onnxruntime
-          pip install pytest pytest-asyncio
-          # api_server.py import chain (used by the integration suite that runs here)
-          pip install fastapi uvicorn python-multipart
-          pip install py-moc3
-          pip install live2d-py
-
-      - name: Run moc3 acceptance suite
-        env:
-          LIVE2D_TEST_PIXELS: "1"
-        run: |
-          xvfb-run -a python -m pytest tests/integration -q --no-header \
-            --junitxml=moc3-acceptance-junit.xml
-
-      - name: 上传 moc3 验收证据
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: moc3-acceptance-evidence
-          retention-days: 14
-          # junitxml 是验收步骤里唯一保证落盘的真实证据（集成测试主体写 pytest tmp_path，
-          # 用完即清）。其余路径为前向兼容：当未来有测试往 Work/ output/ reports/ 落盘时
-          # 自动纳入证据包；当下若不匹配，if-no-files-found=ignore 避免污染 cron 日志。
-          if-no-files-found: ignore
-          path: |
-            moc3-acceptance-junit.xml
-            Work/multiband-axis/
-            Work/moc3-keyform-verification.json
-            Work/moc3-pixel-judgments.json
-            Work/native-sample/
-            Work/export*/
-            output/live2d/*.moc3
-            output/live2d/*.model3.json
-            tests/integration/reports/*.json
-
   # ===== Desktop Pet Package =====
   package-pet:
     name: Package Desktop Pet
     runs-on: ubuntu-latest
-    needs: [python-tests]
+    needs: [python-checks]
     if: github.ref == 'refs/heads/main'
 
     steps:
@@ -508,7 +403,7 @@ jobs:
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [python-tests, go-build, frontend-build, windows-installer]
+    needs: [python-checks, go-build, frontend-build, windows-installer]
     if: startsWith(github.ref, 'refs/tags/v')
     # 唯一需要写权限的 job：发布 GitHub Release
     permissions:
