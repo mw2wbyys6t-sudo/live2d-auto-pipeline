@@ -11,15 +11,31 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import List, Tuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset
 
 from training.dataset import LayeringDataset
 from training.labels import NUM_CLASSES
 from training.model import build_model
+
+
+def split_indices(total: int, val_split: float,
+                  seed: int) -> Tuple[List[int], List[int]]:
+    """确定性地切出训练/验证索引。
+
+    同一种子 + 同一份数据集永远得到同一份切分，指标才能跨次比较；验证集必须配
+    一个不带增强的 dataset，否则 mIoU 里混着随机翻转，既不可复现也不可比。
+    """
+    if total < 2:
+        raise ValueError(f"样本太少（{total} 张），无法切验证集")
+    val_size = min(max(1, int(total * val_split)), total - 1)
+    generator = torch.Generator().manual_seed(int(seed))
+    order = torch.randperm(total, generator=generator).tolist()
+    return sorted(order[val_size:]), sorted(order[:val_size])
 
 
 @torch.no_grad()
@@ -74,11 +90,14 @@ def main() -> int:
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--val-split", type=float, default=0.15)
+    parser.add_argument("--seed", type=int, default=0,
+                        help="切分与初始化的随机种子；固定后同一次训练可复现")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     device = resolve_device(args.device)
+    torch.manual_seed(args.seed)
     model = build_model(num_classes=NUM_CLASSES, base=args.base).to(device)
 
     if args.self_test:
@@ -90,13 +109,18 @@ def main() -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = LayeringDataset(args.data, size=args.size, augment=True)
-    val_size = max(1, int(len(dataset) * args.val_split))
-    train_size = len(dataset) - val_size
-    if train_size < 1:
-        parser.error(f"样本太少（{len(dataset)} 张），无法切验证集")
-
-    train_set, val_set = random_split(dataset, [train_size, val_size])
+    # 训练集带增强（独立 Generator，同种子可复现）；验证集必须是同一批样本的
+    # 无增强视图，否则验证指标随随机翻转漂移。
+    train_dataset = LayeringDataset(args.data, size=args.size,
+                                    augment=True, seed=args.seed)
+    val_dataset = LayeringDataset(args.data, size=args.size, augment=False)
+    try:
+        train_idx, val_idx = split_indices(len(train_dataset), args.val_split,
+                                           args.seed)
+    except ValueError as exc:
+        parser.error(str(exc))
+    train_set = Subset(train_dataset, train_idx)
+    val_set = Subset(val_dataset, val_idx)
     train_loader = DataLoader(train_set, batch_size=args.batch, shuffle=True, drop_last=True)
     val_loader = DataLoader(val_set, batch_size=1)
 
@@ -144,7 +168,12 @@ def main() -> int:
         "epochs": args.epochs,
         "size": args.size,
         "base": args.base,
-        "samples": len(dataset),
+        "seed": args.seed,
+        "samples": len(train_dataset),
+        "train_samples": len(train_idx),
+        "val_samples": len(val_idx),
+        # 记下验证集到底是哪些样本：切分固定后，指标才说得清是在哪批图上测的。
+        "val_files": [train_dataset.pairs[i][0].name for i in val_idx],
     }
     (out_dir / "train_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

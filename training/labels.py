@@ -32,6 +32,31 @@ LABEL_TO_INDEX: Dict[str, int] = {name: index for index, name in enumerate(LABEL
 INDEX_TO_LABEL: Dict[int, str] = {index: name for name, index in LABEL_TO_INDEX.items()}
 NUM_CLASSES: int = len(LABELS)
 
+
+def mirror_index_map() -> np.ndarray:
+    """水平翻转后，每个类别索引应该换成哪个索引。
+
+    ``eyes_left`` 翻到右边之后语义上就是 ``eyes_right``：只翻空间不换标签，会让
+    模型把左右眼系统性学反。配对关系按 ``_left`` / ``_right`` 后缀推导，扩类时
+    自动生效，不需要在这里再登记一遍。
+    """
+    mapping = np.arange(NUM_CLASSES, dtype=np.int64)
+    for index, name in enumerate(LABELS):
+        if name.endswith("_left"):
+            counterpart = f"{name[:-len('_left')]}_right"
+        elif name.endswith("_right"):
+            counterpart = f"{name[:-len('_right')]}_left"
+        else:
+            continue
+        other = LABEL_TO_INDEX.get(counterpart)
+        if other is not None:
+            mapping[index] = other
+    return mapping
+
+
+#: 水平翻转样本时使用的类别索引映射（见 :func:`mirror_index_map`）。
+MIRROR_INDEX: np.ndarray = mirror_index_map()
+
 CLASS_COLORS: Dict[str, Tuple[int, int, int]] = {
     BACKGROUND: (0, 0, 0),
     "hair_back": (128, 0, 128),

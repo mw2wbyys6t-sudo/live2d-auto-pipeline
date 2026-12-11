@@ -12,6 +12,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Dict, List
 
 import numpy as np
 import torch
@@ -20,8 +21,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.segment_engine.layer_quality import REQUIRED_PARTS, score_masks
 from training.dataset import LayeringDataset
-from training.labels import INDEX_TO_LABEL, NUM_CLASSES, label_map_to_rgb
+from training.labels import (BACKGROUND, INDEX_TO_LABEL, LABEL_TO_INDEX,
+                             NUM_CLASSES, label_map_to_rgb)
 from training.model import build_model
+
+#: ``score_masks`` 无论如何都会跑的检查（与剪影、关节无关）。
+BASE_CHECKS = ("required_parts", "pairwise_overlap",
+               "fragmentation", "vertical_order", "duplicate_layers")
+#: 只有拿到角色剪影才会跑的检查。
+FOREGROUND_CHECKS = ("silhouette_leak", "unexplained_foreground")
+#: 评估集没有分层清单，关节像素证据无从谈起——如实标成未参与，而不是当成通过。
+SKIPPED_CHECKS = {
+    "joint_overlap_evidence": "评估集没有 layer_manifest.json，关节证据不参与",
+    "features_in_face": (
+        "训练输出是每像素单类别的标签图：五官像素必然从 face 掩码里被挖掉，"
+        "而该检查假设 face 层盖住五官（分层 PNG 才有重叠）。结构性不适用，"
+        "因此排除并如实标注，不计入通过率"
+    ),
+}
 
 
 def load_checkpoint(path) -> dict:
@@ -38,6 +55,35 @@ def masks_from_label_map(label_map: np.ndarray) -> dict:
         if mask.any():
             masks[INDEX_TO_LABEL[index]] = mask
     return masks
+
+
+def foreground_from_truth(truth: np.ndarray) -> np.ndarray:
+    """真值标签图里非背景的像素就是角色剪影。
+
+    评估集没有 alpha 通道，但标签图的背景类已经给出了真实轮廓；把它传给
+    ``score_masks``，轮廓泄漏与未解释前景两项检查才会真的参与门禁——否则
+    ``gate_pass_rate`` 只覆盖一半判据，读起来却像完整门禁。
+    """
+    return truth != LABEL_TO_INDEX[BACKGROUND]
+
+
+def gate_report(prediction: np.ndarray, truth: np.ndarray) -> Dict[str, object]:
+    """对一张预测跑分层质量门禁，并说明哪些检查真的参与了。
+
+    ``features_in_face`` 会被剔除：标签图无法表达「face 层盖住五官」，让它参与
+    只会让每张样本都必然报缺陷，通过率恒为 0。剔除理由写进 ``checks_skipped``。
+    """
+    result = score_masks(masks_from_label_map(prediction), REQUIRED_PARTS,
+                         foreground_from_truth(truth))
+    defects = dict(result.get("defects") or {})
+    defects.pop("features_in_face", None)
+    return {
+        "defects": defects,
+        "defect_count": sum(len(v) for v in defects.values()),
+        "explained_fraction": result.get("explained_fraction"),
+        "checks_active": BASE_CHECKS + FOREGROUND_CHECKS,
+        "checks_skipped": dict(SKIPPED_CHECKS),
+    }
 
 
 @torch.no_grad()
@@ -72,6 +118,8 @@ def main() -> int:
     union = np.zeros(NUM_CLASSES, dtype=np.float64)
     passed = 0
     defect_log = []
+    explained: List[float] = []
+    checks_active: List[str] = []
     dump_dir = Path(args.dump) if args.dump else None
     if dump_dir:
         dump_dir.mkdir(parents=True, exist_ok=True)
@@ -87,12 +135,17 @@ def main() -> int:
             intersection[class_index] += np.logical_and(predicted, expected).sum()
             union[class_index] += np.logical_or(predicted, expected).sum()
 
-        result = score_masks(masks_from_label_map(prediction), REQUIRED_PARTS)
-        defects = result.get("defects") or {}
-        if not defects:
+        gate = gate_report(prediction, truth)
+        checks_active = list(gate["checks_active"])
+        if gate["explained_fraction"] is not None:
+            explained.append(float(gate["explained_fraction"]))
+        if not gate["defects"]:
             passed += 1
         else:
-            defect_log.append({"sample": dataset.pairs[index][0].name, "defects": defects})
+            defect_log.append({
+                "sample": dataset.pairs[index][0].name,
+                "defects": gate["defects"],
+            })
 
         if dump_dir:
             from PIL import Image
@@ -114,6 +167,11 @@ def main() -> int:
         "per_class_iou": per_class,
         "gate_passed": passed,
         "gate_pass_rate": round(passed / limit, 4) if limit else 0.0,
+        "gate_checks_active": checks_active,
+        "gate_checks_skipped": dict(SKIPPED_CHECKS),
+        "explained_fraction_mean": (
+            round(float(np.mean(explained)), 4) if explained else None
+        ),
         "defects": defect_log[:50],
     }
 
