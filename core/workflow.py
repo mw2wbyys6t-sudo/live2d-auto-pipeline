@@ -599,6 +599,7 @@ class WorkflowEngine:
             canvas=(image.width, image.height),
             warnings=layer_result.get("warnings"),
             eyebrow_evidence=layer_result.get("eyebrow_evidence"),
+            slot_absence_evidence=layer_result.get("slot_absence_evidence"),
         )
         manifest_path = write_manifest(layers_output, manifest)
         step = {

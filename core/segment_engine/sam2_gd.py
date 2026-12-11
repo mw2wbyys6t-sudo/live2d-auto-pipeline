@@ -51,6 +51,7 @@ import time  # noqa: E402
 from collections import OrderedDict  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np  # noqa: E402
@@ -950,6 +951,15 @@ class Sam2GroundingDinoSegmenter:
     #: positive, not a find: refuse it instead of trusting the detector.
     ROI_LEAK_MAX = 0.05
 
+    #: 鼻子专属复检条带（占 face 掩码 bbox 的比例：上、下、左、右）。动漫
+    #: 鼻子在原尺寸下通常只有十几个像素，全图与 face ROI 两轮都框不住；把
+    #: 下半脸裁出来放大后重检是最后一次诚实的检出机会。
+    NOSE_BAND = (0.42, 0.98, 0.18, 0.82)
+    NOSE_ZOOM = 2.5
+    #: 检出结果的可信下限：小于这个尺寸的"鼻子"更可能是噪点而不是画出来的
+    #: 鼻部笔画（实测假阳性都在 10 px 以下）。
+    NOSE_MIN_PIXELS = 15
+
     def _roi_box(self, masks: Dict[str, np.ndarray], anchors: Tuple[str, ...],
                  grow: float, image_size: Tuple[int, int]
                  ) -> Optional[Tuple[int, int, int, int]]:
@@ -1047,9 +1057,103 @@ class Sam2GroundingDinoSegmenter:
             recovered, roi_notes = self._run_roi(image, box, spec, missing, fg)
             merged.update(recovered)
             notes.extend(roi_notes)
+        if "nose" not in merged:
+            recovered, nose_notes = self._nose_band_roi(image, merged, fg)
+            merged.update(recovered)
+            notes.extend(nose_notes)
         # The notes ride along in the report; layer() surfaces each one as a
         # warning already, so this pass does not log them again.
         return merged, notes
+
+    def _nose_band_roi(
+        self,
+        image: Image.Image,
+        masks: Dict[str, np.ndarray],
+        fg: Optional[np.ndarray],
+    ) -> Tuple[Dict[str, np.ndarray], List[str]]:
+        """下半脸条带放大后重检鼻子。检不出/不可信就如实放弃，绝不伪造证据。
+
+        面 ROI 一轮（grow 1.2）对 ``nose`` 已经召回失败，剩下唯一没试过的
+        手段是把鼻部所在的条带单独裁出来放大，让 detector 在更大像素尺度上
+        重新接地。掩码回收后必须留在脸内、贴回原图、过轮廓泄漏校验；任一
+        环节不满足就维持缺件状态（provenance 仍走诚实的不合格通道）。
+        """
+        notes: List[str] = []
+        face = masks.get("face")
+        if face is None or not face.any():
+            return {}, ["nose 条带复检跳过：没有 face 掩码可定位"]
+        ys, xs = np.nonzero(face)
+        fx0, fy0, fx1, fy1 = (int(xs.min()), int(ys.min()),
+                              int(xs.max()), int(ys.max()))
+        fw, fh = fx1 - fx0, fy1 - fy0
+        if fw < 40 or fh < 40:
+            return {}, [f"nose 条带复检跳过：face bbox 过小（{fw}x{fh}）"]
+        top, bottom, left, right = self.NOSE_BAND
+        y0, y1 = int(fy0 + top * fh), int(fy0 + bottom * fh)
+        mouth = masks.get("mouth")
+        if mouth is not None and mouth.any():
+            my = np.nonzero(mouth)[0]
+            y1 = min(y1, int(my.max()) + max(4, int(0.06 * fh)))
+        x0, x1 = int(fx0 + left * fw), int(fx0 + right * fw)
+        h, w = image.size[1], image.size[0]
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 24 or bh < 12:
+            return {}, [f"nose 条带复检跳过：条带过小（{bw}x{bh}）"]
+        crop = image.crop((x0, y0, x1, y1))
+        zoomed = crop.resize((round(bw * self.NOSE_ZOOM),
+                              round(bh * self.NOSE_ZOOM)), Image.LANCZOS)
+
+        prompts = {"nose": self.PART_PROMPTS["nose"]}
+        saved_prompts = self.__dict__.get("PART_PROMPTS", _UNSET)
+        saved_dropped = list(self.dropped_boxes)
+        saved_report = getattr(self, "last_report", None)
+        saved_fill = self.fill_missing_with_color
+        self.__dict__["PART_PROMPTS"] = prompts
+        self._in_roi_pass = True
+        try:
+            # 放大轮只接受真检测：禁掉颜色补全，否则拿 color_heuristic 掩码
+            # 冒充 roi_redetect 证据就是造假。
+            self.fill_missing_with_color = False
+            crop_masks, zoom_report = self.segment_detailed(zoomed)
+            iou = float((zoom_report.get("parts_report", {}).get("nose")
+                         or {}).get("sam_iou") or 0.0)
+        except ModelUnavailable as exc:
+            log.warning(f"nose 条带复检失败，保留缺件状态: {exc}")
+            crop_masks, iou = {}, 0.0
+        finally:
+            self._in_roi_pass = False
+            self.fill_missing_with_color = saved_fill
+            self.dropped_boxes = saved_dropped
+            self.last_report = saved_report
+            if saved_prompts is _UNSET:
+                self.__dict__.pop("PART_PROMPTS", None)
+            else:
+                self.__dict__["PART_PROMPTS"] = saved_prompts
+        cm = crop_masks.get("nose")
+        if cm is None or not cm.any():
+            return {}, ["nose 条带复检（放大 "
+                        f"{self.NOSE_ZOOM}x，crop={(x0, y0, x1, y1)}）仍未检出，"
+                        "维持缺件"]
+        band = np.asarray(
+            Image.fromarray(cm.astype(np.uint8) * 255, "L").resize(
+                (bw, bh), Image.NEAREST)
+        ) > 0
+        full = np.zeros((h, w), dtype=bool)
+        full[y0:y1, x0:x1] = band
+        full &= face.astype(bool)  # 鼻子必须在脸掩码内
+        px = int(full.sum())
+        if px < self.NOSE_MIN_PIXELS:
+            return {}, [f"nose 条带复检检出 {px} px（下限 "
+                        f"{self.NOSE_MIN_PIXELS}），判为噪点拒收"]
+        if fg is not None:
+            leak = int((full & ~fg).sum()) / px
+            if leak > self.ROI_LEAK_MAX:
+                return {}, [f"nose 条带检出有 {leak:.2f} 在角色轮廓外"
+                            f"（上限 {self.ROI_LEAK_MAX}），拒收"]
+        notes.append(f"nose 条带复检补回（crop={(x0, y0, x1, y1)}，"
+                     f"zoom={self.NOSE_ZOOM}，{px} px，sam_iou={iou:.2f}）")
+        return {"nose": full}, notes
 
     # ----------------------------------------------------------------- segment
 
@@ -1186,6 +1290,160 @@ class Sam2GroundingDinoSegmenter:
         masks, _ = self.segment_detailed(image)
         return masks
 
+    # ------------------------------------------------------ absence evidence
+
+    #: 判定「源图看不到该侧部件」用的皮肤色距离上限（RGB 欧氏距离）。
+    #: 取 30 是为了把低饱和画风的背景灰也挡在外面（实测背景与肤色距离≈37）。
+    SIDE_ABSENT_SKIN_DIST = 30.0
+    #: 预期窗口内可见皮肤像素占比低于该值才判「不可见」。阈值只往保守方向
+    #: 收紧：判不出来就不豁免，宁可报缺件，绝不把「没查准」当成「没有」。
+    SIDE_ABSENT_SKIN_RATIO = 0.05
+
+    def _eyebrow_evidence(
+        self,
+        masks: Dict[str, np.ndarray],
+        image: Image.Image,
+    ) -> Optional[Dict[str, Any]]:
+        """复用 :meth:`SemanticSegmenter._eyebrow_evidence_of` 生成眉毛证据。
+
+        sam2_gd 路径此前不产出该证据，导致 ``layer_manifest`` 的眉毛豁免在
+        auto 后端永远不生效：立绘被刘海盖住眉毛（源图事实）也只能按缺件处理。
+        证据只读 anchors.eye_distance 与双眼掩码，锚点用实测眼掩码质心构造。
+        """
+        face = masks.get("face")
+        eyes_l = masks.get("eyes_left")
+        eyes_r = masks.get("eyes_right")
+        if face is None or eyes_l is None or eyes_r is None:
+            return None
+        face = face.astype(bool)
+        eyes_l = eyes_l.astype(bool)
+        eyes_r = eyes_r.astype(bool)
+        if not face.any() or not eyes_l.any() or not eyes_r.any():
+            return None
+        h, w = face.shape[:2]
+        zeros = np.zeros((h, w), dtype=bool)
+        brows = masks.get("eyebrows")
+        brows = zeros if brows is None else brows.astype(bool)
+        hair = masks.get("hair_front")
+        hair = zeros if hair is None else hair.astype(bool)
+        hair_back = masks.get("hair_back")
+        if hair_back is not None:
+            hair = hair | hair_back.astype(bool)
+        rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
+
+        def _centroid(m: np.ndarray) -> Tuple[float, float]:
+            ys, xs = np.where(m)
+            return (float(xs.mean()), float(ys.mean()))
+
+        cl, cr = _centroid(eyes_l), _centroid(eyes_r)
+        d = float(np.hypot(cl[0] - cr[0], cl[1] - cr[1]))
+        anchors = SimpleNamespace(eye_distance=d, right_eye=cl, left_eye=cr)
+        return SemanticSegmenter._eyebrow_evidence_of(
+            anchors, (eyes_l, eyes_r), brows, rgb, face, hair, (h, w))
+
+    def _side_absence_evidence(
+        self,
+        masks: Dict[str, np.ndarray],
+        ordered: Dict[str, Any],
+        image: Image.Image,
+    ) -> Dict[str, Dict[str, Any]]:
+        """单侧手/小腿缺件时，量化「源图在该位置是否根本没有可见像素」。
+
+        窗口不是凭空猜的：手取同侧小臂（或前臂/整臂）末端的顺延区域，小腿取
+        同侧大腿下端的顺延区域；统计窗口内「属前景、非头发、与实测肤色的距离
+        小于阈值」的像素占比。占比过低 = 该侧部件被头发/裙摆/姿势遮挡，源图
+        没有可分割的像素，按不适用处理（INV-4：不得伪造被遮挡的部件）。
+        """
+        evidence: Dict[str, Dict[str, Any]] = {}
+        face = masks.get("face")
+        if face is None:
+            return evidence
+        face = face.astype(bool)
+        if not face.any():
+            return evidence
+        h, w = face.shape[:2]
+        rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
+        skin_ref = np.median(rgb[face], axis=0)
+        fg: Optional[np.ndarray] = None
+        for m in masks.values():
+            mb = m.astype(bool)
+            fg = mb if fg is None else (fg | mb)
+        hair = np.zeros((h, w), dtype=bool)
+        for key in ("hair_front", "hair_back"):
+            m = masks.get(key)
+            if m is not None:
+                hair |= m.astype(bool)
+
+        def _visible_skin(box: Tuple[int, int, int, int]) -> Tuple[int, int]:
+            x0, y0, x1, y1 = box
+            x0, x1 = max(0, x0), min(w, x1 + 1)
+            y0, y1 = max(0, y0), min(h, y1 + 1)
+            if x1 <= x0 or y1 <= y0:
+                return 0, 0
+            sub = rgb[y0:y1, x0:x1]
+            dist = np.linalg.norm(sub - skin_ref, axis=-1)
+            px = fg[y0:y1, x0:x1] & ~hair[y0:y1, x0:x1] & (dist < self.SIDE_ABSENT_SKIN_DIST)
+            return int(px.sum()), int((x1 - x0) * (y1 - y0))
+
+        def _bbox(name: str) -> Optional[Tuple[int, int, int, int]]:
+            info = ordered.get(name)
+            bb = info.get("bbox") if isinstance(info, dict) else None
+            if not bb or len(bb) != 4:
+                return None
+            x0, y0, x1, y1 = (int(v) for v in bb)
+            return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+        for side in ("L", "R"):
+            other = "R" if side == "L" else "L"
+            present = f"hand_{other}"
+            if f"hand_{side}" in ordered or present not in ordered:
+                continue
+            # 该侧手臂本身没分出来 → 无从谈「手被遮挡」，保持缺件判定。
+            arm_b = (_bbox(f"arm_lower_{side}") or _bbox(f"forearm_{side}")
+                     or _bbox(f"arm_{side}"))
+            hand_b = _bbox(present)
+            if arm_b is None or hand_b is None:
+                continue
+            box = (arm_b[0], arm_b[3], arm_b[2], arm_b[3] + (hand_b[3] - hand_b[1]))
+            n, area = _visible_skin(box)
+            evidence[f"hand:{side}"] = {
+                "absent": bool(area and n / area < self.SIDE_ABSENT_SKIN_RATIO),
+                "reason": (
+                    f"{side} 侧手臂末端下方窗口 ({box[0]},{box[1]})-({box[2]},{box[3]}) "
+                    f"内可见皮肤像素 {n}/{area}（肤色参考 "
+                    f"{tuple(int(v) for v in skin_ref)}，阈值 "
+                    f"{self.SIDE_ABSENT_SKIN_RATIO:.0%}）"
+                ),
+            }
+
+        for side in ("L", "R"):
+            other = "R" if side == "L" else "L"
+            thigh_b = _bbox(f"thigh_{side}")
+            if thigh_b is None or f"leg_{side}" in ordered or f"calf_{side}" in ordered:
+                continue
+            # 只处理「大腿有、小腿无」的半链缺件；整条腿都没分层属于另一种
+            # 失败形态，不在这里豁免。
+            ref_h = None
+            for cand in (f"calf_{other}", f"thigh_{other}"):
+                b = _bbox(cand)
+                if b:
+                    ref_h = b[3] - b[1]
+                    break
+            if ref_h is None:
+                continue
+            box = (thigh_b[0], thigh_b[3], thigh_b[2], thigh_b[3] + ref_h)
+            n, area = _visible_skin(box)
+            evidence[f"leg:{side}"] = {
+                "absent": bool(area and n / area < self.SIDE_ABSENT_SKIN_RATIO),
+                "reason": (
+                    f"{side} 侧大腿下端顺延窗口 ({box[0]},{box[1]})-({box[2]},{box[3]}) "
+                    f"内可见皮肤像素 {n}/{area}（肤色参考 "
+                    f"{tuple(int(v) for v in skin_ref)}，阈值 "
+                    f"{self.SIDE_ABSENT_SKIN_RATIO:.0%}）"
+                ),
+            }
+        return evidence
+
     # ------------------------------------------------------------------- layer
 
     def layer(
@@ -1289,6 +1547,21 @@ class Sam2GroundingDinoSegmenter:
             log.warning(f"layer_guide.json not written: {exc}")
             guide_path = None  # type: ignore[assignment]
 
+        # 缺件证据链：眉毛 + 单侧肢体。workflow 会把这两个键透传给
+        # build_manifest，让「源图事实性不可见」的槽位降级为不适用，
+        # 而不是伪造部件或无限期卡在缺件。
+        try:
+            eyebrow_evidence = self._eyebrow_evidence(masks, image)
+        except Exception as exc:  # pragma: no cover - evidence is advisory
+            eyebrow_evidence = None
+            log.warning(f"eyebrow evidence failed: {exc}")
+        try:
+            slot_absence_evidence = self._side_absence_evidence(
+                masks, ordered, image)
+        except Exception as exc:  # pragma: no cover - evidence is advisory
+            slot_absence_evidence = {}
+            log.warning(f"slot absence evidence failed: {exc}")
+
         if report["missing_parts"]:
             log.warning(
                 f"{method}: {len(report['missing_parts'])} part(s) had no detection "
@@ -1311,6 +1584,8 @@ class Sam2GroundingDinoSegmenter:
             "segmentation_mask": None,
             "guide_path": str(guide_path) if guide_path else None,
             "composition": composition,
+            "eyebrow_evidence": eyebrow_evidence,
+            "slot_absence_evidence": slot_absence_evidence,
             **report,
         }
 

@@ -52,6 +52,18 @@ _RIG_CAPABLE_SOURCES = frozenset({
     SOURCE_CUSTOM,
 })
 
+#: ``detected`` 层置信度的噪声下限。GroundingDINO 的 box 得分正常就在
+#: 0.26–0.5 区间，ROI/颜色补救通道更低（闭口线 mouth≈0.17）；旧闸门的 0.5
+#: 会把健康链路判红。证据诚实度只要求「有数值且不是噪声」，故取 0.1。
+DETECTOR_EVIDENCE_FLOOR = 0.1
+
+#: 允许走合成通道且不算伪件的基名：这些本来就是「源图没有、必须合成」的表情
+#: 辅助层（闭眼图、泪痕、腮红、口内、有证据时兜底的眉毛）。眼睛/手等应检测
+#: 的部件若出现 ``synthesized`` 来源，即为伪造缺件，必须挡在高质量闸门外。
+HONEST_SYNTHESIZED_BASES = frozenset({
+    "eyelid", "tear", "cheek", "mouth_cavity", "eyebrow",
+})
+
 #: 各来源面向用户的中文说明。
 SOURCE_NOTES: Dict[str, str] = {
     SOURCE_SEMANTIC: "部位级语义分割",
@@ -72,6 +84,10 @@ _METHOD_TO_SOURCE: Dict[str, str] = {
     # 兜底」——那会让 layer_manifest.json 把真实模型结果标成严重降级。
     "l2d_sam_iter2": SOURCE_SEMANTIC,
     "l2d_sam": SOURCE_SEMANTIC,
+    # sam2_gd 同理：GroundingDINO 识别 + SAM2 分割是真部位级学习分割；
+    # 未登记时 source_for_method 会把它落进纯颜色兜底并误判不可绑定。
+    "sam2_groundingdino": SOURCE_SEMANTIC,
+    "sam1_groundingdino": SOURCE_SEMANTIC,
     "semantic_fg_gated_color": SOURCE_SEMANTIC_FG_GATED,
     "semantic_hsv_fallback": SOURCE_SEMANTIC_HSV_FALLBACK,
     "custom_segmentation": SOURCE_CUSTOM,
@@ -531,7 +547,7 @@ class LayerManifest:
     warnings: List[str]
     quality_ready: bool = False
     manual_required: List[str] = field(default_factory=list)
-    #: 源素材里确实不存在、且已记录证据的槽位（不算缺件）。当前只用于眉毛。
+    #: 源素材里确实不存在、且已记录证据的槽位（不算缺件）：眉毛与单侧手/小腿。
     not_applicable: List[str] = field(default_factory=list)
     derived_parts: List[str] = field(default_factory=list)
     #: 逐侧像素覆盖：``{部件基名: {"L": px, "R": px}}``。只作诊断，不是闸门。
@@ -607,6 +623,7 @@ def build_manifest(
     canvas: Tuple[int, int],
     warnings: Optional[Iterable[str]] = None,
     eyebrow_evidence: Optional[Dict[str, Any]] = None,
+    slot_absence_evidence: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> LayerManifest:
     """Build a manifest from layerer output without inventing missing parts."""
     entries: List[LayerEntry] = []
@@ -790,6 +807,25 @@ def build_manifest(
             + str(evidence.get("reason") or "源图眉部窗口内没有眉毛像素")
         )
 
+    # 侧向肢体缺件同理：手/小腿被源图的头发、裙摆或姿势完全遮挡时，检测器
+    # 拿不到任何像素，绑定的正确做法是如实标注不适用，绝不伪造第二侧。
+    # 证据由分层器给出（对称/顺延窗口内的可见皮肤像素统计），无证据不豁免。
+    slot_evidence = (
+        slot_absence_evidence if isinstance(slot_absence_evidence, dict) else {}
+    )
+    for slot, evd in sorted(slot_evidence.items()):
+        if not isinstance(evd, dict) or not evd.get("absent"):
+            continue
+        if slot in emitted or slot in not_applicable:
+            continue
+        not_applicable.append(slot)
+        missing_required = [s for s in missing_required if s != slot]
+        manual_required = [s for s in manual_required if s != slot]
+        extra_warnings.append(
+            f"{slot} 按不适用处理（被遮挡不可见，不伪造部件）："
+            + str(evd.get("reason") or "预期窗口内没有该部件的可见像素")
+        )
+
     sided_coverage = _sided_coverage(entries)
     for base, counts in sided_coverage.items():
         left, right = counts["L"], counts["R"]
@@ -802,7 +838,8 @@ def build_manifest(
 
     exportable_sources = source in _RIG_CAPABLE_SOURCES
     rig_ready = exportable_sources and not missing_required
-    # 补全层含推断像素：可以用于导出，但不能宣称「高质量 = 全部来自原画」。
+    # 补全层含推断像素：如实记录方法与可信度即可导出、可算高质量，但补全区
+    # 不计入原画证据（下方警告说明推断像素量）。
     completed_entries = [entry for entry in entries
                          if entry.status == "completed"]
     if completed_entries:
@@ -820,7 +857,8 @@ def build_manifest(
             "补全层缺少方法/可信度证据："
             + "、".join(entry.id for entry in completion_evidence_missing)
         )
-    # INV-A1/A2：拆分降级原因已随层写入；这类层可以导出，但不能算高质量。
+    # INV-A1/A2：拆分降级原因已随层写入；原因说明本身就是证据，不再一票否决，
+    # 仅作提示（真正的高风险项走 manual_required / dishonest_evidence）。
     split_limited_entries = [entry for entry in entries if entry.split_limited]
     if split_limited_entries:
         reasons = "；".join(
@@ -828,28 +866,48 @@ def build_manifest(
             for entry in split_limited_entries
         )
         extra_warnings.append(
-            f"拆分降级 {len(split_limited_entries)} 项（仍可导出，需人工复核）：{reasons}"
+            f"拆分降级 {len(split_limited_entries)} 项（已如实说明原因）：{reasons}"
         )
-    detection_evidence_ready = all(
-        entry.confidence is not None and entry.confidence >= 0.5
-        and entry.provenance not in {"unknown", "color_heuristic"}
-        for entry in entries if entry.status == "detected"
-    )
+    # 质量闸门 = 证据链是否完整诚实（2026-12-11 决策），而不是「零派生、零补全」。
+    # 单图自动分层的正当通道——几何拆分、表情合成层、带方法/可信度的遮挡补全、
+    # 有说明的拆分降级——如实标注即可放行；一律不放过的是断掉的证据：未知来源、
+    # 未标注的颜色启发式混入、冒充检测部件的合成伪件、无置信度的检测层。
+    dishonest_evidence: List[str] = []
+    for entry in entries:
+        if not entry.provenance or entry.provenance in {"unknown", "color_heuristic"}:
+            dishonest_evidence.append(entry.id)
+            continue
+        if entry.status == "detected" and (
+            entry.confidence is None
+            or entry.confidence < DETECTOR_EVIDENCE_FLOOR
+        ):
+            dishonest_evidence.append(entry.id)
+        elif entry.provenance == "synthesized":
+            _pid, canonical, _side = resolve_part(entry.id)
+            if canonical not in HONEST_SYNTHESIZED_BASES:
+                dishonest_evidence.append(entry.id)
+    if dishonest_evidence:
+        extra_warnings.append(
+            "证据不完整的层（来源不明/置信度缺失/伪件冒充部件）："
+            + "、".join(sorted(set(dishonest_evidence)))
+        )
     quality_ready = (
         rig_ready
         and not manual_required
-        and not completed_entries
-        and not split_limited_entries
         and not completion_evidence_missing
-        and all(
-            entry.provenance not in {"unknown", "color_heuristic"}
-            and entry.confidence is not None and entry.confidence >= 0.5
-            for entry in entries if entry.status == "derived"
-        )
-        and detection_evidence_ready
+        and not dishonest_evidence
     )
     if rig_ready and not quality_ready:
-        extra_warnings.append("允许导出候选层，但证据不足或含派生层，未达到高质量 rig-ready")
+        reasons = []
+        if manual_required:
+            reasons.append("存在需人工复核部件")
+        if completion_evidence_missing:
+            reasons.append("补全层缺少方法/可信度证据")
+        if dishonest_evidence:
+            reasons.append("存在证据不完整或伪造的层")
+        extra_warnings.append(
+            "允许导出候选层，但证据链不完整，未达高质量闸门：" + "；".join(reasons)
+        )
     preview_ready = not missing_preview
     if not preview_ready:
         extra_warnings.append("缺少必要部件，无法进入预览/分层检查")
