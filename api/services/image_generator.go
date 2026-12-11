@@ -41,8 +41,10 @@ func (g *ImageGenerator) GenerateImage(req models.GenerateImageRequest) (*models
 		req.Seed = rand.Intn(999999999)
 	}
 
-	return g.generateWithLocalGenerator(req,
-		"没有可用的图像服务：这是本地几何占位图，不是 AI 画出的人物。")
+	return g.GenerateWithCharacter(models.GenerateRequest{
+		Prompt: req.Prompt, Width: req.Width, Height: req.Height,
+		Seed: req.Seed, ModelID: req.ModelID,
+	})
 }
 
 // GenerateWithCharacter 使用角色一致性和语义分割生成（v0.10.0）
@@ -72,11 +74,15 @@ func (g *ImageGenerator) GenerateWithCharacter(req models.GenerateRequest) (*mod
 	// 优先使用 workflow.py 新工作流
 	resp, err := g.generateWithWorkflow(req)
 	if err == nil {
+		if resp.Fallback && strings.TrimSpace(req.Provider) != "local_placeholder" {
+			return nil, ErrNoImageEngine
+		}
 		return resp, nil
 	}
 
-	// 回退到本地生成器
-	fmt.Fprintf(os.Stderr, "[WARN] 工作流生成失败，回退到本地生成器: %v\n", err)
+	if strings.TrimSpace(req.Provider) != "local_placeholder" {
+		return nil, err
+	}
 	legacyReq := models.GenerateImageRequest{
 		Prompt:  req.Prompt,
 		Width:   req.Width,
@@ -84,11 +90,8 @@ func (g *ImageGenerator) GenerateWithCharacter(req models.GenerateRequest) (*mod
 		Seed:    req.Seed,
 		ModelID: req.ModelID,
 	}
-	// 真实原因必须跟着产物走，不能只写 stderr：实测（2026-10-30 安装包）
-	// 免密上游 402 时用户看到的是一次正常成功 + 一张占位图，
-	// 而"为什么没生成"只在服务端日志里。
 	return g.generateWithLocalGenerator(legacyReq,
-		fmt.Sprintf("生成链路失败，已回退本地占位图：%v", err))
+		fmt.Sprintf("已显式选择本地占位图，工作流失败后使用本地生成器：%v", err))
 }
 
 // ErrNoImageEngine 表示本机没有任何可用的图像引擎（没配 Key、也没起 ComfyUI /

@@ -184,7 +184,6 @@ func TestGetAPIInfo(t *testing.T) {
 	}
 }
 
-
 func TestListCharacters_Empty(t *testing.T) {
 	h := newTestHandler(t)
 	r := gin.New()
@@ -321,13 +320,7 @@ func TestGenerateImage_MissingPrompt(t *testing.T) {
 	}
 }
 
-// TestGenerateImage_LocalPathReportsSuccess 锁住「本地生成器路径必须回报 success=true」。
-//
-// 这条路径（generateWithLocalGenerator）不经过 Python 工作流，早先漏赋值 Success，
-// 于是响应体里出现「外层 success=true / 内层 data.success=false」的自相矛盾：
-// 前端 web/lib/api-client.ts 的 mapLegacyResponse 按 data.success 判断成败，
-// 成功的一次生成会被显示成失败。
-func TestGenerateImage_LocalPathReportsSuccess(t *testing.T) {
+func TestGenerateImage_WorkflowReportsSuccess(t *testing.T) {
 	python := "python3"
 	if runtime.GOOS == "windows" {
 		python = "python"
@@ -336,17 +329,16 @@ func TestGenerateImage_LocalPathReportsSuccess(t *testing.T) {
 		t.Skipf("跳过：找不到 %s（%v）", python, err)
 	}
 
-	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("解析仓库根失败: %v", err)
-	}
-	script := filepath.Join(repoRoot, "local_image_generator.py")
-	if _, err := os.Stat(script); err != nil {
-		t.Skipf("跳过：找不到本地生成器脚本 %s（%v）", script, err)
-	}
-
 	h := newTestHandlerWithPython(t, python)
-	h.cfg.Python.ScriptsDir = repoRoot
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "core"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "import json,sys\nfrom pathlib import Path\nout=Path(sys.argv[sys.argv.index('--output')+1])\nimage=out/'image.png'\nimage.write_bytes(b'png')\nprint(json.dumps({'success': True, 'character_image': str(image)}))\n"
+	if err := os.WriteFile(filepath.Join(root, "core", "workflow.py"), []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Python.ScriptsDir = root
 	r := gin.New()
 	r.POST("/api/generate", h.GenerateImage)
 
@@ -374,7 +366,7 @@ func TestGenerateImage_LocalPathReportsSuccess(t *testing.T) {
 		t.Error("外层 success 应为 true")
 	}
 	if !resp.Data.Success {
-		t.Error("data.success 应为 true —— 本地生成器已产出图片，漏赋值会让前端把成功显示成失败")
+		t.Error("data.success 应为 true")
 	}
 	if resp.Data.ImagePath == "" {
 		t.Error("data.image_path 不应为空")

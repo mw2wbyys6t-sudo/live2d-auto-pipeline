@@ -124,15 +124,16 @@ func enrichLatestGeneration(cfg *config.Config, record map[string]interface{}) {
 // 优先读取 latest_generation.json；不存在时回退为扫描 output 目录下
 // 最新的 *.model3.json（覆盖纯 Go 侧生成/导出后未写记录的场景）。
 func GetLatestGeneration(cfg *config.Config) (map[string]interface{}, error) {
+	trash := generationTrashIndex(cfg)
 	if data, err := os.ReadFile(latestGenerationPath(cfg)); err == nil {
 		var record map[string]interface{}
-		if json.Unmarshal(data, &record) == nil && len(record) > 0 && recordFilesExist(record) {
+		if json.Unmarshal(data, &record) == nil && len(record) > 0 && recordFilesExist(record) && !trash.containsRecord(record) {
 			enrichLatestGeneration(cfg, record)
 			return record, nil
 		}
 	}
 
-	model3JSON, err := findNewestModel3(cfg.Output.BaseDir)
+	model3JSON, err := findNewestModel3OutsideTrash(cfg.Output.BaseDir, trash)
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +188,47 @@ func RecordLatestExport(cfg *config.Config, model3JSON, outputDir string, runtim
 	})
 }
 
+func RecordWorkExport(cfg *config.Config, workID, layersDir, model3JSON, outputDir string, runtimeReady bool) {
+	if cfg == nil || model3JSON == "" || (workID == "" && layersDir == "") {
+		return
+	}
+	workID = ResolveWorkID(cfg, workID, layersDir)
+	fields := map[string]interface{}{
+		"model3_json":   model3JSON,
+		"output_dir":    outputDir,
+		"model_dir":     filepath.Dir(model3JSON),
+		"model3_url":    OutputURLFor(cfg, model3JSON),
+		"runtime_ready": runtimeReady,
+	}
+	history := readGenerationHistory(cfg)
+	for _, item := range history {
+		if item == nil || workIDFor(item) != workID {
+			continue
+		}
+		for key, value := range fields {
+			item[key] = value
+		}
+		writeGenerationHistory(cfg, history)
+		syncLatestFields(cfg, workID, fields)
+		return
+	}
+	latest := readLatestRecord(cfg)
+	if latest == nil {
+		return
+	}
+	if workID != "" {
+		if workIDFor(latest) != workID {
+			return
+		}
+	} else if stringField(latest, "layers_dir") != layersDir {
+		return
+	}
+	for key, value := range fields {
+		latest[key] = value
+	}
+	writeLatestGeneration(cfg, latest)
+}
+
 // exportIdentity 取一条记录里**不会因导出而变**的字段，用来在历史里找回同一次作品。
 //
 // 刻意不用 historyEntryKey：导出会把 output_dir / model3_json 从空变成有值，
@@ -226,6 +268,7 @@ func mergeIntoGenerationHistory(cfg *config.Config, identity string, fields map[
 // 供预览页的模型选择列表使用。
 func ListExportedModels(cfg *config.Config) []map[string]interface{} {
 	results := make([]map[string]interface{}, 0, 8)
+	trash := generationTrashIndex(cfg)
 	_ = filepath.WalkDir(cfg.Output.BaseDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -237,7 +280,7 @@ func ListExportedModels(cfg *config.Config) []map[string]interface{} {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(name, ".model3.json") {
+		if !strings.HasSuffix(name, ".model3.json") || trash.containsPath(path) {
 			return nil
 		}
 		entry := map[string]interface{}{
@@ -397,6 +440,63 @@ func recordFilesExist(record map[string]interface{}) bool {
 
 // findNewestModel3 递归查找 output 目录下 mtime 最新的 *.model3.json。
 func findNewestModel3(baseDir string) (string, error) {
+	cfg := &config.Config{}
+	cfg.Output.BaseDir = baseDir
+	return findNewestModel3OutsideTrash(baseDir, generationTrashIndex(cfg))
+}
+
+type generationTrash struct {
+	ids   map[string]bool
+	paths []string
+}
+
+func generationTrashIndex(cfg *config.Config) generationTrash {
+	index := generationTrash{ids: make(map[string]bool)}
+	for _, record := range readTrash(cfg) {
+		if record == nil {
+			continue
+		}
+		if id := workIDFor(record); id != "" {
+			index.ids[id] = true
+		}
+		for _, path := range ownershipPaths(record) {
+			if abs, err := filepath.Abs(path); err == nil {
+				index.paths = append(index.paths, abs)
+			}
+		}
+	}
+	return index
+}
+
+func (trash generationTrash) containsPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	for _, claimed := range trash.paths {
+		if abs == claimed || isInside(abs, claimed) {
+			return true
+		}
+	}
+	return false
+}
+
+func (trash generationTrash) containsRecord(record map[string]interface{}) bool {
+	if trash.ids[workIDFor(record)] {
+		return true
+	}
+	for _, path := range ownershipPaths(record) {
+		if trash.containsPath(path) {
+			return true
+		}
+	}
+	return false
+}
+
+func findNewestModel3OutsideTrash(baseDir string, trash generationTrash) (string, error) {
 	var newest string
 	var newestMod time.Time
 	err := filepath.WalkDir(baseDir, func(path string, d os.DirEntry, err error) error {
@@ -410,7 +510,7 @@ func findNewestModel3(baseDir string) (string, error) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(name, ".model3.json") {
+		if !strings.HasSuffix(name, ".model3.json") || trash.containsPath(path) {
 			return nil
 		}
 		if info, err := d.Info(); err == nil && info.ModTime().After(newestMod) {
@@ -637,6 +737,12 @@ func RecordUploadedWork(cfg *config.Config, imagePath, imageURL, name, category 
 	}
 	if imagePath == "" {
 		return nil, fmt.Errorf("缺少图片路径")
+	}
+	// image_path 来自请求体，若不加约束，本机任意进程可借登记接口探测
+	// 文件系统（os.Stat 的存在性差异）并向 generations.json 投毒任意绝对
+	// 路径。上传产物本就落在 output 目录内，这里限定其必须在输出根内。
+	if err := validateWithinBase(imagePath, cfg.Output.BaseDir, "图片路径"); err != nil {
+		return nil, err
 	}
 	if _, err := os.Stat(imagePath); err != nil {
 		return nil, fmt.Errorf("图片不存在：%s", imagePath)

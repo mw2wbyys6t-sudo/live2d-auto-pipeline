@@ -358,5 +358,10 @@ type CreateWorkRequest struct {
 	Category  string `json:"category,omitempty"`
 }
 
+// WorkIDRequest 只带作品 id 的请求体（移入回收站 / 恢复）。
+type WorkIDRequest struct {
+	ID string `json:"id"`
+}
+
 // 导出响应没有固定结构体：Handler 直接把 Python 构建结果（含摊平后的
 // runtime_ready / blocker）放进 models.Response.Data。

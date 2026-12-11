@@ -95,3 +95,42 @@ func TestTestProviderRejectsBusyAndMissingName(t *testing.T) {
 		t.Fatalf("并发测试应返回 busy，got %v", err)
 	}
 }
+
+// P4-C(补)/F：未知 provider 必须在抢锁、起 Python 子进程之前被白名单拒绝，
+// 否则任意串会白起子进程并把非预期名字带进探针产物文件名。
+func TestTestProviderRejectsUnknownProvider(t *testing.T) {
+	svc, _ := newTestSettingsService(t)
+	for _, bad := range []string{
+		"../../etc/passwd", "evil", "ark ", "ARK", "file:///x", "comfy ui",
+		strings.Repeat("a", 64),
+	} {
+		if _, err := svc.TestProvider(context.Background(), bad); !errors.Is(err, ErrInvalidSettings) {
+			t.Errorf("未知上游 %q 应被白名单拒绝，got %v", bad, err)
+		}
+	}
+	// 已知上游不得被误伤（占用锁后应走到 busy 分支，而非白名单拒绝）。
+	svc.probeMu.Lock()
+	defer svc.probeMu.Unlock()
+	if _, err := svc.TestProvider(context.Background(), "pollinations"); !errors.Is(err, ErrProbeBusy) {
+		t.Errorf("已知上游不应被白名单误伤，got %v", err)
+	}
+}
+
+// P4-C(补)/E：自定义上游 base_url 此前零校验，本机任意进程可写成 file:// 等
+// 非 http(s) 协议，让服务端充当任意协议请求跳板。必须与内置 provider 同一口径。
+func TestUpdateRejectsCustomProviderNonHTTPBaseURL(t *testing.T) {
+	svc, _ := newTestSettingsService(t)
+	for _, bad := range []string{
+		"file:///etc/passwd",
+		"gopher://127.0.0.1:70/x",
+		"ftp://internal",
+		"not-a-url",
+		"http://",
+	} {
+		cps := []config.CustomProvider{{Name: "x", BaseURL: bad, Model: "m"}}
+		_, _, err := svc.Update(SettingsUpdate{CustomProviders: &cps})
+		if !errors.Is(err, ErrInvalidSettings) {
+			t.Errorf("非法自定义上游地址 %q 应被拒绝，got %v", bad, err)
+		}
+	}
+}

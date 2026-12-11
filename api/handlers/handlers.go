@@ -42,6 +42,7 @@ type Handler struct {
 	// generateCharacter 是生成器调用的最小注入点；生产环境固定走
 	// imageGenerator.GenerateWithCharacter，测试可用确定性结果覆盖失败分支。
 	generateCharacter func(models.GenerateRequest) (*models.GenerateImageResponse, error)
+	exportModel       func(context.Context, string, string, string) (map[string]interface{}, error)
 	startTime         time.Time
 }
 
@@ -619,12 +620,38 @@ func (h *Handler) ServeOutput(c *gin.Context) {
 		return
 	}
 
+	// 词法 isPathSafe 只挡住 "../"，挡不住 output 目录内的符号链接：若某个
+	// 产物是指向 base 之外的软链（外部进程/导入产物植入），http.ServeFile
+	// 会跟随链接读出任意文件。这里对最终路径 EvalSymlinks 求真实目标，再确
+	// 认其仍在（同样求过真实目标的）base 内；随后直接服务已解析路径，避免
+	// ServeFile 再次跟随。
+	resolvedPath, err := filepath.EvalSymlinks(filePath)
+	if err != nil {
+		c.JSON(http.StatusNotFound, models.Response{
+			Success: false,
+			Error:   "文件不存在",
+		})
+		return
+	}
+	resolvedBase, baseErr := filepath.EvalSymlinks(h.cfg.Output.BaseDir)
+	if baseErr != nil {
+		// base 本身无法解析（极少见）时退回原 base 做词法比较。
+		resolvedBase = h.cfg.Output.BaseDir
+	}
+	if !isPathSafe(resolvedPath, resolvedBase) {
+		c.JSON(http.StatusForbidden, models.Response{
+			Success: false,
+			Error:   "非法的文件路径",
+		})
+		return
+	}
+
 	// 产物目录是可变的：重新导出会就地覆盖同名文件（singer_demo/motions/
 	// singer_idle_00.motion3.json 每次都重写）。此前给 1 小时 max-age，实测
 	// 重新构建后点「重载」拿到的仍是旧动作 —— 头部曲线三条轴一模一样。
 	// no-cache 只要求每次带 If-Modified-Since 复验，未变的文件走 304。
 	c.Header("Cache-Control", "no-cache")
-	c.File(filePath)
+	c.File(resolvedPath)
 }
 
 // isPathSafe 检查路径是否在允许的目录内
@@ -1410,7 +1437,11 @@ func (h *Handler) ExportLive2D(c *gin.Context) {
 	}
 
 	// JSON mode (backward compatible).
-	result, err := h.exportLive2DModelTracked(c.Request.Context(), req.CharacterID, req.LayersDir, req.OutputDir)
+	exportModel := h.exportModel
+	if exportModel == nil {
+		exportModel = h.exportLive2DModelTracked
+	}
+	result, err := exportModel(c.Request.Context(), req.CharacterID, req.LayersDir, req.OutputDir)
 	if err != nil {
 		h.exportFailureResponse(c, err)
 		return
@@ -1439,7 +1470,7 @@ func (h *Handler) ExportLive2D(c *gin.Context) {
 		outputDir = filepath.Dir(model3JSON)
 	}
 	runtimeReady, _ := data["runtime_ready"].(bool)
-	services.RecordLatestExport(h.cfg, model3JSON, outputDir, runtimeReady)
+	services.RecordWorkExport(h.cfg, workID, req.LayersDir, model3JSON, outputDir, runtimeReady)
 	// 作品下挂模型：模型库里"一个作品多个模型"就是这个数组。
 	if workID != "" && runtimeReady && model3JSON != "" {
 		modelName := strings.TrimSpace(req.ModelName)

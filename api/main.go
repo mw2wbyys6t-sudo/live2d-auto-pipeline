@@ -74,7 +74,7 @@ func main() {
 	// cmd.Env 未显式赋值时子进程继承父环境，显式赋值的那些也是从 os.Environ()
 	// 起步，两条路都覆盖到；逐点拼接迟早漏一处（本仓库为这类漂移付过代价）。
 	if cfg.DataDir != "" {
-		_ = os.Setenv("LIVE2D_DATA_DIR", cfg.DataDir)
+		applyDesktopProcessEnv(cfg.DataDir)
 	}
 
 	// 环境变量覆盖默认配置（部署场景，如 Docker/LAN）；命令行参数优先级最高。
@@ -356,6 +356,12 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.PATCH("/generations", h.UpdateGeneration)
 		api.GET("/generations/latest", h.LatestGeneration)
 		api.GET("/generations/models", h.ListExportedModels)
+		// 作品回收站：先进回收站才能永久删除，永久删除必须 confirm=true。
+		api.GET("/generations/trash", h.ListTrashedGenerations)
+		api.POST("/generations/trash", h.TrashGeneration)
+		api.POST("/generations/restore", h.RestoreGeneration)
+		api.GET("/generations/purge-plan", h.PurgePlanGeneration)
+		api.DELETE("/generations", h.PurgeGeneration)
 		api.GET("/layers", h.ListLayers)
 		api.POST("/segment", h.SegmentImage)
 		api.POST("/upload", h.UploadImage)
@@ -542,6 +548,20 @@ func contains(slice []string, item string) bool {
 }
 
 // ========== 安全中间件实现 ==========
+
+// applyDesktopProcessEnv 在桌面布局下给整个进程设环境变量，所有 Python
+// 子进程自动继承（cmd.Env 未赋值时继承父环境，显式赋值的也从 os.Environ()
+// 起步）。只在 main 里调一次，不在各 exec 点逐处拼接。
+func applyDesktopProcessEnv(dataDir string) {
+	_ = os.Setenv("LIVE2D_DATA_DIR", dataDir)
+	// 随包解释器不得把 __pycache__ 写回安装目录：实测安装版跑过一次后
+	// app/core、app/drivers 下长出运行时字节码（装进 Program Files 时静默
+	// 失败，可写盘上则污染安装目录、卸载留垃圾）。PYTHONPYCACHEPREFIX 把
+	// 缓存重定向到用户可写目录，保留 import 加速。嵌入式 ._pth 虽是
+	// isolated 模式（PYTHONPATH 被忽略），实测该变量与
+	// PYTHONDONTWRITEBYTECODE 仍然生效；sitecustomize 里另有同语义兜底。
+	_ = os.Setenv("PYTHONPYCACHEPREFIX", filepath.Join(dataDir, "pycache"))
+}
 
 // hostFromEnv 解析监听地址的环境变量覆盖。LIVE2D_API_HOST 优先（文档化
 // 主变量），GO_API_HOST 为容器镜像历史兼容变量；均未设置时返回空串，

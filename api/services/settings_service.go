@@ -182,6 +182,19 @@ func (s *SettingsService) validate(settings *config.ImageSettings) error {
 	if err := validateHTTPURL(settings.Providers.SenseNova.BaseURL, false); err != nil {
 		return fmt.Errorf("%w: SenseNova 端点 %v", ErrInvalidSettings, err)
 	}
+	// 自定义上游此前零校验：本机任意进程可把它写成 file:/// 或内网探测地址，
+	// 让服务端在测试/生成时充当任意协议请求的跳板。这里与内置 provider 同一
+	// 口径（仅 http/https、长度与控制字符校验），自定义上游本就指向公网网关，
+	// 故 mustLocal=false。
+	for i, cp := range settings.CustomProviders {
+		if err := validateHTTPURL(cp.BaseURL, false); err != nil {
+			name := strings.TrimSpace(cp.Name)
+			if name == "" {
+				name = fmt.Sprintf("#%d", i)
+			}
+			return fmt.Errorf("%w: 自定义上游 %s 地址 %v", ErrInvalidSettings, name, err)
+		}
+	}
 	if strings.TrimSpace(settings.Providers.OpenAI.Model) == "" {
 		return fmt.Errorf("%w: OpenAI 兼容端点必须填写模型名", ErrInvalidSettings)
 	}
@@ -298,6 +311,12 @@ func (s *SettingsService) TestProvider(ctx context.Context, provider string) (ma
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
 		return nil, fmt.Errorf("%w: 缺少 provider", ErrInvalidSettings)
+	}
+	// provider 会进入 Python probe()，并参与探针产物文件名
+	// （out_dir/probe_{provider}_{ts}.png）。必须限定在已知上游集合，
+	// 否则任意串会白起一个 Python 子进程并把非预期名字带进文件名。
+	if _, ok := knownImageProviders[provider]; !ok {
+		return nil, fmt.Errorf("%w: 未知的图像上游 %q", ErrInvalidSettings, provider)
 	}
 	if !s.probeMu.TryLock() {
 		return nil, ErrProbeBusy

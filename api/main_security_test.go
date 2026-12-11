@@ -9,6 +9,8 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -122,5 +124,24 @@ func TestAllowedHostMiddleware(t *testing.T) {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("Host %q 应被 400 拒绝，实得 %d", host, w.Code)
 		}
+	}
+}
+
+// 桌面布局的进程级环境注入：LIVE2D_DATA_DIR 决定 Python 侧日志/保险库落点，
+// PYTHONPYCACHEPREFIX 阻止随包解释器把 __pycache__ 写回安装目录（实测安装版
+// app/core 下长出运行时字节码）。两者都必须在进程级设一次，子进程全部继承。
+func TestApplyDesktopProcessEnv(t *testing.T) {
+	t.Setenv("LIVE2D_DATA_DIR", "")
+	t.Setenv("PYTHONPYCACHEPREFIX", "")
+	dataDir := t.TempDir()
+
+	applyDesktopProcessEnv(dataDir)
+
+	if got := os.Getenv("LIVE2D_DATA_DIR"); got != dataDir {
+		t.Errorf("LIVE2D_DATA_DIR = %q, want %q", got, dataDir)
+	}
+	want := filepath.Join(dataDir, "pycache")
+	if got := os.Getenv("PYTHONPYCACHEPREFIX"); got != want {
+		t.Errorf("PYTHONPYCACHEPREFIX = %q, want %q（字节码缓存必须离开安装目录）", got, want)
 	}
 }
