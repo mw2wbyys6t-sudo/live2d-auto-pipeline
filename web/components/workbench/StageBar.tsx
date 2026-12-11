@@ -59,12 +59,19 @@ export default function StageBar() {
       </div>
 
       {generation.running && (
-        <div className="flex items-center gap-3 pb-2 text-[11px] text-haze-400">
+        <div role="status" className="flex items-center gap-3 pb-2 text-[11px] text-haze-400">
           <span className="flex shrink-0 items-center gap-1.5 text-sakura-600">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
             {activeLabel || '处理中'}
           </span>
-          <div className="h-0.5 flex-1 overflow-hidden rounded-full bg-black/[0.05]">
+          <div
+            role="progressbar"
+            aria-label="生成进度"
+            aria-valuenow={progress}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="h-0.5 flex-1 overflow-hidden rounded-full bg-black/[0.05]"
+          >
             <div
               className="h-full rounded-full bg-gradient-to-r from-sakura-500 to-iris-500 transition-all duration-500"
               style={{ width: `${progress}%` }}

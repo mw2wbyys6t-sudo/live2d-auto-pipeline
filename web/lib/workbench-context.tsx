@@ -117,6 +117,9 @@ interface WorkbenchValue {
   hydrated: boolean;
   works: Workpiece[];
   worksLoading: boolean;
+  loadError: string | null;
+  retryLoad: () => void;
+  worksError: string | null;
   current: Workpiece | null;
   characters: Character[];
   refreshWorks: () => Promise<void>;
@@ -263,11 +266,18 @@ function safeFileName(value: string): string {
 }
 
 const EXPORT_FORMATS: readonly ExportFormat[] = ['live2d-package', 'psd'];
+const WORKBENCH_READ_TIMEOUT_MS = 5000;
 
 export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
   const [works, setWorks] = useState<Workpiece[]>([]);
   const [worksLoading, setWorksLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [worksError, setWorksError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const initialLoadedRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const retryLoad = useCallback(() => setLoadAttempt((attempt) => attempt + 1), []);
   const [currentId, setCurrentId] = useState('');
   const [characters, setCharacters] = useState<Character[]>([]);
 
@@ -373,49 +383,66 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshWorks = useCallback(async () => {
-    const records = await apiClient.listGenerations(50);
-    const remote = records.map(workFromRecord).filter(isWorkpiece);
-    const prev = worksRef.current;
-    const localById = new Map(prev.map((work) => [work.id, work]));
-    // 本地刚生成/导入的作品 id 还是"按产物路径推导"的临时值，后端记录则是 w_…；
-    // 用产物路径做一次身份对齐，让本地作品接管后端 id，避免同一作品出现两条。
-    const localByIdentity = new Map<string, Workpiece>();
-    prev.forEach((work) => {
-      const key = work.layersDir || work.model3Json || work.imagePath;
-      if (key) localByIdentity.set(key, work);
-    });
-    const merged = remote.map((work) => {
-      const local =
-        localById.get(work.id) ||
-        [work.layersDir, work.model3Json, work.imagePath]
-          .map((key) => (key ? localByIdentity.get(key) : undefined))
-          .find(Boolean);
-      return mergeRemote(local, work);
-    });
-    const remoteIds = new Set(remote.map((work) => work.id));
-    // 导入/上传产生、后端尚未登记的作品必须原样保留。
-    const localOnly = prev.filter(
-      (work) =>
-        !remoteIds.has(work.id) &&
-        ![work.layersDir, work.model3Json, work.imagePath].some(
-          (key) => key && remote.some((item) => item.layersDir === key || item.model3Json === key || item.imagePath === key),
-        ),
-    );
-    const next = [...merged, ...localOnly].sort(byCreatedDesc);
-    setWorks(next);
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
+    setWorksLoading(true);
+    setWorksError(null);
+    try {
+      const records = await apiClient.listGenerations(50, {
+        timeoutMs: WORKBENCH_READ_TIMEOUT_MS,
+        throwOnError: true,
+      });
+      if (!mountedRef.current) return;
+      const remote = records.map(workFromRecord).filter(isWorkpiece);
+      const prev = worksRef.current;
+      const localById = new Map(prev.map((work) => [work.id, work]));
+      // 本地刚生成/导入的作品 id 还是"按产物路径推导"的临时值，后端记录则是 w_…；
+      // 用产物路径做一次身份对齐，让本地作品接管后端 id，避免同一作品出现两条。
+      const localByIdentity = new Map<string, Workpiece>();
+      prev.forEach((work) => {
+        const key = work.layersDir || work.model3Json || work.imagePath;
+        if (key) localByIdentity.set(key, work);
+      });
+      const merged = remote.map((work) => {
+        const local =
+          localById.get(work.id) ||
+          [work.layersDir, work.model3Json, work.imagePath]
+            .map((key) => (key ? localByIdentity.get(key) : undefined))
+            .find(Boolean);
+        return mergeRemote(local, work);
+      });
+      const remoteIds = new Set(remote.map((work) => work.id));
+      // 导入/上传产生、后端尚未登记的作品必须原样保留。
+      const localOnly = prev.filter(
+        (work) =>
+          !remoteIds.has(work.id) &&
+          ![work.layersDir, work.model3Json, work.imagePath].some(
+            (key) => key && remote.some((item) => item.layersDir === key || item.model3Json === key || item.imagePath === key),
+          ),
+      );
+      const next = [...merged, ...localOnly].sort(byCreatedDesc);
+      setWorks(next);
 
-    // 当前选中项若换了 id（本地临时 id → 后端 id），同步过来，别让右栏空掉。
-    const cur = currentRef.current;
-    if (cur) {
-      const adopted =
-        next.find((work) => work.id === cur.id) ||
-        next.find(
-          (work) =>
-            (cur.layersDir && work.layersDir === cur.layersDir) ||
-            (cur.model3Json && work.model3Json === cur.model3Json) ||
-            (cur.imagePath && work.imagePath === cur.imagePath),
-        );
-      if (adopted && adopted.id !== cur.id) setCurrentId(adopted.id);
+      // 当前选中项若换了 id（本地临时 id → 后端 id），同步过来，别让右栏空掉。
+      const cur = currentRef.current;
+      if (cur) {
+        const adopted =
+          next.find((work) => work.id === cur.id) ||
+          next.find(
+            (work) =>
+              (cur.layersDir && work.layersDir === cur.layersDir) ||
+              (cur.model3Json && work.model3Json === cur.model3Json) ||
+              (cur.imagePath && work.imagePath === cur.imagePath),
+          );
+        if (adopted && adopted.id !== cur.id) setCurrentId(adopted.id);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setWorksError(err instanceof Error ? err.message : '刷新作品失败');
+      }
+    } finally {
+      refreshingRef.current = false;
+      if (mountedRef.current) setWorksLoading(false);
     }
   }, []);
 
@@ -457,20 +484,29 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     const draft = readDraft();
+    setWorksLoading(true);
+    setWorksError(null);
     (async () => {
       // 设置页的默认画幅/候选数/种子只作首屏兜底：读不到（旧后端/超时）就
       // 用内置默认值，不能因为设置接口慢而卡住整个工作台。
-      const settingsPromise = Promise.race([
-        apiClient.getSettings().catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-      ]);
-      const [chars, latest, records, settings] = await Promise.all([
-        apiClient.getCharacters().catch(() => [] as Character[]),
-        apiClient.getLatestGeneration().catch(() => null),
-        apiClient.listGenerations(50),
-        settingsPromise,
+      const results = await Promise.allSettled([
+        apiClient.getCharacters(WORKBENCH_READ_TIMEOUT_MS),
+        apiClient.getLatestGeneration({ timeoutMs: WORKBENCH_READ_TIMEOUT_MS, throwOnError: true }),
+        apiClient.listGenerations(50, { timeoutMs: WORKBENCH_READ_TIMEOUT_MS, throwOnError: true }),
+        apiClient.getSettings(WORKBENCH_READ_TIMEOUT_MS),
       ]);
       if (cancelled) return;
+      const [charsResult, latestResult, recordsResult, settingsResult] = results;
+      const labels = ['角色', '最近作品', '作品历史', '默认设置'];
+      const failures = results.flatMap((result, index) =>
+        result.status === 'rejected'
+          ? [`${labels[index]}读取失败（${result.reason instanceof Error ? result.reason.message : '网络异常'}）`]
+          : [],
+      );
+      setLoadError(failures.length ? failures.join('；') : null);
+      const latest = latestResult.status === 'fulfilled' ? latestResult.value : null;
+      const records = recordsResult.status === 'fulfilled' ? recordsResult.value : [];
+      const settings = settingsResult.status === 'fulfilled' ? settingsResult.value : null;
       const list = records.map(workFromRecord).filter(isWorkpiece);
       if (latest) {
         const latestWork = workFromRecord(latest);
@@ -478,9 +514,19 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
           list.unshift(latestWork);
         }
       }
-      setCharacters(chars);
-      setWorks(list.sort(byCreatedDesc));
+      if (charsResult.status === 'fulfilled') setCharacters(charsResult.value);
+      setWorks((prev) => {
+        const remoteById = new Map(list.map((work) => [work.id, work]));
+        const merged = prev.map((work) => {
+          const remote = remoteById.get(work.id);
+          remoteById.delete(work.id);
+          return remote ? mergeRemote(work, remote) : work;
+        });
+        return [...merged, ...remoteById.values()].sort(byCreatedDesc);
+      });
       setWorksLoading(false);
+      if (initialLoadedRef.current) return;
+      initialLoadedRef.current = true;
 
       const wanted =
         (draft.currentId && list.find((work) => work.id === draft.currentId)) || list[0] || null;
@@ -507,8 +553,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       setStageState(nextStage);
       setInspectorState(draft.inspector ?? tabForStage(nextStage));
       setHydrated(true);
-    })().catch(() => {
+    })().catch((err) => {
       if (!cancelled) {
+        setLoadError(err instanceof Error ? err.message : '恢复工作台失败');
         setWorksLoading(false);
         setHydrated(true);
       }
@@ -516,7 +563,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [loadAttempt]);
 
   // ---------- 草稿持久化 ----------
   useEffect(() => {
@@ -1503,6 +1550,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       hydrated,
       works,
       worksLoading,
+      loadError,
+      retryLoad,
+      worksError,
       current,
       characters,
       refreshWorks,
@@ -1570,6 +1620,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       hydrated,
       works,
       worksLoading,
+      loadError,
+      retryLoad,
+      worksError,
       current,
       characters,
       refreshWorks,

@@ -224,8 +224,8 @@ export class APIClient {
 
   // ---------- characters ----------
 
-  async getCharacters(): Promise<Character[]> {
-    const res = await this.request<unknown>('/api/characters');
+  async getCharacters(timeoutMs?: number): Promise<Character[]> {
+    const res = await this.request<unknown>('/api/characters', undefined, timeoutMs);
     const data = extractData<Character[] | { characters?: Character[] }>(res);
     const arr = Array.isArray(data) ? data : (data?.characters && Array.isArray(data.characters) ? data.characters : []);
     // Map Go snake_case (character_id/created_at) to frontend camelCase (id/createdAt)
@@ -546,10 +546,19 @@ export class APIClient {
     onChunk: (text: string) => void,
     characterId?: string,
     systemPrompt?: string,
+    externalSignal?: AbortSignal,
   ): Promise<void> {
     // v0.10.1: Use SSE chat/stream endpoint with snake_case payload matching Go ChatRequest
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2 * 60_000);
+    // 离开页面时（外部 signal abort）必须真正中断 SSE 流：否则 reader.read()
+    // 循环会继续往已卸载组件里 setState、连接也一直占着后端。与 generateStream
+    // 的 M10 处理同一模式。
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     try {
       // Convert messages to Go format: { role, content } history array + single message
       const history = messages.slice(0, -1).map(m => ({
@@ -616,6 +625,7 @@ export class APIClient {
       }
     } finally {
       clearTimeout(timeout);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }
 
@@ -846,26 +856,28 @@ export class APIClient {
 
   // ---------- cross-page pipeline ----------
 
-  async getLatestGeneration(): Promise<LatestGeneration | null> {
+  async getLatestGeneration(options: { timeoutMs?: number; throwOnError?: boolean } = {}): Promise<LatestGeneration | null> {
     try {
-      const res = await this.request<unknown>('/api/generations/latest', undefined, 15_000);
+      const res = await this.request<unknown>('/api/generations/latest', undefined, options.timeoutMs ?? 15_000);
       return extractData<LatestGeneration>(res);
-    } catch {
+    } catch (err) {
+      if (options.throwOnError) throw err;
       return null;
     }
   }
 
   /** 工作台左栏的作品历史（新的在前）。 */
-  async listGenerations(limit = 20): Promise<GenerationRecord[]> {
+  async listGenerations(limit = 20, options: { timeoutMs?: number; throwOnError?: boolean } = {}): Promise<GenerationRecord[]> {
     try {
       const res = await this.request<unknown>(
         `/api/generations?limit=${limit}`,
         undefined,
-        15_000,
+        options.timeoutMs ?? 15_000,
       );
       const data = extractData<{ generations?: GenerationRecord[] }>(res);
       return Array.isArray(data?.generations) ? data.generations : [];
-    } catch {
+    } catch (err) {
+      if (options.throwOnError) throw err;
       return [];
     }
   }
@@ -896,6 +908,53 @@ export class APIClient {
       body: JSON.stringify({ image_path: imagePath, name, category }),
     });
     return extractData<GenerationRecord>(res) ?? null;
+  }
+
+  /** 回收站列表（新的在前）。产物可能已被手动删掉，这里不做存活过滤。 */
+  async listTrash(): Promise<GenerationRecord[]> {
+    const res = await this.request<unknown>('/api/generations/trash', undefined, 15_000);
+    const data = extractData<{ generations?: GenerationRecord[] }>(res);
+    return Array.isArray(data?.generations) ? data.generations : [];
+  }
+
+  /** 移入回收站：只动记录，磁盘产物原样保留，可以恢复。 */
+  async trashWork(id: string): Promise<void> {
+    await this.request<unknown>('/api/generations/trash', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    });
+  }
+
+  /** 从回收站恢复。 */
+  async restoreWork(id: string): Promise<GenerationRecord | null> {
+    const res = await this.request<unknown>('/api/generations/restore', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    });
+    return extractData<GenerationRecord>(res) ?? null;
+  }
+
+  /** 永久删除前的预览：界面必须先拿它做二次确认，不能直接删。 */
+  async getPurgePlan(id: string): Promise<PurgePlan> {
+    const res = await this.request<unknown>(
+      `/api/generations/purge-plan?id=${encodeURIComponent(id)}`,
+      undefined,
+      15_000,
+    );
+    const data = extractData<PurgePlan>(res);
+    if (!data) throw new APIError('无法获取删除预览', 500);
+    return data;
+  }
+
+  /** 永久删除。服务端还要求 confirm=true，缺省一律拒绝。 */
+  async purgeWork(id: string): Promise<PurgePlan> {
+    const res = await this.request<unknown>(
+      `/api/generations?id=${encodeURIComponent(id)}&confirm=true`,
+      { method: 'DELETE' },
+    );
+    const data = extractData<PurgePlan>(res);
+    if (!data) throw new APIError('永久删除未返回结果', 500);
+    return data;
   }
 
   /** 读取分层目录的图层索引（layer_guide.json 的 Web 版）。 */
@@ -946,8 +1005,8 @@ export class APIClient {
   // ---------- 设置页（本机生图上游） ----------
 
   /** 读取设置页数据；keys 只有布尔，绝不包含 Key 内容。 */
-  async getSettings(): Promise<ImageSettingsPayload> {
-    const res = await this.request<unknown>('/api/settings', undefined, 60_000);
+  async getSettings(timeoutMs = 60_000): Promise<ImageSettingsPayload> {
+    const res = await this.request<unknown>('/api/settings', undefined, timeoutMs);
     return extractData<ImageSettingsPayload>(res);
   }
 
@@ -1257,6 +1316,22 @@ export type GenerationRecord = LatestGeneration & {
   effective_prompt?: string;
   model_dir?: string;
 };
+
+/** 永久删除预览里的一条路径。reason 非空 = 受保护，不会被删。 */
+export interface PurgeCandidate {
+  path: string;
+  kind: 'file' | 'dir';
+  reason?: string;
+}
+
+/** 永久删除预览：删什么、护什么、为什么。 */
+export interface PurgePlan {
+  work_id: string;
+  in_trash: boolean;
+  deletable: PurgeCandidate[];
+  protected: PurgeCandidate[];
+  failed?: PurgeCandidate[];
+}
 
 export interface LayerIndexEntry {
   name: string;

@@ -27,6 +27,15 @@
   box-sizing: border-box;
 }
 
+/* 键盘焦点必须看得见：鼠标点击不显示，Tab 导航时统一一圈紫色描边。
+   设计系统的按钮/标签类此前没有焦点环，键盘用户等于「盲点」。 */
+@layer base {
+  :focus-visible {
+    outline: 2px solid rgba(124, 92, 255, 0.8);
+    outline-offset: 2px;
+  }
+}
+
 body {
   margin: 0;
   padding: 0;

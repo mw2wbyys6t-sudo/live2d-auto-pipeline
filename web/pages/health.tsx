@@ -39,12 +39,23 @@ export default function HealthPage() {
     setLoading(false);
   };
 
+  // 刷新可选模型列表：后端不可达/超时时静默保留旧列表，避免在按钮流程和
+  // 轮询定时器里抛出 unhandled rejection（早先 startModel/cancelModel 在
+  // try/catch 之外直接 await，断网即崩溃且状态不刷新）。
+  const refreshModels = async () => {
+    try {
+      setModels(await apiClient.listOptionalModels());
+    } catch {
+      /* 保持当前列表；错误由调用方或下一轮轮询反映 */
+    }
+  };
+
   // 下载中时每 2s 轮询进度；空闲/就绪不轮询。
   useEffect(() => {
     const anyDownloading = models?.some((m) => m.state === 'downloading');
     if (!anyDownloading) return;
-    const id = setInterval(async () => {
-      setModels(await apiClient.listOptionalModels());
+    const id = setInterval(() => {
+      void refreshModels();
     }, 2000);
     return () => clearInterval(id);
   }, [models]);
@@ -62,7 +73,7 @@ export default function HealthPage() {
     } catch (e) {
       setActionError(e instanceof Error ? e.message : '下载失败');
     }
-    setModels(await apiClient.listOptionalModels());
+    await refreshModels();
   };
   const cancelModel = async (name: string) => {
     setActionError('');
@@ -71,7 +82,7 @@ export default function HealthPage() {
     } catch (e) {
       setActionError(e instanceof Error ? e.message : '取消失败');
     }
-    setModels(await apiClient.listOptionalModels());
+    await refreshModels();
   };
 
   const copyDiagnostics = async () => {

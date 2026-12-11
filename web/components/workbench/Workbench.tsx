@@ -34,6 +34,9 @@ export default function Workbench() {
   const {
     hydrated,
     worksLoading,
+    loadError,
+    retryLoad,
+    worksError,
     works,
     refreshWorks,
     selectWork,
@@ -80,6 +83,13 @@ export default function Workbench() {
       <Head>
         <title>{`${APP_NAME} · 工作台`}</title>
       </Head>
+      {/* 键盘用户第一个 Tab 就该能跳过作品栏与阶段条直达画布。 */}
+      <a
+        href="#workbench-main"
+        className="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-white focus:px-3 focus:py-2 focus:text-xs focus:shadow-card"
+      >
+        跳到主画布
+      </a>
       {/* 窄窗口（<1280px）下三栏挤在一起会把画布压成一列竖排文字，
           作品栏改成抽屉浮层，画布保住最小宽度。 */}
       <WorkpieceRail className="hidden xl:flex" />
@@ -135,6 +145,7 @@ export default function Workbench() {
             <ConnectionStatus className="hidden sm:flex" />
             <button
               onClick={() => void refreshWorks()}
+              disabled={worksLoading}
               className="btn-icon"
               title="刷新作品列表"
               aria-label="刷新作品列表"
@@ -151,10 +162,26 @@ export default function Workbench() {
           </div>
         </header>
 
+        {(loadError || worksError) && (
+          <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-black/[0.07] bg-ink-900 px-3.5 py-2 text-xs text-sakura-600">
+            <span className="min-w-0 flex-1">{[loadError, worksError && `刷新作品失败（${worksError}）`].filter(Boolean).join('；')}</span>
+            <button
+              className="btn-soft shrink-0 px-2.5 py-1.5"
+              disabled={worksLoading}
+              onClick={() => {
+                if (loadError) retryLoad();
+                else void refreshWorks();
+              }}
+            >
+              {worksLoading ? '正在重试…' : '重试读取'}
+            </button>
+          </div>
+        )}
+
         <StageBar />
 
         <div className="flex min-h-0 flex-1">
-          <main className="relative min-w-0 flex-1 bg-ink-950/30">
+          <main id="workbench-main" className="relative min-w-0 flex-1 bg-ink-950/30">
             <StageShell active={stage === 'generate'}>
               <GenerateStage />
             </StageShell>

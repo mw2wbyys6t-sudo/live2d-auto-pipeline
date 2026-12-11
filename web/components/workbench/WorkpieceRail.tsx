@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   Image as ImageIcon,
@@ -9,6 +9,8 @@ import {
   Check,
   AlertTriangle,
   Boxes,
+  Search,
+  X,
 } from 'lucide-react';
 import { useWorkbench } from '../../lib/workbench-context';
 import { formatWorkTime, workDisplayName } from '../../lib/workbench';
@@ -23,8 +25,32 @@ interface WorkpieceRailProps {
 
 export default function WorkpieceRail({ className = '', onNavigate }: WorkpieceRailProps) {
   const { works, worksLoading, current, selectWork, startNew, refreshWorks } = useWorkbench();
+  const [search, setSearch] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState('');
+  const refreshInFlight = useRef(false);
+  const loading = worksLoading || refreshing;
+  const query = search.trim().toLocaleLowerCase();
 
-  const sorted = useMemo(() => works, [works]);
+  const filteredWorks = useMemo(
+    () => works.filter((work) => workDisplayName(work, Infinity).toLocaleLowerCase().includes(query)),
+    [works, query],
+  );
+
+  const handleRefresh = async () => {
+    if (worksLoading || refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    setRefreshing(true);
+    setRefreshError('');
+    try {
+      await refreshWorks();
+    } catch {
+      setRefreshError('刷新失败，请重试');
+    } finally {
+      refreshInFlight.current = false;
+      setRefreshing(false);
+    }
+  };
 
   return (
     <aside className={`panel-rail flex w-[260px] shrink-0 flex-col min-h-0 ${className}`}>
@@ -40,12 +66,13 @@ export default function WorkpieceRail({ className = '', onNavigate }: WorkpieceR
             <Boxes className="h-3.5 w-3.5" />
           </Link>
           <button
-            onClick={() => void refreshWorks()}
-            title="刷新作品列表"
-            aria-label="刷新作品列表"
-            className="btn-icon p-1.5"
+            onClick={() => void handleRefresh()}
+            title={loading ? '正在读取作品列表' : '刷新作品列表'}
+            aria-label={loading ? '正在读取作品列表' : '刷新作品列表'}
+            disabled={loading}
+            className="btn-icon p-1.5 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
           <button
             onClick={() => {
@@ -60,14 +87,51 @@ export default function WorkpieceRail({ className = '', onNavigate }: WorkpieceR
         </div>
       </div>
 
-      <div className="flex-1 space-y-1.5 overflow-y-auto p-2">
-        {worksLoading ? (
-          <div className="space-y-1.5">
+      <div className="border-b border-black/[0.07] p-2">
+        <div className="flex items-center gap-1.5 rounded-xl border border-black/[0.08] bg-black/[0.02] px-2 focus-within:border-sakura-500/40">
+          <Search className="h-3.5 w-3.5 shrink-0 text-haze-500" aria-hidden="true" />
+          <input
+            type="text"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setSearch('');
+            }}
+            placeholder="搜索作品名称"
+            aria-label="搜索作品名称"
+            className="min-w-0 flex-1 bg-transparent py-2 text-xs text-haze-200 outline-none placeholder:text-haze-500"
+          />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              title="清空搜索"
+              aria-label="清空搜索"
+              className="btn-icon p-1"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {refreshError && (
+        <p role="alert" className="px-3 py-2 text-[11px] text-rose-600">
+          {refreshError}
+        </p>
+      )}
+
+      <div className="flex-1 space-y-1.5 overflow-y-auto p-2" aria-busy={loading}>
+        {loading ? (
+          <div className="space-y-1.5" role="status" aria-live="polite">
+            <p className="px-1 py-1 text-[11px] text-haze-500">
+              {refreshing ? '正在刷新作品列表…' : '正在读取作品列表…'}
+            </p>
             {[0, 1, 2].map((i) => (
               <div key={i} className="h-[68px] animate-shimmer rounded-xl bg-black/[0.04]" />
             ))}
           </div>
-        ) : sorted.length === 0 ? (
+        ) : works.length === 0 ? (
           <div className="rounded-xl border border-dashed border-black/10 px-4 py-6 text-center">
             <div className="mx-auto mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl border border-black/[0.08] bg-black/[0.03]">
               <ImageIcon className="h-5 w-5 text-haze-600" />
@@ -78,8 +142,16 @@ export default function WorkpieceRail({ className = '', onNavigate }: WorkpieceR
               写一段中文提示词，生成第一张角色立绘。
             </p>
           </div>
+        ) : filteredWorks.length === 0 ? (
+          <div role="status" className="rounded-xl border border-dashed border-black/10 px-4 py-6 text-center">
+            <Search className="mx-auto mb-2.5 h-5 w-5 text-haze-600" aria-hidden="true" />
+            <p className="text-[11px] leading-relaxed text-haze-500">没有匹配的作品</p>
+            <button type="button" onClick={() => setSearch('')} className="btn-soft mt-3 px-2 py-1">
+              清空搜索
+            </button>
+          </div>
         ) : (
-          sorted.map((work) => {
+          filteredWorks.map((work) => {
             const active = current?.id === work.id;
             return (
               <button
@@ -157,7 +229,7 @@ export default function WorkpieceRail({ className = '', onNavigate }: WorkpieceR
       </div>
 
       <div className="flex items-center justify-between border-t border-black/[0.07] px-3 py-2 text-[10px] tabular-nums text-haze-600">
-        <span>{works.length} 件作品</span>
+        <span>{query ? `${filteredWorks.length} / ${works.length} 件作品` : `${works.length} 件作品`}</span>
         <span>v{APP_VERSION}</span>
       </div>
     </aside>

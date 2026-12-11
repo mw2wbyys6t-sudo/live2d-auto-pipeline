@@ -1,3 +1,5 @@
+import { useRef } from 'react';
+import type { KeyboardEvent } from 'react';
 import { Layers, Package, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useWorkbench } from '../../lib/workbench-context';
@@ -16,6 +18,23 @@ const TAB_ICONS: Record<InspectorTab, LucideIcon> = {
 
 export default function Inspector() {
   const { inspector, setInspector, layers } = useWorkbench();
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // 标准 tabs 键盘模型：方向键/Home/End 切换并把焦点带过去，
+  // 只有当前 tab 留在 Tab 序列里（roving tabindex）。
+  const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const count = INSPECTOR_TABS.length;
+    let next = index;
+    if (event.key === 'ArrowRight') next = (index + 1) % count;
+    else if (event.key === 'ArrowLeft') next = (index - 1 + count) % count;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = count - 1;
+    else return;
+
+    event.preventDefault();
+    setInspector(INSPECTOR_TABS[next].id);
+    tabRefs.current[next]?.focus();
+  };
 
   return (
     <aside className="panel-inspector flex w-[348px] shrink-0 flex-col min-h-0 2xl:w-[372px]">
@@ -29,15 +48,22 @@ export default function Inspector() {
           aria-label="操作台面板"
           className="flex gap-1 rounded-xl border border-black/[0.07] bg-ink-950/50 p-1"
         >
-          {INSPECTOR_TABS.map((tab) => {
+          {INSPECTOR_TABS.map((tab, index) => {
             const Icon = TAB_ICONS[tab.id];
             const active = inspector === tab.id;
             return (
               <button
                 key={tab.id}
+                ref={(node) => {
+                  tabRefs.current[index] = node;
+                }}
+                id={`inspector-tab-${tab.id}`}
                 role="tab"
                 aria-selected={active}
+                aria-controls={`inspector-panel-${tab.id}`}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setInspector(tab.id)}
+                onKeyDown={(event) => onTabKeyDown(event, index)}
                 className={`flex flex-1 items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium transition-colors ${
                   active
                     ? 'bg-white text-haze-100 shadow-card'
@@ -55,7 +81,13 @@ export default function Inspector() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
+      <div
+        role="tabpanel"
+        id={`inspector-panel-${inspector}`}
+        aria-labelledby={`inspector-tab-${inspector}`}
+        tabIndex={0}
+        className="min-h-0 flex-1 overflow-y-auto p-3.5"
+      >
         {inspector === 'prompt' && <PromptPanel />}
         {inspector === 'layers' && <LayersPanel />}
         {inspector === 'params' && <ParamsPanel />}

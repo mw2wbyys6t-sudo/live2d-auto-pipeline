@@ -32,9 +32,17 @@ export interface MotionFile {
   loop: boolean;
   fadeIn: number;
   fadeOut: number;
+  /**
+   * `Meta.AreBeziersRestricted`：true 时官方 SDK 只用控制点的 y，时间参数取
+   * 线性比例；false 时才解 x(u)=t。解析外部动作必须先读这个开关。
+   */
+  beziersRestricted: boolean;
   /** 参数名 -> 曲线。 */
   curves: Map<string, MotionCurve>;
 }
+
+/** 官方 SDK 在 Meta 缺 FadeInTime / FadeOutTime 时的缺省值（不是 0）。 */
+const DEFAULT_FADE_SECONDS = 1.0;
 
 const SEGMENT_POINTS: Record<number, number> = { 0: 1, 1: 3, 2: 1, 3: 1 };
 
@@ -102,8 +110,26 @@ function bezierAt(seg: MotionSegment, time: number): number {
   return cubic(seg.start[1], c1[1], c2[1], end[1], (lo + hi) * 0.5);
 }
 
+/**
+ * 受限贝塞尔（`Meta.AreBeziersRestricted = true`）：官方 SDK 完全忽略控制点的 x，
+ * 参数 u 直接取线性时间比例并夹到不小于 0，只用控制点的 y 做 de Casteljau。
+ * 手柄落在 1/3、2/3 时它与 {@link bezierAt} 等价，手柄被拖走时两者会不同。
+ */
+function bezierRestrictedAt(seg: MotionSegment, time: number): number {
+  const [c1, c2, end] = seg.points;
+  const x0 = seg.start[0];
+  const span = end[0] - x0;
+  if (span <= 0) return end[1];
+  const u = Math.max(0, (time - x0) / span);
+  return cubic(seg.start[1], c1[1], c2[1], end[1], u);
+}
+
 /** 曲线在 time 处的值；两端之外取端点值（与内核一致，不外推）。 */
-export function sampleCurve(curve: MotionCurve, time: number): number {
+export function sampleCurve(
+  curve: MotionCurve,
+  time: number,
+  beziersRestricted = false,
+): number {
   if (!curve.segments.length) return curve.start[1];
   if (time <= curve.start[0]) return curve.start[1];
   const { segments, ends } = curve;
@@ -121,7 +147,7 @@ export function sampleCurve(curve: MotionCurve, time: number): number {
   const seg = segments[lo];
   switch (seg.type) {
     case 1:
-      return bezierAt(seg, time);
+      return beziersRestricted ? bezierRestrictedAt(seg, time) : bezierAt(seg, time);
     case 2: // 阶跃：到下一段之前保持段首值
       return seg.start[1];
     case 3: // 逆阶跃：段一开始就跳到段末值
@@ -136,7 +162,13 @@ export function sampleCurve(curve: MotionCurve, time: number): number {
 }
 
 export interface MotionJsonLike {
-  Meta?: { Duration?: number; Loop?: boolean; FadeInTime?: number; FadeOutTime?: number };
+  Meta?: {
+    Duration?: number;
+    Loop?: boolean;
+    FadeInTime?: number;
+    FadeOutTime?: number;
+    AreBeziersRestricted?: boolean;
+  };
   Curves?: Array<{ Target?: string; Id?: string; Segments?: number[] }>;
 }
 
@@ -148,6 +180,9 @@ export function parseMotion(
   const meta = json.Meta || {};
   const num = (value: unknown, fallback = 0): number =>
     typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  // 官方 SDK 在缺键时取 1.0 秒而不是 0：显式写 0 才是不淡入。
+  const fade = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : DEFAULT_FADE_SECONDS;
   const curves = new Map<string, MotionCurve>();
   for (const c of json.Curves || []) {
     if (c.Target !== 'Parameter' || !c.Id || !Array.isArray(c.Segments)) continue;
@@ -156,8 +191,9 @@ export function parseMotion(
   return {
     duration: num(meta.Duration),
     loop: meta.Loop !== false,
-    fadeIn: override.fadeIn ?? num(meta.FadeInTime),
-    fadeOut: override.fadeOut ?? num(meta.FadeOutTime),
+    fadeIn: override.fadeIn ?? fade(meta.FadeInTime),
+    fadeOut: override.fadeOut ?? fade(meta.FadeOutTime),
+    beziersRestricted: meta.AreBeziersRestricted === true,
     curves,
   };
 }
@@ -207,7 +243,9 @@ export class MotionPlayback {
   sample(): Map<string, number> {
     const out = new Map<string, number>();
     const t = this.time;
-    for (const [id, curve] of this.file.curves) out.set(id, sampleCurve(curve, t));
+    for (const [id, curve] of this.file.curves) {
+      out.set(id, sampleCurve(curve, t, this.file.beziersRestricted));
+    }
     return out;
   }
 }

@@ -54,6 +54,24 @@ const ChatPage: NextPage = () => {
   const [currentEmotion, setCurrentEmotion] = useState<Emotion>('happy');
   const recognitionRef = useRef<any>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // 进行中的对话 SSE 流的中断句柄：离开页面时 abort，避免向已卸载组件 setState
+  // 并持续占用后端连接。
+  const chatAbortRef = useRef<AbortController | null>(null);
+
+  // 卸载清理：中断未完成的 SSE 流 + 停止正在监听的语音识别，二者此前都会
+  // 在页面切走后继续运行（识别器的 onresult 仍会 setState input）。
+  useEffect(() => {
+    return () => {
+      chatAbortRef.current?.abort();
+      chatAbortRef.current = null;
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        /* 识别器已停止或不支持 stop */
+      }
+      recognitionRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     apiClient
@@ -117,9 +135,14 @@ const ChatPage: NextPage = () => {
     setInput('');
     setSending(true);
 
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
     let full = '';
     const onChunk = (chunk: string) => {
       full += chunk;
+      // 已中断（离开页面 / 主动取消）时不再向组件写状态。
+      if (controller.signal.aborted) return;
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId ? { ...m, content: full, emotion: 'thinking' } : m,
@@ -129,7 +152,9 @@ const ChatPage: NextPage = () => {
 
     try {
       const history: ChatMessage[] = [...messages, userMsg];
-      await apiClient.chat(history, onChunk, characterId, personality).catch(async () => {
+      await apiClient.chat(history, onChunk, characterId, personality, controller.signal).catch(async () => {
+        // 主动中断/离开导致的 abort 不是「后端不可达」，不写离线提示。
+        if (controller.signal.aborted) return;
         // 后端不可达时如实告知，不伪造 AI 回复误导用户
         const offlineNotice =
           '⚠️ 无法连接到后端服务。请确认 Go API（默认 :12009）或 Python 后端已启动后重试。\n\n' +
@@ -137,6 +162,7 @@ const ChatPage: NextPage = () => {
         onChunk(offlineNotice);
         setCurrentEmotion('sad');
       });
+      if (controller.signal.aborted) return;
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId
@@ -147,6 +173,7 @@ const ChatPage: NextPage = () => {
       setCurrentEmotion(detectEmotion(full) || 'happy');
       speak(full);
     } catch (err) {
+      if (controller.signal.aborted) return;
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId
@@ -159,6 +186,7 @@ const ChatPage: NextPage = () => {
         ),
       );
     } finally {
+      if (chatAbortRef.current === controller) chatAbortRef.current = null;
       setSending(false);
     }
   }, [input, sending, messages, characterId, personality, speak]);
