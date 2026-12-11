@@ -389,6 +389,8 @@ class SemanticSegmenter:
         output_dir: Optional[str] = None,
         label_layers: bool = True,
         depth_map: Optional[np.ndarray] = None,
+        spine_postprocess: bool = False,
+        skeleton_evidence: Optional[Dict] = None,
     ) -> Dict:
         """Segment ``image`` into Live2D parts and export RGBA layer PNGs.
 
@@ -420,13 +422,17 @@ class SemanticSegmenter:
         if self.model_type == "sam2_gd":
             from core.segment_engine.sam2_gd import Sam2GroundingDinoSegmenter
             return Sam2GroundingDinoSegmenter(device=self.device).layer(
-                image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map
+                image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map,
+                spine_postprocess=spine_postprocess,
+                **({"skeleton_evidence": skeleton_evidence} if skeleton_evidence is not None else {}),
             )
 
         if self.model_type in ("l2d_sam", "l2d_sam_iter2"):
             from core.segment_engine.l2d_sam import L2dSamSegmenter
             return L2dSamSegmenter(device=self.device).layer(
-                image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map
+                image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map,
+                spine_postprocess=spine_postprocess,
+                **({"skeleton_evidence": skeleton_evidence} if skeleton_evidence is not None else {}),
             )
 
         if image.mode != "RGBA":
@@ -472,7 +478,9 @@ class SemanticSegmenter:
         try:
             from core.segment_engine.composer import LayerComposer
             composer = LayerComposer(device=self.device)
-            composed = composer.compose(masks, image, str(out), depth_map=depth_map)
+            composed = composer.compose(masks, image, str(out), depth_map=depth_map,
+                                        spine_postprocess=spine_postprocess,
+                                        skeleton_evidence=skeleton_evidence)
             ordered = composer.reorder_layers(composed)
         except Exception as exc:
             log.warning(f"LayerComposer failed ({exc}); falling back to direct mask export")

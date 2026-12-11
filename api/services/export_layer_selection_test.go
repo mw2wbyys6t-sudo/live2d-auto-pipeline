@@ -112,7 +112,7 @@ func TestBothExportScriptsRecordPartsVerdict(t *testing.T) {
 
 func TestBothExportScriptsPassRestOpacityToBuilder(t *testing.T) {
 	stage := exportStagePythonCode("/root", "/root/layers", "/root/out", "char", "job-1")
-	const call = "builder.build(layers, layer_opacity=inputs.layer_opacity, joints=inputs.joints)"
+	const call = "builder.build(layers, layer_opacity=inputs.layer_opacity, joints=inputs.joints,\n                       postprocess=inputs.postprocess)"
 	for name, code := range map[string]string{
 		"生产导出脚本": stage,
 		"导出桥脚本":  bridgeExportLive2DScript,

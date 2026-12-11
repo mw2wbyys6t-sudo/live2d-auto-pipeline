@@ -71,11 +71,13 @@ class Live2DBuilder:
         character_name: str = "character",
         atlas_size: int = 2048,
         mesh_spacing: int = 20,
+        spine_postprocess: bool = False,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.character_name = character_name
         self.atlas_size = atlas_size
+        self.spine_postprocess = bool(spine_postprocess)
 
         # Sub-components
         self.mesh_gen = MeshGenerator(internal_spacing=mesh_spacing, contour_spacing=12)
@@ -85,7 +87,8 @@ class Live2DBuilder:
         self.params = ParameterSet()
         self.expressions = ExpressionBuilder()
         self.physics = PhysicsBuilder(fps=60)
-        self.exporter = Model3Exporter(max_atlas_size=atlas_size)
+        self.exporter = Model3Exporter(max_atlas_size=atlas_size,
+                                       rgb_padding=6 if self.spine_postprocess else 0)
         self.validator = ModelValidator()
 
         # Build state (populated during build())
@@ -139,7 +142,8 @@ class Live2DBuilder:
         self.uv_unwrapper = UVUnwrapper(
             atlas_size=needed, padding=padding, algorithm="skyline"
         )
-        self.exporter = Model3Exporter(max_atlas_size=needed)
+        self.exporter = Model3Exporter(max_atlas_size=needed,
+                                       rgb_padding=6 if self.spine_postprocess else 0)
 
     # ------------------------------------------------------------------
     # Main entry point
@@ -150,6 +154,7 @@ class Live2DBuilder:
         part_masks: Optional[Dict[str, np.ndarray]] = None,
         layer_opacity: Optional[Dict[str, float]] = None,
         joints: Optional[Dict[str, Dict]] = None,
+        postprocess: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Run the full build pipeline.
 
@@ -168,6 +173,9 @@ class Live2DBuilder:
             dict with paths to all generated files and intermediate data.
         """
         t0 = time.time()
+        if postprocess is not None:
+            self.spine_postprocess = postprocess.get("enabled") is True
+            self.exporter._atlas.rgb_padding = 6 if self.spine_postprocess else 0
         log.section(f"Building Live2D model: {self.character_name}")
         # 同一实例可能被重复用于导出。所有逐次构建状态必须先清空，尤其
         # 不能让上一次 passed joints 的肘点、骨骼树或变形器残留到本次。
@@ -188,6 +196,9 @@ class Live2DBuilder:
         # 部件沿轮廓少画约 1px，相邻部件之间漏出背景 —— 实测躯干 477/506/833
         # 三行整行丢失，静止就是一条细亮缝，动画里随部件位移时隐时现。
         layers = bleed_layers(layers, EDGE_BLEED_PX)
+        if self.spine_postprocess:
+            from core.utils.image_utils import rgb_edge_padding
+            layers = {name: rgb_edge_padding(image, 6) for name, image in layers.items()}
         # 大画布（4K 立绘）下单个部件就可能超过默认 2048 图集上限，
         # 直接在打包阶段抛 "exceeds max atlas size" 会让整条导出链失败。
         self._ensure_atlas_capacity(layers)
@@ -361,6 +372,9 @@ class Live2DBuilder:
             "model3_json": export_result["model3_json"],
             "moc3": summarize_for_meta(moc3_result),
         }
+        if self.spine_postprocess:
+            meta["postprocess"] = {"enabled": True, "rgb_padding": 6,
+                                   "texture_alpha_mode": "straight"}
         meta_path = self.output_dir / "build_meta.json"
         meta_path.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2),
@@ -713,11 +727,13 @@ class RiggingPipeline:
         character_name: str = "character",
         layer_opacity: Optional[Dict[str, float]] = None,
         joints: Optional[Dict[str, Dict]] = None,
+        spine_postprocess: bool = False,
     ) -> Dict[str, Any]:
         """Run the rigging pipeline (backward-compatible entry point)."""
         builder = Live2DBuilder(
             output_dir=output_dir,
             character_name=character_name,
+            spine_postprocess=spine_postprocess,
         )
         result = builder.build(
             layers, layer_opacity=layer_opacity, joints=joints)

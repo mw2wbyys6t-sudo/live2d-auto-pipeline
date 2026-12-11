@@ -363,6 +363,8 @@ class LayerComposer:
         original_image: Image.Image,
         output_dir: str,
         depth_map: Optional[np.ndarray] = None,
+        spine_postprocess: bool = False,
+        skeleton_evidence: Optional[Dict] = None,
     ) -> Dict[str, Dict]:
         """Extract, complete, and save per-part RGBA layers.
 
@@ -385,6 +387,8 @@ class LayerComposer:
         h, w = img_arr.shape[:2]
 
         source_names = {str(name) for name in part_masks}
+        spine_domains = {name: np.asarray(mask, dtype=bool).copy()
+                         for name, mask in part_masks.items()} if spine_postprocess else None
         soft_masks = {
             str(name): np.asarray(mask)
             for name, mask in part_masks.items()
@@ -413,8 +417,28 @@ class LayerComposer:
             part_masks, depth_warnings = split_depth_parts(part_masks, depth_map)
         # 拆分之后统一收拾一遍：接回被切碎的缎带、丢掉看不见的碎层。
         # 必须放在所有 split_* 之后 —— 碎片是拆分本身产生的。
+        spine_originals = None
+        if spine_postprocess:
+            spine_originals = {
+                name: np.asarray(mask, dtype=bool).copy()
+                for name, mask in part_masks.items()
+                if np.asarray(mask).shape == (h, w)
+            }
         part_masks = self._stabilize_masks(part_masks, (h, w))
         self._review_elbow_joints(part_masks, joint_records, arm_source_masks)
+        spine_fills = {}
+        spine_evidence = {}
+        if spine_postprocess:
+            from core.segment_engine.spine_postprocess import postprocess_masks
+            from core.segment_engine.layer_quality import foreground_of
+
+            part_masks, spine_fills, spine_evidence = postprocess_masks(
+                part_masks, self.STANDARD_LAYER_ORDER, self.AMODAL_PARTS,
+                originals=spine_originals, joint_records=joint_records,
+                skeleton_evidence=skeleton_evidence,
+                domain_masks=spine_domains,
+                foreground=foreground_of(original_image),
+            )
         joints_by_layer = {
             layer_name: record
             for record in joint_records.values()
@@ -478,6 +502,10 @@ class LayerComposer:
                         front = front & adjacent_region
                     occluded_mask |= front
             occluded_mask &= ~mask  # only pixels we don't already own
+            if spine_postprocess:
+                occluded_mask = spine_fills[part]
+                occluded_by = list(dict.fromkeys(
+                    list(occluded_by) + spine_evidence[part]["occluders"]))
 
             # 膨胀比守卫：见 AMODAL_MAX_EXPANSION 的说明。
             visible_px = int(mask.sum())
@@ -487,6 +515,8 @@ class LayerComposer:
             # → 这些层被算进清单的缺件里，必需部件清单凭空多出几项，而这些层的
             # 像素其实全部来自原画、没有任何推断内容。
             attempts_completion = part in self.AMODAL_PARTS
+            if spine_postprocess:
+                attempts_completion = bool(occluded_mask.any())
             if (attempts_completion and visible_px
                     and int(occluded_mask.sum()) > self.AMODAL_MAX_EXPANSION * visible_px):
                 log.warning(
@@ -503,7 +533,7 @@ class LayerComposer:
             completed = False
             completed_pixels = 0
             completion_method: Optional[str] = None
-            if part in self.AMODAL_PARTS and occluded_mask.any():
+            if attempts_completion and occluded_mask.any():
                 try:
                     completed_layer = self.amodal.complete(
                         original_image,
@@ -527,8 +557,16 @@ class LayerComposer:
             else:
                 layer_arr = self._extract_layer(img_arr, soft_masks.get(part, mask))
 
+            if spine_postprocess:
+                locked = self._extract_layer(img_arr, soft_masks.get(part, mask))
+                layer_arr[mask] = locked[mask]
+                layer_arr[~(mask | occluded_mask)] = 0
+
             if part in self.FACE_PARTS and face_features.any():
                 layer_arr = self._erase_features(layer_arr, mask, face_features)
+
+            if spine_postprocess:
+                layer_arr[mask] = locked[mask]
 
             path = out / f"{part}.png"
             Image.fromarray(layer_arr, "RGBA").save(path)
@@ -568,6 +606,25 @@ class LayerComposer:
                 "provenance": ("amodal_completion" if completed
                                else "amodal_untrusted" if completion_rejected else None),
             }
+            if spine_postprocess:
+                proof = dict(spine_evidence[part])
+                proof["planned_pixels"] = proof["inferred_pixels"]
+                proof["inferred_pixels"] = completed_pixels
+                proof["inferred_runs"] = []
+                if completion_rejected:
+                    proof["degradation"] = "completion_failed_or_rejected"
+                    if part == "neck":
+                        proof["clavicle_extension_verified"] = False
+                        if "target_validation" in proof:
+                            proof["target_validation"]["connected_target_reached"] = False
+                if completed:
+                    for y in np.flatnonzero(occluded_mask.any(axis=1)):
+                        xs = np.flatnonzero(occluded_mask[y])
+                        groups = np.split(xs, np.flatnonzero(np.diff(xs) > 1) + 1)
+                        proof["inferred_runs"].extend(
+                            [int(y), int(group[0]), int(group[-1]) + 1]
+                            for group in groups)
+                layers[part]["spine_postprocess"] = proof
             joint = joints_by_layer.get(part)
             if joint is not None:
                 # 层条目只带 id 与内部完整记录；build_manifest 会把完整记录
@@ -610,6 +667,10 @@ class LayerComposer:
                 np.asarray(Image.open(info["path"]).convert("RGBA"))[:, :, 3].tobytes()
             ).hexdigest(),
         } for name, info in layers.items()}
+        if spine_postprocess:
+            for name, info in layers.items():
+                if "spine_postprocess" in info:
+                    provenance[name]["spine_postprocess"] = info["spine_postprocess"]
         (out / "layer_provenance.json").write_text(
             json.dumps({"layers": provenance}, ensure_ascii=False, indent=2),
             encoding="utf-8",

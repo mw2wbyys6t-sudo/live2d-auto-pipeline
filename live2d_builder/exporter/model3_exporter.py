@@ -50,9 +50,9 @@ log = get_logger("exporter.model3")
 class Model3Exporter:
     """Export a complete Cubism 4 model package."""
 
-    def __init__(self, max_atlas_size: int = 2048) -> None:
+    def __init__(self, max_atlas_size: int = 2048, rgb_padding: int = 0) -> None:
         self.max_atlas_size = max_atlas_size
-        self._atlas = TextureAtlas(max_size=max_atlas_size)
+        self._atlas = TextureAtlas(max_size=max_atlas_size, rgb_padding=rgb_padding)
         self._params = ParameterSet()
         self._expressions = ExpressionBuilder()
         self._physics = PhysicsBuilder()

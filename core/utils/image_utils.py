@@ -453,6 +453,48 @@ def create_preview(
     return grid
 
 
+def rgb_edge_padding(image: Image.Image, radius: int = 6) -> Image.Image:
+    if isinstance(radius, (bool, np.bool_)) or not isinstance(radius, (int, np.integer)):
+        raise TypeError("radius must be an integer from 4 to 8")
+    if not 4 <= radius <= 8:
+        raise ValueError("radius must be from 4 to 8")
+    pixels = np.array(image.convert("RGBA"))
+    visible = pixels[..., 3] > 0
+    if not visible.any() or visible.all():
+        return Image.fromarray(pixels)
+    try:
+        from scipy.ndimage import distance_transform_edt
+    except ImportError:
+        height, width = visible.shape
+        best = np.full(visible.shape, radius * radius + 1, dtype=np.int16)
+        offsets = sorted(
+            (dy * dy + dx * dx, dy, dx)
+            for dy in range(-radius, radius + 1)
+            for dx in range(-radius, radius + 1)
+            if 0 < dy * dy + dx * dx <= radius * radius
+        )
+        for distance, dy, dx in offsets:
+            y0, y1 = max(0, -dy), min(height, height - dy)
+            x0, x1 = max(0, -dx), min(width, width - dx)
+            if y0 >= y1 or x0 >= x1:
+                continue
+            target = pixels[y0:y1, x0:x1, :3]
+            source = pixels[y0 + dy:y1 + dy, x0 + dx:x1 + dx, :3]
+            nearest = best[y0:y1, x0:x1]
+            fill = (
+                ~visible[y0:y1, x0:x1]
+                & visible[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+                & (distance < nearest)
+            )
+            target[fill] = source[fill]
+            nearest[fill] = distance
+    else:
+        distances, indices = distance_transform_edt(~visible, return_indices=True)
+        fill = (~visible) & (distances <= radius)
+        pixels[fill, :3] = pixels[indices[0][fill], indices[1][fill], :3]
+    return Image.fromarray(pixels)
+
+
 def alpha_to_mask(img: Image.Image) -> np.ndarray:
     """Extract a binary mask from an image's alpha channel.
 

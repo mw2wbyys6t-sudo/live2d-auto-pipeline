@@ -2018,11 +2018,14 @@ def _load_layers_for_export(layers_dir: str):
 
 
 def _build_live2d_model(layers, output_dir: str, name: str, layer_opacity=None,
-                        joints=None):
+                        joints=None, layers_dir=None):
     from live2d_builder.pipeline import Live2DBuilder
 
     builder = Live2DBuilder(output_dir=output_dir, character_name=name or "character")
-    return builder.build(layers, layer_opacity=layer_opacity, joints=joints)
+    from live2d_builder.layer_loader import load_export_inputs
+    postprocess = load_export_inputs(layers_dir).postprocess if layers_dir else None
+    return builder.build(layers, layer_opacity=layer_opacity, joints=joints,
+                         postprocess=postprocess)
 
 
 def runtime_readiness(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -2130,6 +2133,7 @@ async def export_live2d(req: ExportLive2DRequest, background_tasks: BackgroundTa
                 req.character_id,
                 layer_opacity,
                 joints,
+                source_dir,
             )
         except asyncio.TimeoutError:
             return err(

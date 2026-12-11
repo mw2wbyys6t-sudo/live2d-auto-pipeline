@@ -86,6 +86,7 @@ def _generate(
     deploy_desktop: bool = False,
     use_semantic: bool = True,
     k_clusters: int = 12,
+    spine_postprocess: bool = False,
 ):
     """Run the full generation pipeline."""
     from core.workflow import WorkflowEngine
@@ -99,6 +100,7 @@ def _generate(
         provider=None if provider == "auto" else provider,
         use_semantic_segmentation=use_semantic,
         export_live2d=True,
+        spine_postprocess=spine_postprocess,
     )
     result = engine.run(
         prompt=prompt,
@@ -283,6 +285,7 @@ def main():
                               "seedream", "openai", "local_placeholder", "auto"])
     gen.add_argument("--deploy-desktop", action="store_true")
     gen.add_argument("--no-semantic", action="store_true")
+    gen.add_argument("--spine-postprocess", action="store_true")
     gen.add_argument("--k", type=int, default=12, help="K-means clusters (default: 12)")
     gen.add_argument("--negative-prompt", "-n", default=None, help="Negative prompt")
     gen.add_argument("--seed", type=int, default=None, help="Random seed")
@@ -311,6 +314,7 @@ def main():
             deploy_desktop=args.deploy_desktop,
             use_semantic=not args.no_semantic,
             k_clusters=args.k,
+            spine_postprocess=args.spine_postprocess,
         )
     elif args.command == "pet":
         _run_pet()

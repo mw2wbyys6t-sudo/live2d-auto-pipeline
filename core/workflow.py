@@ -170,6 +170,8 @@ class WorkflowEngine:
         candidates: int = 1,
         normalize_canvas: bool = True,
         canvas_height: int = 0,
+        spine_postprocess: bool = False,
+        skeleton_evidence: Optional[Dict] = None,
     ):
         """Initialize the workflow engine.
 
@@ -207,6 +209,8 @@ class WorkflowEngine:
         # 生成侧受上游免费通道限制只有约 0.6MP，分层/PSD/moc3 的精细度取决于画布，
         # 所以这里用高质量重采样把画布抬到目标高度，而不是改请求尺寸。
         self.canvas_height = max(0, int(canvas_height or 0))
+        self.spine_postprocess = bool(spine_postprocess)
+        self.skeleton_evidence = skeleton_evidence
         self.use_semantic_segmentation = use_semantic_segmentation
         #: 传给 SemanticLayerer 的 model_type；"sam2_gd" = GroundingDINO + SAM2。
         #: 该后端不降级成颜色启发式：缺模型/权重就抛 ModelUnavailable，
@@ -474,12 +478,16 @@ class WorkflowEngine:
             layer_result = self.kmeans_layerer.layer(
                 optimized_img, output_dir=layers_output)
             self._assert_layering_usable(layer_result, optimized_img.size)
+            self._postprocess_layer_pngs(layer_result, layers_output)
             return (layer_result.get("output_dir", layers_output), layer_result)
 
         self._set_state("layering", "Semantic segmentation (SAM / ISNet)", 60)
         layers_output = str(self.output_dir / f"layers_{timestamp}")
         layer_result = self.semantic_layerer.layer(
-            optimized_img, output_dir=layers_output)
+            optimized_img, output_dir=layers_output,
+            **({"spine_postprocess": True} if self.spine_postprocess else {}),
+            **({"skeleton_evidence": self.skeleton_evidence}
+               if self.spine_postprocess and self.skeleton_evidence is not None else {}))
         if not layer_result.get("layers"):
             requested = self.semantic_layerer.model_type
             if requested not in ("auto", "kmeans"):
@@ -505,7 +513,53 @@ class WorkflowEngine:
             log.warning("Semantic segmentation degraded to color heuristics "
                         f"({layer_result.get('method')}); keeping named layers")
         self._assert_layering_usable(layer_result, optimized_img.size)
+        self._postprocess_layer_pngs(layer_result, layers_output)
         return (layer_result.get("output_dir", layers_output), layer_result)
+
+    def _postprocess_layer_pngs(self, layer_result: Dict, layers_output: str) -> None:
+        if not self.spine_postprocess:
+            return
+        import hashlib
+        import json
+        from core.utils.image_utils import rgb_edge_padding
+
+        out = Path(layer_result.get("output_dir") or layers_output)
+        provenance_path = out / "layer_provenance.json"
+        provenance = (json.loads(provenance_path.read_text(encoding="utf-8"))
+                      if provenance_path.is_file() else {"layers": {}})
+        configuration = {"enabled": True, "rgb_padding": 6,
+                         "texture_alpha_mode": "straight"}
+        for info in layer_result.get("layers") or []:
+            path = Path(info["path"])
+            with Image.open(path) as image:
+                rgba = image.convert("RGBA")
+                png_info = image.info.copy()
+            padded = rgb_edge_padding(rgba, 6)
+            from PIL.PngImagePlugin import PngInfo
+            text = PngInfo()
+            for key, value in png_info.items():
+                if isinstance(value, str):
+                    text.add_text(key, value)
+            padded.save(path, pnginfo=text,
+                        **{key: png_info[key] for key in ("icc_profile", "dpi")
+                           if key in png_info})
+            info["rgb_padding"] = 6
+            proof = provenance.setdefault("layers", {}).setdefault(info["name"], {})
+            proof["rgb_padding"] = 6
+            proof["alpha_checksum"] = hashlib.sha256(
+                np.asarray(padded)[..., 3].tobytes()).hexdigest()
+            if info.get("spine_postprocess"):
+                proof["spine_postprocess"] = info["spine_postprocess"]
+        layer_result["postprocess"] = configuration
+        provenance["postprocess"] = configuration
+        provenance_path.write_text(json.dumps(provenance, ensure_ascii=False, indent=2),
+                                   encoding="utf-8")
+        guide_path = out / "layer_guide.json"
+        if guide_path.is_file():
+            guide = json.loads(guide_path.read_text(encoding="utf-8"))
+            guide["postprocess"] = configuration
+            guide_path.write_text(json.dumps(guide, ensure_ascii=False, indent=2),
+                                  encoding="utf-8")
 
     @staticmethod
     def _joints_from_layer_result(layer_result: Dict[str, Any]) -> Dict[str, Any]:
@@ -602,6 +656,12 @@ class WorkflowEngine:
             slot_absence_evidence=layer_result.get("slot_absence_evidence"),
         )
         manifest_path = write_manifest(layers_output, manifest)
+        if layer_result.get("postprocess"):
+            import json
+            path = Path(manifest_path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["postprocess"] = dict(layer_result["postprocess"])
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         step = {
             "path": manifest_path,
             "schema_version": manifest.schema_version,
@@ -968,6 +1028,7 @@ class WorkflowEngine:
                                     else "generated_character"),
                     layer_opacity=layer_opacity,
                     joints=self._joints_from_layer_result(layer_result),
+                    spine_postprocess=self.spine_postprocess,
                 )
                 result["steps"]["rigging"] = {
                     "output_dir": rig_output,
@@ -1042,6 +1103,19 @@ class WorkflowEngine:
             if generate_52_config:
                 self._set_state("mapping", "Generating 52-layer standard config", 85)
                 mapping = self.layer52_gen.map_layers_to_standard(layers_with_parts)
+                if self.spine_postprocess:
+                    actual_order = [info["name"] for info in layer_result["layers"]]
+                    actual_ranks = {
+                        str(Path(info["path"]).resolve()): index
+                        for index, info in enumerate(layer_result["layers"])
+                    }
+                    mapping["draw_order_source"] = "layer_composer"
+                    mapping["actual_draw_order"] = actual_order
+                    for item in mapping["mappings"]:
+                        item["template_draw_order"] = item["draw_order"]
+                        if item["mapped"]:
+                            item["draw_order"] = actual_ranks[
+                                str(Path(item["source_file"]).resolve())]
                 configs = self.layer52_gen.generate_config_files(
                     mapping, layers_output, character_name=(
                         self._character_card.name if self._character_card
@@ -1267,6 +1341,8 @@ if __name__ == "__main__":
                         help="Disable semantic segmentation, use K-means")
     parser.add_argument("--live2d-export", action="store_true",
                         help="Export Live2D model3 scaffold after rigging")
+    parser.add_argument("--spine-postprocess", action="store_true",
+                        help="Enable local occlusion completion and 6px RGB edge padding")
     # v0.10.1 new options for API integration
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility")
     parser.add_argument("--negative-prompt", "-n", default=None, help="Negative prompt")
@@ -1304,6 +1380,7 @@ if __name__ == "__main__":
         normalize_canvas=args.normalize_canvas,
         canvas_height=args.canvas_height,
         segmentation_backend=args.segmentation_backend,
+        spine_postprocess=args.spine_postprocess,
     )
     result = wf.run(
         prompt=args.prompt,

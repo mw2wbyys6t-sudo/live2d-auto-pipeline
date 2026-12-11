@@ -336,6 +336,8 @@ class L2dSamSegmenter:
         output_dir: Optional[str] = None,
         label_layers: bool = True,
         depth_map: Optional[np.ndarray] = None,
+        spine_postprocess: bool = False,
+        skeleton_evidence: Optional[Dict] = None,
     ) -> Dict:
         """分割 + 导出，返回与 :meth:`SemanticSegmenter.layer` 相同的结构。
 
@@ -371,7 +373,9 @@ class L2dSamSegmenter:
 
         try:
             composer = LayerComposer(device=self.device)
-            composed = composer.compose(masks, image, str(out), depth_map=depth_map)
+            composed = composer.compose(masks, image, str(out), depth_map=depth_map,
+                                        spine_postprocess=spine_postprocess,
+                                        skeleton_evidence=skeleton_evidence if skeleton_evidence is not None else report.get("skeleton_evidence"))
             ordered = composer.reorder_layers(composed)
             composition = "layer_composer"
         except Exception as exc:  # pragma: no cover - 合成失败时直接烧掩码

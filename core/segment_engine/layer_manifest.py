@@ -506,6 +506,8 @@ class LayerEntry:
     parent_group: Optional[str] = None
     #: 关联到顶层 ``joints`` 的 id；普通层和旧产物为 None。
     joint_id: Optional[str] = None
+    spine_postprocess: Optional[Dict[str, Any]] = None
+    rgb_padding: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -532,6 +534,9 @@ class LayerEntry:
             "source_mask": self.source_mask,
             "parent_group": self.parent_group or self.group,
             "joint_id": self.joint_id,
+            **({"spine_postprocess": dict(self.spine_postprocess)}
+               if self.spine_postprocess is not None else {}),
+            **({"rgb_padding": self.rgb_padding} if self.rgb_padding else {}),
         }
 
 
@@ -728,6 +733,8 @@ def build_manifest(
                 status=status,
                 provenance=provenance,
                 source_mask=str(layer.get("source_mask") or raw),
+                spine_postprocess=layer.get("spine_postprocess"),
+                rgb_padding=int(layer.get("rgb_padding", 0)),
                 parent_group=str(layer.get("parent_group") or spec["group"]),
                 joint_id=(
                     str(layer_joint_id)

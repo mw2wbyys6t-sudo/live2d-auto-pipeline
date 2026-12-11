@@ -50,7 +50,13 @@ class TextureAtlas:
         padding: int = 2,
         algorithm: str = "skyline",
         power_of_two: bool = True,
+        rgb_padding: int = 0,
     ) -> None:
+        if isinstance(rgb_padding, (bool, np.bool_)) or not isinstance(rgb_padding, (int, np.integer)):
+            raise TypeError("rgb_padding must be 0 or an integer from 4 to 8")
+        if rgb_padding != 0 and not 4 <= rgb_padding <= 8:
+            raise ValueError("rgb_padding must be 0 or from 4 to 8")
+        self.rgb_padding = rgb_padding
         self.max_size = max(256, max_size)
         self.padding = max(0, padding)
         self.algorithm = algorithm if algorithm in ("shelf", "skyline") else "skyline"
@@ -80,6 +86,16 @@ class TextureAtlas:
         crops: Dict[str, Tuple[int, int, int, int]] = {
             name: self._content_box(img) for name, img in layers.items()
         }
+        if self.rgb_padding:
+            for name, img in layers.items():
+                if not img.convert("RGBA").getchannel("A").getbbox():
+                    continue
+                bx, by, bw, bh = crops[name]
+                x0 = max(0, bx - self.rgb_padding)
+                y0 = max(0, by - self.rgb_padding)
+                x1 = min(img.width, bx + bw + self.rgb_padding)
+                y1 = min(img.height, by + bh + self.rgb_padding)
+                crops[name] = (x0, y0, x1 - x0, y1 - y0)
 
         padding = self.padding
         largest = max((max(b[2], b[3]) for b in crops.values()), default=0)
@@ -154,7 +170,13 @@ class TextureAtlas:
                     content.resize((w, h), Image.LANCZOS)
                     if (w, h) != content.size else content
                 )
-                atlas.paste(resized, (x, y), resized)
+                if self.rgb_padding:
+                    from core.utils.image_utils import rgb_edge_padding
+
+                    resized = rgb_edge_padding(resized, self.rgb_padding)
+                    atlas.paste(resized, (x, y))
+                else:
+                    atlas.paste(resized, (x, y), resized)
                 if padding:
                     pixels = np.asarray(resized)
                     extended = np.pad(

@@ -79,6 +79,7 @@ class ExportLayerInputs:
     manual_required: List[str] = field(default_factory=list)
     # 允许导出但来源是派生/推断的部件 id。
     derived_parts: List[str] = field(default_factory=list)
+    postprocess: Dict[str, Any] = field(default_factory=dict)
 
 
 def load_export_inputs(layers_dir: str) -> ExportLayerInputs:
@@ -155,6 +156,7 @@ def load_export_inputs(layers_dir: str) -> ExportLayerInputs:
                              else readiness.get("quality_ready")),
         manual_required=list((readiness or {}).get("manual_required") or []),
         derived_parts=list((readiness or {}).get("derived_parts") or []),
+        postprocess=dict((readiness or {}).get("postprocess") or {}),
     )
 
 
@@ -215,6 +217,7 @@ def read_parts_readiness(layers_dir: str) -> Optional[Dict[str, Any]]:
     return {
         "preview_ready": data["preview_ready"],
         "joints": joints if isinstance(joints, dict) else {},
+        "postprocess": data.get("postprocess") if isinstance(data.get("postprocess"), dict) else {},
         "missing_preview": list(data.get("missing_preview") or []),
         "source": str(data.get("source") or ""),
         # 1.1 schema 的 readiness 三态：缺字段时保持 None（未知），不猜 False。
