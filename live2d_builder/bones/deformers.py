@@ -1808,7 +1808,14 @@ class DeformerHierarchy:
                 continue
             # 纯父级 rotation（如 HeadRotationZ）没有直接成员：它靠 under 链
             # 旋转整棵子树，targets 为空是正常状态，不算「未命中」。
-            if not targets and not spec.get("allow_empty_targets"):
+            has_child_targets = any(
+                child.get("under") == spec["name"]
+                and any(normalise_layer_name(target) in available_norm
+                        and normalise_layer_name(target) not in claimed
+                        for target in child["targets"])
+                for child in self.DEFAULT_ROTATION_DEFORMERS
+            )
+            if not targets and not spec.get("allow_empty_targets") and not has_child_targets:
                 # 不许静默跳过：targets 与真实分层产出长期不匹配（见
                 # DEFAULT_ROTATION_DEFORMERS 的说明）。静默会让「模型里没有
                 # rotation 变形器」被误读成「rotation 已支持但没绑参数」，

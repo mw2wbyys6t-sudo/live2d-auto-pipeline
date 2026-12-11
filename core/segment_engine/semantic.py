@@ -107,7 +107,14 @@ class SemanticSegmenter:
         #: 用它区分「auto 可以上 GPU」与「明确要 CPU」，不能被解析后的值代替。
         self.device_requested = (device or "auto").lower()
         self.device = self._resolve_device(device)
-        self.model_type = self._resolve_backend((model_type or "isnet").lower())
+        raw_backend = (model_type or "isnet").strip()
+        #: ``custom:<name>`` 里的模型名保持原样——清单名大小写敏感，不能被
+        #: 下面统一小写的后端解析吃掉。
+        self._custom_model_name = (
+            raw_backend.split(":", 1)[1].strip()
+            if raw_backend.lower().startswith("custom:") else ""
+        )
+        self.model_type = self._resolve_backend(raw_backend.lower())
         self._model = None
         self._model_loaded = False
         # segment() 每次运行都会重置这几个标记；这里先置默认，避免调用方在
@@ -130,19 +137,61 @@ class SemanticSegmenter:
     def _resolve_backend(self, model_type: str) -> str:
         """``auto`` 优先选择能产出「部位级」掩码的后端。
 
-        SAM 一次输出多个实例掩码，可细分为头发/眼睛/嘴等部位；ISNet/rembg
-        只输出单个前景掩码，无法拆分部位（实测仅 1~2 个部位）。因此 ``auto``
-        在检测到 SAM 及其权重可用时选 ``sam``，否则退回 ``isnet``。
+        顺序：sam2_gd（GroundingDINO 先识别部件、SAM2 再分割，部位级学习
+        分割）→ 旧 SAM（一次输出多个实例掩码，可细分为头发/眼睛/嘴等部位）
+        → isnet（只给单个前景掩码，部件靠颜色启发式拆分，方法名如实标注）。
+        sam2_gd 只做廉价可用性探针（依赖存在 + 权重已缓存），构造时不加载
+        模型；探针不过就显式回退并记日志，绝不静默假装跑过 sam2_gd。
         """
         if model_type != "auto":
             return model_type
+        if self._sam2_gd_available():
+            log.info("auto 后端命中 sam2_gd（GroundingDINO + SAM2）")
+            return "sam2_gd"
         if HAS_TORCH and self._find_sam_checkpoint() is not None:
             try:
                 import segment_anything  # noqa: F401
                 return "sam"
             except Exception:
                 pass
+        log.warning(
+            "sam2_gd 不可用（缺 torch/transformers 或权重未缓存），"
+            "auto 回退 isnet 前景门控路径（部件边界为颜色启发式）"
+        )
         return "isnet"
+
+    @staticmethod
+    def _sam2_gd_available() -> bool:
+        """sam2_gd 廉价可用性探针：torch + transformers + 本地权重缓存齐全。
+
+        只看存在性：不触发下载、不加载权重，构造期保持轻量。若探针通过但
+        实际加载仍失败，``Sam2GroundingDinoSegmenter.load()`` 会抛
+        ``ModelUnavailable`` 由上层如实报错。
+        """
+        if not HAS_TORCH:
+            return False
+        import importlib.util
+
+        if importlib.util.find_spec("transformers") is None:
+            return False
+        roots = []
+        hf_home = os.environ.get("HF_HOME")
+        if hf_home:
+            roots.append(Path(hf_home) / "hub")
+        roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+
+        def _cached(repo_dir: str) -> bool:
+            for root in roots:
+                snaps = root / repo_dir / "snapshots"
+                if snaps.is_dir() and any(snaps.iterdir()):
+                    return True
+            return False
+
+        if not _cached("models--IDEA-Research--grounding-dino-tiny"):
+            return False
+        return _cached("models--facebook--sam2-hiera-small") or _cached(
+            "models--facebook--sam2-hiera-tiny"
+        )
 
     def _find_sam_checkpoint(self) -> Optional[tuple]:
         """定位可用的 SAM 权重，返回 ``(checkpoint_path, model_type)``。"""
@@ -171,6 +220,62 @@ class SemanticSegmenter:
             return "cpu"
         return device
 
+    # ------------------------------------------------------------ custom model
+
+    def _resolve_custom_manifest(self):
+        """定位 ``models/custom`` 下的 segmentation 清单。
+
+        找不到就抛 ``ModelUnavailable``：自定义模型是用户显式点名的后端，静默
+        回落到颜色启发式会让「我装了模型」和「模型真的被用了」分不清。
+        """
+        from core.custom_model.manifest import (TASK_SEGMENTATION, discover,
+                                                resolve_roots)
+        from core.segment_engine.sam2_gd import ModelUnavailable
+
+        roots = resolve_roots()
+        manifests = [m for m in discover(roots) if m.task == TASK_SEGMENTATION]
+        if self._custom_model_name:
+            manifests = [m for m in manifests if m.name == self._custom_model_name]
+            if not manifests:
+                raise ModelUnavailable(
+                    f"没有找到名为 {self._custom_model_name} 的自定义分层模型"
+                    f"（搜索目录：{roots}）")
+        if not manifests:
+            raise ModelUnavailable(
+                "没有找到可用的自定义分层模型：需要 models/custom/<name>/model.json "
+                f"且 task=segmentation（搜索目录：{roots}）")
+        return manifests[0]
+
+    def _segment_custom(self, image: Image.Image) -> Dict[str, np.ndarray]:
+        """用 ``core.custom_model`` 契约跑用户训练的分层模型。"""
+        from core.custom_model.runner import run as run_custom_model
+        from core.segment_engine.sam2_gd import ModelUnavailable
+
+        manifest = self._resolve_custom_manifest()
+        try:
+            masks = run_custom_model(manifest, image)
+        except ModelUnavailable:
+            raise
+        except Exception as exc:
+            raise ModelUnavailable(
+                f"自定义分层模型 {manifest.name} 推理失败: {exc}") from exc
+
+        if not masks:
+            raise ModelUnavailable(
+                f"自定义分层模型 {manifest.name} 没有产出任何部件掩码")
+
+        known = set(self.STANDARD_PARTS)
+        dropped = sorted(name for name in masks if name not in known)
+        if dropped:
+            log.warning(f"自定义模型 {manifest.name} 产出了未知部件名，已丢弃：{dropped}")
+        masks = {name: np.asarray(mask, dtype=bool)
+                 for name, mask in masks.items() if name in known}
+
+        self._last_was_fallback = False
+        self._last_was_fg_gated = False
+        log.info(f"自定义分层模型 {manifest.name} 产出 {len(masks)} 个部件")
+        return masks
+
     # ------------------------------------------------------------------ public
 
     def segment(self, image: Image.Image) -> Dict[str, np.ndarray]:
@@ -186,9 +291,13 @@ class SemanticSegmenter:
         Raises:
             core.segment_engine.sam2_gd.ModelUnavailable: for
                 ``model_type="sam2_gd"`` / ``"l2d_sam"`` / ``"l2d_sam_iter2"``
-                when torch/weights/source are missing. Those backends never
-                degrade into the HSV fallback below.
+                / ``"custom"`` / ``"custom:<name>"`` when the models cannot be
+                loaded. Those backends never degrade into the HSV fallback
+                below.
         """
+        if self.model_type.startswith("custom"):
+            return self._segment_custom(image)
+
         if self.model_type == "sam2_gd":
             from core.segment_engine.sam2_gd import Sam2GroundingDinoSegmenter
             return Sam2GroundingDinoSegmenter(device=self.device).segment(image)
@@ -333,7 +442,10 @@ class SemanticSegmenter:
         t0 = time.time()
         masks = self.segment(image)
         is_fallback = getattr(self, "_last_was_fallback", False)
-        if getattr(self, "_last_was_fg_gated", False):
+        if self.model_type.startswith("custom"):
+            # 用户训练的分层模型：如实标成独立方法，别和内置语义后端混为一谈。
+            method = "custom_segmentation"
+        elif getattr(self, "_last_was_fg_gated", False):
             # 部件仍来自颜色启发式，只是剪影由学习式前景掩码裁出，比纯 HSV
             # 回退准，但不是部件级学习分割——如实单独标注，不冒充 "semantic"。
             method = "semantic_fg_gated_color"

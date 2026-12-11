@@ -302,7 +302,7 @@ def validate_psd_roundtrip(filepath: str, manifest: Dict[str, Any],
                     raw_bbox = placed.getchannel("A").getbbox()
                     actual_bbox = (
                         [raw_bbox[0], raw_bbox[1], raw_bbox[2] - 1, raw_bbox[3] - 1]
-                        if raw_bbox else None)
+                        if raw_bbox else [0, 0, 0, 0])
                     if actual_bbox != list(expected_bbox):
                         errors.append(f"layer bbox mismatch: {layer.name}")
             except Exception as exc:
