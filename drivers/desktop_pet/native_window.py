@@ -1,7 +1,13 @@
-"""Windows native OpenGL pet window with color-key transparency.
+"""Windows native OpenGL pet window with per-pixel alpha transparency.
 
-Color-key transparency is binary (not per-pixel alpha). Magenta background
-is reserved; antialiased silhouettes may have fringes. No PNG simulation.
+The window is ``WS_EX_LAYERED`` and every frame is delivered with
+``UpdateLayeredWindow(..., ULW_ALPHA)``: after drawing, the GL back buffer
+(pre-multiplied RGBA, cleared to (0,0,0,0), blended with
+``GL_ONE, GL_ONE_MINUS_SRC_ALPHA``) is read back with ``glReadPixels`` into a
+top-down 32-bpp DIB section and handed to DWM as the window content. Because
+alpha is supplied per pixel — including antialiased silhouette edges — the
+character composites cleanly against the desktop with no magenta color-key
+fringe. No color key, no PNG simulation, no visible GL surface.
 """
 import ctypes
 import json
@@ -10,7 +16,11 @@ import os
 import sys
 import threading
 import time
+
+from core.logger import get_logger
 from drivers.desktop_pet.window import DesktopPetWindow
+
+log = get_logger("pet_native")
 
 # 无人脸数据时回落到中性姿势的参数（ParamAngleX 由待机正弦驱动，不在此列）。
 # 数值采用跟踪器的中性约定（ParamMouthForm/ParamBrow* 的 0.5），避免面捕
@@ -119,6 +129,50 @@ class _ParamFeed:
         return params
 
 
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [('BlendOp', ctypes.c_ubyte), ('BlendFlags', ctypes.c_ubyte),
+                ('SourceConstantAlpha', ctypes.c_ubyte),
+                ('AlphaFormat', ctypes.c_ubyte)]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [('cx', ctypes.c_long), ('cy', ctypes.c_long)]
+
+
+class _PIXELFORMATDESCRIPTOR(ctypes.Structure):
+    _fields_ = [('nSize', ctypes.c_uint16), ('nVersion', ctypes.c_uint16),
+                ('dwFlags', ctypes.c_uint32), ('iPixelType', ctypes.c_ubyte),
+                ('cColorBits', ctypes.c_ubyte), ('cRedBits', ctypes.c_ubyte),
+                ('cRedShift', ctypes.c_ubyte), ('cGreenBits', ctypes.c_ubyte),
+                ('cGreenShift', ctypes.c_ubyte), ('cBlueBits', ctypes.c_ubyte),
+                ('cBlueShift', ctypes.c_ubyte), ('cAlphaBits', ctypes.c_ubyte),
+                ('cAlphaShift', ctypes.c_ubyte), ('cAccumBits', ctypes.c_ubyte),
+                ('cAccumRedBits', ctypes.c_ubyte), ('cAccumGreenBits', ctypes.c_ubyte),
+                ('cAccumBlueBits', ctypes.c_ubyte), ('cAccumAlphaBits', ctypes.c_ubyte),
+                ('cDepthBits', ctypes.c_ubyte), ('cStencilBits', ctypes.c_ubyte),
+                ('cAuxBuffers', ctypes.c_ubyte), ('iLayerType', ctypes.c_ubyte),
+                ('bReserved', ctypes.c_ubyte), ('dwLayerMask', ctypes.c_uint32),
+                ('dwVisibleMask', ctypes.c_uint32), ('dwDamageMask', ctypes.c_uint32)]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [('biSize', ctypes.c_uint32), ('biWidth', ctypes.c_int32),
+                ('biHeight', ctypes.c_int32), ('biPlanes', ctypes.c_uint16),
+                ('biBitCount', ctypes.c_uint16), ('biCompression', ctypes.c_uint32),
+                ('biSizeImage', ctypes.c_uint32), ('biXPelsPerMeter', ctypes.c_int32),
+                ('biYPelsPerMeter', ctypes.c_int32), ('biClrUsed', ctypes.c_uint32),
+                ('biClrImportant', ctypes.c_uint32)]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [('bmiHeader', _BITMAPINFOHEADER),
+                ('bmiColors', ctypes.c_uint32 * 3)]
+
+
 class NativePetWindow(DesktopPetWindow):
     def show(self):
         if os.name != 'nt':
@@ -127,6 +181,8 @@ class NativePetWindow(DesktopPetWindow):
         pygame.display.init()
         os.environ['SDL_VIDEO_WINDOW_POS'] = f'{self._x},{self._y}'
         pygame.display.gl_set_attribute(pygame.GL_ALPHA_SIZE, 8)
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK,
+                                        pygame.GL_CONTEXT_PROFILE_COMPATIBILITY)
         self._screen = pygame.display.set_mode((self.width, self.height),
                         pygame.OPENGL | pygame.DOUBLEBUF | pygame.NOFRAME)
         self._clock = pygame.time.Clock()
@@ -137,13 +193,166 @@ class NativePetWindow(DesktopPetWindow):
         get_style.argtypes = [w.HWND, ctypes.c_int]; get_style.restype = ctypes.c_ssize_t
         set_style = user32.SetWindowLongPtrW
         set_style.argtypes = [w.HWND, ctypes.c_int, ctypes.c_ssize_t]; set_style.restype = ctypes.c_ssize_t
-        layer = user32.SetLayeredWindowAttributes
-        layer.argtypes = [w.HWND, w.DWORD, w.BYTE, w.DWORD]; layer.restype = w.BOOL
         set_style(self.hwnd, -20, get_style(self.hwnd, -20) | 0x80000)
-        if not layer(self.hwnd, 0x00FF00FF, 255, 1):
-            raise ctypes.WinError(ctypes.get_last_error())
+        # 后加 WS_EX_LAYERED 必须触发一次帧变更，否则 DWM 只把窗口变透明、
+        # 不会开始合成 UpdateLayeredWindow 送去的 DIB。
+        set_pos = user32.SetWindowPos
+        set_pos.argtypes = [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_int, w.UINT]
+        set_pos(self.hwnd, None, 0, 0, 0, 0,
+                0x0001 | 0x0002 | 0x0004 | 0x0020)  # NOSIZE|NOMOVE|NOZORDER|FRAMECHANGED
+        self._gl = __import__('OpenGL.GL', fromlist=['GL'])
+        self._gl.glEnable(self._gl.GL_BLEND)
+        self._gl.glBlendFunc(self._gl.GL_ONE, self._gl.GL_ONE_MINUS_SRC_ALPHA)
+        self._setup_layered_presentation(user32, w)
         self._running = self._visible = True
         self._set_always_on_top()
+
+    def _setup_layered_presentation(self, user32, wintypes):
+        """校验 GL 像素格式带 8 位 alpha，并建好每帧 ULW 供帧所需的 DIB 资源。
+
+        WS_EX_LAYERED 窗口一旦收到过带 DIB 的 ``UpdateLayeredWindow`` 调用，
+        其可见内容就完全由该 DIB 决定——GL 前台缓冲不再被 DWM 合成，所以
+        必须每帧把回读像素喂给 ULW（见 ``present``），一次性空源激活只会让
+        窗口变成「等帧」状态而永远不可见。
+        """
+        import numpy as np
+        gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
+        get_dc = user32.GetDC
+        get_dc.argtypes = [wintypes.HWND]
+        get_dc.restype = wintypes.HDC
+        release_dc = user32.ReleaseDC
+        release_dc.argtypes = [wintypes.HWND, wintypes.HDC]
+        release_dc.restype = ctypes.c_int
+        describe_pixel_format = gdi32.DescribePixelFormat
+        describe_pixel_format.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_uint32,
+                                          ctypes.POINTER(_PIXELFORMATDESCRIPTOR)]
+        describe_pixel_format.restype = ctypes.c_int
+        dc = get_dc(self.hwnd)
+        if not dc:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            descriptor = _PIXELFORMATDESCRIPTOR()
+            pixel_format = describe_pixel_format(dc, 1, ctypes.sizeof(descriptor),
+                                                 ctypes.byref(descriptor))
+            if not pixel_format:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if descriptor.cAlphaBits < 8:
+                raise RuntimeError('OpenGL window pixel format has no 8-bit alpha channel')
+        finally:
+            release_dc(self.hwnd, dc)
+
+        create_dc = gdi32.CreateCompatibleDC
+        create_dc.argtypes = [ctypes.c_void_p]
+        create_dc.restype = wintypes.HDC
+        create_dib = gdi32.CreateDIBSection
+        create_dib.argtypes = [wintypes.HDC, ctypes.POINTER(_BITMAPINFO),
+                               ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+                               ctypes.c_void_p, ctypes.c_uint32]
+        create_dib.restype = ctypes.c_void_p
+        select_object = gdi32.SelectObject
+        select_object.argtypes = [wintypes.HDC, ctypes.c_void_p]
+        select_object.restype = ctypes.c_void_p
+        screen_dc = get_dc(None)
+        try:
+            mem_dc = create_dc(screen_dc)
+        finally:
+            release_dc(None, screen_dc)
+        if not mem_dc:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        info.bmiHeader.biWidth = self.width
+        info.bmiHeader.biHeight = -self.height  # 负值 = top-down，行序与屏幕一致
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0  # BI_RGB
+        bits = ctypes.c_void_p()
+        dib = create_dib(mem_dc, ctypes.byref(info), 0, ctypes.byref(bits), None, 0)
+        if not dib:
+            gdi32.DeleteDC(mem_dc)
+            raise ctypes.WinError(ctypes.get_last_error())
+        nbytes = self.width * self.height * 4
+        self._mem_dc = mem_dc
+        self._dib = dib
+        self._old_bmp = select_object(mem_dc, dib)
+        self._gdi32 = gdi32
+        self._select_object = select_object
+        self._dib_np = np.frombuffer(
+            (ctypes.c_ubyte * nbytes).from_address(bits.value),
+            dtype=np.uint8).reshape(self.height, self.width, 4)
+        self._read_buf = (ctypes.c_ubyte * nbytes)()
+        self._read_np = np.frombuffer(self._read_buf,
+                                      dtype=np.uint8).reshape(self.height, self.width, 4)
+        update = user32.UpdateLayeredWindow
+        update.argtypes = [wintypes.HWND, wintypes.HDC, ctypes.POINTER(_POINT),
+                           ctypes.POINTER(_SIZE), wintypes.HDC, ctypes.POINTER(_POINT),
+                           wintypes.COLORREF, ctypes.POINTER(_BLENDFUNCTION),
+                           ctypes.c_uint32]
+        update.restype = wintypes.BOOL
+        get_rect = user32.GetWindowRect
+        get_rect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        get_rect.restype = wintypes.BOOL
+        self._update_layered = update
+        self._get_window_rect = get_rect
+        # AC_SRC_OVER + AC_SRC_ALPHA：DIB 里的 alpha 已是 GL 预混合结果
+        self._blend = _BLENDFUNCTION(0, 0, 255, 1)
+        self._dib_size = _SIZE(self.width, self.height)
+        self._wintypes = wintypes
+        self._read_format = None
+        self._present_count = 0
+
+    def present(self):
+        """回读 GL 后台缓冲 → 拷进 top-down DIB → UpdateLayeredWindow 供帧。"""
+        gl = self._gl
+        buf = ctypes.byref(self._read_buf)
+        if self._read_format is None:  # GL_BGRA 优先，驱动不支持则退回 GL_RGBA
+            gl.glReadPixels(0, 0, self.width, self.height,
+                            getattr(gl, 'GL_BGRA', 0x80E1), gl.GL_UNSIGNED_BYTE, buf)
+            error = gl.glGetError()
+            self._read_format = 0x80E1 if error in (None, 0) else 0x1908
+        if self._read_format == 0x1908:
+            gl.glReadPixels(0, 0, self.width, self.height, gl.GL_RGBA,
+                            gl.GL_UNSIGNED_BYTE, buf)
+            self._read_np[...] = self._read_np[..., [2, 1, 0, 3]]  # RGBA→BGRA
+        self._dib_np[:] = self._read_np[::-1]  # GL 自底向上 → 屏幕自顶向下
+        self._present_count += 1
+        dump_dir = os.environ.get('NATIVE_PET_DEBUG_DUMP')
+        if dump_dir and os.path.isdir(dump_dir) and self._present_count % 10 == 0:
+            import numpy as np
+            from PIL import Image
+            top = np.ascontiguousarray(self._dib_np)
+            Image.fromarray(top[..., [2, 1, 0, 3]], 'RGBA').save(
+                os.path.join(dump_dir, f'present_{self._present_count}.png'))
+        rect = self._wintypes.RECT()
+        if not self._get_window_rect(self.hwnd, ctypes.byref(rect)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        dst = _POINT(int(rect.left), int(rect.top))
+        src = _POINT(0, 0)
+        if not self._update_layered(self.hwnd, None, ctypes.byref(dst),
+                                    ctypes.byref(self._dib_size), self._mem_dc,
+                                    ctypes.byref(src), 0, ctypes.byref(self._blend), 2):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if self._clock:
+            self._clock.tick(self._fps)
+
+    def close(self):
+        mem_dc = getattr(self, '_mem_dc', None)
+        if mem_dc:
+            try:
+                if getattr(self, '_old_bmp', None) is not None:
+                    self._select_object(mem_dc, self._old_bmp)
+                if getattr(self, '_dib', None):
+                    self._gdi32.DeleteObject(self._dib)
+                self._gdi32.DeleteDC(mem_dc)
+            except Exception:
+                pass
+        self._mem_dc = self._dib = None
+        super().close()
+
+    def clear(self):
+        self._gl.glClearColor(0, 0, 0, 0)
+        self._gl.glClear(self._gl.GL_COLOR_BUFFER_BIT)
 
     def set_position(self, x, y):
         self._x = self._target_x = x
@@ -155,7 +364,59 @@ class NativePetWindow(DesktopPetWindow):
             raise ctypes.WinError()
 
 
-def run(manifest, frames=0, expected_sha256=None, on_ready=None):
+def _build_behavior_runtime(window):
+    """构造行为适配层（拖拽 / 坐靠窗口 / 下落）。
+
+    任何依赖缺失都返回 None：桌宠照常渲染，只是没有交互。行为层默认不启用，
+    需要显式 ``--behavior``，因为它依赖真实桌面输入，无法在无桌面环境验证。
+    """
+    try:
+        from ctypes import wintypes
+
+        from drivers.desktop_pet.behavior import BehaviorConfig, PetBehavior, Rect
+        from drivers.desktop_pet.behavior_runtime import BehaviorRuntime, RuntimeConfig
+        from drivers.desktop_pet.window_probe import foreground_window_rect
+
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+
+        def cursor():
+            point = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(point))
+            return int(point.x), int(point.y)
+
+        def button_down():
+            # VK_LBUTTON；高位表示当前按下。
+            return bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+
+        def screen():
+            return Rect(0, 0, int(user32.GetSystemMetrics(0)),
+                        int(user32.GetSystemMetrics(1)))
+
+        def window_rect():
+            box = wintypes.RECT()
+            user32.GetWindowRect(window.hwnd, ctypes.byref(box))
+            return Rect(int(box.left), int(box.top), int(box.right), int(box.bottom))
+
+        def probe():
+            # 排除桌宠自己的窗口，否则它会坐到自己身上。
+            return foreground_window_rect(exclude_hwnd=window.hwnd)
+
+        return BehaviorRuntime(
+            RuntimeConfig(width=window.width, height=window.height),
+            PetBehavior(BehaviorConfig()),
+            mouse_position=cursor,
+            mouse_down=button_down,
+            probe_window=probe,
+            screen_rect=screen,
+            move_window=window.set_position,
+            window_rect=window_rect,
+        )
+    except Exception as exc:
+        log.warning(f'行为层不可用，桌宠将保持纯渲染: {exc}')
+        return None
+
+
+def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False):
     from drivers.live2d_runtime.native import CubismRenderer, validate_package, package_sha256
     import live2d.v3 as sdk
     validate_package(manifest)
@@ -168,31 +429,43 @@ def run(manifest, frames=0, expected_sha256=None, on_ready=None):
     feed = _ParamFeed()
     initialized = gl_ready = False
     count = 0
+    runtime = None
+    last_tick = time.monotonic()
     try:
         window.show()
         sdk.init(); initialized = True
         sdk.glInit(); gl_ready = True
         renderer.load_model(manifest)
         feed.start()
+        runtime = _build_behavior_runtime(window) if behavior else None
         while window.is_running():
             window.handle_events()
             if not window.is_running(): break
+            now = time.monotonic()
+            if runtime is not None:
+                try:
+                    runtime.step(max(0.0, now - last_tick))
+                except Exception as exc:
+                    # 行为层出错只停用交互，不能让桌宠整体退出——后端在等 ready。
+                    log.warning(f'行为层异常，已停用交互: {exc}')
+                    runtime = None
+            last_tick = now
             # 先写入参数再 Update/Draw，模型当帧即反映面捕姿态
             _apply_params(renderer, feed.latest())
             renderer._model.Update()
-            sdk.clearBuffer(1, 0, 1, 0)
+            window.clear()
             renderer._model.Draw()
             renderer.frames_drawn += 1
-            window.flip()
+            window.present()
             count += 1
             if count == 1 and on_ready:
                 if package_sha256(manifest) != digest:
                     raise RuntimeError('Model changed while loading')
                 on_ready({'event': 'ready', 'pid': os.getpid(), 'frames_drawn': count,
-                          'package_sha256': digest, 'transparency': 'windows_color_key',
+                          'package_sha256': digest, 'transparency': 'windows_per_pixel_alpha',
                           'visual_desktop_verified': False})
             if frames and count >= frames: break
-        return {'frames_drawn': count, 'transparency': 'windows_color_key', 'visual_desktop_verified': False}
+        return {'frames_drawn': count, 'transparency': 'windows_per_pixel_alpha', 'visual_desktop_verified': False}
     finally:
         renderer.close()
         if gl_ready: sdk.glRelease()
@@ -207,8 +480,11 @@ if __name__ == '__main__':
     parser.add_argument('manifest')
     parser.add_argument('--frames', type=int, default=0)
     parser.add_argument('--expected-sha256')
+    parser.add_argument('--behavior', action='store_true',
+                        help='启用桌宠交互（拖拽/坐靠窗口/下落）；默认关闭')
     args = parser.parse_args()
     if args.frames < 0: parser.error('--frames must be non-negative')
     def ready(report):
         print('LIVE2D_PET=' + json.dumps(report), flush=True)
-    print(json.dumps(run(args.manifest, args.frames, args.expected_sha256, ready)))
+    print(json.dumps(run(args.manifest, args.frames, args.expected_sha256, ready,
+                         behavior=args.behavior)))
