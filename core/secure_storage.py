@@ -270,21 +270,36 @@ class SecureStorage:
         return True
 
     def encrypt_to_file(self, data: dict, filepath: str) -> bool:
-        """Encrypt a dict and save to file with 0600 permissions."""
+        """Encrypt a dict and atomically save to file with owner-only permissions.
+
+        与 upgrade_file 同一写入策略：父目录收为 0700，密文先写临时文件
+        （O_CREAT|O_EXCL + 0600），再 os.replace 原子替换。旧版 write_text 后
+        才 chmod，存在两个缺陷：(1) 写入窗口按默认 umask（常 0644）明文落盘，
+        同机其它用户可读；(2) 非原子，崩溃会留下半截密文损坏保险库。
+        """
         _require_crypto()
         try:
             plaintext = json.dumps(data, ensure_ascii=False)
             ciphertext = self.encrypt(plaintext)
             path = Path(filepath)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(ciphertext, encoding='utf-8')
-            # Set file permissions to owner-only
             if os.name != 'nt':
-                import stat
                 try:
-                    path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+                    path.parent.chmod(0o700)
                 except OSError:
                     pass
+            tmp = path.with_name(f".{path.name}.enc-{os.getpid()}-{secrets.token_hex(4)}")
+            try:
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, ciphertext.encode('utf-8'))
+                finally:
+                    os.close(fd)
+                os.replace(tmp, path)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                raise
+            _harden_path(path)
             return True
         except Exception:
             return False

@@ -251,6 +251,10 @@ class GenerateCharacterRequest(BaseModel):
     model: str = ""
     # 本地引擎的 LoRA 文件名（角色一致性）。留空 = 不注入。
     lora: str = ""
+    # 分层后端：留空 = auto（现网默认）。可点名 "sam2_gd" / "l2d_sam" /
+    # "custom" / "custom:<模型名>"；点名后端缺模型时按 ModelUnavailable 报错，
+    # 不会静默降级成颜色启发式。
+    segmentation_backend: str = ""
 
 
 class ChatRequest(BaseModel):
@@ -1752,6 +1756,7 @@ def _run_generate_character(req: "GenerateCharacterRequest") -> Dict[str, Any]:
         height=req.height,
         character_consistency=req.character_id or None,
         use_semantic_segmentation=req.use_semantic,
+        segmentation_backend=req.segmentation_backend or "auto",
         export_live2d=req.export_live2d,
         image_model=req.model or "",
         lora=req.lora or "",
@@ -1793,6 +1798,10 @@ def _run_generate_character(req: "GenerateCharacterRequest") -> Dict[str, Any]:
 async def generate_character(req: GenerateCharacterRequest):
     try:
         _clamp_dimensions(req)  # 边界处钳制，与 /api/generate 同一条信任边界
+        # character_id 会进入角色卡片路径与一致性检索（open assets/characters/{id}.json），
+        # 未过白名单时可被 "../" 越界读取任意 json，必须与其它路由同一信任边界校验。
+        if req.character_id and not _SAFE_CHAR_ID.match(req.character_id):
+            return err("非法角色 ID", 400)
         _validate_engine_request(req)  # 引擎/模型组合不成立时直接 400
         result = await _to_thread_bounded(_run_generate_character, WORKFLOW_TIMEOUT, req)
         return ok(result, "角色生成完成" if result.get("success") else "角色生成失败")

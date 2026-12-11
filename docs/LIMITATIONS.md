@@ -104,12 +104,13 @@
   见 `tests/unit/test_deformer_hierarchy_rotation.py`。
   眼球的跟随实际由 `eye_track_keyforms`（`ParamEyeBallX/Y` 双轴 + `Eyeball_L/R` 权重
   → 眼白/虹膜）承担 —— 那是平移而非旋转，用 rotation 变形器语义本就不对。
-- **前臂转动（`ParamArmLB/RB`）仍是死参数**。上臂已可用：`ArmRotation_L/R`（空成员的
-  rotation，绕 `ArmBack_*`）作为 `ShoulderLift_*` 的**父级**转整条手臂链，
-  2026-11-21 实测 `ParamArmRA` 在官方内核下逐像素生效、`ParamShoulderR` 抬肩未被破坏。
-  前臂要生效必须把小臂 / 袖口 / 手从 `ShoulderLift_*` 里拆出来另挂一条 rotation，
-  而拆开正是「腕口被拉开 38px、袖口/手位移 0px」那条实测事故的成因
-  （见 `deformers.py` 中 `ShoulderLift_*` 的注释），属独立绑骨改动。
+- **前臂已接入平滑 warp，但真实美术观感尚未签核**。`ElbowBend_L/R` 用局部多行 warp
+  驱动 `ParamArmLB/RB`，小臂、袖口和手处于同一变形器；无法确定肘点或层归属冲突时
+  回退整条 `ShoulderLift_*`。此前硬拆 `ForearmRotation_*` 的方案在真实样例上未通过
+  接缝扫描，已不作为交付路径。2026-12-04 真实 36 层样例实测：启用前后静止帧逐像素
+  相同，`RB±30` 能改变小臂/袖口/手，未见明确腕口分离；但袖口压缩、拉伸和大幅肩肘
+  组合仍需人工/美术检查，不能据此宣称所有姿势都无裂缝。证据见
+  `output/forearm_seam_acceptance_20261203/real_elbow_core_20261204/`。
 - **腿部关节（髋/膝）已接上**（2026-11-21）：`LegRotation_L/R`（枢轴 `Leg_*`）→
   `LegLowerRotation_L/R`（枢轴 `Calf_*`，`under` 髋），参数 `ParamLegLA/LB/RA/RB`。
   此前腿部图层不属于任何变形器，走路/屈膝在结构上不可能。半身像没有腿图层时
