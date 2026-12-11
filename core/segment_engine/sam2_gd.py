@@ -951,14 +951,30 @@ class Sam2GroundingDinoSegmenter:
     #: positive, not a find: refuse it instead of trusting the detector.
     ROI_LEAK_MAX = 0.05
 
-    #: 鼻子专属复检条带（占 face 掩码 bbox 的比例：上、下、左、右）。动漫
-    #: 鼻子在原尺寸下通常只有十几个像素，全图与 face ROI 两轮都框不住；把
-    #: 下半脸裁出来放大后重检是最后一次诚实的检出机会。
-    NOSE_BAND = (0.42, 0.98, 0.18, 0.82)
-    NOSE_ZOOM = 2.5
+    #: 下半脸复检子带（占 face 掩码 bbox 的比例：上、下、左、右）。动漫
+    #: 鼻子在原尺寸下通常只有十几个像素，闭口线嘴也只有几像素高，全图与
+    #: face ROI 两轮都框不住；把对应子带裁出来放大后重检是最后一次诚实的
+    #: 检出机会。两个部件必须各用一条子带：实测同一块条带里同时给 nose
+    #: 与 mouth 提示词，SAM2 会把完全相同的区域返回给两者（bbox 一致、
+    #: 掩码重叠 97%），那不是两份证据而是同一份，重复计入就是造假。
+    PART_ZONES = {
+        "nose": (0.38, 0.74, 0.20, 0.80),
+        "mouth": (0.64, 1.00, 0.15, 0.85),
+    }
+    LOWER_FACE_ZOOM = 2.5
+    #: 复检部件之间允许的掩码重叠上限（IoU）。超过即视为同一区域无法归属，
+    #: 两个都不收——宁可缺件也不能把一块像素记成两个部件。
+    PART_OVERLAP_MAX = 0.35
     #: 检出结果的可信下限：小于这个尺寸的"鼻子"更可能是噪点而不是画出来的
     #: 鼻部笔画（实测假阳性都在 10 px 以下）。
     NOSE_MIN_PIXELS = 15
+    #: 闭口线嘴的可信下限：上轮颜色补全只有 28 px，真检出不应比这更碎。
+    MOUTH_MIN_PIXELS = 20
+    #: 条带检出的面积上限（占 face 掩码面积比例）：再大就不是鼻/嘴笔画，
+    #: 而是整块皮肤误抓。必须与 ``FACE_PART_AREA_CEILING`` 对齐，否则条带
+    #: 刚补回的掩码会在随后的面积先验里被再剔一次。
+    NOSE_BAND_MAX_RATIO = 0.06
+    MOUTH_BAND_MAX_RATIO = 0.08
 
     def _roi_box(self, masks: Dict[str, np.ndarray], anchors: Tuple[str, ...],
                  grow: float, image_size: Tuple[int, int]
@@ -1057,103 +1073,149 @@ class Sam2GroundingDinoSegmenter:
             recovered, roi_notes = self._run_roi(image, box, spec, missing, fg)
             merged.update(recovered)
             notes.extend(roi_notes)
-        if "nose" not in merged:
-            recovered, nose_notes = self._nose_band_roi(image, merged, fg)
-            merged.update(recovered)
-            notes.extend(nose_notes)
+        # 条带复检不在这里做：主轮检出的"整块皮肤"要等面积先验剔掉后才算缺件，
+        # 先跑条带只会被"部件已存在"挡住，永远轮不到。见 segment_detailed。
         # The notes ride along in the report; layer() surfaces each one as a
         # warning already, so this pass does not log them again.
         return merged, notes
 
-    def _nose_band_roi(
+    def _lower_face_band_roi(
         self,
         image: Image.Image,
         masks: Dict[str, np.ndarray],
         fg: Optional[np.ndarray],
     ) -> Tuple[Dict[str, np.ndarray], List[str]]:
-        """下半脸条带放大后重检鼻子。检不出/不可信就如实放弃，绝不伪造证据。
+        """下半脸子带放大后重检 nose/mouth。检不出/不可信就如实放弃，绝不伪造证据。
 
-        面 ROI 一轮（grow 1.2）对 ``nose`` 已经召回失败，剩下唯一没试过的
-        手段是把鼻部所在的条带单独裁出来放大，让 detector 在更大像素尺度上
-        重新接地。掩码回收后必须留在脸内、贴回原图、过轮廓泄漏校验；任一
+        面 ROI 一轮（grow 1.2）对 ``nose`` 与闭口线 ``mouth`` 都可能召回失败
+        （部件在原尺寸只有几像素），剩下唯一没试过的手段是把对应子带单独
+        裁出来放大，让 detector 在更大像素尺度上重新接地。两个部件各用一条
+        子带（见 ``PART_ZONES``），掩码回收后必须贴回原图、过面积上下限与
+        轮廓泄漏校验（nose 还须留在脸掩码内）、且不得与兄弟部件重叠；任一
         环节不满足就维持缺件状态（provenance 仍走诚实的不合格通道）。
         """
+        wanted = [p for p in ("nose", "mouth") if p not in masks]
         notes: List[str] = []
         face = masks.get("face")
         if face is None or not face.any():
-            return {}, ["nose 条带复检跳过：没有 face 掩码可定位"]
+            return {}, [f"{'/'.join(wanted)} 条带复检跳过：没有 face 掩码可定位"]
         ys, xs = np.nonzero(face)
         fx0, fy0, fx1, fy1 = (int(xs.min()), int(ys.min()),
                               int(xs.max()), int(ys.max()))
         fw, fh = fx1 - fx0, fy1 - fy0
         if fw < 40 or fh < 40:
-            return {}, [f"nose 条带复检跳过：face bbox 过小（{fw}x{fh}）"]
-        top, bottom, left, right = self.NOSE_BAND
-        y0, y1 = int(fy0 + top * fh), int(fy0 + bottom * fh)
-        mouth = masks.get("mouth")
-        if mouth is not None and mouth.any():
-            my = np.nonzero(mouth)[0]
-            y1 = min(y1, int(my.max()) + max(4, int(0.06 * fh)))
-        x0, x1 = int(fx0 + left * fw), int(fx0 + right * fw)
+            return {}, [f"{'/'.join(wanted)} 条带复检跳过：face bbox 过小（{fw}x{fh}）"]
         h, w = image.size[1], image.size[0]
-        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
-        bw, bh = x1 - x0, y1 - y0
-        if bw < 24 or bh < 12:
-            return {}, [f"nose 条带复检跳过：条带过小（{bw}x{bh}）"]
-        crop = image.crop((x0, y0, x1, y1))
-        zoomed = crop.resize((round(bw * self.NOSE_ZOOM),
-                              round(bh * self.NOSE_ZOOM)), Image.LANCZOS)
+        face_px = int(face.astype(bool).sum())
+        mouth = masks.get("mouth")
+        recovered: Dict[str, np.ndarray] = {}
+        for part in wanted:
+            label = f"{part} 条带复检"
+            prompt = self.PART_PROMPTS.get(part)
+            if not prompt:
+                notes.append(f"{label}跳过：没有可用提示词")
+                continue
+            top, bottom, left, right = self.PART_ZONES[part]
+            y0, y1 = int(fy0 + top * fh), int(fy0 + bottom * fh)
+            if part == "nose" and mouth is not None and mouth.any():
+                # 嘴已有着落时鼻带下缘收在嘴上沿之上，两部件不共享像素。
+                my = np.nonzero(mouth)[0]
+                y1 = min(y1, int(my.min()) - max(2, int(0.02 * fh)))
+            x0, x1 = int(fx0 + left * fw), int(fx0 + right * fw)
+            x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+            bw, bh = x1 - x0, y1 - y0
+            if bw < 24 or bh < 12:
+                notes.append(f"{label}跳过：子带过小（{bw}x{bh}）")
+                continue
+            zoomed = image.crop((x0, y0, x1, y1)).resize(
+                (round(bw * self.LOWER_FACE_ZOOM),
+                 round(bh * self.LOWER_FACE_ZOOM)), Image.LANCZOS)
 
-        prompts = {"nose": self.PART_PROMPTS["nose"]}
-        saved_prompts = self.__dict__.get("PART_PROMPTS", _UNSET)
-        saved_dropped = list(self.dropped_boxes)
-        saved_report = getattr(self, "last_report", None)
-        saved_fill = self.fill_missing_with_color
-        self.__dict__["PART_PROMPTS"] = prompts
-        self._in_roi_pass = True
-        try:
-            # 放大轮只接受真检测：禁掉颜色补全，否则拿 color_heuristic 掩码
-            # 冒充 roi_redetect 证据就是造假。
-            self.fill_missing_with_color = False
-            crop_masks, zoom_report = self.segment_detailed(zoomed)
-            iou = float((zoom_report.get("parts_report", {}).get("nose")
-                         or {}).get("sam_iou") or 0.0)
-        except ModelUnavailable as exc:
-            log.warning(f"nose 条带复检失败，保留缺件状态: {exc}")
-            crop_masks, iou = {}, 0.0
-        finally:
-            self._in_roi_pass = False
-            self.fill_missing_with_color = saved_fill
-            self.dropped_boxes = saved_dropped
-            self.last_report = saved_report
-            if saved_prompts is _UNSET:
-                self.__dict__.pop("PART_PROMPTS", None)
-            else:
-                self.__dict__["PART_PROMPTS"] = saved_prompts
-        cm = crop_masks.get("nose")
-        if cm is None or not cm.any():
-            return {}, ["nose 条带复检（放大 "
-                        f"{self.NOSE_ZOOM}x，crop={(x0, y0, x1, y1)}）仍未检出，"
-                        "维持缺件"]
-        band = np.asarray(
-            Image.fromarray(cm.astype(np.uint8) * 255, "L").resize(
-                (bw, bh), Image.NEAREST)
-        ) > 0
-        full = np.zeros((h, w), dtype=bool)
-        full[y0:y1, x0:x1] = band
-        full &= face.astype(bool)  # 鼻子必须在脸掩码内
-        px = int(full.sum())
-        if px < self.NOSE_MIN_PIXELS:
-            return {}, [f"nose 条带复检检出 {px} px（下限 "
-                        f"{self.NOSE_MIN_PIXELS}），判为噪点拒收"]
-        if fg is not None:
-            leak = int((full & ~fg).sum()) / px
-            if leak > self.ROI_LEAK_MAX:
-                return {}, [f"nose 条带检出有 {leak:.2f} 在角色轮廓外"
-                            f"（上限 {self.ROI_LEAK_MAX}），拒收"]
-        notes.append(f"nose 条带复检补回（crop={(x0, y0, x1, y1)}，"
-                     f"zoom={self.NOSE_ZOOM}，{px} px，sam_iou={iou:.2f}）")
-        return {"nose": full}, notes
+            saved_prompts = self.__dict__.get("PART_PROMPTS", _UNSET)
+            saved_dropped = list(self.dropped_boxes)
+            saved_report = getattr(self, "last_report", None)
+            saved_fill = self.fill_missing_with_color
+            self.__dict__["PART_PROMPTS"] = {part: prompt}
+            self._in_roi_pass = True
+            try:
+                # 放大轮只接受真检测：禁掉颜色补全，否则拿 color_heuristic
+                # 掩码冒充 roi_redetect 证据就是造假。
+                self.fill_missing_with_color = False
+                crop_masks, zoom_report = self.segment_detailed(zoomed)
+            except ModelUnavailable as exc:
+                log.warning(f"{label}失败，保留缺件状态: {exc}")
+                crop_masks, zoom_report = {}, {}
+            finally:
+                self._in_roi_pass = False
+                self.fill_missing_with_color = saved_fill
+                self.dropped_boxes = saved_dropped
+                self.last_report = saved_report
+                if saved_prompts is _UNSET:
+                    self.__dict__.pop("PART_PROMPTS", None)
+                else:
+                    self.__dict__["PART_PROMPTS"] = saved_prompts
+
+            cm = crop_masks.get(part)
+            if cm is None or not cm.any():
+                notes.append(f"{label}（放大 {self.LOWER_FACE_ZOOM}x，"
+                             f"crop={(x0, y0, x1, y1)}）仍未检出，维持缺件")
+                continue
+            band = np.asarray(
+                Image.fromarray(cm.astype(np.uint8) * 255, "L").resize(
+                    (bw, bh), Image.NEAREST)
+            ) > 0
+            full = np.zeros((h, w), dtype=bool)
+            full[y0:y1, x0:x1] = band
+            if part == "nose":
+                full &= face.astype(bool)  # 鼻子必须在脸掩码内
+            px = int(full.sum())
+            min_px = (self.NOSE_MIN_PIXELS if part == "nose"
+                      else self.MOUTH_MIN_PIXELS)
+            if px < min_px:
+                notes.append(f"{label}检出 {px} px（下限 {min_px}），判为噪点拒收")
+                continue
+            max_ratio = (self.NOSE_BAND_MAX_RATIO if part == "nose"
+                         else self.MOUTH_BAND_MAX_RATIO)
+            if px > max_ratio * face_px:
+                notes.append(f"{label}检出 {px} px 超过脸面积 {max_ratio:.0%}"
+                             f"（{int(max_ratio * face_px)} px），判为误抓皮肤拒收")
+                continue
+            if fg is not None:
+                leak = int((full & ~fg).sum()) / px
+                if leak > self.ROI_LEAK_MAX:
+                    notes.append(f"{label}检出有 {leak:.2f} 在角色轮廓外"
+                                 f"（上限 {self.ROI_LEAK_MAX}），拒收")
+                    continue
+            # 兄弟部件重叠守卫：同一块像素不能同时记成鼻和嘴
+            clash = None
+            for other in ("nose", "mouth"):
+                if other == part:
+                    continue
+                other_mask = recovered.get(other)
+                if other_mask is None:
+                    existing = masks.get(other)
+                    other_mask = (existing if existing is not None
+                                  else None)
+                if other_mask is None or not other_mask.any():
+                    continue
+                other_mask = other_mask.astype(bool)
+                union = int((full | other_mask).sum())
+                if not union:
+                    continue
+                iou = int((full & other_mask).sum()) / union
+                if iou > self.PART_OVERLAP_MAX:
+                    clash = (other, iou)
+                    break
+            if clash is not None:
+                notes.append(f"{label}检出与 {clash[0]} 重叠 IoU={clash[1]:.2f}"
+                             f"（上限 {self.PART_OVERLAP_MAX}），无法归属，拒收")
+                continue
+            iou = float((zoom_report.get("parts_report", {})
+                         .get(part) or {}).get("sam_iou") or 0.0)
+            notes.append(f"{label}补回（crop={(x0, y0, x1, y1)}，"
+                         f"zoom={self.LOWER_FACE_ZOOM}，{px} px，sam_iou={iou:.2f}）")
+            recovered[part] = full
+        return recovered, notes
 
     # ----------------------------------------------------------------- segment
 
@@ -1217,6 +1279,16 @@ class Sam2GroundingDinoSegmenter:
 
         masks, prior_notes = self._enforce_face_area_priors(masks)
         notes.extend(prior_notes)
+
+        # 面积先验剔掉的五官（典型：SAM 框略大，把整块脸皮当成鼻子）才是条带
+        # 复检的真正候选。放在先验之后：既不会被"部件已存在"挡住，也保证补回
+        # 的掩码本来就是小笔画，不会重复触发先验。
+        if "nose" not in masks or "mouth" not in masks:
+            from core.segment_engine.layer_quality import foreground_of
+            band_masks, band_notes = self._lower_face_band_roi(
+                image, masks, foreground_of(image))
+            masks.update(band_masks)
+            notes.extend(band_notes)
 
         # 检测器给不出"上衣/下装"这种只靠语义区分的部位（实测兜底框被丢掉后
         # 两者都为空）。缺的部件用**颜色 + 几何**在前景内补：SAM 已经给出准确
