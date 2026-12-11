@@ -28,6 +28,7 @@
 #define MyAppExeName   "PygmalionStudio.exe"
 #define ProjectRoot    "..\.."
 #define RuntimeDir     ProjectRoot + "\runtime"
+#define ReleaseExcludes "test,tests,__pycache__,.pytest_cache,.mypy_cache,.ruff_cache,.hypothesis,.tox,.nox,.git,.hg,.svn,.idea,.vscode,htmlcov,test_*.py,test_*.pyi,*_test.py,*_test.pyi,conftest.py,pytest.ini,.coverage,.coverage.*,.DS_Store,Thumbs.db,*.orig,*.rej,*.swp,*.swo,*~"
 
 [Setup]
 AppId={{8F3C1D7A-6E2B-4C55-9A31-7D2C5B0E91F4}
@@ -65,23 +66,31 @@ Source: "{#ProjectRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectRoot}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 ; 便携 Python 与权重
 Source: "{#RuntimeDir}\python\*";  DestDir: "{app}\runtime\python";   \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RuntimeDir}\hf-cache\*"; DestDir: "{app}\runtime\hf-cache"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 ; Python 工程：Go 桥以 scripts_dir 为 PYTHONPATH 直接跑 core/workflow.py
 Source: "{#ProjectRoot}\core\*.py";            DestDir: "{app}\app\core"; \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ProjectRoot}\drivers\*";            DestDir: "{app}\app\drivers"; \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ProjectRoot}\live2d_builder\*";     DestDir: "{app}\app\live2d_builder"; \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ProjectRoot}\llm_bridge\*";         DestDir: "{app}\app\llm_bridge"; \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ProjectRoot}\scripts\*";            DestDir: "{app}\app\scripts"; \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ProjectRoot}\prompts\*";            DestDir: "{app}\app\prompts"; \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ProjectRoot}\templates\*";          DestDir: "{app}\app\templates"; \
+  Excludes: "{#ReleaseExcludes}"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ProjectRoot}\requirements.txt";     DestDir: "{app}\app"; Flags: ignoreversion
 Source: "{#ProjectRoot}\api_server.py";        DestDir: "{app}\app"; Flags: ignoreversion

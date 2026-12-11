@@ -32,6 +32,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from .build_desktop_bundle import prune_release_tree
+else:
+    from build_desktop_bundle import prune_release_tree
+
 ROOT = Path(__file__).resolve().parent.parent
 
 #: Pinned because it is the CUDA build matching the CPU wheel already verified
@@ -172,6 +177,8 @@ def main() -> int:
 
     if not args.skip_weights:
         copy_weights(dest, args.dry_run)
+    pruned = prune_release_tree(dest / "python", dry=args.dry_run)
+    print(f"[prune] {'将排除' if args.dry_run else '已排除'} {pruned} 项测试与开发残留")
     write_config(dest, args.dry_run)
 
     if args.dry_run:

@@ -177,6 +177,19 @@ _here = os.path.dirname(os.path.abspath(__file__))
 _app = os.path.normpath(os.path.join(_here, "..", "..", "..", "app"))
 if os.path.isdir(_app) and _app not in sys.path:
     sys.path.insert(0, _app)
+
+# 安装目录运行时必须只读：随包解释器不得把 __pycache__ 写回 <res>。
+# 实测安装版跑过一次后 app/core、app/drivers 下长出 __pycache__（装到
+# Program Files 时静默失败，可写盘上则污染安装目录、卸载还留垃圾）。
+# 有 LIVE2D_DATA_DIR（Go 桌面启动器注入）时把字节码缓存重定向到用户可写
+# 目录，保留 import 加速；没有时（手动诊断调用）直接禁写字节码。
+# 注意：嵌入式 ._pth 是 isolated 模式，PYTHON* 环境变量全被忽略，
+# PYTHONPYCACHEPREFIX 不生效，必须在这里设 sys.pycache_prefix。
+_data = os.environ.get("LIVE2D_DATA_DIR", "").strip()
+if _data:
+    sys.pycache_prefix = os.path.join(_data, "pycache")
+else:
+    sys.dont_write_bytecode = True
 '''
 
 # 冒烟校验：required 缺失即失败；optional 缺失只告警（按需下载/机型相关）。
@@ -531,6 +544,76 @@ def install_wheels(requirements: Path, wheels_dir: Path, site_packages: Path) ->
          "--no-cache-dir", "--upgrade", *pip_common_args(), "-r", str(resolved)])
 
 
+RELEASE_EXCLUDED_DIRS = frozenset({
+    "test", "tests", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".hypothesis", ".tox", ".nox", ".git", ".hg",
+    ".svn", ".idea", ".vscode", "htmlcov",
+})
+RELEASE_EXCLUDED_FILES = frozenset({
+    "conftest.py", "pytest.ini", ".coverage", ".ds_store", "thumbs.db",
+})
+
+
+def release_path_protected(path: Path) -> bool:
+    return any(
+        part.lower().endswith((".dist-info", ".egg-info"))
+        or part.lower().startswith(("license", "licence", "copying", "notice"))
+        for part in path.parts
+    )
+
+
+def release_path_excluded(path: Path, relative: Path) -> bool:
+    if release_path_protected(relative):
+        return False
+    name = path.name.lower()
+    if path.is_dir():
+        return name in RELEASE_EXCLUDED_DIRS
+    if name.endswith((".pyc", ".pyo")) and path.with_suffix(".py").is_file():
+        return True
+    return (
+        name in RELEASE_EXCLUDED_FILES
+        or name.startswith(".coverage.")
+        or name.endswith((".py", ".pyi", ".pyc", ".pyo"))
+        and (name.startswith("test_") or path.stem.lower().endswith("_test"))
+        or name.endswith((".orig", ".rej", ".swp", ".swo", "~"))
+    )
+
+
+def release_copy_ignore(directory: str, names: list[str]) -> set[str]:
+    parent = Path(directory)
+    if release_path_protected(parent):
+        return set()
+    return {name for name in names
+            if release_path_excluded(parent / name, Path(name))
+            or (parent / name).is_file() and name.lower().endswith((".pyc", ".pyo"))}
+
+
+def prune_release_tree(root_dir: Path, dry: bool = False) -> int:
+    removed = 0
+    for directory, dirs, files in os.walk(root_dir, followlinks=False):
+        parent = Path(directory)
+        for name in dirs[:]:
+            path = parent / name
+            relative = path.relative_to(root_dir)
+            if release_path_protected(relative):
+                dirs.remove(name)
+            elif release_path_excluded(path, relative):
+                dirs.remove(name)
+                if not dry:
+                    if path.is_symlink():
+                        path.unlink()
+                    else:
+                        shutil.rmtree(path)
+                removed += 1
+        for name in files:
+            path = parent / name
+            if release_path_excluded(path, path.relative_to(root_dir)):
+                if not dry:
+                    path.unlink()
+                removed += 1
+    return removed
+
+
 def prune_bytecode(root_dir: Path) -> int:
     """删掉装配过程中留在随包运行时里的字节码，返回删除条目数。
 
@@ -546,11 +629,13 @@ def prune_bytecode(root_dir: Path) -> int:
         return 0
     removed = 0
     for path in sorted(root_dir.rglob("__pycache__"), key=lambda p: -len(str(p))):
-        if path.is_dir():
+        if path.is_dir() and not release_path_protected(path.relative_to(root_dir)):
             shutil.rmtree(path, ignore_errors=True)
             removed += 1
     for path in list(root_dir.rglob("*.pyc")) + list(root_dir.rglob("*.pyo")):
-        if path.is_file():
+        if (path.is_file() and (path.with_suffix(".py").is_file()
+                or root_dir.name == "app" or path.relative_to(root_dir).parts[0] == "app")
+                and not release_path_protected(path.relative_to(root_dir))):
             try:
                 path.unlink()
                 removed += 1
@@ -570,12 +655,11 @@ def copy_app_tree(app_dir: Path) -> None:
     if app_dir.exists():
         shutil.rmtree(app_dir)
     app_dir.mkdir(parents=True, exist_ok=True)
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".pytest_cache")
     for name in APP_DIRS:
         src = ROOT / name
         if not src.is_dir():
             sys.exit(f"❌ 源码目录缺失：{src}")
-        shutil.copytree(src, app_dir / name, dirs_exist_ok=True, ignore=ignore)
+        shutil.copytree(src, app_dir / name, dirs_exist_ok=True, ignore=release_copy_ignore)
     for name in APP_FILES:
         src = ROOT / name
         if src.exists():
@@ -857,6 +941,9 @@ def main() -> int:
 
     # ---- 5) 冒烟 + BUILD-INFO ----
     print("[5/5] 冒烟校验与 BUILD-INFO")
+    pruned_release = prune_release_tree(dest)
+    if pruned_release:
+        print(f"  [prune] 清掉 {pruned_release} 项测试与开发残留")
     smoke_info = {} if args.no_smoke_test else smoke_test(dest)
     # 冒烟之后收口一次：随包运行时（site-packages + app/）里不该有本机生成的字节码。
     # 只扫 app/ 会漏掉 pip 安装留下的 __pycache__（实测 890 个目录 / 8779 个 .pyc），
