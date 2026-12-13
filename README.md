@@ -36,7 +36,7 @@
 
 ## 开发历程
 
-2026 年 9 月从零起步，先后跑通自研 moc3 导出与桌面安装包，v0.10.11 起导出的模型在浏览器里真正动起来。
+2026 年 9 月从零起步。先跑通自研 moc3 导出与桌面安装包，v0.10.11 起导出的模型在浏览器里真正动起来；v0.10.12 起桌面端由原生宿主接管，自动启动并监管本地核心、校验服务身份、退出时清理子进程，安装后不再需要手动开服务。
 
 > 详见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -79,7 +79,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 └── 桌面能力：窗口状态、系统托盘、桌宠窗口
 ```
 
-开发时前端与后端分开跑（Next dev + Go）；正式安装包把前端资源打进核心，用户不需要 Node.js，也不需要手动启动任何服务。
+开发时前端与后端分开跑（Next dev + Go）；正式安装包把前端资源打进核心，用户不需要 Node.js，也不需要手动启动任何服务。桌面宿主在首次启动时分配本机端口并持久化复用，用一次性凭据建立会话，退出时按进程树清理核心与子进程。
 
 ## 核心功能
 
@@ -96,8 +96,12 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 |---|---|
 | 生成 → 分层 → 导出 | 可用 |
 | Live2D moc3 导出 | 可用（已通过官方 Cubism Core 逐像素验收） |
-| 桌面安装包 | 可用（自带运行时） |
+| 桌面安装包 | 可用（自带运行时，装完即用） |
+| 桌面宿主托管 | 可用（自动启停核心、身份与版本校验、退出清理） |
+| 图层编辑与撤销 | 可用（图层顺序、显隐、透明度；像素笔刷历史未接入） |
+| 帮助中心 / 邮件反馈 | 可用（工作台内 `F1` 打开） |
 | 语义分层 | 需下载模型权重，否则自动退回 K-means |
+| 内置语音示例 | 可离线播放（程序合成的原创音频，自然度有限） |
 | 面部捕捉 | 程序与模型齐备，摄像头实测待验证 |
 | LLM 对话 / 语音 | 需自备 API Key |
 
@@ -132,10 +136,15 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 
 ## 已知限制
 
+- **自动分层仍是当前最大短板**：复杂角色、遮挡与细碎部件的效果与成熟商业方案差距明显，后续会逐步改进
 - 自动绑定是「可用的起点」，还不能替代专业 Live2D 技术师的精修
+- 手工拆分、遮挡补全、关键帧与网格 / 变形器编辑尚未完整
+- 内置语音是程序合成的原创示例，清晰度与自然度有限，不能当作角色配音成品
 - 免费出图服务为中等质量，商业级立绘建议配 Seedream；中文提示词效果通常弱于英文
-- 安装包体积较大（内置 Python 运行时与模型）
-- 安装包未签名，首次运行会触发 SmartScreen 提示
+- 浏览器物理为自研近似，尚未与官方内核逐位一致
+- 面部捕捉程序与模型齐备，摄像头实测仍待验证
+- 安装包体积较大（内置 Python 运行时与模型），且未签名，首次运行会触发 SmartScreen 提示
+- 尚未在全新 Windows 环境完成完整安装、离线与全流程验收
 - 项目仍在快速迭代，接口与数据结构可能变化
 
 ### 正在改进
@@ -279,7 +288,7 @@ Exported models can be imported directly into **Live2D Cubism** or **VTube Studi
 
 ## Project History
 
-Started from scratch in September 2026. The custom moc3 exporter and the desktop installer came first; since v0.10.11 exported models actually animate in the browser.
+Started from scratch in September 2026. The custom moc3 exporter and the desktop installer came first; since v0.10.11 exported models actually animate in the browser. From v0.10.12 the desktop build is supervised by a native host that starts and monitors the local core, verifies service identity and cleans up child processes on exit, so no service has to be started by hand.
 
 > See [CHANGELOG.md](CHANGELOG.md).
 
@@ -322,7 +331,7 @@ Pygmalion Studio.exe (Tauri / Rust host)
 └── Desktop: window state, system tray, pet windows
 ```
 
-During development the frontend and backend run separately (Next dev + Go). The release installer embeds the frontend into the core, so users need neither Node.js nor any manually started service.
+During development the frontend and backend run separately (Next dev + Go). The release installer embeds the frontend into the core, so users need neither Node.js nor any manually started service. The desktop host picks a free loopback port on first launch, reuses it later, establishes the session with a one-time credential, and cleans up the core and its child processes on exit.
 
 ## Core Features
 
@@ -339,8 +348,12 @@ During development the frontend and backend run separately (Next dev + Go). The 
 |---|---|
 | Generate → layer → export | Available |
 | Live2D moc3 export | Available (pixel-level acceptance against official Cubism Core) |
-| Desktop installer | Available (bundled runtime) |
+| Desktop installer | Available (bundled runtime, ready after install) |
+| Desktop host supervision | Available (auto start/stop, identity and version checks, exit cleanup) |
+| Layer editing and undo | Available (order, visibility, opacity; pixel brush history not wired yet) |
+| Help centre / email feedback | Available (press `F1` in the workbench) |
 | Semantic layering | Requires model weights; falls back to K-means otherwise |
+| Built-in voice sample | Plays offline (original synthesised audio, limited naturalness) |
 | Face capture | Code and models in place; camera verification pending |
 | LLM chat / voice | Bring your own API key |
 
@@ -376,10 +389,15 @@ This project builds on the Live2D and AI image open-source ecosystem. Compared w
 
 ## Known Limitations
 
+- **Automatic layering is still the weakest link**: complex characters, occlusion and small parts remain far behind mature commercial solutions, and will be improved step by step
 - Auto-rigging is a usable starting point, not a replacement for a professional Live2D rigger
+- Manual splitting, occlusion fill, keyframes and mesh / deformer editing are not complete yet
+- The built-in voice is an original synthesised sample; its clarity and naturalness are limited and it is not production voice acting
 - The free generation service produces medium quality; use Seedream for commercial-grade artwork. Chinese prompts usually perform worse than English ones
-- The installer is large (bundled Python runtime and models)
-- The installer is not code-signed, so the first launch triggers SmartScreen
+- Browser physics is an in-house approximation, not yet bit-identical to the official runtime
+- Face capture code and models are ready; camera verification is still pending
+- The installer is large (bundled Python runtime and models) and not code-signed, so the first launch triggers SmartScreen
+- A full install, offline and end-to-end acceptance run on a clean Windows machine is still outstanding
 - The project iterates quickly; interfaces and data structures may change
 
 ### Work in Progress
@@ -526,7 +544,7 @@ carriers and distribution obligations are documented in
 
 ## 開発の歩み
 
-2026 年 9 月にゼロから開始。自作 moc3 エクスポーターとデスクトップ版インストーラーを先に仕上げ、v0.10.11 から書き出したモデルがブラウザ上で実際に動くようになりました。
+2026 年 9 月にゼロから開始。自作 moc3 エクスポーターとデスクトップ版インストーラーを先に仕上げ、v0.10.11 から書き出したモデルがブラウザ上で実際に動くようになりました。v0.10.12 からはデスクトップ版をネイティブホストが管理し、ローカルコアの自動起動と監視、サービス同一性の検証、終了時の子プロセス整理を行うため、手動でのサービス起動は不要です。
 
 > 詳細は [CHANGELOG.md](CHANGELOG.md) を参照してください。
 
@@ -569,7 +587,7 @@ Pygmalion Studio.exe（Tauri / Rust ホスト）
 └── デスクトップ機能：ウィンドウ状態、システムトレイ、マスコット
 ```
 
-開発時はフロントエンドとバックエンドを分けて起動します（Next dev + Go）。リリース版ではフロントエンドをコアに同梱するため、Node.js も手動でのサービス起動も不要です。
+開発時はフロントエンドとバックエンドを分けて起動します（Next dev + Go）。リリース版ではフロントエンドをコアに同梱するため、Node.js も手動でのサービス起動も不要です。デスクトップホストは初回起動時にループバックの空きポートを確保して以後再利用し、ワンタイムの資格情報でセッションを確立、終了時にはコアと子プロセスをプロセスツリーごと整理します。
 
 ## 主な機能
 
@@ -586,8 +604,12 @@ Pygmalion Studio.exe（Tauri / Rust ホスト）
 |---|---|
 | 生成 → レイヤー → 書き出し | 利用可能 |
 | Live2D moc3 書き出し | 利用可能（公式 Cubism Core によるピクセル単位の検証済み） |
-| デスクトップ版インストーラー | 利用可能（ランタイム同梱） |
+| デスクトップ版インストーラー | 利用可能（ランタイム同梱、インストール直後から利用可） |
+| デスクトップホスト管理 | 利用可能（コアの自動起動と停止、同一性とバージョンの検証、終了時の整理） |
+| レイヤー編集と取り消し | 利用可能（順序、表示、不透明度。ピクセルブラシの履歴は未接続） |
+| ヘルプセンター / メールフィードバック | 利用可能（作業台で `F1`） |
 | セマンティック分割 | モデルの重みが必要。無い場合は K-means に自動で戻る |
+| 内蔵音声サンプル | オフライン再生可（プログラム合成のオリジナル音声、自然さは限定的） |
 | 顔キャプチャ | プログラムとモデルは揃っているが、カメラでの実機検証は未完了 |
 | LLM 対話 / 音声 | API キーを自身で用意 |
 
@@ -623,10 +645,15 @@ Pygmalion Studio.exe（Tauri / Rust ホスト）
 
 ## 既知の制限
 
+- **自動レイヤー分割が現在の最大の弱点**：複雑なキャラクター、遮蔽、細かいパーツの仕上がりは成熟した商用ソリューションに大きく及ばず、今後段階的に改善します
 - 自動リギングは「使える出発点」であり、プロの Live2D 技術者による調整の代替にはなりません
+- 手動分割、遮蔽補完、キーフレーム、メッシュ / デフォーマ編集はまだ不完全です
+- 内蔵音声はプログラム合成のオリジナル例で、明瞭さと自然さは限定的であり、キャラクターの収録音声の代替にはなりません
 - 無料の画像生成は中程度の品質です。商用レベルの立ち絵には Seedream の利用を推奨します。中国語プロンプトは英語より効果が弱い傾向があります
-- インストーラーのサイズは大きめです（Python ランタイムとモデルを同梱）
-- インストーラーはコード署名されていないため、初回起動時に SmartScreen が表示されます
+- ブラウザ側の物理は自作の近似で、公式ランタイムとビット単位では一致していません
+- 顔キャプチャはプログラムとモデルが揃っていますが、カメラでの実機検証は未実施です
+- インストーラーはサイズが大きめ（Python ランタイムとモデルを同梱）で、コード署名も無いため初回起動時に SmartScreen が表示されます
+- クリーンな Windows 環境での完全なインストール、オフライン、全工程の検収は未完了です
 - 開発は活発に続いており、インターフェースやデータ構造が変わる可能性があります
 
 ### 改善中
