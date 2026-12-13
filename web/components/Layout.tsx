@@ -1,4 +1,4 @@
-import { ReactNode, useState } from 'react';
+import { createContext, ReactNode, useContext, useState } from 'react';
 import Link from 'next/link';
 import Head from 'next/head';
 import { Menu, Activity, Settings } from 'lucide-react';
@@ -12,10 +12,16 @@ interface LayoutProps {
   actions?: ReactNode;
 }
 
+const LayoutContext = createContext(false);
+
 export default function Layout({ children, title, actions }: LayoutProps) {
+  const hasLayout = useContext(LayoutContext);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  if (hasLayout) return <>{children}</>;
+
   return (
+    <LayoutContext.Provider value={true}>
     <div className="app-bg flex min-h-screen font-sans text-haze-300">
       {/* title 此前只渲染成页内 <h2>，不碰文档标题 —— 实测装机版除工作台外
           的每一页（环境自检 / 角色库 / AI 对话）浏览器标签页都是空的。
@@ -34,7 +40,7 @@ export default function Layout({ children, title, actions }: LayoutProps) {
               <button
                 onClick={() => setSidebarOpen(true)}
                 className="btn-icon -ml-2 lg:hidden"
-                aria-label="Open navigation"
+                aria-label="打开导航"
               >
                 <Menu className="h-5 w-5" />
               </button>
@@ -60,5 +66,6 @@ export default function Layout({ children, title, actions }: LayoutProps) {
         <main className="flex-1 overflow-x-hidden p-4 sm:p-6">{children}</main>
       </div>
     </div>
+    </LayoutContext.Provider>
   );
 }

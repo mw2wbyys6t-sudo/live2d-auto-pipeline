@@ -8,7 +8,12 @@ export default function WorkbenchRedirect({ stage }: { stage: StageId }) {
   const router = useRouter();
 
   useEffect(() => {
-    void router.replace(`/studio?stage=${stage}`);
+    if (!router.isReady) return;
+    const mode = stage === 'generate' ? 'creation' : stage === 'layers' ? 'layers' : 'modeling';
+    void router.replace({
+      pathname: '/studio',
+      query: { ...router.query, ...(stage === 'export' ? { stage } : { mode: router.query.mode || mode }) },
+    });
   }, [router, stage]);
 
   return (

@@ -8,7 +8,9 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { useRouter } from 'next/router';
 import type {
+  Project,
   Character,
   ExportDownload,
   ExportFormat,
@@ -35,6 +37,8 @@ import {
 import {
   appendPromptTag as appendPromptTagRaw,
   makeInitialSteps,
+  exportProgress,
+  settleGenerationSteps,
   readDraft,
   stageForTab,
   tabForStage,
@@ -111,9 +115,15 @@ export interface ExportState {
 export interface PetState {
   busy: boolean;
   message: string | null;
+  running?: boolean;
 }
 
 interface WorkbenchValue {
+  currentProject: Project | null;
+  projectError: string | null;
+  openProject: (id: string) => Promise<void>;
+  refreshProject: () => Promise<void>;
+  setProjectStage: (stage: Project['stage']) => Promise<void>;
   hydrated: boolean;
   works: Workpiece[];
   worksLoading: boolean;
@@ -179,6 +189,8 @@ interface WorkbenchValue {
   updateLayer: (id: string, patch: Partial<LayerInfo>) => void;
   toggleLayerVisibility: (id: string) => void;
   moveLayer: (fromId: string, toId: string) => void;
+  saveLayers: () => Promise<void>;
+  layerSaveState: { busy: boolean; message: string | null };
   sourceUpload: SourceUpload | null;
   setSourceFile: (file: File | null) => void;
 
@@ -269,6 +281,16 @@ const EXPORT_FORMATS: readonly ExportFormat[] = ['live2d-package', 'psd'];
 const WORKBENCH_READ_TIMEOUT_MS = 5000;
 
 export function WorkbenchProvider({ children }: { children: ReactNode }) {
+  const router = useRouter();
+  const projectId = typeof router.query.project === 'string' ? router.query.project : '';
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+  const projectVersionRef = useRef(0);
+  const projectStageVersionRef = useRef(0);
+  const requestedProjectStageRef = useRef<{ id: string; stage: Project['stage'] } | null>(null);
+  const projectStageWriteRef = useRef<Promise<void>>(Promise.resolve());
+  const [currentProject, setCurrentProject] = useState<Project | null>(null);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [works, setWorks] = useState<Workpiece[]>([]);
   const [worksLoading, setWorksLoading] = useState(true);
@@ -319,11 +341,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef(true);
 
   const [layers, setLayers] = useState<LayerInfo[]>([]);
+  const [layerSaveState, setLayerSaveState] = useState<{ busy: boolean; message: string | null }>({ busy: false, message: null });
   const [layersLoading, setLayersLoading] = useState(false);
   const [layersError, setLayersError] = useState<string | null>(null);
   const [layersPreviewUrl, setLayersPreviewUrl] = useState('');
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
   const [layersReloadKey, setLayersReloadKey] = useState(0);
+  const [loadedLayersDir, setLoadedLayersDir] = useState('');
 
   const [sourceUpload, setSourceUpload] = useState<SourceUpload | null>(null);
   const sourceUploadRef = useRef<SourceUpload | null>(null);
@@ -446,6 +470,126 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const loadProject = useCallback(async (id: string, select: boolean) => {
+    const version = select ? ++projectVersionRef.current : projectVersionRef.current;
+    const stageVersion = projectStageVersionRef.current;
+    const isCurrent = () => mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version;
+    setProjectError(null);
+    try {
+      const project = await apiClient.getProject(id);
+      if (!isCurrent()) return;
+      setCurrentProject((prev) => stageVersion === projectStageVersionRef.current
+        ? project : { ...project, stage: requestedProjectStageRef.current?.id === id
+          ? requestedProjectStageRef.current.stage : prev?.stage || project.stage });
+      if (!select) return;
+      setCurrentId('');
+      setPrompt(project.profile || '');
+      setCharacterId(project.links.character_id || '');
+      if (!project.links.work_ids.length) return;
+      const records = await apiClient.listGenerations(50, { timeoutMs: WORKBENCH_READ_TIMEOUT_MS, throwOnError: true });
+      if (!isCurrent()) return;
+      const available = records.map(workFromRecord).filter(isWorkpiece);
+      const work = [...project.links.work_ids].reverse()
+        .map((workId) => available.find((item) => item.id === workId))
+        .find((item) => item !== undefined);
+      if (work) {
+        upsertWork(work);
+        setCurrentId(work.id);
+        setPrompt(work.prompt || project.profile);
+        setCharacterId(work.characterId || project.links.character_id || '');
+        setCanvasPreset(canvasPresetOf(work.width, work.height));
+      } else {
+        setCurrentId('');
+        setPrompt(project.profile || '');
+        setCharacterId(project.links.character_id || '');
+      }
+    } catch (err) {
+      if (isCurrent()) setProjectError(err instanceof Error ? err.message : '读取项目失败');
+    }
+  }, [upsertWork]);
+
+  const openProject = useCallback(async (id: string) => {
+    if (projectIdRef.current !== id) {
+      await router.push({ pathname: router.pathname, query: { ...router.query, project: id } }, undefined, { shallow: true });
+      return;
+    }
+    await loadProject(id, true);
+  }, [router, loadProject]);
+
+  const refreshProject = useCallback(async () => {
+    const id = projectIdRef.current;
+    if (id) await loadProject(id, false);
+  }, [loadProject]);
+
+  const setProjectStage = useCallback(async (nextStage: Project['stage']) => {
+    const id = projectIdRef.current;
+    if (!id) return;
+    const version = projectVersionRef.current;
+    const stageVersion = ++projectStageVersionRef.current;
+    requestedProjectStageRef.current = { id, stage: nextStage };
+    const isCurrent = () => mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version;
+    setCurrentProject((prev) => prev ? { ...prev, stage: nextStage } : prev);
+    const write = projectStageWriteRef.current.then(async () => {
+      if (!isCurrent()) return;
+      try {
+        const project = await apiClient.updateProject(id, { stage: nextStage });
+        if (isCurrent() && projectStageVersionRef.current === stageVersion) {
+          setCurrentProject(project);
+          setProjectError(null);
+        }
+      } catch (err) {
+        if (isCurrent() && projectStageVersionRef.current === stageVersion) {
+          setProjectError(`项目模式保存失败：${err instanceof Error ? err.message : '网络异常'}`);
+        }
+        throw err;
+      }
+    });
+    projectStageWriteRef.current = write.catch(() => undefined);
+    await write;
+  }, []);
+
+  const associateWork = useCallback(async (id: string, workId: string, version: number) => {
+    if (!id || projectIdRef.current !== id || projectVersionRef.current !== version) return;
+    const stageVersion = projectStageVersionRef.current;
+    try {
+      const project = await apiClient.updateProject(id, { work_id: workId });
+      if (mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version) {
+        setCurrentProject((prev) => stageVersion === projectStageVersionRef.current
+          ? project : { ...project, stage: requestedProjectStageRef.current?.id === id
+          ? requestedProjectStageRef.current.stage : prev?.stage || project.stage });
+        setProjectError(null);
+      }
+    } catch (err) {
+      if (mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version) {
+        setProjectError(`作品已保存，但关联项目失败：${err instanceof Error ? err.message : '网络异常'}`);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated || !router.isReady) return;
+    projectVersionRef.current += 1;
+    requestedProjectStageRef.current = null;
+    localGenerationStartedRef.current = false;
+    generationRunRef.current += 1;
+    generationRunningRef.current = false;
+    abortRef.current?.abort();
+    generationRequestRef.current = null;
+    setGeneration({ running: false, steps: makeInitialSteps(), message: '', error: null });
+    setSegmentation((prev) => ({ ...prev, running: false, importing: false, error: null, manifest: null, importSummary: '' }));
+    setExportState((prev) => ({ ...prev, job: null, packingFormat: null, error: null, blocker: '' }));
+    setCurrentProject(null);
+    setProjectError(null);
+    if (!projectId) return;
+    setCurrentId('');
+    setPrompt('');
+    setNegativePrompt('');
+    setCharacterId('');
+    setSourceUpload((prev) => { if (prev) URL.revokeObjectURL(prev.url); return null; });
+    void loadProject(projectId, true);
+    return () => { projectVersionRef.current += 1; };
+  }, [hydrated, router.isReady, projectId, loadProject]);
+
   const stageRef = useRef<StageId>('generate');
   stageRef.current = stage;
 
@@ -455,6 +599,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       generationSettledRef.current = true;
       generationRunningRef.current = false;
       const taskId = generationTaskRef.current;
+      const requestProjectId = generationRequestRef.current?.projectId;
+      const projectVersion = projectVersionRef.current;
       const requestPrompt = generationRequestRef.current?.prompt || prompt;
       const work = workFromResult(result, result.promptUser || requestPrompt);
       if (work) {
@@ -470,14 +616,33 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         waitingStopped: false,
         recovered,
         retryableRequest: undefined,
-        message: recovered ? '已恢复上次生成结果' : '生成完成',
-        steps: finishSteps(prev.steps, 'done'),
+        message: result.incomplete
+          ? `已保留部分产物：${result.incompleteReason || '后续阶段未完成'}`
+          : result.fallback
+            ? `已生成占位图：${result.fallbackReason || 'AI 图像生成未完成'}`
+            : recovered ? '已恢复上次生成结果' : '生成完成',
+        steps: settleGenerationSteps(prev.steps, result),
       }));
       generationRequestRef.current = null;
       clearActiveGeneration(taskId);
       void refreshWorks();
+      if (work && requestProjectId && requestProjectId === projectIdRef.current) {
+        const isCurrent = () => mountedRef.current && projectIdRef.current === requestProjectId
+          && projectVersionRef.current === projectVersion;
+        void (async () => {
+          try {
+            if (!isCurrent()) return;
+            await apiClient.updateProject(requestProjectId, { work_id: work.id });
+            if (isCurrent()) await refreshProject();
+          } catch (err) {
+            if (isCurrent()) {
+              setProjectError(`生成已完成，项目关联失败：${err instanceof Error ? err.message : '网络异常'}`);
+            }
+          }
+        })();
+      }
     },
-    [upsertWork, refreshWorks, setStage],
+    [upsertWork, refreshWorks, refreshProject, setStage],
   );
 
   // ---------- 首次加载：后端历史 + 草稿 ----------
@@ -493,7 +658,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         apiClient.getCharacters(WORKBENCH_READ_TIMEOUT_MS),
         apiClient.getLatestGeneration({ timeoutMs: WORKBENCH_READ_TIMEOUT_MS, throwOnError: true }),
         apiClient.listGenerations(50, { timeoutMs: WORKBENCH_READ_TIMEOUT_MS, throwOnError: true }),
-        apiClient.getSettings(WORKBENCH_READ_TIMEOUT_MS),
+        apiClient.getSettings(WORKBENCH_READ_TIMEOUT_MS, false),
       ]);
       if (cancelled) return;
       const [charsResult, latestResult, recordsResult, settingsResult] = results;
@@ -594,9 +759,23 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     current?.id,
   ]);
 
+  useEffect(() => {
+    function applyManualLayers(event: Event) {
+      const { sourceDir, layersDir } = (event as CustomEvent).detail ?? {};
+      if (!sourceDir || typeof layersDir !== 'string' || !layersDir) return;
+      setWorks(prev => prev.map(work => work.id === current?.id && work.layersDir === sourceDir
+        ? { ...work, layersDir, models: [], model3Json: '', model3Url: '', modelDir: '', psdPath: '', psdUrl: '' }
+        : work));
+    }
+    window.addEventListener('manual-layers-saved', applyManualLayers);
+    return () => window.removeEventListener('manual-layers-saved', applyManualLayers);
+  }, [current?.id]);
+
   // ---------- 图层索引 ----------
   useEffect(() => {
     const dir = current?.layersDir || '';
+    setLoadedLayersDir('');
+    setLayerSaveState({ busy: false, message: null });
     if (!dir) {
       setLayers([]);
       setLayersPreviewUrl('');
@@ -613,14 +792,20 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       .listLayers(dir)
       .then((index) => {
         if (cancelled) return;
+        const actualWidth = index.canvas_width || width;
+        const actualHeight = index.canvas_height || height;
+        if (actualWidth !== width || actualHeight !== height) {
+          setWorks((prev) => prev.map((work) => work.layersDir === dir ? { ...work, width: actualWidth, height: actualHeight } : work));
+        }
         const ordered = [...index.layers].sort((a, b) => (a.draw_index ?? 0) - (b.draw_index ?? 0));
         setLayers(
           toLayerInfo(
-            ordered.map((entry) => ({ name: entry.name, url: entry.url })),
-            width,
-            height,
+            ordered,
+            actualWidth,
+            actualHeight,
           ),
         );
+        setLoadedLayersDir(dir);
         setLayersPreviewUrl(index.preview_url || '');
         setSelectedLayerId(null);
       })
@@ -744,7 +929,10 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   /** 「已有图片」链路：登记作品 → 选中它 → 直接进分层阶段。 */
   const startFromImage = useCallback(
     async (imagePath: string, name = '', category = '') => {
-      const record = await apiClient.createWork(imagePath, name, category);
+      const id = projectIdRef.current;
+      const version = projectVersionRef.current;
+      const record = await apiClient.createWork(imagePath, name, category, id || undefined);
+      if (projectIdRef.current !== id || projectVersionRef.current !== version) return null;
       const work = record ? workFromRecord(record) : null;
       if (work) {
         upsertWork(work);
@@ -753,10 +941,11 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         setCharacterId(work.characterId);
         setSourceFileState(null);
         setStage('layers');
+        await associateWork(id, work.id, version);
       }
       return work;
     },
-    [upsertWork, setStage, setSourceFileState],
+    [upsertWork, setStage, setSourceFileState, associateWork],
   );
 
   // ---------- 生成 / 恢复 ----------
@@ -764,7 +953,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     async (sourceRequest: GenerationRequest) => {
       if (generationRunningRef.current) return;
       const request = { ...sourceRequest, prompt: sourceRequest.prompt.trim() };
-      if (!request.prompt) return;
+      if (!request.prompt || (request.projectId || '') !== projectIdRef.current) return;
+      const projectVersion = projectVersionRef.current;
 
       const runId = ++generationRunRef.current;
       localGenerationStartedRef.current = true;
@@ -789,7 +979,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         recovered: false,
       });
 
-      const isCurrent = () => generationRunRef.current === runId && mountedRef.current;
+      const isCurrent = () => generationRunRef.current === runId && mountedRef.current
+        && projectIdRef.current === (request.projectId || '') && projectVersionRef.current === projectVersion;
       try {
         const result = await apiClient.generateStream(
           request,
@@ -855,6 +1046,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     const { width, height } = canvasSize(canvasPreset);
     const request: GenerationRequest = {
       prompt: text,
+      projectId: projectId || undefined,
       negativePrompt: negativePrompt.trim() || undefined,
       width,
       height,
@@ -870,6 +1062,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     };
     await executeGeneration(request);
   }, [
+    projectId,
     prompt,
     negativePrompt,
     canvasPreset,
@@ -913,14 +1106,17 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   // 挂载恢复：只 GET 既有任务，不重新 POST。StrictMode 第二次 effect 会接管
   // 同一 taskId；第一次的 cancelled/ref 检查保证只有一个轮询能结算结果。
   useEffect(() => {
-    if (!hydrated || localGenerationStartedRef.current) return;
+    if (!hydrated || !router.isReady || localGenerationStartedRef.current) return;
     const stored = readActiveGeneration();
     if (!stored) return;
     const { taskId, request } = stored;
+    if ((request.projectId || '') !== projectId) return;
+    const projectVersion = projectVersionRef.current;
     const runId = ++generationRunRef.current;
     const controller = new AbortController();
     let cancelled = false;
-    const isCurrent = () => !cancelled && !controller.signal.aborted && generationRunRef.current === runId;
+    const isCurrent = () => !cancelled && !controller.signal.aborted && generationRunRef.current === runId
+      && projectIdRef.current === (request.projectId || '') && projectVersionRef.current === projectVersion;
 
     generationTaskRef.current = taskId;
     generationRequestRef.current = request;
@@ -1044,7 +1240,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     };
     // hydrated 只在首屏历史加载完成后翻转一次；恢复不能因 prompt/stage 变化重启。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hydrated]);
+  }, [hydrated, router.isReady, projectId]);
 
   // 存储损坏单独清理，且不依赖恢复请求；没有活动记录时不产生任何 GET/POST。
   useEffect(() => {
@@ -1084,6 +1280,17 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const saveLayers = useCallback(async () => {
+    if (!current?.layersDir || loadedLayersDir !== current.layersDir || layersLoading || layerSaveState.busy) return;
+    setLayerSaveState({ busy: true, message: null });
+    try {
+      await apiClient.saveLayerEdits(current.layersDir, layers.map(({ name, visible, opacity }) => ({ name, visible, opacity })), current.width || 1024, current.height || 1024);
+      setLayerSaveState({ busy: false, message: '图层顺序、显隐和透明度已保存。' });
+    } catch (err) {
+      setLayerSaveState({ busy: false, message: err instanceof Error ? err.message : '保存图层失败' });
+    }
+  }, [current, layers, layerSaveState.busy, loadedLayersDir, layersLoading]);
+
   const setSegmentationMethod = useCallback((method: SegmentationMethod) => {
     setSegmentation((prev) => ({ ...prev, method }));
   }, []);
@@ -1096,6 +1303,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const runSegmentation = useCallback(async () => {
     if (segmentation.running) return;
     const work = current;
+    const id = projectIdRef.current;
+    const version = projectVersionRef.current;
+    const isCurrent = () => mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version;
     const upload = sourceUpload;
     setSegmentation((prev) => ({ ...prev, running: true, error: null }));
     try {
@@ -1119,15 +1329,18 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       let registeredCategory = '';
       if (!work) {
         try {
-          const created = await apiClient.createWork(imagePath);
+          const created = await apiClient.createWork(imagePath, '', '', id || undefined);
           registeredId = created?.id || '';
           registeredName = created?.name || '';
           registeredCategory = created?.category || '';
-        } catch {
+        } catch (err) {
+          if (id) throw err;
           registeredId = '';
         }
       }
-      const result: SegmentResult = await apiClient.segmentImage(imagePath, segmentation.method);
+      if (!isCurrent()) return;
+      const result: SegmentResult = await apiClient.segmentImage(imagePath, segmentation.method, id || undefined);
+      if (!isCurrent()) return;
       const width = upload?.width || work?.width || 1024;
       const height = upload?.height || work?.height || 1024;
       setLayers(toLayerInfo(result.layers || [], width, height));
@@ -1194,16 +1407,18 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       setSourceFileState(null);
       setLayersReloadKey((key) => key + 1);
       setStage('layers');
+      await associateWork(id, nextWork.id, version);
       void refreshWorks();
     } catch (err) {
+      if (!isCurrent()) return;
       setSegmentation((prev) => ({
         ...prev,
         error: err instanceof Error ? err.message : '分层失败',
       }));
     } finally {
-      setSegmentation((prev) => ({ ...prev, running: false }));
+      if (isCurrent()) setSegmentation((prev) => ({ ...prev, running: false }));
     }
-  }, [segmentation.running, segmentation.method, current, sourceUpload, upsertWork, setStage, setSourceFileState]);
+  }, [segmentation.running, segmentation.method, current, sourceUpload, upsertWork, setStage, setSourceFileState, associateWork, refreshWorks]);
 
   const applyImportResult = useCallback(
     (result: ImportResult) => {
@@ -1255,39 +1470,52 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const importPSD = useCallback(
     async (file: File | null) => {
       if (!file || segmentation.importing) return;
+      const id = projectIdRef.current;
+      const version = projectVersionRef.current;
+      const isCurrent = () => mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version;
       setSegmentation((prev) => ({ ...prev, importing: true, error: null }));
       try {
-        const result = await apiClient.importPSD(file, segmentation.importPreset);
+        // 把当前项目透传给后端：导入产物会去重追加进项目 links（layers_dirs/psd_paths）。
+        const result = await apiClient.importPSD(file, segmentation.importPreset, id || undefined);
+        if (!isCurrent()) return;
         applyImportResult(result);
+        if (id) await refreshProject();
       } catch (err) {
+        if (!isCurrent()) return;
         setSegmentation((prev) => ({
           ...prev,
           error: err instanceof Error ? err.message : 'PSD 导入失败',
         }));
       } finally {
-        setSegmentation((prev) => ({ ...prev, importing: false }));
+        if (isCurrent()) setSegmentation((prev) => ({ ...prev, importing: false }));
       }
     },
-    [segmentation.importing, segmentation.importPreset, applyImportResult],
+    [segmentation.importing, segmentation.importPreset, applyImportResult, refreshProject],
   );
 
   const importPNGs = useCallback(
     async (files: FileList | null) => {
       if (!files || files.length === 0 || segmentation.importing) return;
+      const id = projectIdRef.current;
+      const version = projectVersionRef.current;
+      const isCurrent = () => mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version;
       setSegmentation((prev) => ({ ...prev, importing: true, error: null }));
       try {
-        const result = await apiClient.importPNGs(Array.from(files));
+        const result = await apiClient.importPNGs(Array.from(files), id || undefined);
+        if (!isCurrent()) return;
         applyImportResult(result);
+        if (id) await refreshProject();
       } catch (err) {
+        if (!isCurrent()) return;
         setSegmentation((prev) => ({
           ...prev,
           error: err instanceof Error ? err.message : 'PNG 导入失败',
         }));
       } finally {
-        setSegmentation((prev) => ({ ...prev, importing: false }));
+        if (isCurrent()) setSegmentation((prev) => ({ ...prev, importing: false }));
       }
     },
-    [segmentation.importing, applyImportResult],
+    [segmentation.importing, applyImportResult, refreshProject],
   );
 
   // ---------- 导出 ----------
@@ -1307,6 +1535,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   const startExport = useCallback(async (modelName?: string) => {
     const work = current;
+    const id = projectIdRef.current;
+    const version = projectVersionRef.current;
+    const isCurrent = () => mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version;
     if (!work) {
       setExportState((prev) => ({ ...prev, error: '先选择一个作品再导出。' }));
       return;
@@ -1329,12 +1560,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     const characterName =
       (work.characterId && characters.find((item) => item.id === work.characterId)?.name) || '当前作品';
     const startedAt = new Date().toISOString();
+    const jobId = `export_${crypto.randomUUID()}`;
     setExportState((prev) => ({
       ...prev,
       error: null,
       blocker: '',
       job: {
-        id: `job-${Date.now()}`,
+        id: jobId,
         characterId: work.characterId,
         characterName,
         formats,
@@ -1349,15 +1581,14 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     try {
       ws = new WebSocket(getBackendWsUrl('/api/ws'));
       ws.onmessage = (ev) => {
+        if (!isCurrent()) return;
         try {
-          const msg = JSON.parse(ev.data) as { type?: string; progress?: number };
-          if (msg.type === 'progress' && typeof msg.progress === 'number' && msg.progress > 0) {
-            setExportState((prev) =>
-              prev.job && prev.job.status === 'processing'
-                ? { ...prev, job: { ...prev.job, progress: Math.min(99, msg.progress!) } }
-                : prev,
-            );
-          }
+          const msg: unknown = JSON.parse(ev.data);
+          setExportState((prev) =>
+            prev.job?.id === jobId && prev.job.status === 'processing'
+              ? { ...prev, job: { ...prev.job, progress: exportProgress(msg, jobId, prev.job.progress) } }
+              : prev,
+          );
         } catch {
           /* 忽略坏帧 */
         }
@@ -1378,21 +1609,25 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
     try {
       for (const format of formats) {
+        if (!isCurrent()) return;
         try {
           if (format === 'psd') {
-            // PSD 分层规划基于立绘本身：传的是主图路径，不是分层目录。
-            const psd = await apiClient.exportPSDPlan(work.imagePath);
+            if (!work.layersDir || loadedLayersDir !== work.layersDir || layers.length === 0 || layersLoading) {
+              throw new Error('请先读取当前作品的真实图层后再导出 PSD。');
+            }
+            const psd = await apiClient.exportPSDPlan(work.imagePath, false, {
+              layers_dir: work.layersDir,
+              layers: layers.map(({ name, visible, opacity }) => ({ name, visible, opacity })),
+              canvas_width: work.width || 1024,
+              canvas_height: work.height || 1024,
+            }, id || undefined);
             if (!psd.success) throw new Error('PSD 分层方案生成失败');
-            const summary = JSON.stringify(
-              { layers: psd.layers, plan: psd.plan, plan_dir: psd.plan_dir, applied: psd.applied },
-              null,
-              2,
-            );
+            if (!psd.psd_path) throw new Error('PSD 导出未返回真实文件。');
             downloads.push({
               format,
-              filename: `${safeFileName(characterName)}_psd-plan.json`,
-              size: summary.length,
-              url: `data:application/json;charset=utf-8,${encodeURIComponent(summary)}`,
+              filename: `${safeFileName(characterName)}.psd`,
+              size: 0,
+              url: outputUrlFromPath(psd.psd_path),
             });
             if (psd.psd_path) {
               psdPath = psd.psd_path;
@@ -1403,7 +1638,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
               work.characterId || '',
               format,
               work.layersDir || undefined,
-              { workId: work.id, modelName: (modelName || work.name || '').trim() || undefined },
+              { workId: work.id, modelName: (modelName || work.name || '').trim() || undefined, taskId: jobId, projectId: id || undefined },
             );
             if (!result.success) {
               throw new Error(result.blocker || '模型导出失败');
@@ -1444,8 +1679,11 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       }
     }
 
+    if (!isCurrent()) return;
+    if (downloads.length && id) await associateWork(id, work.id, version);
+    if (!isCurrent()) return;
     const completed: ExportJob = {
-      id: `job-${Date.now()}`,
+      id: jobId,
       characterId: work.characterId,
       characterName,
       formats,
@@ -1480,10 +1718,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     }
     // 后端已把模型挂到作品下（多模型），回源一次让模型库/预览立刻看到。
     void refreshWorks();
-  }, [current, characters, exportState.formats, exportState.job?.status, refreshWorks]);
+  }, [current, characters, exportState.formats, exportState.job?.status, refreshWorks, associateWork, layers, layersLoading, loadedLayersDir]);
 
   const downloadExport = useCallback(
     async (download: ExportDownload) => {
+      const id = projectIdRef.current;
+      const version = projectVersionRef.current;
+      const isCurrent = () => mountedRef.current && projectIdRef.current === id && projectVersionRef.current === version;
       if (download.modelDir) {
         if (exportState.packingFormat) return;
         setExportState((prev) => ({ ...prev, packingFormat: download.format }));
@@ -1491,8 +1732,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         try {
           const { blob, filename } = await apiClient.exportModelZip(
             download.characterId || current?.characterId || '',
-            { modelDir: download.modelDir },
+            { modelDir: download.modelDir, projectId: id || undefined },
           );
+          if (!isCurrent()) return;
           objectUrl = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = objectUrl;
@@ -1501,6 +1743,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
           setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
         } catch (err) {
           if (objectUrl) URL.revokeObjectURL(objectUrl);
+          if (!isCurrent()) return;
           const message = err instanceof Error ? err.message : 'zip 打包下载失败';
           // 下载被后端拒绝（例如层序闸门）时，这次导出不能继续显示「完成」：
           // 唯一的交付物拿不到，成功结论就是假的。
@@ -1512,7 +1755,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
               : prev.job,
           }));
         } finally {
-          setExportState((prev) => ({ ...prev, packingFormat: null }));
+          if (isCurrent()) setExportState((prev) => ({ ...prev, packingFormat: null }));
         }
         return;
       }
@@ -1525,6 +1768,25 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   );
 
   // ---------- 桌宠 ----------
+  useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      try {
+        const status = await apiClient.desktopStatus();
+        if (!cancelled) setPet((prev) => ({
+          ...prev,
+          running: status.deployed,
+          message: prev.running && !status.deployed && !prev.busy ? '桌宠窗口已退出。' : prev.message,
+        }));
+      } catch {
+        if (!cancelled) setPet((prev) => ({ ...prev, running: undefined }));
+      }
+    };
+    void check();
+    const timer = window.setInterval(() => void check(), 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, []);
+
   const launchPet = useCallback(async () => {
     if (pet.busy) return;
     const modelDir = current?.modelDir || '';
@@ -1535,7 +1797,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     setPet({ busy: true, message: '正在验收模型并启动桌宠…' });
     try {
       await apiClient.deployDesktop(modelDir);
-      setPet({ busy: false, message: '桌宠已启动并通过首帧验收；透明外观请在桌面确认。' });
+      setPet({ busy: false, running: true, message: '桌宠已启动并通过首帧验收；透明外观请在桌面确认。' });
     } catch (err) {
       setPet({ busy: false, message: err instanceof Error ? err.message : '桌宠启动失败' });
     }
@@ -1547,6 +1809,11 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<WorkbenchValue>(
     () => ({
+      currentProject,
+      projectError,
+      openProject,
+      refreshProject,
+      setProjectStage,
       hydrated,
       works,
       worksLoading,
@@ -1600,6 +1867,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       updateLayer,
       toggleLayerVisibility,
       moveLayer,
+      saveLayers,
+      layerSaveState,
       sourceUpload,
       setSourceFile: setSourceFileState,
       segmentation,
@@ -1617,6 +1886,11 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       launchPet,
     }),
     [
+      currentProject,
+      projectError,
+      openProject,
+      refreshProject,
+      setProjectStage,
       hydrated,
       works,
       worksLoading,
@@ -1659,6 +1933,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       updateLayer,
       toggleLayerVisibility,
       moveLayer,
+      saveLayers,
+      layerSaveState,
       sourceUpload,
       setSourceFileState,
       segmentation,

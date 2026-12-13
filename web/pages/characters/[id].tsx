@@ -56,6 +56,7 @@ const CharacterDetailPage: NextPage = () => {
   const [form, setForm] = useState<Partial<Character>>({});
   const [dirty, setDirty] = useState(false);
   const [latestRecord, setLatestRecord] = useState<LatestGeneration | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   // 立绘在应用内弹窗查看，不新开窗口（桌面壳下 target=_blank 会被系统浏览器接管）
   const [imagePreview, setImagePreview] = useState(false);
 
@@ -70,7 +71,7 @@ const CharacterDetailPage: NextPage = () => {
     apiClient
       .getLatestGeneration()
       .then(setLatestRecord)
-      .catch(() => setLatestRecord(null));
+      .catch((err) => setHistoryError(err instanceof Error ? err.message : '生成历史加载失败'));
   }, []);
 
   useEffect(() => {
@@ -78,15 +79,19 @@ const CharacterDetailPage: NextPage = () => {
     let cancelled = false;
     (async () => {
       setLoading(true);
+      setError(null);
+      setCharacter(null);
+      setDirty(false);
       try {
-        const c = await apiClient.getCharacter(id).catch(() => null);
+        const c = await apiClient.getCharacter(id);
         if (cancelled) return;
         if (!c) {
-          // 后端不可达或角色不存在时如实反映，不伪造角色数据误导用户
-          setError('无法加载角色数据。请确认后端服务已启动，或该角色 ID 是否存在。');
+          setError('角色不存在。');
         } else {
           setCharacter(c);
         }
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : '角色加载失败');
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -428,13 +433,13 @@ const CharacterDetailPage: NextPage = () => {
             <h2 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
               <Clock className="w-4 h-4 text-pink-400" /> Generation history
             </h2>
+            {historyError && <p role="alert" className="text-sm text-red-300 mb-3">{historyError}</p>}
             <ol className="relative border-l border-gray-800 ml-2 space-y-4">
-              {latestRecord ? (
+              {latestRecord && latestRecord.character_id === id ? (
                 <li className="ml-4">
                   <span className="absolute -left-1.5 w-3 h-3 rounded-full bg-gradient-to-br from-pink-500 to-purple-600 border-2 border-[#0f0f13]" />
                   <p className="text-xs text-gray-300">
                     最近一次生成
-                    {latestRecord.character_id && latestRecord.character_id !== id ? '（属于其他角色）' : ''}
                   </p>
                   <p className="text-[11px] text-gray-500 mt-0.5 break-all">
                     {latestRecord.created_at || '—'} · 分层 {latestRecord.layer_count || 0} 层 ·{' '}
@@ -464,8 +469,8 @@ const CharacterDetailPage: NextPage = () => {
                 </li>
               ) : (
                 <li className="ml-4">
-                  <p className="text-xs text-gray-500">还没有生成记录。</p>
-                  <p className="text-[11px] text-gray-600 mt-0.5">在「Generate」页完成一次生成后，产物会显示在这里。</p>
+                  <p className="text-xs text-gray-500">{historyError ? '生成历史暂时无法读取。' : '暂无属于该角色的最近生成记录。'}</p>
+                  <p className="text-[11px] text-gray-600 mt-0.5">目前仅展示全局最近一条记录中归属于该角色的产物。</p>
                 </li>
               )}
             </ol>

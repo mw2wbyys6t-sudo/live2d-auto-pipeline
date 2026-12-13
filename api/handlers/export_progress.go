@@ -27,7 +27,7 @@ type exportStageReporter struct {
 
 // newExportStageReporter 为一次导出建跟踪器。Hub 未启用（wsHub == nil，
 // 例如纯单测）时返回 nil，调用方原样退回阻塞路径。
-func (h *Handler) newExportStageReporter() *exportStageReporter {
+func (h *Handler) newExportStageReporter(clientTaskID ...string) *exportStageReporter {
 	if h == nil || h.wsHub == nil {
 		return nil
 	}
@@ -35,6 +35,9 @@ func (h *Handler) newExportStageReporter() *exportStageReporter {
 	reporter := &exportStageReporter{
 		jobID:   fmt.Sprintf("export_%d", time.Now().UnixNano()),
 		publish: func(msg models.WSMessage) { hub.Publish(msg) },
+	}
+	if len(clientTaskID) > 0 && clientTaskID[0] != "" {
+		reporter.jobID = clientTaskID[0]
 	}
 	reporter.tracker = services.NewStageTracker(reporter.jobID, reporter.onStage)
 	return reporter
@@ -71,8 +74,8 @@ func stageMessage(evt services.StageEvent) string {
 // 返回值与 pythonBridge.ExportLive2DModel 一致（含错误类型），因此
 // exportFailureResponse / exportResponseData 的行为不受影响。
 func (h *Handler) exportLive2DModelTracked(ctx context.Context, characterID, layersDir,
-	outputDir string) (map[string]interface{}, error) {
-	reporter := h.newExportStageReporter()
+	outputDir string, clientTaskID ...string) (map[string]interface{}, error) {
+	reporter := h.newExportStageReporter(clientTaskID...)
 	if reporter == nil {
 		return h.pythonBridge.ExportLive2DModel(ctx, characterID, layersDir, outputDir)
 	}

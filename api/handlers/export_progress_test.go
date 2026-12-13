@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"live2d-api/config"
 	"live2d-api/models"
 	"live2d-api/services"
@@ -243,6 +246,77 @@ func TestExportProgressWireShape(t *testing.T) {
 		if _, ok := data[key]; !ok {
 			t.Errorf("data.%s 缺失: %s", key, raw)
 		}
+	}
+}
+
+func TestExportStageReporterTaskID(t *testing.T) {
+	h := &Handler{wsHub: services.NewWSHub()}
+	for _, args := range [][]string{nil, {""}, {"export_client-123"}} {
+		r := h.newExportStageReporter(args...)
+		if r == nil {
+			t.Fatal("有 Hub 时应创建 reporter")
+		}
+		if len(args) > 0 && args[0] != "" {
+			if r.jobID != args[0] {
+				t.Fatalf("task ID = %q, want %q", r.jobID, args[0])
+			}
+		} else if !strings.HasPrefix(r.jobID, "export_") || !services.ValidGenerationTaskID(r.jobID) {
+			t.Fatalf("无指定 ID 时应生成合法 export ID: %q", r.jobID)
+		}
+		var sent []models.WSMessage
+		r.publish = func(msg models.WSMessage) { sent = append(sent, msg) }
+		r.finish(readyResult(true, ""), nil)
+		if len(sent) == 0 {
+			t.Fatal("缺少终端进度消息")
+		}
+		for _, msg := range sent {
+			if msg.TaskID != r.jobID {
+				t.Fatalf("消息 task ID = %q, want %q", msg.TaskID, r.jobID)
+			}
+		}
+	}
+}
+
+func TestExportLive2DClientTaskID(t *testing.T) {
+	for _, id := range []string{"../bad", "has space", strings.Repeat("x", 81), "export_client-123", ""} {
+		t.Run(id, func(t *testing.T) {
+			called := false
+			h := &Handler{cfg: &config.Config{Output: config.OutputConfig{BaseDir: t.TempDir()}},
+				exportModel: func(context.Context, string, string, string) (map[string]interface{}, error) {
+					called = true
+					return readyResult(false, "test blocker"), nil
+				}}
+			payload, err := json.Marshal(map[string]string{"client_task_id": id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			router := gin.New()
+			router.POST("/export", h.ExportLive2D)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/export", strings.NewReader(string(payload))))
+			if id != "" && !services.ValidGenerationTaskID(id) {
+				if w.Code != http.StatusBadRequest || called {
+					t.Fatalf("非法 ID 未提前拒绝: status=%d called=%v body=%s", w.Code, called, w.Body.String())
+				}
+				return
+			}
+			if w.Code != http.StatusUnprocessableEntity || !called {
+				t.Fatalf("合法请求未调用原 hook: status=%d called=%v body=%s", w.Code, called, w.Body.String())
+			}
+			var response struct {
+				Data map[string]interface{} `json:"data"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if id == "" {
+				if _, exists := response.Data["task_id"]; exists {
+					t.Fatal("旧请求不应新增 task_id")
+				}
+			} else if response.Data["task_id"] != id {
+				t.Fatalf("响应 task_id = %v, want %q", response.Data["task_id"], id)
+			}
+		})
 	}
 }
 

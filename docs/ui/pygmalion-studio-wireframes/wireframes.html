@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Pygmalion Studio 界面草图（线框）</title>
+<style>
+:root{--bg:#0f0f14;--p:#1a1a23;--p2:#24242f;--l:#2c2c38;--t:#e8e6f0;--m:#9a97a8;--w:#6b6880;--u:#8b7cf6;--b:#5aa9ff;--k:#d993e8;--c:#4fd1d9;--ph:#26262f}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:var(--bg);color:var(--t);font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+body.single{padding:0}
+body.single .board{margin:0}
+body.single .note{display:none}
+h1{font-size:20px;margin:0 0 6px}
+.lead{color:var(--m);max-width:1100px;margin:0 0 14px}
+.toc{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.toc a{color:var(--b);text-decoration:none;border:1px solid var(--l);border-radius:12px;padding:2px 10px;font-size:12px}
+.board{margin:28px auto 36px;width:1280px}
+.board h2{font-size:15px;margin:0 0 8px}
+.board .note{color:var(--m);font-size:12px;margin:6px 0 0}
+.app{position:relative;display:grid;grid-template-columns:188px 1fr;grid-template-rows:30px 36px 1fr 26px;width:1280px;height:800px;background:#15151c;border:1px solid var(--l);overflow:hidden}
+.menu{grid-column:1/3;grid-row:1;display:flex;align-items:center;gap:14px;padding:0 12px;border-bottom:1px solid var(--l);background:#1b1b24;font-size:12px;color:var(--m)}
+.menu .brand{color:#fff;font-weight:600;margin-right:10px}
+.side{grid-column:1;grid-row:2/5;display:flex;flex-direction:column;gap:2px;padding:10px 8px;border-right:1px solid var(--l);background:#14141b}
+.tool{grid-column:2;grid-row:2;display:flex;align-items:center;gap:8px;padding:0 10px;border-bottom:1px solid var(--l);background:#181820;min-width:0}
+.main{grid-column:2;grid-row:3;display:flex;min-height:0;min-width:0}
+.main.pad{padding:14px;gap:10px}
+.status{grid-column:2;grid-row:4;display:flex;gap:16px;align-items:center;padding:0 14px;border-top:1px solid var(--l);color:var(--m);font-size:12px}
+.nav{display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:6px;color:var(--m)}
+.nav i{width:6px;height:6px;border-radius:50%;background:var(--w);flex:none}
+.nav.on{background:#2a2440;color:#fff;box-shadow:inset 2px 0 0 var(--u)}
+.nav .n{font-size:10px;color:var(--w)}
+.mode{display:flex;border:1px solid var(--l);border-radius:14px}
+.mode span{padding:3px 12px;color:var(--m)}
+.mode .on{background:var(--u);color:#14121c;font-weight:600}
+.panel{display:flex;flex-direction:column;gap:8px;min-height:0;min-width:0;padding:10px;background:var(--p);border:1px solid var(--l);border-radius:8px}
+.panel h4{margin:0;font-size:12px;font-weight:600;color:var(--m)}
+.row{display:flex;flex:1;gap:10px;min-height:0}
+.col{display:flex;flex-direction:column;gap:10px;min-height:0;min-width:0}
+.fill{flex:1;min-width:0;min-height:0}.r{margin-left:auto}
+.u-row{display:flex;gap:8px;align-items:center}
+.g2,.g3,.g4{display:grid;gap:10px;flex:1;min-height:0}.g2{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:repeat(3,1fr)}.g4{grid-template-columns:repeat(4,1fr)}
+.btn{display:inline-block;padding:5px 12px;border:1px solid var(--l);border-radius:6px;background:var(--p2);color:var(--t);font-size:12px}
+.btn.p{background:var(--u);border-color:var(--u);color:#14121c;font-weight:600}
+.chip{display:inline-block;padding:1px 8px;border:1px solid var(--l);border-radius:10px;background:var(--p2);color:var(--m);font-size:11px}
+.chip.b{color:var(--b);border-color:#2d4a6e}.chip.c{color:var(--c);border-color:#2d5c60}.chip.k{color:var(--k);border-color:#5a3a5e}
+.inp{display:flex;align-items:center;height:28px;padding:0 10px;border:1px solid var(--l);border-radius:6px;background:#12121a;color:var(--m);font-size:12px}
+.ph{display:flex;align-items:center;justify-content:center;text-align:center;border:1px dashed var(--w);border-radius:6px;color:var(--m);font-size:12px;background:repeating-linear-gradient(135deg,var(--ph) 0 10px,#2a2a34 10px 20px)}
+.bar{height:6px;border-radius:3px;background:#26262f;overflow:hidden}.bar i{display:block;height:100%;background:var(--b)}
+.li{display:flex;align-items:center;gap:8px;padding:4px 6px;border-radius:6px;font-size:12px}
+.li.on{background:#2a2440}
+.li b{display:block;width:28px;height:28px;border-radius:4px;flex:none;background:var(--ph)}
+.li .sw{margin-left:auto;width:22px;height:12px;border-radius:6px;background:#33333f}.li .sw.on{background:var(--c)}
+.card{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:8px;background:var(--p);border:1px solid var(--l);border-radius:8px}
+.kv{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--m)}
+.kv b{color:var(--t);font-weight:500;flex:none;text-align:right}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{padding:6px 8px;border-bottom:1px solid var(--l);text-align:left;color:var(--m)}th{color:var(--w);font-weight:500}
+.ghost{border:1px dashed var(--w)}
+.txt{color:var(--m);font-size:12px}
+.dock{display:flex;flex-direction:column;gap:12px;min-height:0;padding:10px;background:var(--p);border-right:1px solid var(--l);overflow:hidden}
+.dock.right{border-right:0;border-left:1px solid var(--l)}
+.grp{display:flex;flex-direction:column;gap:6px;min-height:0}
+.grp h4{margin:0;font-size:12px;font-weight:600;color:var(--m)}
+.grp .chip{align-self:flex-start}
+.li small{font-size:11px}
+.center{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+.chead{display:flex;align-items:center;gap:6px;padding:8px 10px 0;flex:none}
+.cv{flex:1;margin:10px;min-height:0}
+.bot{flex:none;border-top:1px solid var(--l);background:#17171f;padding:8px 10px;display:flex;flex-direction:column;gap:4px}
+.tab{padding:4px 12px;color:var(--m);border-bottom:2px solid transparent;border-radius:6px 6px 0 0}
+.tab.on{color:#fff;border-color:var(--u);background:#22222c}
+.sep{width:1px;height:18px;background:var(--l);margin:0 2px}
+.tbtn{padding:3px 9px;border:1px solid transparent;border-radius:5px;color:var(--m);font-size:12px}
+.tbtn.on{background:#2a2440;color:#fff;border-color:#3a3560}
+.flow{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+.fs{border:1px solid var(--l);border-radius:6px;padding:8px;background:var(--p2)}
+.fs small{display:block;color:var(--w);font-size:11px}
+.sld{display:grid;grid-template-columns:84px 1fr 40px;align-items:center;gap:8px;font-size:12px;color:var(--m)}
+.sld .tr2{position:relative;height:14px;background:#26262f;border-radius:7px}
+.sld .tr2 i{position:absolute;top:3px;width:8px;height:8px;border-radius:50%;background:var(--u)}
+.sld .tr2 u{position:absolute;top:5px;width:4px;height:4px;border-radius:50%;background:var(--c)}
+.kf{position:relative;flex:1;height:18px;background:#20202a;border-radius:4px}
+.kf i{position:absolute;top:5px;width:9px;height:9px;background:var(--u);transform:rotate(45deg);border-radius:1px}
+.kf u{position:absolute;top:-4px;bottom:-4px;width:1px;background:var(--k);left:38%}
+.ck{display:flex;align-items:center;gap:8px;padding:4px 6px;font-size:12px;border-radius:6px}
+.ck.on{background:#2a2440}
+.ck i{width:8px;height:8px;border-radius:50%;flex:none;background:var(--w)}
+.ck i.ok{background:#7fd6a0}.ck i.warn{background:#e6c069}.ck i.bad{background:#ef8a8a}
+.ok{color:#7fd6a0}.warn{color:#e6c069}.bad{color:#ef8a8a}
+.mask{position:absolute;left:188px;top:66px;right:0;bottom:26px;background:rgba(8,8,12,.66);display:flex;align-items:center;justify-content:center}
+.dlg{width:820px;background:#1d1d27;border:1px solid #3a3a48;border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;box-shadow:0 18px 50px rgba(0,0,0,.5)}
+.dlg .tt{display:flex;align-items:center;justify-content:space-between;font-weight:600}
+.dlg .bd{display:flex;gap:12px;min-height:0}
+.dlg .types{width:170px;display:flex;flex-direction:column;gap:4px}
+.dlg .body{flex:1;display:flex;flex-direction:column;gap:10px;min-width:0}
+.dlg .ft{display:flex;justify-content:flex-end;gap:8px;border-top:1px solid var(--l);padding-top:10px}
+ul{margin:0;padding-left:18px;color:var(--m);font-size:12px}
+</style>
+</head>
+<body>
+<h1>Pygmalion Studio 界面草图（线框）v4</h1>
+<p class="lead">线框图用于确认布局和信息层级，不是最终视觉稿。灰色斜线块表示真实角色内容（立绘、模型）的显示位置。界面按专业软件布局：菜单栏、工具栏、左侧结构或工具面板、中间画布、右侧属性面板、底部面板、状态栏。s03 至 s07 是同一个工作区的五个模式。</p>
+<nav class="toc">
+<a href="#s01">首页</a><a href="#s02">我的项目</a><a href="#s03">工作区·角色创作</a><a href="#s04">工作区·图层</a><a href="#s05">工作区·建模</a><a href="#s06">工作区·动画</a><a href="#s07">工作区·调试</a><a href="#s08">导出对话框</a><a href="#s09">桌宠</a><a href="#s10">语音</a><a href="#s11">资源中心</a><a href="#s12">任务中心</a><a href="#s13">设置</a>
+</nav>
+
+<section class="board" id="s01">
+<h2>s01 首页 · 项目介绍</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="首页"></div>
+<div class="tool"><span class="txt">首页</span><span class="chip r">版本：开发中</span></div>
+<div class="main pad">
+<div class="col" style="flex:3">
+<div class="panel"><h4>这是什么</h4>
+<p class="txt" style="margin:0;font-size:13px;line-height:1.7;color:var(--t)">Pygmalion Studio 是一款专业的 Live2D 角色制作软件。从一张立绘开始，在一个工作区里完成图层拆分、Live2D 建模、动画和调试，然后导出可以在其他软件中使用的 Live2D 模型包。</p>
+<p class="txt" style="margin:0;line-height:1.7">AI 可以自动生成立绘，用自研的统一分层模型拆分图层，再自动绑定、搭建模型。你也可以随时接手：手工修图、拆分与合并图层、调整网格和关键帧，并在调试模式里逐项检查。手工修改会被保留，不会被自动流程覆盖。</p>
+</div>
+<div class="panel"><h4>制作流程</h4>
+<div class="flow">
+<div class="fs"><small>1</small>立绘<small>工作区 · 角色创作</small></div>
+<div class="fs"><small>2</small>图层<small>工作区 · 图层</small></div>
+<div class="fs"><small>3</small>建模<small>工作区 · 建模</small></div>
+<div class="fs"><small>4</small>动画<small>工作区 · 动画</small></div>
+<div class="fs"><small>5</small>调试<small>工作区 · 调试</small></div>
+<div class="fs"><small>6</small>导出<small>导出对话框</small></div>
+</div>
+<span class="txt">前五步在“工作区”里切换完成。想让角色住在桌面上，再到“桌宠”页面生成桌宠包；语音在“语音”页面设置。</span>
+</div>
+<div class="panel fill"><h4>AI 自动处理与手工编辑</h4>
+<div class="g2">
+<div class="card"><b>AI 自动处理</b><ul><li>生成立绘</li><li>统一分层模型自动分层</li><li>补全被遮住的部分</li><li>自动绑定并搭建模型</li></ul></div>
+<div class="card"><b>手工编辑与调试</b><ul><li>修图、局部重绘</li><li>手工拆分、合并图层</li><li>调整网格与变形器</li><li>编辑关键帧</li><li>逐项检查并定位问题</li></ul></div>
+</div>
+</div>
+</div>
+<div class="col" style="flex:2">
+<div class="panel"><h4>可以导出什么</h4>
+<div class="kv"><span>Live2D 模型包</span><b>导入 VTube Studio 等软件</b></div>
+<div class="kv"><span>PSD 图层文件</span><b>在图像软件里继续处理</b></div>
+<div class="kv"><span>桌宠包</span><b>在本软件的桌面窗口运行</b></div>
+<div class="kv"><span>AI 陪伴角色</span><b>在桌面上对话与互动</b></div>
+</div>
+<div class="panel fill"><h4>当前能力与验证状态</h4>
+<table>
+<tr><td>立绘生成</td><td><span class="chip c">已实现</span></td></tr>
+<tr><td>自动分层（自研统一分层模型）</td><td><span class="chip k">接入方式已有，权重待确认</span></td></tr>
+<tr><td>PSD 导出</td><td><span class="chip c">已验证</span></td></tr>
+<tr><td>自动绑定</td><td><span class="chip k">已实现，需手工精修</span></td></tr>
+<tr><td>Live2D 建模</td><td><span class="chip c">已实现</span></td></tr>
+<tr><td>导入 VTube Studio</td><td><span class="chip k">历史记录加载成功，待重新验证</span></td></tr>
+<tr><td>手工编辑与调试</td><td><span class="chip">开发中</span></td></tr>
+<tr><td>桌面桌宠</td><td><span class="chip">待重做</span></td></tr>
+</table>
+<span class="txt">状态来自项目的验证记录。没有经过实测的项目不会显示为完成。</span>
+</div>
+</div>
+</div>
+<div class="status"><span>后端：在线</span><span>显卡：6144 MiB</span><span class="r">开始使用：我的项目 → 新建项目</span></div>
+</div>
+<p class="note">首页只介绍软件本身，不重复“我的项目”的项目列表和“任务中心”的任务信息。</p>
+</section>
+
+<section class="board" id="s02">
+<h2>s02 我的项目</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="我的项目"></div>
+<div class="tool"><span class="inp" style="width:220px">搜索项目</span><span class="tbtn on">全部</span><span class="tbtn">进行中</span><span class="tbtn">草稿</span><span class="tbtn r">打开旧作品</span><span class="btn p">新建项目</span></div>
+<div class="main pad">
+<div class="panel fill"><h4>全部项目（4）</h4>
+<table>
+<tr><th style="width:64px">封面</th><th>名称</th><th>阶段</th><th>状态</th><th>最近修改</th><th>操作</th></tr>
+<tr><td><span class="ph" style="width:40px;height:56px;padding:0"></span></td><td>星野凛</td><td>图层</td><td><span class="chip b">进行中</span></td><td>10 分钟前</td><td><span class="btn">打开</span></td></tr>
+<tr><td><span class="ph" style="width:40px;height:56px;padding:0"></span></td><td>白鸟游</td><td>建模</td><td><span class="chip b">进行中</span></td><td>昨天</td><td><span class="btn">打开</span></td></tr>
+<tr><td><span class="ph" style="width:40px;height:56px;padding:0"></span></td><td>夜森铃</td><td>桌宠</td><td><span class="chip c">已在桌面运行</span></td><td>3 天前</td><td><span class="btn">打开</span></td></tr>
+<tr><td><span class="ph" style="width:40px;height:56px;padding:0"></span></td><td>春日葵</td><td>角色创作</td><td><span class="chip">草稿</span></td><td>上周</td><td><span class="btn">打开</span></td></tr>
+<tr><td></td><td>未归档作品（12 项）</td><td>—</td><td><span class="chip">旧数据，首次打开时登记为项目</span></td><td>—</td><td><span class="btn">查看</span></td></tr>
+</table>
+<div class="u-row ghost" style="padding:12px;justify-content:center;border-radius:8px;color:var(--m)"><span>＋ 新建项目</span><span class="txt">或</span><span>导入一张立绘开始</span></div>
+</div>
+</div>
+<div class="status"><span>项目目录：待核对</span><span class="r">打开项目后进入工作区</span></div>
+</div>
+<p class="note">升级自现有“角色库”。列表改为表格形式，打开项目后进入工作区。</p>
+</section>
+
+<section class="board" id="s03">
+<h2>s03 工作区 · 角色创作</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="工作区"></div>
+<div class="tool ws" data-mode="角色创作"><span class="tbtn on">选择</span><span class="tbtn">移动</span><span class="tbtn">画笔</span><span class="tbtn">橡皮</span><span class="tbtn">套索</span><span class="tbtn">裁剪</span><span class="tbtn r">撤销</span><span class="tbtn">重做</span><span class="btn">导出</span></div>
+<div class="main">
+<div class="dock" style="width:200px">
+<div class="grp"><h4>角色设定</h4><span class="inp">星野凛</span>
+<div class="ph" style="height:118px;align-items:flex-start;justify-content:flex-start;padding:8px;text-align:left">设定文本：年龄、性格、发型、服装</div>
+<div class="g2" style="flex:none"><span class="ph" style="height:56px;padding:0">参考图</span><span class="ph" style="height:56px;padding:0">参考图</span></div>
+<span class="chip b">保持同一角色</span></div>
+<div class="grp"><h4>原始立绘</h4><div class="ph" style="height:84px;padding:0"></div><span class="txt">1024 × 1536</span></div>
+</div>
+<div class="center">
+<div class="chead"><span class="tbtn on">生成结果</span><span class="tbtn">原图</span><span class="chip k r">手工修改 2 处，已保存为手动版本</span></div>
+<div class="ph cv">画布：角色立绘</div>
+<div class="bot"><span class="txt">生成历史（点击一张可设为当前结果）</span><div class="u-row"><span class="ph" style="width:56px;height:64px;padding:0;flex:none"></span><span class="ph" style="width:56px;height:64px;padding:0;flex:none"></span><span class="ph" style="width:56px;height:64px;padding:0;flex:none"></span><span class="ph" style="width:56px;height:64px;padding:0;flex:none"></span><span class="txt">共 12 张</span></div></div>
+</div>
+<div class="dock right" style="width:236px">
+<div class="grp"><h4>属性</h4><div class="kv"><span>选中</span><b>生成结果 2</b></div><div class="kv"><span>尺寸</span><b>1024 × 1536</b></div><div class="kv"><span>画笔</span><b>柔边 24 像素</b></div><div class="kv"><span>不透明度</span><b>100%</b></div></div>
+<div class="grp"><h4>生成</h4><span class="inp">描述这次要生成的内容</span><div class="u-row"><span class="tbtn on">4 张</span><span class="tbtn">竖版</span></div><span class="btn p">生成 4 张</span></div>
+<div class="grp"><h4>质量检测</h4><div class="kv"><span>分辨率</span><b class="ok">通过</b></div><div class="kv"><span>人体结构</span><b class="warn">有警告</b></div><span class="btn">设为原始立绘</span></div>
+</div>
+</div>
+<div class="status"><span>项目：星野凛</span><span>已保存</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">左：角色设定与参考图。中：画布、手工修图工具、底部生成历史。右：属性、生成与质量检测。手工修改单独保存为手动版本。</p>
+</section>
+
+<section class="board" id="s04">
+<h2>s04 工作区 · 图层</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="工作区"></div>
+<div class="tool ws" data-mode="图层"><span class="tbtn on">选择</span><span class="tbtn">移动</span><span class="tbtn">蒙版加选（画笔）</span><span class="tbtn">减选（橡皮）</span><span class="tbtn">套索</span><span class="btn">自动分层</span><span class="tbtn r">撤销</span><span class="tbtn">重做</span><span class="btn">导出</span></div>
+<div class="main">
+<div class="dock" style="width:200px">
+<div class="grp"><h4>部件（39）</h4><span class="inp">搜索部件</span>
+<div class="li on"><b></b>前发<span class="sw on"></span></div>
+<div class="li"><b></b>后发<span class="sw on"></span></div>
+<div class="li"><b></b>脸<span class="sw on"></span></div>
+<div class="li"><b></b>左眼<span class="sw on"></span></div>
+<div class="li"><b></b>右眼<span class="sw on"></span></div>
+<div class="li"><b></b>嘴<span class="sw on"></span></div>
+<div class="li"><b></b>脖子<span class="sw on"></span></div>
+<div class="li"><b></b>身体<span class="sw on"></span></div>
+<div class="li"><b></b>裙子<span class="sw"></span></div>
+</div>
+<div class="grp"><h4>操作历史</h4><div class="li">拆出选中区域</div><div class="li">手动修补（前发）</div><div class="li">调整透明度</div></div>
+</div>
+<div class="center">
+<div class="chead"><span class="tbtn on">组合</span><span class="tbtn">原图</span><span class="tbtn">单独查看</span><span class="tbtn">爆炸视图</span><span class="chip r">缩放 100%</span></div>
+<div class="ph cv">画布：当前选中的“前发”高亮显示</div>
+</div>
+<div class="dock right" style="width:236px">
+<div class="grp"><h4>自动分层</h4><div class="kv"><span>引擎</span><b>统一分层模型（自研）</b></div><div class="u-row"><span class="btn p">开始分层</span><span class="btn">重新分层</span></div><div class="kv"><span>上次结果</span><b class="warn">39 个部件，待验证</b></div></div>
+<div class="grp"><h4>选中：前发</h4><div class="ph" style="width:96px;height:96px;padding:0"></div><div class="kv"><span>范围</span><b>204, 0 至 812, 388</b></div><div class="kv"><span>透明度</span><b>100%</b></div><div class="kv"><span>蒙版</span><b>有</b></div></div>
+<div class="grp"><h4>手工拆分</h4><span class="btn">拆出选中区域</span><span class="btn">合并到上层</span><span class="btn">移动到其他部件</span></div>
+<div class="grp"><h4>遮挡补全</h4><div class="u-row"><span class="btn">自动补全</span><span class="btn">手动修补</span></div><div class="kv"><span>上次结果</span><b class="warn">未验证</b></div></div>
+<div class="grp"><h4>导出</h4><span class="btn">PSD 图层文件</span></div>
+</div>
+</div>
+<div class="status"><span>项目：星野凛</span><span>已选：前发</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">自动分层使用自研的统一分层模型，引擎名称和结果数量显示在右侧。沿用现有工作台的部件缩略图、单独查看与爆炸视图，新增画蒙版加选减选、拆出选中区域、合并、移动和手动修补。导出 PSD 与导出模型包共用同一个导出对话框。</p>
+</section>
+
+<section class="board" id="s05">
+<h2>s05 工作区 · 建模</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="工作区"></div>
+<div class="tool ws" data-mode="建模"><span class="tbtn on">选择</span><span class="tbtn">编辑网格顶点</span><span class="tbtn">添加弯曲变形器</span><span class="tbtn">添加旋转变形器</span><span class="tbtn">自动绑定</span><span class="tbtn r">撤销</span><span class="tbtn">重做</span><span class="btn">导出</span></div>
+<div class="main">
+<div class="dock" style="width:200px">
+<div class="grp"><h4>结构</h4><span class="inp">搜索</span>
+<div class="li on"><b></b>头部（旋转）<span class="sw on"></span></div>
+<div class="li"><b></b>脸<span class="sw on"></span></div>
+<div class="li"><b></b>左眼<span class="sw on"></span></div>
+<div class="li"><b></b>右眼<span class="sw on"></span></div>
+<div class="li"><b></b>前发（弯曲）<span class="sw on"></span></div>
+<div class="li"><b></b>后发<span class="sw on"></span></div>
+<div class="li"><b></b>身体<span class="sw on"></span></div>
+<div class="li"><b></b>裙子（物理）<span class="sw on"></span></div>
+</div>
+</div>
+<div class="center">
+<div class="chead"><span class="tbtn on">模型</span><span class="tbtn on">网格</span><span class="tbtn on">变形器</span><span class="chip c r">官方 Core 加载：通过</span></div>
+<div class="ph cv">画布：模型、网格与变形器</div>
+<div class="bot"><span class="txt">参数（圆点为已设置的关键形状）</span>
+<div class="sld"><span>头部角度 X</span><span class="tr2"><i style="left:48%"></i><u style="left:8%"></u><u style="left:50%"></u><u style="left:92%"></u></span><span>0</span></div>
+<div class="sld"><span>头部角度 Y</span><span class="tr2"><i style="left:50%"></i><u style="left:8%"></u><u style="left:92%"></u></span><span>0</span></div>
+<div class="sld"><span>眼睛开闭</span><span class="tr2"><i style="left:80%"></i><u style="left:8%"></u><u style="left:50%"></u><u style="left:92%"></u></span><span>1.0</span></div>
+<div class="sld"><span>嘴开闭</span><span class="tr2"><i style="left:8%"></i><u style="left:8%"></u><u style="left:92%"></u></span><span>0</span></div>
+</div>
+</div>
+<div class="dock right" style="width:236px">
+<div class="grp"><h4>选中：头部（旋转变形器）</h4><div class="kv"><span>类型</span><b>旋转变形器</b></div><div class="kv"><span>子项</span><b>6 个</b></div><div class="kv"><span>中心点</span><b>已设置</b></div></div>
+<div class="grp"><h4>自动绑定</h4><div class="kv"><span>输入</span><b>分层结果：39 个部件</b></div><div class="kv"><span>结果</span><b>网格与变形器已生成</b></div><div class="u-row"><span class="btn">重新自动绑定</span></div><div class="kv"><span>质量</span><b class="warn">起点水平，需手工精修</b></div></div>
+<div class="grp"><h4>建模工具</h4><span class="btn">编辑顶点</span><span class="btn">设为关键形状</span><span class="btn">复制关键形状</span></div>
+<div class="grp"><h4>检查</h4><div class="kv"><span>官方 Core 加载</span><b class="ok">通过</b></div><div class="kv"><span>像素与形变</span><b class="warn">待验证</b></div><div class="kv"><span>编辑器打开</span><b class="warn">未测</b></div></div>
+</div>
+</div>
+<div class="status"><span>项目：星野凛</span><span>已选：头部</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">左：结构树。中：画布与底部参数面板。右：选中对象属性、自动绑定、手工建模工具、检查结果。自动绑定根据分层结果生成网格、变形器和参数，结果是制作的起点，不准的地方用手工工具调整；手工调整过的变形器在重新自动绑定后保持不变。</p>
+</section>
+
+<section class="board" id="s06">
+<h2>s06 工作区 · 动画</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="工作区"></div>
+<div class="tool ws" data-mode="动画"><span class="tbtn on">选择关键帧</span><span class="tbtn">添加关键帧</span><span class="tbtn">删除关键帧</span><span class="sep"></span><span class="txt">插值</span><span class="tbtn">线性</span><span class="tbtn on">贝塞尔</span><span class="tbtn">阶梯</span><span class="tbtn r">撤销</span><span class="tbtn">重做</span><span class="btn">导出</span></div>
+<div class="main">
+<div class="dock" style="width:200px">
+<div class="grp"><h4>动作与表情</h4><div class="u-row"><span class="tbtn on">动作</span><span class="tbtn">表情</span><span class="btn r">新建动作</span></div>
+<div class="li on"><b></b>待机呼吸<small class="r">2.4 秒</small></div>
+<div class="li"><b></b>眨眼<small class="r">0.3 秒</small></div>
+<div class="li"><b></b>摸头<small class="r">1.2 秒</small></div>
+<div class="li"><b></b>生气<small class="r">1.8 秒</small></div>
+<div class="li"><b></b>招手<small class="r">2.0 秒</small></div>
+</div>
+</div>
+<div class="center">
+<div class="chead"><span class="chip k">预览：待机呼吸</span><span class="chip r">循环播放</span><span class="chip">2.4 秒</span><span class="btn" style="padding:2px 10px">播放</span><span class="btn" style="padding:2px 10px">停止</span></div>
+<div class="ph cv">画布：模型预览，随时间轴播放</div>
+<div class="bot"><span class="txt">时间轴　0 秒 ─────────────────────────────── 2.4 秒　竖线为当前播放位置，菱形为关键帧</span>
+<div class="u-row"><span style="width:84px;flex:none;font-size:12px;color:var(--m)">头部角度 X</span><span class="kf"><u></u><i style="left:0"></i><i style="left:38%"></i><i style="left:72%"></i><i style="left:98%"></i></span></div>
+<div class="u-row"><span style="width:84px;flex:none;font-size:12px;color:var(--m)">眼睛开闭</span><span class="kf"><u></u><i style="left:0"></i><i style="left:62%"></i></span></div>
+<div class="u-row"><span style="width:84px;flex:none;font-size:12px;color:var(--m)">身体角度 Z</span><span class="kf"><u></u><i style="left:12%"></i><i style="left:50%"></i></span></div>
+<div class="u-row"><span style="width:84px;flex:none;font-size:12px;color:var(--m)">头发物理</span><span class="kf" style="background:transparent;border:1px dashed var(--w)"></span></div>
+</div>
+</div>
+<div class="dock right" style="width:236px">
+<div class="grp"><h4>动作属性</h4><div class="kv"><span>名称</span><b>待机呼吸</b></div><div class="kv"><span>时长</span><b>2.4 秒</b></div><div class="kv"><span>循环</span><b>开</b></div><div class="kv"><span>过渡</span><b>0.3 秒</b></div><div class="kv"><span>物理联动</span><b>头发、裙摆</b></div></div>
+<div class="grp"><h4>选中关键帧</h4><div class="kv"><span>参数</span><b>眼睛开闭</b></div><div class="kv"><span>时间</span><b>1.5 秒</b></div><div class="kv"><span>数值</span><b>0</b></div><div class="kv"><span>插值</span><b>贝塞尔</b></div><span class="btn">删除关键帧</span></div>
+</div>
+</div>
+<div class="status"><span>项目：星野凛</span><span>当前动作：待机呼吸</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">左：动作库与表情库。中：预览和底部时间轴，关键帧可手工增删、改时间和数值、改插值。右：动作属性与选中关键帧属性。</p>
+</section>
+
+<section class="board" id="s07">
+<h2>s07 工作区 · 调试</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="工作区"></div>
+<div class="tool ws" data-mode="调试"><span class="txt">输入源</span><span class="tbtn on">手动</span><span class="tbtn">鼠标</span><span class="tbtn">面捕</span><span class="btn p r">重新检查</span><span class="btn">导出</span></div>
+<div class="main">
+<div class="dock" style="width:200px">
+<div class="grp"><h4>检查清单</h4>
+<div class="ck"><i class="ok"></i>参数范围</div>
+<div class="ck"><i class="warn"></i>关键形状缺少 2 个</div>
+<div class="ck"><i class="ok"></i>动作可播放</div>
+<div class="ck"><i class="ok"></i>物理稳定</div>
+<div class="ck on"><i class="bad"></i>头颈接缝</div>
+<div class="ck"><i></i>口型（未测）</div>
+</div>
+<div class="grp"><h4>运行条件</h4><div class="kv"><span>模型</span><b>星野凛 第 3 版</b></div><div class="kv"><span>输入源</span><b>手动</b></div><div class="kv"><span>帧率</span><b class="warn">未测</b></div></div>
+</div>
+<div class="center">
+<div class="chead"><span class="chip k">实时预览：随参数变化</span><span class="chip">面捕：未连接</span></div>
+<div class="ph cv">画布：模型实时预览</div>
+<div class="bot"><span class="txt">运行日志</span>
+<div class="txt">0.4 秒　参数 眼睛开闭 = 0.00</div>
+<div class="txt">0.8 秒　检查 头颈接缝：未通过</div>
+<div class="txt">0.8 秒　已定位到图层：脸、脖子</div>
+</div>
+</div>
+<div class="dock right" style="width:236px">
+<div class="grp"><h4>参数实时值（可拖动）</h4>
+<div class="sld"><span>头部角度 X</span><span class="tr2"><i style="left:70%"></i></span><span>18</span></div>
+<div class="sld"><span>头部角度 Y</span><span class="tr2"><i style="left:50%"></i></span><span>0</span></div>
+<div class="sld"><span>眼睛开闭</span><span class="tr2"><i style="left:8%"></i></span><span>0</span></div>
+</div>
+<div class="grp"><h4>问题（1）</h4>
+<div class="card"><b>头颈接缝：未通过</b><span class="txt">脸部与脖子图层之间有 3 像素裂缝，头部转动时出现。</span><span class="btn">定位到图层</span><span class="btn">定位到关键形状</span></div>
+</div>
+</div>
+</div>
+<div class="status"><span>项目：星野凛</span><span class="bad">检查：1 项未通过</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">调试模式里拖动参数即可看到实时效果，检查清单逐项给出通过、警告或未通过，每个问题都能跳到对应的图层、变形器或关键帧。头颈接缝是项目已记录的真实问题。</p>
+</section>
+
+<section class="board" id="s08">
+<h2>s08 导出对话框（工作区内）</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="工作区"></div>
+<div class="tool ws" data-mode="建模"><span class="tbtn on">选择</span><span class="tbtn">编辑网格顶点</span><span class="tbtn">自动绑定</span><span class="tbtn r">撤销</span><span class="tbtn">重做</span><span class="btn">导出</span></div>
+<div class="main">
+<div class="dock" style="width:200px"><div class="grp"><h4>结构</h4><div class="li on"><b></b>头部（旋转）</div><div class="li"><b></b>脸</div><div class="li"><b></b>前发（弯曲）</div><div class="li"><b></b>身体</div></div></div>
+<div class="center"><div class="ph cv">画布：模型</div></div>
+<div class="dock right" style="width:236px"><div class="grp"><h4>选中：头部</h4><div class="kv"><span>类型</span><b>旋转变形器</b></div></div></div>
+</div>
+<div class="mask"><div class="dlg">
+<div class="tt"><span>导出</span><span class="txt">关闭</span></div>
+<div class="bd">
+<div class="types"><span class="li on">Live2D 模型包</span><span class="li">PSD 图层文件</span><span class="li">桌宠包</span><span class="li">动作与表情</span></div>
+<div class="body">
+<div><b>Live2D 模型包</b><div class="txt">导入 VTube Studio 等支持 Cubism 模型的软件。</div></div>
+<table>
+<tr><th>包内文件</th><th>状态</th><th>说明</th></tr>
+<tr><td>model3.json</td><td class="ok">已生成</td><td>引用下面列出的全部文件</td></tr>
+<tr><td>模型 moc3</td><td class="ok">已生成</td><td>自研写出</td></tr>
+<tr><td>贴图</td><td class="ok">已生成</td><td>2048 × 2048</td></tr>
+<tr><td>physics3.json</td><td class="ok">已生成</td><td>头发、裙摆</td></tr>
+<tr><td>动作与表情</td><td class="ok">已生成</td><td>5 个动作，4 个表情</td></tr>
+<tr><td>vtube.json</td><td class="ok">已生成</td><td>VTube Studio 待机动画配置</td></tr>
+</table>
+<div class="grp"><h4>加载验证</h4><div class="kv"><span>官方 Core 加载</span><b class="ok">通过</b></div><div class="kv"><span>VTube Studio 加载</span><b class="warn">未测</b></div><div class="kv"><span>面捕驱动参数</span><b class="warn">未测</b></div><div class="kv"><span>Cubism 编辑器打开</span><b class="warn">未测</b></div><span class="btn">开始验证</span></div>
+<div class="u-row"><span class="txt">输出目录</span><span class="inp fill">项目目录 / 导出 / 模型包</span><span class="btn">浏览</span></div>
+</div>
+</div>
+<div class="ft"><span class="btn">取消</span><span class="btn p">导出</span></div>
+</div></div>
+<div class="status"><span>项目：星野凛</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">导出入口只有一个，四种类型在同一个对话框里选择。文件清单与“已生成”为示例，实际以导出结果为准；没有实测的验证项显示“未测”，不显示为通过。</p>
+</section>
+
+<section class="board" id="s09">
+<h2>s09 桌宠</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="桌宠"></div>
+<div class="tool"><span class="tbtn on">桌宠包</span><span class="tbtn">运行与互动</span><span class="tbtn">对话调试</span><span class="chip c r">运行中</span><span class="btn">停止</span><span class="btn p">启动到桌面</span></div>
+<div class="main pad">
+<div class="col" style="flex:2">
+<div class="panel"><h4>桌宠包内容</h4>
+<div class="kv"><span>角色</span><b>星野凛 第 3 版</b></div>
+<div class="kv"><span>模型</span><b>Live2D，39 个图层</b></div>
+<div class="kv"><span>动作</span><b>5 个</b></div>
+<div class="kv"><span>表情</span><b>4 个</b></div>
+<div class="kv"><span>显示大小</span><b>高 420 像素</b></div>
+<span class="btn">重新生成桌宠包</span>
+</div>
+<div class="panel fill"><h4>运行与互动</h4>
+<div class="li"><b></b>追踪鼠标<span class="sw on"></span></div>
+<div class="li"><b></b>摸头<span class="sw on"></span></div>
+<div class="li"><b></b>拖动与抛掷<span class="sw on"></span></div>
+<div class="li"><b></b>坐在窗口顶部<span class="sw"></span></div>
+<div class="li"><b></b>跟随窗口<span class="sw"></span></div>
+<div class="li"><b></b>允许对话<span class="sw on"></span></div>
+</div>
+</div>
+<div class="col" style="flex:3">
+<div class="panel fill"><h4>预览</h4><div class="ph fill">桌宠在桌面上的样子</div><div class="kv"><span>位置</span><b>屏幕 1，右下角</b></div></div>
+<div class="panel"><h4>对话调试</h4><div class="u-row"><span class="tbtn on">对话</span><span class="tbtn">人格</span><span class="tbtn">记忆</span></div>
+<div class="ph" style="height:74px">对话记录</div>
+<div class="u-row"><span class="inp fill">输入消息</span><span class="btn p">发送</span></div>
+</div>
+</div>
+</div>
+<div class="status"><span>项目：星野凛</span><span>桌宠窗口：运行中</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">桌宠是独立页面：桌宠包内容、运行控制、互动开关和对话调试都放在这里，不再分散到工作台和对话页。</p>
+</section>
+
+<section class="board" id="s10">
+<h2>s10 语音</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="语音"></div>
+<div class="tool"><span class="tbtn on">语音设置</span><span class="tbtn">口型同步</span><span class="tbtn">延迟测试</span><span class="btn p r">保存并测试</span></div>
+<div class="main pad">
+<div class="col" style="flex:3">
+<div class="panel"><h4>语音设置</h4>
+<div class="kv"><span>识别</span><b>本地 Whisper（未测）</b></div>
+<div class="kv"><span>合成</span><b>Edge TTS（未测）</b></div>
+<div class="kv"><span>情绪</span><b>开</b></div>
+<div class="u-row"><span class="inp fill">输入一句要合成的话</span><span class="btn">合成并播放</span></div>
+<div class="ph" style="height:64px">音频波形</div>
+</div>
+<div class="panel fill"><h4>口型同步预览</h4><div class="ph fill">模型嘴部随语音开合</div><div class="kv"><span>口型一致性</span><b class="warn">未测</b></div></div>
+</div>
+<div class="col" style="flex:2">
+<div class="panel fill"><h4>延迟测试</h4>
+<table>
+<tr><th>步骤</th><th>耗时</th></tr>
+<tr><td>语音识别</td><td class="warn">未测</td></tr>
+<tr><td>思考</td><td class="warn">未测</td></tr>
+<tr><td>语音合成</td><td class="warn">未测</td></tr>
+<tr><td>到第一个音节</td><td class="warn">未测</td></tr>
+</table>
+<span class="txt">以上数值在测试后填入，未测试前不显示为通过。</span><span class="btn">开始测试</span>
+</div>
+</div>
+</div>
+<div class="status"><span>项目：星野凛</span><span class="r">后端：在线 · 显卡：6144 MiB</span></div>
+</div>
+<p class="note">语音是独立页面。现有识别、合成和情绪模块接到这里，口型同步结果需要实测后才有数值。</p>
+</section>
+
+<section class="board" id="s11">
+<h2>s11 资源中心</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="资源中心"></div>
+<div class="tool"><span class="inp" style="width:200px">搜索资源</span><span class="tbtn on">全部</span><span class="tbtn">角色</span><span class="tbtn">图层</span><span class="tbtn">动作</span><span class="tbtn">表情</span><span class="tbtn">语音</span><span class="tbtn">桌宠包</span><span class="tbtn">模板</span><span class="tbtn r">导入</span><span class="btn p">导出</span></div>
+<div class="main pad">
+<div class="panel fill"><h4>全部资源（示例）</h4>
+<div class="g4">
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>星野凛</span><span class="chip b">角色</span></div>
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>前发</span><span class="chip c">图层</span></div>
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>待机呼吸</span><span class="chip k">动作</span></div>
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>微笑</span><span class="chip k">表情</span></div>
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>欢迎语</span><span class="chip">语音</span></div>
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>夜森铃</span><span class="chip c">桌宠包</span></div>
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>立绘构图</span><span class="chip">模板</span></div>
+<div class="card"><span class="ph" style="width:100%;height:84px;padding:0"></span><span>眨眼</span><span class="chip k">动作</span></div>
+</div>
+<span class="txt">这里的“导出”打开的是工作区里同一个导出对话框。</span>
+</div>
+</div>
+<div class="status"><span>资源位置：待核对</span><span class="r">后端：在线</span></div>
+</div>
+<p class="note">各类资源集中在一个页面管理，支持搜索、筛选、预览、导入和导出。资源内容为示例。</p>
+</section>
+
+<section class="board" id="s12">
+<h2>s12 任务中心</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="任务中心"></div>
+<div class="tool"><span class="tbtn on">全部</span><span class="tbtn">进行中</span><span class="tbtn">已完成</span><span class="tbtn">失败</span><span class="chip b r">进行中 3</span><span class="btn">重试失败项</span></div>
+<div class="main pad">
+<div class="col fill">
+<div class="panel"><h4>任务（示例）</h4>
+<table>
+<tr><th>任务</th><th>项目</th><th>阶段</th><th style="width:180px">进度</th><th>操作</th></tr>
+<tr><td>生成立绘</td><td>星野凛</td><td>生成第 3 / 4 张</td><td><span class="bar"><i style="width:72%"></i></span></td><td><span class="btn">取消</span></td></tr>
+<tr><td>自动分层（统一分层模型）</td><td>白鸟游</td><td>分割第 6 / 12 块</td><td><span class="bar"><i style="width:48%"></i></span></td><td><span class="btn">取消</span></td></tr>
+<tr><td>导出模型包</td><td>夜森铃</td><td>已完成</td><td><span class="bar"><i style="width:100%"></i></span></td><td><span class="btn">查看文件</span></td></tr>
+<tr><td>自动绑定</td><td>夜森铃</td><td>生成变形器第 8 / 16 个</td><td><span class="bar"><i style="width:50%"></i></span></td><td><span class="btn">取消</span></td></tr>
+<tr><td>自动补全</td><td>春日葵</td><td class="bad">失败：后端超时</td><td><span class="bar"><i style="width:35%;background:#ef8a8a"></i></span></td><td><span class="btn">重试</span></td></tr>
+</table>
+</div>
+<div class="panel fill"><h4>日志：自动分层（统一分层模型）</h4>
+<div class="txt">10:21:04　开始分割，共 12 块</div>
+<div class="txt">10:21:40　第 6 块完成，耗时 6.0 秒</div>
+<div class="txt">10:21:40　剩余 6 块，预计耗时未测算</div>
+</div>
+</div>
+</div>
+<div class="status"><span>进行中：3</span><span>失败：1</span><span class="r">后端：在线</span></div>
+</div>
+<p class="note">所有页面的任务在这里统一查看，阶段与进度来自后端真实事件，未执行的阶段不标为完成。任务内容为示例。</p>
+</section>
+
+<section class="board" id="s13">
+<h2>s13 设置</h2>
+<div class="app">
+<div class="menu"></div>
+<div class="side" data-active="设置"></div>
+<div class="tool"><span class="txt">设置</span></div>
+<div class="main pad">
+<div class="col" style="width:170px;flex:none">
+<div class="panel fill">
+<div class="li">生图服务</div>
+<div class="li">本地引擎</div>
+<div class="li">模型路径</div>
+<div class="li">桌宠</div>
+<div class="li">语音</div>
+<div class="li">权限</div>
+<div class="li on">诊断</div>
+</div>
+</div>
+<div class="col fill">
+<div class="g3">
+<div class="panel"><h4>生图服务</h4><div class="kv"><span>服务</span><b class="warn">未配置</b></div></div>
+<div class="panel"><h4>本地引擎</h4><div class="li">统一分层模型（自研分层引擎）<span class="sw on"></span></div><div class="li">面捕<span class="sw"></span></div></div>
+<div class="panel"><h4>模型路径</h4><span class="inp fill">models 目录</span></div>
+<div class="panel"><h4>桌宠</h4><div class="kv"><span>开机启动</span><b>开</b></div><div class="kv"><span>多显示器</span><b class="warn">未测</b></div></div>
+<div class="panel"><h4>语音</h4><div class="kv"><span>麦克风</span><b class="warn">未选择</b></div></div>
+<div class="panel"><h4>权限</h4><div class="kv"><span>文件夹访问</span><b>仅项目目录</b></div><div class="kv"><span>对话记忆</span><b>本机保存</b></div></div>
+</div>
+<div class="panel fill"><h4>诊断（原“运行环境检查”）</h4>
+<table>
+<tr><th>检查项</th><th>结果</th></tr>
+<tr><td>Go 后端</td><td class="ok">在线</td></tr>
+<tr><td>Python</td><td class="ok">可用</td></tr>
+<tr><td>显卡</td><td class="ok">RTX 2060，6144 MiB</td></tr>
+<tr><td>摄像头与面捕</td><td class="warn">未检测</td></tr>
+<tr><td>VTube Studio</td><td class="warn">未检测</td></tr>
+</table>
+<span class="btn p">保存设置</span>
+</div>
+</div>
+</div>
+<div class="status"><span>后端：在线</span><span class="r">显卡：6144 MiB</span></div>
+</div>
+<p class="note">运行环境检查并入设置的“诊断”分组，不再单独占一个页面。</p>
+</section>
+
+<script>
+const NAV=[['','首页'],['','我的项目'],['','工作区'],['','桌宠'],['','语音'],['','资源中心'],['','任务中心'],['','设置']];
+const MODES=['角色创作','图层','建模','动画','调试'];
+const MENU=['文件','编辑','视图','图层','建模','动画','调试','帮助'];
+document.querySelectorAll('.menu').forEach(m=>{m.innerHTML='<span class="brand">Pygmalion Studio</span>'+MENU.map(x=>'<span>'+x+'</span>').join('')+'<span class="chip r">任务 3</span><span class="mode"><span class="on">专业</span><span>AI 引导</span></span>'});
+document.querySelectorAll('.side').forEach(s=>{const a=s.dataset.active;s.innerHTML=NAV.map(n=>'<div class="nav'+(n[1]===a?' on':'')+'"><i></i>'+n[1]+'</div>').join('')});
+document.querySelectorAll('.tool.ws').forEach(t=>{t.insertAdjacentHTML('afterbegin',MODES.map(x=>'<span class="tab'+(x===t.dataset.mode?' on':'')+'">'+x+'</span>').join('')+'<span class="sep"></span>')});
+const only=new URLSearchParams(location.search).get('only')||location.hash.slice(1);
+if(only){document.body.classList.add('single');document.body.querySelectorAll(':scope > *').forEach(e=>{if(!(e.classList.contains('board')&&e.id===only))e.remove()})}
+</script>
+</body>
+</html>

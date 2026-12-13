@@ -2,7 +2,7 @@ import { CheckCircle2, Circle, Download, Loader2, Monitor, Package } from 'lucid
 import { useWorkbench } from '../../../lib/workbench-context';
 import StageHeader from '../StageHeader';
 
-export default function ExportStage() {
+export default function ExportStage({ readOnly = false, onPreview }: { readOnly?: boolean; onPreview?: () => void } = {}) {
   const { current, exportState, startExport, downloadExport, pet, launchPet, setStage } = useWorkbench();
   const job = exportState.job;
   const processing = job?.status === 'processing';
@@ -82,13 +82,15 @@ export default function ExportStage() {
             {job.error && <p className="text-[11px] text-rose-600">{job.error}</p>}
             <div className="flex justify-center gap-2 pt-1">
               {current?.model3Url && (
-                <button onClick={() => setStage('preview')} className="btn-ghost">
+                <button onClick={onPreview ?? (() => setStage('preview'))} className="btn-ghost">
                   去预览
                 </button>
               )}
-              <button onClick={() => void startExport()} className="btn-ghost">
-                再导出一次
-              </button>
+              {!readOnly && (
+                <button onClick={() => void startExport()} className="btn-ghost">
+                  再导出一次
+                </button>
+              )}
             </div>
           </div>
         ) : (
@@ -102,15 +104,17 @@ export default function ExportStage() {
             <p className="mt-1 text-center text-[11px] leading-relaxed text-haze-500">
               在右侧勾选导出格式后开始；模型包会通过官方 Cubism Core 验收，再打包为 zip。
             </p>
-            <div className="mt-4 flex justify-center">
-              <button
-                onClick={() => void startExport()}
-                disabled={!current || exportState.formats.length === 0}
-                className="btn-primary px-4 py-2 text-xs"
-              >
-                <Package className="h-3.5 w-3.5" /> 开始导出
-              </button>
-            </div>
+            {!readOnly && (
+              <div className="mt-4 flex justify-center">
+                <button
+                  onClick={() => void startExport()}
+                  disabled={!current || exportState.formats.length === 0}
+                  className="btn-primary px-4 py-2 text-xs"
+                >
+                  <Package className="h-3.5 w-3.5" /> 开始导出
+                </button>
+              </div>
+            )}
             {exportState.error && <p className="mt-2 text-center text-[11px] text-rose-600">{exportState.error}</p>}
           </div>
         )}

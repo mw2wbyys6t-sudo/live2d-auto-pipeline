@@ -16,7 +16,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 # 自动更新：启动后查 GitHub Release 的 latest.json，有新版则下载安装并重启。
 # 签名校验用 tauri.conf.json 的 plugins.updater.pubkey；私钥只存在于 CI secret
 # 与本机 ~/.tauri/，绝不入库。

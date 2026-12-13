@@ -90,19 +90,16 @@ def main() -> int:
         print("[FAIL] model.json 不符合契约：" + "; ".join(errors))
         return 1
 
+    import onnxruntime as ort
+
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    output = session.run(None, {"input": dummy.numpy()})[0]
+    print(f"[OK] onnxruntime 试推理输出 shape={output.shape} "
+          f"取值={sorted(set(output.astype(int).ravel().tolist()))[:5]}")
+
     (out_dir / "model.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-
-    try:
-        import onnxruntime as ort
-
-        session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-        output = session.run(None, {"input": dummy.numpy()})[0]
-        print(f"[OK] onnxruntime 试推理输出 shape={output.shape} "
-              f"取值={sorted(set(output.astype(int).ravel().tolist()))[:5]}")
-    except Exception as exc:
-        print(f"[WARN] onnxruntime 试推理失败：{exc}")
 
     print(f"[OK] 导出完成：{onnx_path}")
     print(f"[OK] 清单完成：{out_dir / 'model.json'}")

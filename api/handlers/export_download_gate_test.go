@@ -1,8 +1,13 @@
 package handlers
 
 import (
+	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"image"
+	"image/png"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -218,6 +223,152 @@ func TestExportLive2DDownloadRefusesRejectedModel(t *testing.T) {
 	}
 }
 
+const archiveTestMotion = `{"Version":3,"Meta":{"Duration":1},"Curves":[{"Target":"Parameter","Id":"ParamAngleX","Segments":[0,0,0,1,20]}]}`
+
+func archiveTestResources(t *testing.T) map[string][]byte {
+	t.Helper()
+	var texture bytes.Buffer
+	if err := png.Encode(&texture, image.NewNRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	moc := make([]byte, 2176)
+	copy(moc, "MOC3")
+	moc[4] = 3
+	binary.LittleEndian.PutUint32(moc[64:], 1984)
+	binary.LittleEndian.PutUint32(moc[68:], 2112)
+	return map[string][]byte{
+		"m.model3.json": []byte(`{"Version":3,"FileReferences":{"Moc":"m.moc3","Textures":["t.png"],"Motions":{"Idle":[{"File":"idle.json"}]}}}`),
+		"m.moc3":        moc, "t.png": texture.Bytes(), "idle.json": []byte(archiveTestMotion),
+	}
+}
+
+func TestValidateModelArchiveRejectsInvalidResources(t *testing.T) {
+	for _, tc := range []struct{ name, file, data, want string }{
+		{"fake PNG", "t.png", "png", "纹理"},
+		{"PNG header only", "t.png", "\x89PNG\r\n\x1a\n", "纹理"},
+		{"PNG without pixels", "t.png", string(archiveTestResources(t)["t.png"][:33]), "纹理"},
+		{"moc header only", "m.moc3", "MOC3", "moc3"},
+		{"invalid moc magic", "m.moc3", strings.Repeat("x", 2176), "moc3"},
+		{"malformed motion", "idle.json", "{", "动作"},
+		{"empty motion object", "idle.json", "{}", "动作"},
+		{"null motion", "idle.json", "null", "动作"},
+		{"empty curve", "idle.json", `{"Version":3,"Meta":{"Duration":1},"Curves":[{}]}`, "动作"},
+		{"preview flag", "m.model3.json", `{"FileReferences":{"Moc":"m.moc3","Textures":["t.png"]},"RigEditor":{"previewOnly":true}}`, "预览"},
+		{"recompile flag", "m.model3.json", `{"FileReferences":{"Moc":"m.moc3","Textures":["t.png"]},"RigEditor":{"moc3RequiresRecompile":true}}`, "预览"},
+		{"preview", "m.model3.json", `{"FileReferences":{"Moc":"m.moc3","Textures":["t.png"]},"RigEditor":{"previewOnly":true,"moc3RequiresRecompile":true}}`, "预览"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resources := archiveTestResources(t)
+			resources[tc.file] = []byte(tc.data)
+			var buf bytes.Buffer
+			zw := zip.NewWriter(&buf)
+			for name, raw := range resources {
+				w, err := zw.Create("model/" + name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.Write(raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateModelArchive(buf.Bytes()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q rejection, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestValidateModelArchiveMoc3Structure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func([]byte)
+	}{
+		{"version", func(raw []byte) { raw[4] = 0 }},
+		{"endianness", func(raw []byte) { raw[5] = 2 }},
+		{"missing count info", func(raw []byte) { binary.LittleEndian.PutUint32(raw[64:], 0) }},
+		{"count info out of bounds", func(raw []byte) { binary.LittleEndian.PutUint32(raw[64:], uint32(len(raw)-1)) }},
+		{"canvas out of bounds", func(raw []byte) { binary.LittleEndian.PutUint32(raw[68:], uint32(len(raw)-1)) }},
+		{"section out of bounds", func(raw []byte) { binary.LittleEndian.PutUint32(raw[72:], uint32(len(raw)+1)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resources := archiveTestResources(t)
+			tc.mutate(resources["m.moc3"])
+			dir := t.TempDir()
+			for name, raw := range resources {
+				if err := os.WriteFile(filepath.Join(dir, name), raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, err := zipDirectory(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateModelArchive(raw); err == nil || !strings.Contains(err.Error(), "moc3") {
+				t.Fatalf("invalid moc3 accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateLocalModelArchive(t *testing.T) {
+	dir := os.Getenv("LIVE2D_ARCHIVE_MODEL_DIR")
+	if dir == "" {
+		t.Skip("set LIVE2D_ARCHIVE_MODEL_DIR to read a local model")
+	}
+	raw, err := zipDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateModelArchive(raw); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("local model readback dir=%s files=%d zip_bytes=%d", dir, len(archive.File), len(raw))
+}
+
+func TestStudioMotionPackage(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `{"FileReferences":{"Moc":"m.moc3","Textures":["t.png"],"Motions":{"Idle":[{"File":"idle.json"}]}}}`
+	motion := archiveTestMotion
+	resources := archiveTestResources(t)
+	resources["m.model3.json"] = []byte(manifest)
+	for name, data := range resources {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := zipWithMotion(dir, motion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateModelArchive(data); err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := filepath.Base(dir) + "/"
+	clip, err := fs.ReadFile(z, prefix+"studio-edit.motion3.json")
+	if err != nil || string(clip) != motion {
+		t.Fatal("动作回读失败")
+	}
+	entry, err := fs.ReadFile(z, prefix+"m.model3.json")
+	if err != nil || !bytes.Contains(entry, []byte(`"Studio":[{"File":"studio-edit.motion3.json"}]`)) || !bytes.Contains(entry, []byte(`"Idle"`)) {
+		t.Fatal("动作组回读失败")
+	}
+	original, err := os.ReadFile(filepath.Join(dir, "m.model3.json"))
+	if err != nil || string(original) != manifest {
+		t.Fatal("源文件被改写")
+	}
+}
+
 func TestExportLive2DDownloadServesVerifiedModel(t *testing.T) {
 	h := newTestHandler(t)
 	modelDir := filepath.Join(h.cfg.Output.BaseDir, "verified")
@@ -231,7 +382,28 @@ func TestExportLive2DDownloadServesVerifiedModel(t *testing.T) {
 		"moc3_written":  true,
 		"runtime_ready": true,
 	})
-
+	if w := postExportDownload(t, h, modelDir); w.Code != http.StatusConflict {
+		t.Fatal("缺少模型入口必须拒绝下载")
+	}
+	manifest := `{"FileReferences":{"Moc":"gate.moc3","Textures":["tex.png"],"Motions":{"Idle":[{"File":"idle.motion3.json"}]}}}`
+	resources := archiveTestResources(t)
+	if err := os.WriteFile(filepath.Join(modelDir, "gate.moc3"), resources["m.moc3"], 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct {
+		name string
+		data []byte
+	}{{"gate.model3.json", []byte(manifest)}, {"tex.png", resources["t.png"]}} {
+		if err := os.WriteFile(filepath.Join(modelDir, file.name), file.data, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if w := postExportDownload(t, h, modelDir); w.Code != http.StatusConflict {
+			t.Fatal("缺少引用文件必须拒绝下载")
+		}
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "idle.motion3.json"), []byte(archiveTestMotion), 0644); err != nil {
+		t.Fatal(err)
+	}
 	w := postExportDownload(t, h, modelDir)
 
 	if w.Code != http.StatusOK {

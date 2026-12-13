@@ -222,6 +222,35 @@ export class APIClient {
     }
   }
 
+  // ---------- projects ----------
+
+  async listProjects(): Promise<import('../types').Project[]> {
+    const res = await this.request<unknown>('/api/projects');
+    return extractData<{ projects: import('../types').Project[] }>(res).projects;
+  }
+
+  async getProject(id: string): Promise<import('../types').Project> {
+    const res = await this.request<unknown>(`/api/projects/${encodeURIComponent(id)}`);
+    return extractData<import('../types').Project>(res);
+  }
+
+  async createProject(input: import('../types').ProjectInput): Promise<import('../types').Project> {
+    const res = await this.request<unknown>('/api/projects', {
+      method: 'POST', body: JSON.stringify(input),
+    });
+    return extractData<import('../types').Project>(res);
+  }
+
+  async updateProject(id: string, input: Partial<import('../types').ProjectInput> & {
+    stage?: import('../types').Project['stage'];
+    status?: import('../types').Project['status'];
+  }): Promise<import('../types').Project> {
+    const res = await this.request<unknown>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'PUT', body: JSON.stringify(input),
+    });
+    return extractData<import('../types').Project>(res);
+  }
+
   // ---------- characters ----------
 
   async getCharacters(timeoutMs?: number): Promise<Character[]> {
@@ -641,7 +670,7 @@ export class APIClient {
    */
   async exportModelZip(
     characterId: string,
-    opts: { layersDir?: string; modelDir?: string } = {},
+    opts: { layersDir?: string; modelDir?: string; projectId?: string; motion?: string } = {},
   ): Promise<{ blob: Blob; filename: string }> {
     const payload: Record<string, unknown> = {
       character_id: characterId,
@@ -649,7 +678,9 @@ export class APIClient {
       download: true,
     };
     if (opts.modelDir) payload.model_dir = opts.modelDir;
+    if (opts.motion) payload.motion = opts.motion;
     if (opts.layersDir) payload.layers_dir = opts.layersDir;
+    if (opts.projectId) payload.project_id = opts.projectId;
 
     const res = await fetch(`${this.baseURL}/api/export/live2d`, {
       method: 'POST',
@@ -679,7 +710,7 @@ export class APIClient {
     characterId: string,
     format: ExportFormat,
     layersDir?: string,
-    opts?: { workId?: string; modelName?: string },
+    opts?: { workId?: string; modelName?: string; taskId?: string; projectId?: string },
   ): Promise<{
     model3_json?: string;
     texture?: string;
@@ -700,6 +731,8 @@ export class APIClient {
     // 同一作品可以保留多个模型，不会互相覆盖。
     if (opts?.workId) payload.work_id = opts.workId;
     if (opts?.modelName) payload.model_name = opts.modelName;
+    if (opts?.taskId) payload.client_task_id = opts.taskId;
+    if (opts?.projectId) payload.project_id = opts.projectId;
     const res = await this.request<unknown>('/api/export/live2d', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -715,6 +748,8 @@ export class APIClient {
   async exportPSDPlan(
     imagePath: string,
     useAI = false,
+    edited?: { layers_dir: string; layers: LayerEdit[]; canvas_width: number; canvas_height: number },
+    projectId?: string,
   ): Promise<{
     layers?: number;
     plan?: string;
@@ -726,6 +761,8 @@ export class APIClient {
     const payload = {
       image_path: imagePath,
       use_ai: useAI,
+      ...(projectId ? { project_id: projectId } : {}),
+      ...edited,
     };
     const res = await this.request<unknown>('/api/export/psd', {
       method: 'POST',
@@ -866,11 +903,16 @@ export class APIClient {
     }
   }
 
-  /** 工作台左栏的作品历史（新的在前）。 */
-  async listGenerations(limit = 20, options: { timeoutMs?: number; throwOnError?: boolean } = {}): Promise<GenerationRecord[]> {
+  /** 工作台左栏的作品历史（新的在前）。offset 用于翻页，缺省 0 与旧行为一致。 */
+  async listGenerations(
+    limit = 20,
+    options: { offset?: number; timeoutMs?: number; throwOnError?: boolean } = {},
+  ): Promise<GenerationRecord[]> {
     try {
+      let query = `/api/generations?limit=${limit}`;
+      if (options.offset && options.offset > 0) query += `&offset=${options.offset}`;
       const res = await this.request<unknown>(
-        `/api/generations?limit=${limit}`,
+        query,
         undefined,
         options.timeoutMs ?? 15_000,
       );
@@ -902,10 +944,11 @@ export class APIClient {
     imagePath: string,
     name = '',
     category = '',
+    projectId?: string,
   ): Promise<GenerationRecord | null> {
     const res = await this.request<unknown>('/api/generations', {
       method: 'POST',
-      body: JSON.stringify({ image_path: imagePath, name, category }),
+      body: JSON.stringify({ image_path: imagePath, name, category, ...(projectId ? { project_id: projectId } : {}) }),
     });
     return extractData<GenerationRecord>(res) ?? null;
   }
@@ -967,15 +1010,24 @@ export class APIClient {
     return extractData<LayersIndex>(res);
   }
 
+  async saveLayerEdits(layersDir: string, layers: LayerEdit[], width: number, height: number): Promise<LayersIndex> {
+    const res = await this.request<unknown>('/api/layers', {
+      method: 'PUT',
+      body: JSON.stringify({ layers_dir: layersDir, layers, canvas_width: width, canvas_height: height }),
+    });
+    return extractData<LayersIndex>(res);
+  }
+
   async segmentImage(
     imagePath = '',
     method: 'semantic' | 'kmeans' = 'semantic',
+    projectId?: string,
   ): Promise<SegmentResult> {
     // Segmentation runs a real model (SAM on CPU ≈ 25s+, K-means is fast),
     // hence the generous timeout.
     const res = await this.request<unknown>(
       '/api/segment',
-      { method: 'POST', body: JSON.stringify({ image_path: imagePath, method }) },
+      { method: 'POST', body: JSON.stringify({ image_path: imagePath, method, ...(projectId ? { project_id: projectId } : {}) }) },
       30 * 60_000,
     );
     return extractData<SegmentResult>(res);
@@ -1005,8 +1057,9 @@ export class APIClient {
   // ---------- 设置页（本机生图上游） ----------
 
   /** 读取设置页数据；keys 只有布尔，绝不包含 Key 内容。 */
-  async getSettings(timeoutMs = 60_000): Promise<ImageSettingsPayload> {
-    const res = await this.request<unknown>('/api/settings', undefined, timeoutMs);
+  async getSettings(timeoutMs = 60_000, includeRuntime = true): Promise<ImageSettingsPayload> {
+    const path = includeRuntime ? '/api/settings' : '/api/settings?include_runtime=false';
+    const res = await this.request<unknown>(path, undefined, timeoutMs);
     return extractData<ImageSettingsPayload>(res);
   }
 
@@ -1033,23 +1086,29 @@ export class APIClient {
 
   // ---------- external asset import ----------
 
-  /** 导入外部 PSD：提取像素图层为整幅画布 PNG；preset 控制保留的部件范围。 */
+  /**
+   * 导入外部 PSD：提取像素图层为整幅画布 PNG；preset 控制保留的部件范围。
+   * projectId 传入时后端会把产物目录/PSD 追加进该项目 links（去重），
+   * 不传则与旧行为完全一致。
+   */
   async importPSD(
     file: File,
     preset: 'minimal' | 'default' | 'full' = 'default',
+    projectId?: string,
   ): Promise<ImportResult> {
-    return this.uploadMultipart<ImportResult>('/api/import/psd', file, 'file', 10 * 60_000, {
-      preset,
-    });
+    const fields: Record<string, string> = { preset };
+    if (projectId) fields.project_id = projectId;
+    return this.uploadMultipart<ImportResult>('/api/import/psd', file, 'file', 10 * 60_000, fields);
   }
 
-  /** 导入多张 PNG（按提交顺序作为图层集）。 */
-  async importPNGs(files: File[]): Promise<ImportResult> {
+  /** 导入多张 PNG（按提交顺序作为图层集）。projectId 传入时同样关联项目 links。 */
+  async importPNGs(files: File[], projectId?: string): Promise<ImportResult> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10 * 60_000);
     try {
       const form = new FormData();
       for (const f of files) form.append('files', f);
+      if (projectId) form.append('project_id', projectId);
       const res = await fetch(`${this.baseURL}/api/import/pngs`, {
         method: 'POST',
         body: form,
@@ -1161,6 +1220,11 @@ export class APIClient {
       120_000,
     );
     return extractData<any>(res);
+  }
+
+  async desktopStatus(): Promise<{ deployed: boolean; deployment_status: string }> {
+    const res = await this.request<unknown>('/api/deploy/desktop/status');
+    return extractData<{ deployed: boolean; deployment_status: string }>(res);
   }
 
   // ---------- native face tracking ----------
@@ -1333,6 +1397,12 @@ export interface PurgePlan {
   failed?: PurgeCandidate[];
 }
 
+export interface LayerEdit {
+  name: string;
+  visible: boolean;
+  opacity: number;
+}
+
 export interface LayerIndexEntry {
   name: string;
   draw_index: number;
@@ -1340,10 +1410,14 @@ export interface LayerIndexEntry {
   bbox?: number[];
   size?: number[];
   pixel_count?: number;
+  visible?: boolean;
+  opacity?: number;
 }
 
 export interface LayersIndex {
   layers_dir: string;
+  canvas_width?: number;
+  canvas_height?: number;
   preview_url?: string;
   layer_count: number;
   layers: LayerIndexEntry[];
@@ -1480,6 +1554,9 @@ export interface ImportResult {
   preset?: 'minimal' | 'default' | 'full';
   filtered_count?: number;
   recognized_count?: number;
+  /** 传入 project_id 时后端回显；关联失败时产物仍在但项目未写入。 */
+  project_id?: string;
+  project_association_failed?: boolean;
 }
 
 export interface ExportedModelInfo {

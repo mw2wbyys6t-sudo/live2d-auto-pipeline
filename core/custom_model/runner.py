@@ -37,10 +37,16 @@ def preprocess(image: Image.Image, spec: InputSpec) -> np.ndarray:
     elif spec.color_order == "BGR":
         array = array[..., ::-1]
 
+    # 单通道模型的归一化参数必须裁到 1 个：[H,W,1] 与长度 3 的 mean/std 相减会
+    # 广播成 [H,W,3]，transpose 后张量变成 [1,3,H,W]，违反清单声明的 C=1 契约。
+    mean = np.asarray(spec.mean, dtype=np.float32)
+    std = np.asarray(spec.std, dtype=np.float32)
+    if channels == 1:
+        mean = mean.reshape(-1)[:1]
+        std = std.reshape(-1)[:1]
+
     array = array * float(spec.scale)
-    array = (array - np.asarray(spec.mean, dtype=np.float32)) / np.asarray(
-        spec.std, dtype=np.float32
-    )
+    array = (array - mean) / std
     tensor = np.transpose(array, (2, 0, 1))[None, ...]
     return np.ascontiguousarray(tensor, dtype=np.float32)
 
@@ -99,8 +105,11 @@ def postprocess_segmentation(
             raise ValueError("masks 输出的形状应为 [N,H,W] 或 [1,N,H,W]")
         for index, name in spec.labels.items():
             channel = int(index)
-            if channel >= array.shape[0]:
-                continue
+            if channel < 0 or channel >= array.shape[0]:
+                raise ValueError(
+                    f"masks 标签 {name!r} 声明的通道索引 {channel} 超出模型输出"
+                    f"通道数 {array.shape[0]}，清单与模型契约不一致"
+                )
             mask = array[channel] > 0.5
             if mask.any():
                 masks[name] = _resize_mask(mask, size)

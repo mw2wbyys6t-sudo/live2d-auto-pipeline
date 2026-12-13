@@ -121,6 +121,8 @@ GROUP_ORDER: List[Dict[str, str]] = [
 _GROUP_IDS = {g["id"] for g in GROUP_ORDER}
 
 PART_SPECS: Dict[str, Dict[str, Any]] = {
+    # 通用垫底层（见 underlay.py）：整身底图，画在所有层之下。
+    "body_underlay": {"name_zh": "身体_垫底层", "group": "body", "z": 1, "sides": False},
     "hair_back": {"name_zh": "头发_后", "group": "head_hair", "z": 10, "sides": True},
     "hair_bangs": {"name_zh": "头发_刘海", "group": "head_hair", "z": 60, "sides": False},
     "hair_side": {"name_zh": "头发_鬓发", "group": "head_hair", "z": 55, "sides": True},
@@ -563,6 +565,7 @@ class LayerManifest:
     #: 完整关节记录，按 ``joint_id``（当前为源部件 arm_L/arm_R）索引。
     #: 放在末尾以保持既有位置参数调用的顺序。
     joints: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    geometry_quality: Dict[str, Any] = field(default_factory=dict)
 
     def _ordered_entries(self) -> Tuple[List[LayerEntry], str]:
         if self.layers and all(entry.depth is not None for entry in self.layers):
@@ -605,6 +608,7 @@ class LayerManifest:
                 for key, value in self.joints.items()
             },
             "joint_seam": joint_seam,
+            "geometry_quality": dict(self.geometry_quality),
             "warnings": list(self.warnings),
         }
 
@@ -629,8 +633,10 @@ def build_manifest(
     warnings: Optional[Iterable[str]] = None,
     eyebrow_evidence: Optional[Dict[str, Any]] = None,
     slot_absence_evidence: Optional[Dict[str, Dict[str, Any]]] = None,
+    foreground: Any = None,
 ) -> LayerManifest:
     """Build a manifest from layerer output without inventing missing parts."""
+    layers = list(layers)
     entries: List[LayerEntry] = []
     emitted: set[str] = set()
     extra_warnings: List[str] = list(warnings or [])
@@ -898,14 +904,25 @@ def build_manifest(
             "证据不完整的层（来源不明/置信度缺失/伪件冒充部件）："
             + "、".join(sorted(set(dishonest_evidence)))
         )
+    from core.segment_engine.layer_quality import assess_geometry
+
+    geometry_quality = assess_geometry(layers, canvas, joints, foreground)
+    geometry_ready = geometry_quality["status"] == "passed"
+    if not geometry_ready:
+        extra_warnings.append(
+            "几何质量未通过：" + "；".join(geometry_quality["reasons"])
+        )
     quality_ready = (
         rig_ready
+        and geometry_ready
         and not manual_required
         and not completion_evidence_missing
         and not dishonest_evidence
     )
     if rig_ready and not quality_ready:
         reasons = []
+        if not geometry_ready:
+            reasons.append("实际图层几何检查失败或缺少像素证据")
         if manual_required:
             reasons.append("存在需人工复核部件")
         if completion_evidence_missing:
@@ -913,7 +930,7 @@ def build_manifest(
         if dishonest_evidence:
             reasons.append("存在证据不完整或伪造的层")
         extra_warnings.append(
-            "允许导出候选层，但证据链不完整，未达高质量闸门：" + "；".join(reasons)
+            "允许导出候选层，但未达高质量闸门：" + "；".join(reasons)
         )
     preview_ready = not missing_preview
     if not preview_ready:
@@ -942,6 +959,7 @@ def build_manifest(
         derived_parts=derived_parts,
         sided_coverage=sided_coverage,
         joints=joints,
+        geometry_quality=geometry_quality,
         created_at=datetime.now(timezone.utc).isoformat(),
         order_source=order_source,
     )

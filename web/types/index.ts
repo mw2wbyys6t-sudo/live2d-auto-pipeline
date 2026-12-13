@@ -1,5 +1,36 @@
 // 工作台前端的类型中枢（品牌名统一取自 lib/brand.ts）
 
+export interface Project {
+  schema_version: 1;
+  project_id: string;
+  name: string;
+  profile: string;
+  cover: string;
+  original_artwork: string;
+  stage: 'creation' | 'layers' | 'modeling' | 'animation' | 'debug';
+  status: 'draft' | 'in_progress' | 'blocked' | 'ready';
+  links: {
+    character_id?: string;
+    work_ids: string[];
+    generation_task_ids: string[];
+    layers_dirs: string[];
+    psd_paths: string[];
+    models: Array<{ work_id?: string; model3_json: string; model_dir: string; runtime_ready?: boolean }>;
+    export_paths: string[];
+  };
+  versions: unknown[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectInput {
+  name: string;
+  profile?: string;
+  cover?: string;
+  original_artwork?: string;
+  work_id?: string;
+}
+
 // ---------- Characters ----------
 
 export interface Character {
@@ -78,6 +109,7 @@ export type SegmentationMethod = 'kmeans' | 'semantic';
 
 export interface GenerationRequest {
   prompt: string;
+  projectId?: string;
   /** 客户端预生成的幂等任务 ID；发送到后端时映射为 client_task_id。 */
   taskId?: string;
   negativePrompt?: string;

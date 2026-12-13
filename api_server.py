@@ -1854,6 +1854,10 @@ def _resolve_segment_source(src: str) -> Path:
     return p
 
 
+class SegmentationBlocked(Exception):
+    pass
+
+
 def _run_segment(req: "SegmentRequest") -> Dict[str, Any]:
     """对指定图片执行分层并导出 PSD（在线程池中调用）。"""
     from PIL import Image
@@ -1878,8 +1882,24 @@ def _run_segment(req: "SegmentRequest") -> Dict[str, Any]:
         from core.segment_engine.kmeans import KMeansLayerer
         result = KMeansLayerer().layer(img, output_dir=str(out_dir))
     else:
-        from core.segment_engine.semantic import SemanticSegmenter
-        result = SemanticSegmenter(model_type="auto").layer(img, output_dir=str(out_dir))
+        from core.custom_model import find_task, resolve_roots, run
+        from core.segment_engine.composer import LayerComposer
+
+        roots = resolve_roots(str(Path(__file__).resolve().parent))
+        model = find_task(roots, "segmentation")
+        if model is None:
+            raise SegmentationBlocked("自研分层模型未登记，请设置 LIVE2D_CUSTOM_MODELS 指向包含 model.json 和权重的目录。")
+        try:
+            masks = run(model, img)
+        except Exception as exc:
+            raise SegmentationBlocked("自研分层模型推理失败，请检查权重和运行环境。") from exc
+        if not masks or not any(mask.any() for mask in masks.values()):
+            raise SegmentationBlocked("自研分层模型未产出有效部件掩码。")
+        composer = LayerComposer(device="cpu")
+        ordered = composer.reorder_layers(composer.compose(masks, img, str(out_dir)))
+        if not ordered:
+            raise SegmentationBlocked("自研分层模型未产出可用图层。")
+        result = {"method": "custom_segmentation", "layers": [dict(info, name=key) for key, info in ordered.items()]}
 
     from core.segment_engine.layer_manifest import (
         build_manifest,
@@ -1889,10 +1909,12 @@ def _run_segment(req: "SegmentRequest") -> Dict[str, Any]:
 
     # source 必须如实反映实际使用的分层方法（含降级状态），否则用户会把
     # 「颜色启发式兜底」误当成可用语义分层。
+    from core.segment_engine.layer_quality import foreground_of
     source = source_for_method(result.get("method", req.method))
     manifest = build_manifest(
         result.get("layers") or [],
         source=source,
+        foreground=foreground_of(img),
         canvas=(img.width, img.height),
     )
     # manifest 必须先落盘：PSD creator 以它为分组/坐标/顺序的唯一契约，
@@ -1940,6 +1962,8 @@ async def segment_image(req: SegmentRequest):
     try:
         data = await _to_thread_bounded(_run_segment, SEGMENT_TIMEOUT, req)
         return ok(data, "分层完成")
+    except SegmentationBlocked as e:
+        return err(str(e), 422)
     except ClientRequestError as e:
         # 源图路径越界/缺失等请求方错误：文案安全，回 400（与 Go 侧一致）
         return err(str(e), 400)

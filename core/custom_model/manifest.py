@@ -111,13 +111,26 @@ def parse_manifest(data: Dict[str, Any], directory: str = "") -> CustomModelMani
     raw_input = data.get("input") or {}
     raw_output = data.get("output") or {}
 
+    shape = tuple(int(v) for v in raw_input.get("shape", (1, 3, 512, 512)))
+    channels = shape[1] if len(shape) == 4 else 3
+
+    def _norm_vector(value: Any, default: Tuple[float, ...]) -> Tuple[float, ...]:
+        # 非法长度已由 validate_manifest 拦截，这里只需处理合法形态。
+        if value is None:
+            return default
+        vector = tuple(float(v) for v in value)
+        if channels == 1 and len(vector) == 1:
+            # 灰度模型声明单值：展开成三通道内部表示，runner 按 C=1 取回首通道。
+            return (vector[0], vector[0], vector[0])
+        return vector
+
     input_spec = InputSpec(
         name=str(raw_input.get("name") or "input"),
-        shape=tuple(int(v) for v in raw_input.get("shape", (1, 3, 512, 512))),
+        shape=shape,
         color_order=str(raw_input.get("color_order") or "RGB").upper(),
         scale=float(raw_input.get("scale", 1.0 / 255.0)),
-        mean=_as_float_list(raw_input.get("mean", [0, 0, 0]), 3) or (0.0, 0.0, 0.0),
-        std=_as_float_list(raw_input.get("std", [1, 1, 1]), 3) or (1.0, 1.0, 1.0),
+        mean=_norm_vector(raw_input.get("mean"), (0.0, 0.0, 0.0)),
+        std=_norm_vector(raw_input.get("std"), (1.0, 1.0, 1.0)),
     )
 
     labels = raw_output.get("labels") or {}
@@ -173,6 +186,33 @@ def validate_manifest(data: Dict[str, Any]) -> List[str]:
     if order not in SUPPORTED_COLOR_ORDERS:
         errors.append("input.color_order 必须是 RGB 或 BGR")
 
+    # mean/std 契约：写了就必须数值合法且与通道数匹配。此前写错长度会
+    # 静默回落默认值（灰度模型声明 [0.4] 实际按 0.0 归一化），现显式报错。
+    channels = 0
+    if (isinstance(shape, (list, tuple)) and len(shape) == 4
+            and all(isinstance(v, int) and v > 0 for v in shape)
+            and shape[1] in (1, 3)):
+        channels = shape[1]
+    if channels:
+        allowed = (1, 3) if channels == 1 else (3,)
+        allowed_text = "1 或 3" if channels == 1 else "3"
+        for field_name in ("mean", "std"):
+            value = raw_input.get(field_name)
+            if value is None:
+                continue
+            parsed = None
+            if isinstance(value, (list, tuple)) and len(value) in allowed:
+                try:
+                    parsed = tuple(float(v) for v in value)
+                except (TypeError, ValueError):
+                    parsed = None
+            if parsed is None:
+                errors.append(
+                    f"input.{field_name} 必须是长度为 {allowed_text} 的数值列表"
+                    f"（input.shape 通道数 C={channels}），实得 {value!r}")
+            elif field_name == "std" and any(v == 0.0 for v in parsed):
+                errors.append(f"input.std 不能包含 0（会造成除零），实得 {value!r}")
+
     raw_output = data.get("output") or {}
     kind = str(raw_output.get("kind") or "depth")
     if kind not in ("depth", "label_map", "masks"):
@@ -194,6 +234,22 @@ def validate_manifest(data: Dict[str, Any]) -> List[str]:
                     break
                 if not str(value).strip():
                     errors.append(f"labels[{key}] 不能为空")
+                    break
+    if kind == "masks":
+        # masks 的键是通道索引：非法或非有限的索引必须在清单层显式报错，
+        # 不能留到推理时静默丢通道。是否越界只能在拿到真实输出后由 runner
+        # 校验（清单不知道模型通道数）。
+        labels = raw_output.get("labels")
+        if not isinstance(labels, dict) or not labels:
+            errors.append("masks 输出必须提供非空 labels 映射（通道索引 -> 部件名）")
+        else:
+            for key, value in labels.items():
+                if not str(key).isdigit():
+                    errors.append(
+                        f"masks labels 的键必须是非负整数通道索引，实得 {key!r}")
+                    break
+                if not str(value).strip():
+                    errors.append(f"masks labels[{key}] 不能为空")
                     break
 
     return errors

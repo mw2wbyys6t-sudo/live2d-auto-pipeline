@@ -1,0 +1,8 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { editVertex, saveKeyShape, setParent, removeDeformer, historyPush, historyUndo, historyRedo } from './rig-editor';
+import type { BindingsDocument } from './live2d-bindings';
+const fixture = (): BindingsDocument => ({ version: 1, canvas: { width: 100, height: 100, pixelsPerUnit: 100 }, parameters: [{ id: 'X', min: -1, max: 1, default: 0 }], meshes: [{ id: 'face', part: '', vertices: [0,0,10,0,0,10], uvs: [0,0,1,0,0,1], indices: [0,1,2], drawOrder: 0, opacity: 1, texture: 0, deformer: 'a' }], deformers: [{ id: 'a', type: 'rotation', parent: '', axes: [], keyforms: [{ angle: 0, origin: [5,5], scale: 1 }] }, { id: 'b', type: 'rotation', parent: 'a', axes: [], keyforms: [{ angle: 0, origin: [5,5], scale: 1 }] }] });
+test('vertex edits are immutable and undo redo restores geometry', () => { const doc=fixture(); const next=editVertex(doc,'face',0,3,4); assert.equal(doc.meshes[0].vertices[0],0); let h=historyPush({past:[],present:doc,future:[]},next); h=historyUndo(h); assert.equal(h.present.meshes[0].vertices[0],0); h=historyRedo(h); assert.equal(h.present.meshes[0].vertices[0],3); });
+test('hierarchy rejects cycles and deletion reparents meshes and children',()=>{const doc=fixture(); assert.throws(()=>setParent(doc,'a','b')); const next=removeDeformer(doc,'a'); assert.equal(next.deformers[0].parent,''); assert.equal(next.meshes[0].deformer,'');});
+test('keyshape saves sorted parameter keys and preserves base geometry',()=>{let doc=fixture(); doc=saveKeyShape(doc,'face','X',1,[2,2,10,0,0,10]); assert.deepEqual(doc.meshes[0].keyforms?.axes,[['X',[0,1]]]); assert.equal(doc.meshes[0].keyforms?.vertices[0][0],0); assert.equal(doc.meshes[0].keyforms?.vertices[1][0],2);});

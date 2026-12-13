@@ -70,10 +70,21 @@ type GenerateImageResponse struct {
 
 // PSD分层请求
 type PSDLayerRequest struct {
-	ImagePath     string `json:"image_path" binding:"required"`
-	OutputDir     string `json:"output_dir,omitempty"`
-	UseAI         bool   `json:"use_ai"`
-	UseSeeThrough bool   `json:"use_see_through"`
+	ImagePath     string      `json:"image_path,omitempty"`
+	OutputDir     string      `json:"output_dir,omitempty"`
+	UseAI         bool        `json:"use_ai"`
+	UseSeeThrough bool        `json:"use_see_through"`
+	LayersDir     string      `json:"layers_dir,omitempty"`
+	Layers        []LayerEdit `json:"layers,omitempty"`
+	CanvasWidth   int         `json:"canvas_width,omitempty"`
+	CanvasHeight  int         `json:"canvas_height,omitempty"`
+}
+
+// LayerEdit 的数组顺序为后到前，opacity 为 0..1。
+type LayerEdit struct {
+	Name    string  `json:"name"`
+	Visible bool    `json:"visible"`
+	Opacity float64 `json:"opacity"`
 }
 
 // PSD分层响应
@@ -331,12 +342,15 @@ type WSMessage struct {
 
 // ExportModelRequest 导出Live2D模型请求
 type ExportModelRequest struct {
-	CharacterID string `json:"character_id,omitempty"`
-	LayersDir   string `json:"layers_dir,omitempty"`
-	OutputDir   string `json:"output_dir,omitempty"`
-	ModelDir    string `json:"model_dir,omitempty"` // 已存在的模型目录（预览页直接打包下载）
-	Download    bool   `json:"download,omitempty"`  // true 时直接返回 zip 二进制流
-	Format      string `json:"format,omitempty"`    // 预留字段：当前只有 Live2D 包一种真实格式，本字段不被读取
+	Motion       string `json:"motion,omitempty"`
+	ProjectID    string `json:"project_id,omitempty"`
+	ClientTaskID string `json:"client_task_id,omitempty"`
+	CharacterID  string `json:"character_id,omitempty"`
+	LayersDir    string `json:"layers_dir,omitempty"`
+	OutputDir    string `json:"output_dir,omitempty"`
+	ModelDir     string `json:"model_dir,omitempty"` // 已存在的模型目录（预览页直接打包下载）
+	Download     bool   `json:"download,omitempty"`  // true 时直接返回 zip 二进制流
+	Format       string `json:"format,omitempty"`    // 预留字段：当前只有 Live2D 包一种真实格式，本字段不被读取
 	// 作品与模型命名：同一作品可导出多个模型，各自落在
 	// output/live2d_exports/<work_id>/<model_name>/ 下，互不覆盖。
 	WorkID    string `json:"work_id,omitempty"`

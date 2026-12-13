@@ -38,6 +38,7 @@ class PSDCreator:
         layer_order: Optional[List[str]] = None,
         ordered_names: Optional[List[str]] = None,
         manifest_path: Optional[str] = None,
+        layer_states: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict:
         """Create a PSD file from a directory of layer PNG files.
 
@@ -118,6 +119,27 @@ class PSDCreator:
             # Already sorted by name which gives back-to-front from layerer
             pass
 
+        if layer_states is not None:
+            import math
+            try:
+                names = [state["name"] for state in layer_states]
+                by_name = dict(zip(display_names or [p.stem for p in layer_files], layer_files))
+                if not names or len(set(names)) != len(names) or set(names) != set(by_name):
+                    raise ValueError("layer_states names must uniquely match all layers")
+                for state in layer_states:
+                    opacity = state["opacity"]
+                    if (not isinstance(state["visible"], bool)
+                            or isinstance(opacity, bool)
+                            or not isinstance(opacity, (int, float))
+                            or not math.isfinite(opacity) or not 0 <= opacity <= 1):
+                        raise ValueError("invalid layer visibility or opacity")
+                    if set(state) - {"name", "visible", "opacity"}:
+                        raise ValueError("unsupported layer state feature")
+                layer_files = [by_name[name] for name in names]
+                display_names = names
+            except (KeyError, TypeError, ValueError) as exc:
+                return {"success": False, "fallback": False, "error": str(exc)}
+
         # Load first layer to determine canvas size
         first_img = Image.open(layer_files[0]).convert('RGBA')
         w, h = canvas_size or first_img.size
@@ -126,7 +148,7 @@ class PSDCreator:
 
         if self._has_psd_tools:
             return self._create_with_psd_tools(layer_files, output_path, w, h, display_names,
-                                               manifest)
+                                               manifest, layer_states)
         else:
             result = self._create_png_package(layer_files, output_path, w, h, layers_dir)
             result["success"] = False
@@ -175,10 +197,12 @@ class PSDCreator:
 
     def _create_with_psd_tools(self, layer_files: List[Path], output_path: str, w: int, h: int,
                                display_names: Optional[List[str]] = None,
-                               manifest: Optional[Dict[str, Any]] = None) -> Dict:
+                               manifest: Optional[Dict[str, Any]] = None,
+                               layer_states: Optional[List[Dict[str, Any]]] = None) -> Dict:
         """Create actual PSD using psd-tools."""
         try:
             psd = self._PSDImage.new(mode='RGBA', size=(w, h))
+            psd._merged_alpha = True
 
             # PSD layer order is back-to-front; frompil appends to its parent.
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -246,6 +270,8 @@ class PSDCreator:
                     canvas_layer.paste(img, (x, y))
                     img = canvas_layer
                 elif not manifest and img.size != (w, h):
+                    if layer_states is not None:
+                        raise ValueError(f"layer {lf.name} size does not match canvas")
                     img = img.resize((w, h), Image.LANCZOS)
                 if manifest:
                     while remaining_in_run == 0 and run_index + 1 < len(run_groups):
@@ -258,6 +284,9 @@ class PSDCreator:
                 layer = self._PixelLayer.frompil(img, parent, name=layer_name)
                 if manifest:
                     layer.visible = bool(manifest_by_id[layer_name].get("visible", True))
+                if layer_states is not None:
+                    layer.visible = layer_states[idx]["visible"]
+                    layer.opacity = round(layer_states[idx]["opacity"] * 255)
 
             psd.save(output_path)
             if manifest:

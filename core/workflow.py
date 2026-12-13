@@ -172,6 +172,8 @@ class WorkflowEngine:
         canvas_height: int = 0,
         spine_postprocess: bool = False,
         skeleton_evidence: Optional[Dict] = None,
+        orphan_assign: bool = False,
+        underlay: bool = False,
     ):
         """Initialize the workflow engine.
 
@@ -211,6 +213,10 @@ class WorkflowEngine:
         self.canvas_height = max(0, int(canvas_height or 0))
         self.spine_postprocess = bool(spine_postprocess)
         self.skeleton_evidence = skeleton_evidence
+        # 分层「剩余像素归属」开关：把没有层认领的可见像素并入宿主层，默认关闭。
+        self.orphan_assign = bool(orphan_assign)
+        # 「通用垫底层」开关：在所有部件之下加一层整身底图，默认关闭。
+        self.underlay = bool(underlay)
         self.use_semantic_segmentation = use_semantic_segmentation
         #: 传给 SemanticLayerer 的 model_type；"sam2_gd" = GroundingDINO + SAM2。
         #: 该后端不降级成颜色启发式：缺模型/权重就抛 ModelUnavailable，
@@ -487,7 +493,9 @@ class WorkflowEngine:
             optimized_img, output_dir=layers_output,
             **({"spine_postprocess": True} if self.spine_postprocess else {}),
             **({"skeleton_evidence": self.skeleton_evidence}
-               if self.spine_postprocess and self.skeleton_evidence is not None else {}))
+               if self.spine_postprocess and self.skeleton_evidence is not None else {}),
+            **({"orphan_assign": True} if self.orphan_assign else {}),
+            **({"underlay": True} if self.underlay else {}))
         if not layer_result.get("layers"):
             requested = self.semantic_layerer.model_type
             if requested not in ("auto", "kmeans"):
@@ -646,9 +654,12 @@ class WorkflowEngine:
             write_manifest,
         )
 
+        from core.segment_engine.layer_quality import foreground_of
+
         source = source_for_method(layer_result.get("method", "kmeans"))
         manifest = build_manifest(
             layer_result.get("layers") or [],
+            foreground=foreground_of(image),
             source=source,
             canvas=(image.width, image.height),
             warnings=layer_result.get("warnings"),

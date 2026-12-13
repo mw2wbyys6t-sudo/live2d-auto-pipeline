@@ -303,8 +303,11 @@ func ListExportedModels(cfg *config.Config) []map[string]interface{} {
 // 多作品切换，也不该让「打开软件 → 继续上一件作品」依赖扫描目录的运气。
 const (
 	generationsHistoryFileName = "generations_history.json"
-	maxGenerationHistory       = 50
-	defaultGenerationLimit     = 20
+	// maxGenerationHistory 同时是历史文件的保留条数与列表接口的 limit 封顶。
+	// 旧值 50 会让 50 条以外的作品从文件里被裁掉、接口再怎么传 limit 也拿不回来，
+	// 放宽到 200 以支撑作品量大的项目（资源库等页面按 200 拉取）。
+	maxGenerationHistory   = 200
+	defaultGenerationLimit = 20
 )
 
 func generationsHistoryPath(cfg *config.Config) string {
@@ -414,6 +417,50 @@ func ListGenerations(cfg *config.Config, limit int) []map[string]interface{} {
 			record["image_url"] = url
 		}
 		alive = append(alive, record)
+	}
+	return alive
+}
+
+// ListGenerationsPage 在存活过滤后的作品列表上做分页（新的在前）。
+// limit 规则与 ListGenerations 一致（<=0 用默认值，超过封顶按封顶）；
+// offset<0 按 0 处理，越界返回空列表。与 ListGenerations 的「先截断再过滤」
+// 不同，分页必须先把坏产物剔除再切页，否则 offset 会随删除记录漂移。
+func ListGenerationsPage(cfg *config.Config, limit, offset int) []map[string]interface{} {
+	if cfg == nil {
+		return []map[string]interface{}{}
+	}
+	if limit <= 0 {
+		limit = defaultGenerationLimit
+	}
+	if limit > maxGenerationHistory {
+		limit = maxGenerationHistory
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	history := readGenerationHistory(cfg)
+	alive := make([]map[string]interface{}, 0, len(history))
+	for _, record := range history {
+		if record == nil {
+			continue
+		}
+		if path := stringField(record, "image_path"); path != "" {
+			if _, err := os.Stat(path); err != nil {
+				continue
+			}
+		}
+		enrichLatestGeneration(cfg, record)
+		if url := outputURLForPath(cfg, stringField(record, "image_path"), stringField(record, "image_url")); url != "" {
+			record["image_url"] = url
+		}
+		alive = append(alive, record)
+	}
+	if offset >= len(alive) {
+		return []map[string]interface{}{}
+	}
+	alive = alive[offset:]
+	if len(alive) > limit {
+		alive = alive[:limit]
 	}
 	return alive
 }

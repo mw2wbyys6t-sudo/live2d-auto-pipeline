@@ -82,6 +82,16 @@ test('payload maps taskId to client_task_id and preserves generation options', (
   assert.equal('taskId' in payload, false);
 });
 
+test('project identity survives payload, storage and retries', () => {
+  const request = { ...baseRequest, projectId: 'project_a', taskId: 'task_a' };
+  assert.equal((buildGenerationPayload(request) as Record<string, unknown>).project_id, 'project_a');
+  const storage = new MemoryStorage();
+  writeActiveGeneration({ taskId: 'task_a', request }, storage);
+  assert.equal((readActiveGeneration(storage)?.request as typeof request).projectId, 'project_a');
+  assert.equal((requestWithNewTaskId(request, 'task_b') as typeof request).projectId, 'project_a');
+  assert.equal((buildGenerationPayload(baseRequest) as Record<string, unknown>).project_id, undefined);
+});
+
 test('task IDs satisfy backend character and length constraints', () => {
   const id = createGenerationTaskId();
   assert.match(id, /^[A-Za-z0-9_-]{1,80}$/);

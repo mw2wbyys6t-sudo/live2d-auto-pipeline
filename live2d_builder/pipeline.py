@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image
 
 from core.logger import get_logger
+from core.segment_engine.composer import LayerComposer
 from live2d_builder.mesh.edge_bleed import EDGE_BLEED_PX, bleed_layers
 from live2d_builder.mesh.generator import MeshGenerator
 from live2d_builder.mesh.uv_unwrapper import UVUnwrapper
@@ -72,6 +73,7 @@ class Live2DBuilder:
         atlas_size: int = 2048,
         mesh_spacing: int = 20,
         spine_postprocess: bool = False,
+        mesh_full_coverage: bool = True,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -80,7 +82,10 @@ class Live2DBuilder:
         self.spine_postprocess = bool(spine_postprocess)
 
         # Sub-components
-        self.mesh_gen = MeshGenerator(internal_spacing=mesh_spacing, contour_spacing=12)
+        # full_coverage：补齐质心过滤漏掉的可见像素（默认开；传 False 回到旧行为）。
+        self.mesh_full_coverage = bool(mesh_full_coverage)
+        self.mesh_gen = MeshGenerator(internal_spacing=mesh_spacing, contour_spacing=12,
+                                      full_coverage=self.mesh_full_coverage)
         self.uv_unwrapper = UVUnwrapper(atlas_size=atlas_size, padding=2, algorithm="skyline")
         self.bones = BoneHierarchy()
         self.deformers = DeformerHierarchy()
@@ -93,6 +98,8 @@ class Live2DBuilder:
 
         # Build state (populated during build())
         self._meshes: Dict[str, Dict] = {}
+        # 每层「可见但不在任何三角形里」的像素数（0 = 网格完全盖住图层）。
+        self._mesh_uncovered: Dict[str, int] = {}
         # moc3 验收结论（compile_export_moc3 的原始返回）。打包闸门读它，
         # 避免「内核拒绝的产物照样进 zip」。
         self._moc3_result: Dict[str, Any] = {}
@@ -189,6 +196,7 @@ class Live2DBuilder:
         self._moc3_result = {}
         self._layer_opacity = {}
         self._mesh_skipped = []
+        self._mesh_uncovered = {}
         self._joints = {}
         self._elbow_states = {}
         self._joint_positions = {}
@@ -289,6 +297,7 @@ class Live2DBuilder:
         log.step(8, self.TOTAL_STEPS, "Compiling moc3")
         from live2d_builder.exporter.moc3_pipeline import (
             compile_export_moc3,
+            resolve_membership,
             summarize_for_meta,
         )
         moc3_result = compile_export_moc3(
@@ -341,6 +350,15 @@ class Live2DBuilder:
         except (OSError, TypeError, ValueError) as exc:
             log.warning(f"读取 model3.json 参数数量失败，退回声明数: {exc}")
 
+        # 有网格却没挂任何变形器的层：拨参数时它不随周围部件一起动。归属以 moc3
+        # 装配用的同一份 resolve_membership 为准，不留第二套规则。
+        bound_layers = resolve_membership(
+            list((self._deformer_tree or {}).get("deformers") or []),
+            self._meshes.keys())
+        unbound_layers = sorted(n for n in self._meshes if n not in bound_layers)
+        if unbound_layers:
+            log.warning(f"以下图层有网格但未挂任何变形器：{unbound_layers}")
+
         # Save a build metadata file
         meta = {
             "character_name": self.character_name,
@@ -351,6 +369,11 @@ class Live2DBuilder:
             # 有层却没有网格 = 成品缺一块 + model3.json 的 Parts 悬空引用。
             # 以前只有 debug 行，验收页看不出来。
             "mesh_skipped_layers": list(getattr(self, "_mesh_skipped", [])),
+            # 可见但不在网格内的像素（-1 = 未检查）；>0 的层在成片上是透明斑点。
+            "mesh_uncovered_pixels": {
+                name: n for name, n in sorted(self._mesh_uncovered.items()) if n != 0
+            },
+            "unbound_mesh_layers": unbound_layers,
             "expression_count": len(expr_list),
             "parameter_count": exported_param_count or len(param_defs),
             "validation_valid": validation["valid"],
@@ -449,7 +472,10 @@ class Live2DBuilder:
                     meshes[name] = mesh
                     nv = len(mesh["vertices"])
                     nt = len(mesh["indices"])
-                    log.debug(f"Mesh '{name}': {nv} verts, {nt} tris")
+                    uncovered = self._count_uncovered(name, layer, mesh)
+                    self._mesh_uncovered[name] = uncovered
+                    log.debug(
+                        f"Mesh '{name}': {nv} verts, {nt} tris, uncovered: {uncovered}")
                 else:
                     log.warning(f"图层 '{name}' 没有可用网格，已跳过（成片上会缺这一层）")
                     skipped.append(f"{name}(无可生成网格)")
@@ -462,6 +488,20 @@ class Live2DBuilder:
         if skipped:
             log.warning(f"以下图层未生成网格：{skipped}")
         return meshes
+
+    def _count_uncovered(self, name: str, layer: Image.Image, mesh: Dict) -> int:
+        """可见像素里不在任何三角形内的数量；全覆盖关闭时不检查（记 -1）。"""
+        if not self.mesh_full_coverage:
+            return -1
+        try:
+            uncovered = int(self.mesh_gen.uncovered_count(mesh, layer))
+        except Exception as exc:
+            log.warning(f"图层 '{name}' 的网格覆盖检查失败（不影响导出）: {exc}")
+            return -1
+        if uncovered > 0:
+            log.warning(
+                f"图层 '{name}' 仍有 {uncovered} 个可见像素不在网格内（成片上是透明斑点）")
+        return uncovered
 
     #: 淡入层网格的密度（列数 x 行数）。它们只是柔和渐变，不需要跟着轮廓走；
     #: 网格必须**铺满** alpha 包围盒，否则渐变外圈不会被画出来。
@@ -674,6 +714,10 @@ class Live2DBuilder:
         """Compute alpha-weighted centroids for each layer."""
         centroids: Dict[str, Tuple[float, float]] = {}
         for name, img in layers.items():
+            # 垫底层是整身，质心落在人物正中。质心会被用来定骨骼枢轴，算进去
+            # 会把躯干骨骼的支点挪到全身中心，现有层的绑定全跟着变。
+            if name == LayerComposer.UNDERLAY_LAYER:
+                continue
             if img.mode != "RGBA":
                 img = img.convert("RGBA")
             arr = np.array(img)

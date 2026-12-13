@@ -3,7 +3,22 @@ import { Check, Loader2 } from 'lucide-react';
 import { useWorkbench } from '../../lib/workbench-context';
 import { STAGES, activeStepLabel, overallProgress, stageReady } from '../../lib/workbench';
 
-export default function StageBar() {
+export type WorkspaceMode = 'creation' | 'layers' | 'modeling' | 'animation' | 'debug';
+
+export const WORKSPACE_MODES: { id: WorkspaceMode; label: string; stage: 'generate' | 'layers' | 'preview'; hint: string }[] = [
+  { id: 'creation', label: '角色创作', stage: 'generate', hint: '生成与导入立绘' },
+  { id: 'layers', label: '图层', stage: 'layers', hint: '查看与调整分层' },
+  { id: 'modeling', label: '建模', stage: 'preview', hint: '自动绑定管线与模型预览' },
+  { id: 'animation', label: '动画', stage: 'preview', hint: '已有动作与表情播放' },
+  { id: 'debug', label: '调试', stage: 'preview', hint: '参数驱动与运行信息' },
+];
+
+interface StageBarProps {
+  mode?: WorkspaceMode;
+  onModeChange?: (mode: WorkspaceMode) => void;
+}
+
+export default function StageBar({ mode, onModeChange }: StageBarProps = {}) {
   const { stage, setStage, current, generation } = useWorkbench();
   const progress = overallProgress(generation.steps);
   const activeLabel = activeStepLabel(generation.steps);
@@ -11,7 +26,17 @@ export default function StageBar() {
   return (
     <div className="shrink-0 border-b border-black/[0.07] bg-ink-900/45 px-4">
       <div className="flex items-center overflow-x-auto py-2">
-        {STAGES.map((item, index) => {
+        {mode && onModeChange ? WORKSPACE_MODES.map((item) => (
+          <button
+            key={item.id}
+            onClick={() => onModeChange(item.id)}
+            title={item.hint}
+            aria-current={mode === item.id ? 'page' : undefined}
+            className={`shrink-0 rounded-xl px-3 py-2 text-xs font-medium ${mode === item.id ? 'ring-gradient bg-black/[0.05] text-haze-100' : 'text-haze-500 hover:bg-black/[0.03]'}`}
+          >
+            {item.label}
+          </button>
+        )) : STAGES.map((item, index) => {
           const active = stage === item.id;
           const ready = stageReady(current, item.id);
           return (

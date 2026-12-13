@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, Download, Loader2, Monitor, Package, Rotat
 import { useWorkbench } from '../../../lib/workbench-context';
 import { EXPORT_FORMATS as FORMATS } from '../../../lib/catalog';
 
-export default function ExportPanel() {
+export default function ExportPanel({ onPreview }: { onPreview?: () => void } = {}) {
   const {
     current,
     exportState,
@@ -152,7 +152,7 @@ export default function ExportPanel() {
           {job.error && <p className="text-[11px] text-rose-600">{job.error}</p>}
           <div className="flex gap-1.5">
             {current?.model3Url && (
-              <button onClick={() => setStage('preview')} className="btn-ghost flex-1 py-1.5">
+              <button onClick={onPreview ?? (() => setStage('preview'))} className="btn-ghost flex-1 py-1.5">
                 去预览
               </button>
             )}
@@ -170,7 +170,10 @@ export default function ExportPanel() {
         <p className="text-[10px] leading-relaxed text-haze-500">
           用官方 Cubism Core 验收模型后，在桌面拉起透明窗口。需要 Windows 与已导出的模型目录。
         </p>
-        <button onClick={() => void launchPet()} disabled={pet.busy} className="btn-ghost w-full py-2">
+        <p className="text-[10px] text-haze-500" role="status">
+          {pet.running === undefined ? '运行状态暂不可确认' : pet.running ? '桌宠正在运行' : '桌宠未运行'}
+        </p>
+        <button onClick={() => void launchPet()} disabled={pet.busy || pet.running} className="btn-ghost w-full py-2">
           {pet.busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Monitor className="h-3.5 w-3.5" />}
           {pet.busy ? '正在启动…' : '启动桌宠'}
         </button>

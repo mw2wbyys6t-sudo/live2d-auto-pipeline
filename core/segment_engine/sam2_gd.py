@@ -1526,6 +1526,8 @@ class Sam2GroundingDinoSegmenter:
         depth_map: Optional[np.ndarray] = None,
         spine_postprocess: bool = False,
         skeleton_evidence: Optional[Dict] = None,
+        orphan_assign: bool = False,
+        underlay: bool = False,
     ) -> Dict:
         """Segment + export, returning the :meth:`SemanticSegmenter.layer` shape.
 
@@ -1570,7 +1572,9 @@ class Sam2GroundingDinoSegmenter:
             composer = LayerComposer(device=self.device)
             composed = composer.compose(masks, image, str(out), depth_map=depth_map,
                                         spine_postprocess=spine_postprocess,
-                                        skeleton_evidence=skeleton_evidence if skeleton_evidence is not None else report.get("skeleton_evidence"))
+                                        skeleton_evidence=skeleton_evidence if skeleton_evidence is not None else report.get("skeleton_evidence"),
+                                        orphan_assign=orphan_assign,
+                                        underlay=underlay)
             ordered = composer.reorder_layers(composed)
             composition = "layer_composer"
         except Exception as exc:

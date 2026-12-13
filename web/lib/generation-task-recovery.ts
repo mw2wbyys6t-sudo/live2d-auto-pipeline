@@ -53,6 +53,7 @@ export function buildGenerationPayload(req: GenerationRequest) {
   return {
     prompt: req.prompt,
     client_task_id: req.taskId,
+    project_id: req.projectId,
     negative_prompt: req.negativePrompt,
     width: req.width,
     height: req.height,

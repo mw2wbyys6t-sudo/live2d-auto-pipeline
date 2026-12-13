@@ -1,14 +1,22 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/router';
 import Link from 'next/link';
 import { Plus, Search, Users, RefreshCw } from 'lucide-react';
 import type { NextPage } from 'next';
-import type { Character, CharacterCreate, ColorPalette } from '../../types';
+import type { Character, CharacterCreate, ColorPalette, Project } from '../../types';
+import { workDisplayName, workFromRecord, type Workpiece } from '../../lib/workbench';
 import { apiClient } from '../../lib/api-client';
 import CharacterCard from '../../components/CharacterCard';
 import LoadingSpinner from '../../components/LoadingSpinner';
 import Modal from '../../components/Modal';
 import ColorPicker from '../../components/ColorPicker';
-import Layout from '../../components/Layout';
+
+const PROJECT_STAGES: Record<Project['stage'], string> = {
+  creation: '创作', layers: '分层', modeling: '建模', animation: '动画', debug: '调试',
+};
+const PROJECT_STATUSES: Record<Project['status'], string> = {
+  draft: '草稿', in_progress: '进行中', blocked: '受阻', ready: '就绪',
+};
 
 const DEFAULT_PALETTE: ColorPalette = {
   primary: '#ec4899',
@@ -20,6 +28,99 @@ const DEFAULT_PALETTE: ColorPalette = {
 };
 
 const CharactersPage: NextPage = () => {
+  const router = useRouter();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectsLoading, setProjectsLoading] = useState(true);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const [projectName, setProjectName] = useState('');
+  const [projectBusy, setProjectBusy] = useState(false);
+  const [works, setWorks] = useState<Workpiece[]>([]);
+  const [worksLoading, setWorksLoading] = useState(true);
+  const [worksError, setWorksError] = useState<string | null>(null);
+
+  const loadProjects = useCallback(async () => {
+    setProjectsLoading(true);
+    setProjectError(null);
+    try {
+      setProjects(await apiClient.listProjects());
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : '项目列表加载失败');
+    } finally {
+      setProjectsLoading(false);
+    }
+  }, []);
+
+  const loadWorks = useCallback(async () => {
+    setWorksLoading(true);
+    setWorksError(null);
+    try {
+      const records = await apiClient.listGenerations(48, { throwOnError: true });
+      setWorks(records.map(workFromRecord).filter((work): work is Workpiece => Boolean(work)));
+    } catch (err) {
+      setWorksError(err instanceof Error ? err.message : '旧作品加载失败');
+    } finally {
+      setWorksLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProjects();
+    void loadWorks();
+  }, [loadProjects, loadWorks]);
+
+  const registerProject = async (name: string, workId?: string) => {
+    const existing = workId ? projects.find((project) => project.links.work_ids.includes(workId)) : undefined;
+    const project = existing || await apiClient.createProject({ name, ...(workId ? { work_id: workId } : {}) });
+    setProjects((prev) => [project, ...prev.filter((item) => item.project_id !== project.project_id)]);
+    await router.push(`/studio?project=${encodeURIComponent(project.project_id)}`);
+  };
+
+  const handleCreateProject = async () => {
+    if (projectBusy || !projectName.trim()) return;
+    setProjectBusy(true);
+    setProjectError(null);
+    try {
+      await registerProject(projectName.trim());
+      setProjectName('');
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : '新建项目失败');
+    } finally {
+      setProjectBusy(false);
+    }
+  };
+
+  const handleRegisterWork = async (work: Workpiece) => {
+    if (projectBusy) return;
+    setProjectBusy(true);
+    setWorksError(null);
+    try {
+      await registerProject(workDisplayName(work), work.id);
+    } catch (err) {
+      setWorksError(err instanceof Error ? err.message : '旧作品登记失败');
+    } finally {
+      setProjectBusy(false);
+    }
+  };
+
+  const handleImportImage = async (file?: File) => {
+    if (!file || projectBusy) return;
+    setProjectBusy(true);
+    setProjectError(null);
+    try {
+      const uploaded = await apiClient.uploadImage(file);
+      const work = await apiClient.createWork(uploaded.path);
+      if (!work?.id) throw new Error('图片已上传，但作品登记失败');
+      await loadWorks();
+      await registerProject(file.name.replace(/\.[^.]+$/, '') || '导入作品', work.id);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : '图片导入失败');
+    } finally {
+      setProjectBusy(false);
+      if (fileInput.current) fileInput.current.value = '';
+    }
+  };
+
   const [characters, setCharacters] = useState<Character[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -38,7 +139,7 @@ const CharactersPage: NextPage = () => {
     setLoading(true);
     setError(null);
     try {
-      const list = await apiClient.getCharacters().catch(() => [] as Character[]);
+      const list = await apiClient.getCharacters();
       setCharacters(list);
     } catch (err) {
       setError(err instanceof Error ? err.message : '角色列表加载失败');
@@ -105,14 +206,63 @@ const CharactersPage: NextPage = () => {
   };
 
   return (
-    // 这页此前没套 Layout：既没有页内标题，也拿不到 Layout 现在统一补的
-    // 文档标题，而且整页英文文案与「中文角色工作台」的产品承诺冲突
-    // （实测装机版）。
-    <Layout title="角色库">
     <div className="space-y-5 animate-fade-in">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <section className="space-y-4" aria-labelledby="projects-heading">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h1 id="projects-heading" className="text-2xl font-bold text-white">我的项目</h1>
+            <p className="text-sm text-gray-500 mt-1">新建项目，或继续已有作品的制作。</p>
+          </div>
+          <button type="button" onClick={loadProjects} disabled={projectsLoading} className="p-2 rounded-lg bg-gray-800 text-gray-300 disabled:opacity-50" aria-label="刷新项目列表">
+            <RefreshCw className="w-4 h-4" />
+          </button>
+        </div>
+        <form onSubmit={(event) => { event.preventDefault(); void handleCreateProject(); }} className="flex flex-wrap gap-2">
+          <input aria-label="项目名称" value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="输入新项目名称" className="flex-1 min-w-40 px-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-white" />
+          <button type="submit" disabled={projectBusy || !projectName.trim()} className="px-4 py-2 rounded-lg bg-pink-600 text-white disabled:opacity-50">新建项目</button>
+          <button type="button" onClick={() => fileInput.current?.click()} disabled={projectBusy} className="px-4 py-2 rounded-lg bg-gray-800 text-gray-200 disabled:opacity-50">导入图片</button>
+          <input ref={fileInput} type="file" accept="image/*" className="hidden" onChange={(event) => void handleImportImage(event.target.files?.[0])} />
+        </form>
+        {projectBusy && <LoadingSpinner label="正在登记并打开项目…" size={18} />}
+        {projectError && <p role="alert" className="text-sm text-red-300">{projectError}</p>}
+        {projectsLoading ? <LoadingSpinner label="正在加载项目…" /> : projects.length ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {projects.map((project) => (
+              <Link key={project.project_id} href={`/studio?project=${encodeURIComponent(project.project_id)}`} className="block p-4 rounded-xl border border-gray-800 bg-[#1a1a23] hover:border-pink-500/50">
+                <h2 className="font-semibold text-white break-words">{project.name}</h2>
+                <p className="mt-2 text-xs text-gray-400">{PROJECT_STAGES[project.stage]} · {PROJECT_STATUSES[project.status]}</p>
+                <p className="mt-2 text-xs text-gray-500 break-all">更新于 {project.updated_at || '—'}</p>
+                <span className="mt-3 inline-block text-sm text-pink-400">打开项目 →</span>
+              </Link>
+            ))}
+          </div>
+        ) : !projectError && <p className="text-sm text-gray-500">还没有项目，可以新建项目或登记下方旧作品。</p>}
+      </section>
+
+      <section className="space-y-3 border-t border-gray-800 pt-5" aria-labelledby="legacy-heading">
+        <div className="flex items-center justify-between">
+          <h2 id="legacy-heading" className="text-lg font-semibold text-white">导入旧作品</h2>
+          <button type="button" onClick={loadWorks} disabled={worksLoading} className="text-sm text-gray-400 disabled:opacity-50">刷新旧作品</button>
+        </div>
+        {worksError && <p role="alert" className="text-sm text-red-300">{worksError}</p>}
+        {worksLoading ? <LoadingSpinner label="正在加载旧作品…" /> : works.length ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {works.map((work) => (
+              <div key={work.id} className="flex items-center justify-between gap-3 p-3 rounded-lg border border-gray-800">
+                <div className="min-w-0">
+                  <p className="truncate text-sm text-gray-200">{workDisplayName(work)}</p>
+                  <p className="truncate text-xs text-gray-500">{work.createdAt || work.id}</p>
+                </div>
+                <button type="button" disabled={projectBusy || projectsLoading} onClick={() => void handleRegisterWork(work)} className="shrink-0 text-sm text-pink-400 disabled:opacity-50">{projects.some((project) => project.links.work_ids.includes(work.id)) ? '打开项目' : '登记并打开'}</button>
+              </div>
+            ))}
+          </div>
+        ) : !worksError && <p className="text-sm text-gray-500">暂无旧作品。</p>}
+      </section>
+
+      <div className="border-t border-gray-800 pt-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-white">角色库</h1>
+          <h2 className="text-xl font-bold text-white">角色库</h2>
           <p className="text-sm text-gray-500 mt-0.5">
             管理角色名册、人设与参考图
           </p>
@@ -283,7 +433,6 @@ const CharactersPage: NextPage = () => {
         }
       `}</style>
     </div>
-    </Layout>
   );
 };
 

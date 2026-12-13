@@ -327,11 +327,16 @@ layer_result = layerer.layer(img, output_dir=out_dir)
 psd_path = str(Path(out_dir) / "character.psd")
 psd_creator = PSDCreator()
 psd_result = psd_creator.create_psd(out_dir, psd_path)
+if not psd_result.get("success"):
+    raise RuntimeError(psd_result.get("error") or "PSD 创建失败")
+psd_path = psd_result.get("psd_path")
+if not psd_path or not Path(psd_path).is_file() or Path(psd_path).stat().st_size == 0:
+    raise RuntimeError("PSD 创建未产生有效文件")
 
 print(json.dumps({
     "output_dir": out_dir,
     "layer_count": layer_result["layer_count"],
-    "psd_path": psd_result.get("psd_path", psd_path),
+    "psd_path": psd_path,
     "layers": [l["name"] for l in layer_result["layers"]],
 }, ensure_ascii=False))
 `, pb.cfg.Python.ScriptsDir, imagePath, outputDir)
@@ -371,6 +376,64 @@ print(json.dumps({
 		Layers:     layers,
 		CreatedAt:  time.Now(),
 	}, nil
+}
+
+func (pb *PythonBridge) ExportEditedPSD(ctx context.Context, req models.PSDLayerRequest) (*models.PSDLayerResponse, error) {
+	index, err := listRawLayers(pb.cfg, req.LayersDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateLayerEdits(index, req); err != nil {
+		return nil, err
+	}
+	dir, err := filepath.EvalSymlinks(req.LayersDir)
+	if err != nil {
+		return nil, err
+	}
+	base, err := filepath.EvalSymlinks(pb.cfg.Output.BaseDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateWithinBase(dir, base, "分层目录"); err != nil {
+		return nil, err
+	}
+	files := make([]string, 0, len(req.Layers))
+	for _, layer := range req.Layers {
+		if filepath.Base(layer.Name) != layer.Name || strings.ContainsAny(layer.Name, "/\\") {
+			return nil, fmt.Errorf("图层名称无效")
+		}
+		path, err := filepath.EvalSymlinks(filepath.Join(dir, layer.Name+".png"))
+		if err != nil {
+			return nil, err
+		}
+		if err := validateWithinBase(path, dir, "图层文件"); err != nil {
+			return nil, err
+		}
+		files = append(files, path)
+	}
+	out, err := os.MkdirTemp(pb.cfg.Output.BaseDir, "psd_edited_")
+	if err != nil {
+		return nil, err
+	}
+	psdPath := filepath.Join(out, "character.psd")
+	_, err = pb.runBridgeTask(ctx, `import sys, json
+from pathlib import Path
+p = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+sys.path.insert(0, p["scripts_dir"])
+from core.psd.creator import PSDCreator
+result = PSDCreator().create_psd(p["layers_dir"], p["psd_path"], canvas_size=(p["width"], p["height"]), ordered_names=[s["name"] for s in p["layers"]], layer_states=p["layers"])
+if not result.get("success"):
+    raise RuntimeError(result.get("error") or "PSD export failed")
+print(json.dumps(result))
+`, map[string]interface{}{"scripts_dir": pb.cfg.Python.ScriptsDir, "layers_dir": dir, "psd_path": psdPath, "width": req.CanvasWidth, "height": req.CanvasHeight, "files": files, "layers": req.Layers}, 5*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(psdPath)
+	if err != nil || info.Size() == 0 {
+		return nil, fmt.Errorf("PSD 导出未产生有效文件")
+	}
+	return &models.PSDLayerResponse{PlanDir: out, PSDPath: psdPath, LayerCount: len(files), Layers: files, CreatedAt: time.Now()}, nil
 }
 
 // RunSeeThroughWorkflow runs See-through workflow
@@ -484,11 +547,16 @@ func (pb *PythonBridge) AddReferenceImage(ctx context.Context, characterID, imag
 }
 
 // SegmentImage 对单张立绘运行真实语义/聚类分层并导出 PSD。
-// 与 Python 后端 api_server.py 的 _run_segment 完全同构，供「分层工作台」
-// 在 Go 后端部署下使用。语义分割在 CPU 上可能耗时数分钟，预算给足。
+// 与 Python 后端 api_server.py 的 _run_segment 大体同构，供「分层工作台」在
+// Go 后端部署下使用；差异：本 Go 路径的自动分层已按 2026-12-13 决策改为
+// 自研统一分层模型硬阻断，而 Python 端点尚未接入自研模型清单（仅登记，未改）。
+// 语义分割在 CPU 上可能耗时数分钟，预算给足。
 // bridgeSegmentScript 常量任务脚本：对单张立绘运行真实分层并导出 PSD。
+// 策略（用户 2026-12-13 定夺）：自动分层（method != "kmeans"）只允许自研统一
+// 分层模型；未登记 / 推理失败 / 产出空掩码时经 LIVE2D_CUSTOM_BLOCK:: 标记硬阻断，
+// 不再静默回退内置 SemanticSegmenter。kmeans 是独立的用户可选功能，保持旧行为。
 const bridgeSegmentScript = `
-import sys, json
+import sys, json, traceback
 from pathlib import Path
 from PIL import Image
 
@@ -503,6 +571,15 @@ roots = resolve_roots()
 custom_root = params.get("custom_root")
 if custom_root:
     roots.insert(0, custom_root)
+
+# 硬阻断通道：Go 侧 extractCustomModelBlocked 从输出里提取标记到行尾的
+# 用户可读文案（单行），并据此回传前端；标记必须与 Go 常量保持一致。
+BLOCK_PREFIX = "LIVE2D_CUSTOM_BLOCK::"
+
+def block_exit(msg):
+    print(BLOCK_PREFIX + msg.replace("\n", " | ").replace("\r", " "))
+    sys.exit(3)
+
 custom_seg = find_task(roots, "segmentation")
 custom_depth = find_task(roots, "depth")
 custom_used = []
@@ -515,35 +592,42 @@ if custom_depth is not None:
         print("[warn] custom depth model failed:", exc)
 
 result = None
-if custom_seg is not None and method != "kmeans":
+if method == "kmeans":
+    from core.segment_engine.kmeans import KMeansLayerer
+    result = KMeansLayerer().layer(img, output_dir=str(out_dir))
+else:
+    if custom_seg is None:
+        block_exit(
+            "自研统一分层模型未登记：自动分层已硬阻断（不再回退内置引擎）。"
+            "已查找目录: " + ("; ".join(str(r) for r in roots) or "(空)") + "。"
+            "修复方法: 设置环境变量 LIVE2D_CUSTOM_MODELS 指向模型目录，"
+            "或在 models/custom 下放置 model.json 与权重文件后重试。"
+        )
     try:
         custom_masks = run_custom(custom_seg, img)
-        if custom_masks:
-            from core.segment_engine.composer import LayerComposer
-            composer = LayerComposer(device="cpu")
-            composed = composer.compose(custom_masks, img, str(out_dir), depth_map=depth_map)
-            ordered_custom = composer.reorder_layers(composed)
-            custom_layers = [dict(info, name=key) for key, info in ordered_custom.items()]
-            result = {
-                "success": True,
-                "method": "custom_segmentation",
-                "layers": custom_layers,
-                "output_dir": str(out_dir),
-                "preview_path": None,
-                "composite_preview": "",
-                "layer_count": len(custom_layers),
-            }
-            custom_used.append(custom_seg.name + ":segmentation")
     except Exception as exc:
-        print("[warn] custom segmentation model failed:", exc)
-
-if result is None:
-    if method == "kmeans":
-        from core.segment_engine.kmeans import KMeansLayerer
-        result = KMeansLayerer().layer(img, output_dir=str(out_dir))
-    else:
-        from core.segment_engine.semantic import SemanticSegmenter
-        result = SemanticSegmenter(model_type="auto").layer(img, output_dir=str(out_dir), depth_map=depth_map)
+        traceback.print_exc()
+        block_exit("自研统一分层模型推理失败：" + str(exc))
+    if not custom_masks:
+        block_exit(
+            "自研统一分层模型未产出任何部件掩码（模型: "
+            + str(getattr(custom_seg, "name", "")) + "）。请检查权重与 model.json 后重试。"
+        )
+    from core.segment_engine.composer import LayerComposer
+    composer = LayerComposer(device="cpu")
+    composed = composer.compose(custom_masks, img, str(out_dir), depth_map=depth_map)
+    ordered_custom = composer.reorder_layers(composed)
+    custom_layers = [dict(info, name=key) for key, info in ordered_custom.items()]
+    result = {
+        "success": True,
+        "method": "custom_segmentation",
+        "layers": custom_layers,
+        "output_dir": str(out_dir),
+        "preview_path": None,
+        "composite_preview": "",
+        "layer_count": len(custom_layers),
+    }
+    custom_used.append(custom_seg.name + ":segmentation")
 names = [l.get("name") for l in (result.get("layers") or []) if l.get("name")]
 from core.psd.creator import PSDCreator
 psd_result = PSDCreator().create_psd(str(out_dir), str(out_dir / "character.psd"), ordered_names=names or None)
@@ -552,12 +636,52 @@ from core.segment_engine.layer_manifest import (
     source_for_method,
     write_manifest,
 )
+from core.segment_engine.layer_quality import foreground_of
 source = source_for_method(result.get("method", method))
-manifest = build_manifest(result.get("layers") or [], source=source, canvas=(img.width, img.height))
+manifest = build_manifest(result.get("layers") or [], source=source, canvas=(img.width, img.height), foreground=foreground_of(img))
 manifest_path = write_manifest(str(out_dir), manifest)
 layers = [{"name": l.get("name", ""), "part_name": l.get("part_name", l.get("name", "")), "path": l.get("path", ""), "pixel_count": l.get("pixel_count", 0)} for l in (result.get("layers") or [])]
 print(json.dumps({"method": result.get("method", method), "layers_dir": str(out_dir), "layers": layers, "composite_preview": result.get("composite_preview", "") or "", "psd_path": psd_result.get("psd_path", "") or "", "psd_success": bool(psd_result.get("success")), "manifest_path": manifest_path, "manifest_version": manifest.schema_version, "source": manifest.source, "rig_ready": manifest.rig_ready, "preview_ready": manifest.preview_ready, "missing_required": manifest.missing_required, "warnings": manifest.warnings, "custom_models": custom_used}))
 `
+
+// ErrCustomModelBlocked 标记「自研统一分层模型不可用，已按策略硬阻断」
+// （用户 2026-12-13 定夺：缺权重/未登记/推理失败直接报错，不回退内置引擎）。
+// handler 层据此保留 Python 脚本给出的用户可读文案回传前端，而不是折叠成
+// serverError 的「服务暂不可用，请稍后重试」。
+var ErrCustomModelBlocked = errors.New("自研统一分层模型硬阻断")
+
+// customModelBlockPrefix 必须与 bridgeSegmentScript 里的 BLOCK_PREFIX 一致。
+// executePythonScript 用 CombinedOutput 把 Python stdout 并入错误文本，
+// 桥接层再从标记到行尾提取单行可读文案。
+const customModelBlockPrefix = "LIVE2D_CUSTOM_BLOCK::"
+
+// customModelBlockedError 携带脚本给出的原始用户可读文案（Error() 即文案本身），
+// 同时 Unwrap 到哨兵错误供 handler 层 errors.Is 判别。
+type customModelBlockedError struct{ msg string }
+
+func (e *customModelBlockedError) Error() string { return e.msg }
+func (e *customModelBlockedError) Unwrap() error { return ErrCustomModelBlocked }
+
+// extractCustomModelBlocked 从桥接错误文本中提取硬阻断文案；未命中返回 nil。
+func extractCustomModelBlocked(err error) error {
+	if err == nil {
+		return nil
+	}
+	s := err.Error()
+	i := strings.Index(s, customModelBlockPrefix)
+	if i < 0 {
+		return nil
+	}
+	rest := s[i+len(customModelBlockPrefix):]
+	if j := strings.IndexAny(rest, "\r\n"); j >= 0 {
+		rest = rest[:j]
+	}
+	msg := strings.TrimSpace(rest)
+	if msg == "" {
+		msg = "自研统一分层模型不可用（脚本未提供更详细信息）"
+	}
+	return &customModelBlockedError{msg: msg}
+}
 
 func (pb *PythonBridge) SegmentImage(ctx context.Context, imagePath, method string) (map[string]interface{}, error) {
 	if err := validatePath(imagePath); err != nil {
@@ -587,6 +711,10 @@ func (pb *PythonBridge) SegmentImage(ctx context.Context, imagePath, method stri
 		// 脚本在开工前就 mkdir(out_dir)，失败后留下空壳会让「最近分层」列表
 		// 多出一条点开空白的记录；只删空目录，非空一律保留。
 		removeEmptyDir(outDir)
+		// 自研分层模型硬阻断：把脚本标记文案转成可判别错误，保留给 handler 透传。
+		if blocked := extractCustomModelBlocked(err); blocked != nil {
+			return nil, blocked
+		}
 		return nil, err
 	}
 	inner, ok := res["result"].(map[string]interface{})

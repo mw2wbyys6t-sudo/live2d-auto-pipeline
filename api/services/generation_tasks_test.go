@@ -24,6 +24,23 @@ func newGenerationTaskTestStore(t *testing.T) (*GenerationTaskStore, *config.Con
 	return store, cfg
 }
 
+func TestGenerationTaskRecent(t *testing.T) {
+	store, _ := newGenerationTaskTestStore(t)
+	if _, err := store.Start("recent", models.GenerateRequest{Prompt: "private"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store.dir, "bad.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	items, skipped, err := store.Recent()
+	if err != nil || skipped != 1 || len(items) != 1 || items[0].ID != "recent" || items[0].Request != nil {
+		t.Fatalf("recent: %v %d %v", items, skipped, err)
+	}
+	if task, err := store.Get("recent"); err != nil || task.Request.Prompt != "private" {
+		t.Fatal("查询列表不能改写快照")
+	}
+}
+
 func TestGenerationTaskStartDeduplicatesAndReplaysSuccess(t *testing.T) {
 	store, _ := newGenerationTaskTestStore(t)
 	req := models.GenerateRequest{Prompt: "测试角色", ClientTaskID: "client_1"}

@@ -121,7 +121,7 @@ def main() -> int:
         parser.error(str(exc))
     train_set = Subset(train_dataset, train_idx)
     val_set = Subset(val_dataset, val_idx)
-    train_loader = DataLoader(train_set, batch_size=args.batch, shuffle=True, drop_last=True)
+    train_loader = DataLoader(train_set, batch_size=args.batch, shuffle=True, drop_last=False)
     val_loader = DataLoader(val_set, batch_size=1)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)

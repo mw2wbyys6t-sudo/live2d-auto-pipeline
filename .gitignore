@@ -5,6 +5,7 @@ __pycache__/
 
 # Build artifacts
 .next/
+web/.next-*/
 web/out/
 dist/
 build/
@@ -202,3 +203,18 @@ desktop/bin/*
 # 因此与 desktop/bin 同样用「忽略内容 + 保留占位」的写法。
 desktop/bundle/*
 !desktop/bundle/.gitkeep
+
+# 本机实测产物（PSD/MOC3/PNG/日志等验收产物，约 214MB，绝不入库）
+/实测产物/
+# 定向单测的临时 TypeScript 编译输出
+web/.debug-tests/
+# 根目录一次性测试报告（过程记录，非源码）
+/深度测试与发布清理报告-*.md
+
+# 私有训练数据、标注、实验与权重
+/training/datasets/
+/training/annotations/
+/training/experiments/
+/training/evaluation/
+/training/checkpoints/
+/training/reports/

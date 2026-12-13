@@ -49,8 +49,58 @@ const ChatPage: NextPage = () => {
   const [tts, setTts] = useState(false);
   const [characters, setCharacters] = useState<Character[]>([]);
   const [characterId, setCharacterId] = useState<string | undefined>();
-  const [personality, setPersonality] = useState('Cheerful, curious, and helpful. Uses casual anime expressions.');
+  const defaultPersonality = 'Cheerful, curious, and helpful. Uses casual anime expressions.';
+  const [personality, setPersonality] = useState(defaultPersonality);
+  const personaKey = `live2d.persona:${JSON.stringify(characterId ?? null)}`;
+  const activeCharacterRef = useRef(characterId);
+  activeCharacterRef.current = characterId;
+  const [pageActive, setPageActive] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const memoryKey = `live2d.memory:${JSON.stringify(characterId ?? null)}`;
+  const [memories, setMemories] = useState<string[]>([]);
+  const [draft, setDraft] = useState('');
+  const [memoryError, setMemoryError] = useState('');
+  const [shareMemory, setShareMemory] = useState(false);
+  const [proactive, setProactive] = useState(false);
+  const [lastReminder, setLastReminder] = useState('');
+  function saveMemories(next: string[]) {
+    try {
+      if (next.length) localStorage.setItem(memoryKey, JSON.stringify(next));
+      else localStorage.removeItem(memoryKey);
+      setMemories(next);
+      setDraft('');
+      setMemoryError('');
+    } catch { setMemoryError('保存失败，请检查本地存储权限和剩余空间。'); }
+  }
+  useEffect(() => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setSending(false);
+    setProactive(false);
+    setInput('');
+    setShareMemory(false);
+    setDraft('');
+    setMemoryError('');
+    setLastReminder('');
+    setMessages(prev => prev.filter(m => m.id === 'welcome'));
+    try {
+      const saved = JSON.parse(localStorage.getItem(memoryKey) || '[]');
+      if (!Array.isArray(saved) || !saved.every(item => typeof item === 'string')) throw new Error();
+      setMemories(saved);
+    } catch { setMemories([]); setMemoryError('角色记忆读取失败。'); }
+  }, [memoryKey]);
+  useEffect(() => {
+    const update = () => setPageActive(document.visibilityState === 'visible' && document.hasFocus());
+    update();
+    document.addEventListener('visibilitychange', update);
+    window.addEventListener('focus', update);
+    window.addEventListener('blur', update);
+    return () => {
+      document.removeEventListener('visibilitychange', update);
+      window.removeEventListener('focus', update);
+      window.removeEventListener('blur', update);
+    };
+  }, []);
   const [currentEmotion, setCurrentEmotion] = useState<Emotion>('happy');
   const recognitionRef = useRef<any>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -85,12 +135,13 @@ const ChatPage: NextPage = () => {
 
   useEffect(() => {
     try {
-      const saved = window.localStorage.getItem('live2d.persona');
-      if (saved) setPersonality(saved);
+      const saved = window.localStorage.getItem(personaKey);
+      const legacy = characterId === undefined ? window.localStorage.getItem('live2d.persona') : null;
+      setPersonality(saved ?? legacy ?? defaultPersonality);
     } catch {
-      /* localStorage 不可用时保持默认人设 */
+      setPersonality(defaultPersonality);
     }
-  }, []);
+  }, [personaKey, characterId]);
 
   useEffect(() => {
     const el = scrollRef.current as (HTMLDivElement & { scrollTo?: (opts: ScrollToOptions) => void }) | null;
@@ -114,16 +165,16 @@ const ChatPage: NextPage = () => {
     [tts],
   );
 
-  const send = useCallback(async () => {
-    const content = input.trim();
-    if (!content || sending) return;
+  const send = useCallback(async (greeting = false) => {
+    const content = greeting ? '请根据当前人格和对话上下文，主动向用户发起一次简短、自然的问候。不要声称知道用户未提供的近况。' : input.trim();
+    if (!content || chatAbortRef.current || (greeting && (!proactive || !pageActive || listening || input.trim() || document.visibilityState !== 'visible' || !document.hasFocus()))) return;
     const userMsg: ChatMessage = {
       id: uid(),
       role: 'user',
       content,
       timestamp: new Date().toISOString(),
     };
-    const assistantId = uid();
+    const assistantId = greeting ? `reminder-${uid()}` : uid();
     const assistantMsg: ChatMessage = {
       id: assistantId,
       role: 'assistant',
@@ -131,7 +182,8 @@ const ChatPage: NextPage = () => {
       emotion: 'thinking',
       timestamp: new Date().toISOString(),
     };
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
+    setMessages((prev) => greeting ? [...prev, assistantMsg] : [...prev, userMsg, assistantMsg]);
+    if (greeting) setLastReminder(new Date().toLocaleString());
     setInput('');
     setSending(true);
 
@@ -139,10 +191,12 @@ const ChatPage: NextPage = () => {
     chatAbortRef.current = controller;
 
     let full = '';
+    let degraded = false;
+    const isCurrent = () => !controller.signal.aborted && activeCharacterRef.current === characterId;
     const onChunk = (chunk: string) => {
       full += chunk;
       // 已中断（离开页面 / 主动取消）时不再向组件写状态。
-      if (controller.signal.aborted) return;
+      if (!isCurrent()) return;
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId ? { ...m, content: full, emotion: 'thinking' } : m,
@@ -152,28 +206,30 @@ const ChatPage: NextPage = () => {
 
     try {
       const history: ChatMessage[] = [...messages, userMsg];
-      await apiClient.chat(history, onChunk, characterId, personality, controller.signal).catch(async () => {
-        // 主动中断/离开导致的 abort 不是「后端不可达」，不写离线提示。
-        if (controller.signal.aborted) return;
-        // 后端不可达时如实告知，不伪造 AI 回复误导用户
-        const offlineNotice =
-          '⚠️ 无法连接到后端服务。请确认 Go API（默认 :12009）或 Python 后端已启动后重试。\n\n' +
-          '你的消息已记录，连接恢复后可重新发送。';
-        onChunk(offlineNotice);
-        setCurrentEmotion('sad');
-      });
-      if (controller.signal.aborted) return;
+      const prompt = shareMemory && memories.length ? `${personality}\n用户确认的角色记忆：${JSON.stringify(memories)}` : personality;
+      try {
+        await apiClient.chat(history, onChunk, characterId, prompt, controller.signal);
+        if (!full.trim()) throw new Error('Empty response');
+      } catch {
+        if (!isCurrent()) return;
+        degraded = true;
+        const notice = greeting
+          ? '【主动问候降级】对话服务请求失败或未返回内容。可稍后手动重试，本次未生成完整 AI 问候。'
+          : '【对话降级】对话服务请求失败或未返回内容。你的消息已记录，可稍后重新发送。';
+        onChunk(`${full ? '\n\n' : ''}${notice}`);
+      }
+      if (!isCurrent()) return;
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId
-            ? { ...m, emotion: detectEmotion(full) || 'happy' }
+            ? { ...m, emotion: degraded ? 'sad' : detectEmotion(full) || 'happy' }
             : m,
         ),
       );
-      setCurrentEmotion(detectEmotion(full) || 'happy');
-      speak(full);
+      setCurrentEmotion(degraded ? 'sad' : detectEmotion(full) || 'happy');
+      if (!degraded) speak(full);
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (!isCurrent()) return;
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId
@@ -186,10 +242,18 @@ const ChatPage: NextPage = () => {
         ),
       );
     } finally {
-      if (chatAbortRef.current === controller) chatAbortRef.current = null;
-      setSending(false);
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+        if (isCurrent()) setSending(false);
+      }
     }
-  }, [input, sending, messages, characterId, personality, speak]);
+  }, [input, messages, characterId, personality, speak, shareMemory, memories, proactive, pageActive, listening]);
+
+  useEffect(() => {
+    if (!proactive || !pageActive || sending || listening || settingsOpen || input || messages.at(-1)?.id.startsWith('reminder-')) return;
+    const timer = window.setTimeout(() => { void send(true); }, 300000);
+    return () => window.clearTimeout(timer);
+  }, [proactive, pageActive, sending, listening, settingsOpen, input, messages, send]);
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -228,6 +292,9 @@ const ChatPage: NextPage = () => {
   };
 
   const clearChat = () => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setSending(false);
     setMessages([
       {
         id: uid(),
@@ -314,6 +381,7 @@ const ChatPage: NextPage = () => {
             </div>
             <select
               value={characterId || ''}
+              disabled={sending || listening}
               onChange={(e) => setCharacterId(e.target.value || undefined)}
               className="px-2.5 py-1.5 bg-gray-900 border border-gray-700 rounded-md text-xs text-white focus:outline-none focus:border-pink-500"
             >
@@ -377,7 +445,7 @@ const ChatPage: NextPage = () => {
               className="flex-1 resize-none px-3 py-2.5 bg-gray-900 border border-gray-700 rounded-lg text-sm text-white placeholder:text-gray-600 focus:outline-none focus:border-pink-500 max-h-32"
             />
             <button
-              onClick={send}
+              onClick={() => { void send(); }}
               disabled={!input.trim() || sending}
               className="p-2.5 rounded-lg bg-gradient-to-r from-pink-500 to-purple-600 text-white disabled:opacity-50 disabled:cursor-not-allowed hover:shadow-lg hover:shadow-pink-500/30 transition-all"
               aria-label="Send"
@@ -442,7 +510,7 @@ const ChatPage: NextPage = () => {
               const next = e.target.value;
               setPersonality(next);
               try {
-                window.localStorage.setItem('live2d.persona', next);
+                window.localStorage.setItem(personaKey, next);
               } catch {
                 /* 存不下时仅当前会话生效 */
               }
@@ -454,6 +522,18 @@ const ChatPage: NextPage = () => {
             This system prompt shapes how the assistant responds.
           </p>
         </label>
+        <section className="mt-4 space-y-2 text-sm">
+          <h3>本机角色记忆（{memories.length}/20）</h3>
+          <div className="max-h-32 overflow-auto">{memories.map((text, i) => <div className="flex justify-between gap-2" key={i}><span className="break-all">{text}</span><button className="shrink-0" onClick={() => saveMemories(memories.filter((_, n) => i !== n))}>删除</button></div>)}</div>
+          <input className="field w-full" aria-label="新增记忆" maxLength={200} value={draft} onChange={e => setDraft(e.target.value)} />
+          <button className="btn-soft" disabled={!draft.trim() || memories.length >= 20} onClick={() => saveMemories([...memories, draft.trim()])}>添加记忆</button>
+          {memoryError && <p role="alert">{memoryError}</p>}
+          <label className="block"><input type="checkbox" checked={shareMemory} onChange={e => setShareMemory(e.target.checked)} /> 本次会话将记忆随消息发送给对话服务</label>
+          <label className="block"><input type="checkbox" checked={proactive} onChange={e => setProactive(e.target.checked)} /> 空闲 5 分钟主动问候一次（调用 AI 对话服务，默认关闭，切换角色后需重新开启）</label>
+          <p className="text-xs text-gray-500">开启后会发送当前人格和对话上下文，仅在本页前台空闲时自动请求。角色记忆仍需上方单独同意。</p>
+          <button className="btn-soft" disabled={!proactive || sending || listening || !!input.trim() || !pageActive} onClick={() => { void send(true); }}>立即问候</button>
+          {lastReminder && <p>最近问候 {lastReminder}</p>}
+        </section>
       </Modal>
     </div>
   );

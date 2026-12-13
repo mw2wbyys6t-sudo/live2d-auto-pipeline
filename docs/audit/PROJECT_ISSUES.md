@@ -1,0 +1,216 @@
+# 项目问题清单
+
+## 2026-12-13 并行集成后的剩余问题
+
+- P3 C。缺自研分层权重登记。手工图层目录和侧车已落盘，当前作品会话切换新目录，跨刷新关联、选区转移、羽化、遮挡补全及 PSD 回读未完整验证。
+- AUD-005 C。静态 PNG 几何检查已接入 quality_ready，缺源图轮廓时漏底子项未知。动态头颈裂缝仍待验证。下方为历史复现。
+- P5/P6 C。手工绑定预览版本移除 Moc，需要重新编译后交付。ZIP 校验 PNG、MOC3 基本结构及动作引用，历史包回读通过，宿主仍待验。时间轴支持单独导出与模型 ZIP 内注册 Studio 动作组。
+- P7–P11 C。已实现窗口顶部停靠、跟随和跳跃，脚部定位、桌面宿主及多屏未验。人格与记忆按角色本地保存，聊天页主动问候复用流式对话服务，真实生成待验。音频分析采用音量示意，未完成本地识别和真实模型逐帧同步。任务仅列最近 100 条生成，资源查询仅覆盖作品、模型和角色。
+
+## 审计范围与证据
+
+审计日期为 2026-12-12，分支为 `audit/project-evolution-20261212`，提交基线为 `91757d78349f25a99227fa3b911f3e411d1b9a28`。行号对应本轮读取的工作树，包含既有未提交改动。
+
+证据等级 S 表示本轮静态源码核验，T 表示主线程提供的测试或环境实测记录，H 表示历史执行记录。复现步骤的执行状态逐项记录。AUD-001 已完成边界故障注入与修复，AUD-008-A/B/C 已完成修复及对应回归，其余问题待实施。测试通过范围详见 EXECUTION_LOG.md。
+
+## 问题汇总
+
+| ID | 模块 | 问题 | 严重性 | 真实影响 | 证据 | 解决方案 |
+|---|---|---|---|---|---|---|
+| AUD-001 | PSD bridge | 创建失败转成功，已修复 | P0 | 虚假路径或空文件成功响应 | S/T，TEMP 5/5 | success/path/file/size 校验 |
+| AUD-002 | PSD 导出下载 | 旧链路当前图层未贯通，下载 JSON | P1 | 编辑状态丢失、文件类型错误 | 2026-12-13 Go 测试及 PSD 回读，Web 类型/构建通过，CDP 输入阻塞 | 基础 RGBA 编辑导出已实施，后端回读 A，Web B |
+| AUD-003 | 导出任务 | 全局进度串任务，已实施隔离 | P2 | 当前导出进度失真 | S/T，Go 与 TS 回归通过 | client_task_id 请求/事件关联，端到端 B |
+| AUD-004 | 遮挡补全 | 学习加载占位、固定置信度 | P1 | 隐藏纹理缺少真实重建证据 | S，amodal | 实际方法公开、模型接入与评估 |
+| AUD-005 | 质量门 | 几何缺陷未联动就绪 | P1 | 有缺陷样本可能标为就绪 | S，layer_manifest | 独立几何评估接交付 |
+| AUD-006 | Python API | 作品设置恢复契约缺失 | P2 | 切换后端工作台能力不齐 | S，路由枚举 | 补齐持久化与能力契约 |
+| AUD-007 | 回归入口 | Python/TS 未统一接入 | P2 | 常规回归遗漏业务 | S/T，CI/脚本 | 三语言入口与数量失败码 |
+| AUD-008-A | 训练 | 少样本零批次，已修复 | P1 | 未更新模型仍总结完成 | S/T，CPU step=1 | 保留尾批 |
+| AUD-008-B | 数据集 | 越界标签 clip，已修复 | P1 | 非法标签污染监督 | S/T，合法/非法/翻转 | 缩放前验证类别 |
+| AUD-008-C | ONNX | 回读失败成功退出，已修复 | P1 | 未验收模型发布成功清单 | S/T，四组及真实 ORT | 传播失败，成功后写清单 |
+| AUD-009 | 安装启动 | 最低版本失配 | P2 | 接受工具链后续构建失败 | S，start/install/go.mod | 有效版本来源与边界回归 |
+| AUD-010 | 桌面 | 仅 TCP 判定就绪 | P2 | 无关服务触发就绪 | S，desktop lib.rs | 身份/协议健康探针 |
+| AUD-011 | 工作台状态 | 部分结果全部标 done，已实施修复 | P2 | 未执行阶段显示完成 | S/T，产物与占位图回归通过 | 按产物与已完成事件收敛，完整交互 B |
+| AUD-012 | 播放器 | 全纹理失败仍返回 | P2 | 空画布无明确加载失败 | S，loadModel3 | 零层失败、部分降级提示 |
+| AUD-013 | PSD 合成 | composite alpha 合成差异，已修复并待宿主验收 | P1 | 回读merged图曾出现不透明alpha，背景比较易误判 | T，最新psd_audit_metrics.json | 强制merged alpha后复测逐层及merged透明度 |
+| AUD-014 | custom_model 接入层 | 单通道预处理广播越界、masks 通道索引静默、空部件静默放行，已修复 | P1 | 自定义分层模型契约失真或被 K-means 静默降级 | S/T，合成输入 14 项回归通过 | C=1 归一化裁通道、masks 清单校验+越界报错、过滤后空结果抛 ModelUnavailable |
+
+## AUD-001 · P0 · PSD 创建失败被转换为成功
+
+- 文件与函数为 `api/services/python_bridge.go:295` 的 `CreatePSDPlan`、`api/handlers/handlers.go:1658` 的 `ExportPSD`、`core/psd/creator.py:33` 的 `PSDCreator.create_psd`。
+- 证据为 bridge 第 327–336 行创建默认路径并读取 `psd_result.get("psd_path", psd_path)`，第 367–373 行直接返回响应。Creator 第 127–134 行在依赖不可用时生成 PNG 包并设置 `success=False`。Handler 第 1676 行对无 Go error 的返回固定发送成功。
+- 复现方案为在隔离环境使 PSD 写入失败或令 psd-tools 不可用，通过 `/api/export/psd` 请求一张合法主图，核对 HTTP 响应与磁盘文件。
+- 预期为只有可打开的 PSD 已落盘才报告 PSD 成功，PNG 降级包应返回真实类型和原因。当前代码丢弃 Python `success`，缺少 `psd_path` 时使用预设路径，可出现成功响应指向不存在文件。
+- 根因为跨语言结果契约只提取路径和图层数量，业务失败没有进入 Go error 分支。
+- 修复为贯通 `success/error/fallback`，校验产物存在性和类型，失败时清除 PSD 成功路径，Handler 按错误分类响应。
+- 验收为正常 PSD 可回读，缺依赖、写失败、空目录均无法返回 PSD 成功，降级包可辨识且路径真实。
+- 修复状态为已实现。桥接现在对 Creator 失败抛出错误，并要求返回路径对应非空文件。注入失败、缺路径字段、成功但无文件、成功但空文件、成功且有文件 5 种边界结果全部符合预期。Go 隔离缓存全套测试通过。故障注入使用替代 Creator 验证协议，真实 Photoshop/Cubism 宿主仍待验收。
+- 证据等级为 S、T。
+
+## AUD-002 · P1 · PSD 导出重做聚类并下载方案 JSON
+
+2026-12-13 增量已修复基础 RGBA 导出链。`startExport` 携带当前图层完整顺序、显隐、透明度和真实画布，`ExportEditedPSD` 直接写出 PSD。新增 PUT /api/layers 保存 sidecar，GET 恢复编辑状态。Go 服务/Handler 测试及 Python PSD 回读通过，Web 类型检查与生产构建通过。浏览器 CDP 输入超时，真实页面下载交互和 Photoshop/Cubism 尚待验证。以下为原始问题记录，图层改名与像素编辑仍不在本次实现范围。
+
+- 文件与函数为 `web/lib/workbench-context.tsx:1308` 的 `startExport` 和 `api/services/python_bridge.go:295` 的 `CreatePSDPlan`。
+- 证据为前端第 1382–1400 行仅调用 `exportPSDPlan(work.imagePath)`，下载名为 `_psd-plan.json`，URL 为 JSON data URL。Bridge 第 324–325 行重新运行 `KMeansLayerer(k_clusters=12)`。
+- 复现方案为调整当前作品图层名称、层序或像素后选择 PSD 导出，比较下载类型以及 PSD 中的图层与当前工作台图层。
+- 预期为导出当前编辑状态的真实 PSD。当前主下载项为 JSON，服务端重新从主图聚类，当前分层目录和编辑状态没有传入该调用链。返回 `psd_path` 时另存路径不能证明主下载项正确。
+- 根因为分层规划接口被当作当前作品 PSD 导出接口使用。
+- 修复为明确规划与导出契约，导出接收当前层目录、manifest 和编辑版本，复用 Creator 已有 manifest/层序参数，下载真实 PSD。
+- 验收为改名、调序、隐藏与像素修改在导出回读中保持一致，主下载文件后缀和内容均为 PSD，失败行为满足 AUD-001。
+- 证据等级为 S。
+
+## AUD-003 · P2 · 导出进度接收其他任务事件
+
+2026-12-13 已贯通可选 client_task_id、StageTracker、WS task_id 与前端过滤，同一导出结束保持原 ID。非法 ID 返回 400，旧请求可省略。Go handlers/services、TS 任务隔离回归及生产构建通过。重连持久化未实现，双任务真实浏览器验收待完成，完整链路 B。以下保留原缺陷证据。
+
+- 文件与函数为 `web/lib/workbench-context.tsx:1347` 的 `startExport` WebSocket 回调。
+- 证据为第 1353–1358 行只检查 `type` 和 `progress`，未解析或比对任务 ID。
+- 复现方案为同时运行两个产生 progress 的任务，向导出连接发送另一任务进度，观察当前导出条。
+- 预期为只更新当前导出任务。当前任意符合结构的广播均可更新 processing 状态的导出进度。
+- 根因为导出请求、本地 job ID 与后端事件没有共同关联键。
+- 修复为请求、事件、重连查询贯通后端 task_id，并过滤过期任务事件。
+- 验收为双任务交错、旧事件迟到、WS 重连均不会串进度。
+- 证据等级为 S。
+
+## AUD-004 · P1 · 学习式遮挡重建缺失且置信度未校准
+
+- 文件与函数为 `core/segment_engine/amodal.py:93` 的 `AmodalCompleter.complete`、第 190 行 `_diffusion_fill`、第 255 行 `_inpaint_pix2gestalt`。
+- 证据为第 274–283 行默认模型为空且加载仅占位，第 166–171 行选择 Laplace 或 Telea，第 197–200 行明确 Laplace 邻域均值算法，第 59–65 行为固定方法置信度。
+- 复现方案为准备有明确遮挡区和本层可见区的固定输入，调用补全并记录 last_method、manifest 方法与结果，再检查纹理和边界。
+- 预期为学习模型可加载、有真实权重和推理记录，内容质量有样本级校验。当前默认路径为经典填充，`diffusion` 对应 Laplace 调和填充，置信度来自方法表，完整学习式语义重建尚缺。
+- 根因为 learned hook 没有模型实现和权重接入，方法先验被作为置信度使用。
+- 修复为公开实际方法、将方法先验与内容评分分开，补齐模型加载、资源检查、降级信息和固定样本评估。
+- 验收为无权重时明确降级，有权重时记录实际模型与版本，可见像素保持，遮挡结果逐层回读并记录失败样本。
+- 证据等级为 S，未在本轮运行学习模型。
+
+## AUD-005 · P1 · quality_ready 缺少几何缺陷门禁
+
+- 文件与函数为 `core/segment_engine/layer_manifest.py:627` 的 `build_manifest`。相关评分实现位于 `core/segment_engine/layer_quality.py`，含 `check_duplicates` 和 `check_overlap`。
+- 证据为第 849 行计算 rig_ready，第 903–908 行以 rig_ready、manual_required、补全证据和 dishonest_evidence 计算 quality_ready。该表达式没有引用几何缺陷评分。
+- 复现方案为构造必需部件齐备且来源证据完整、同时存在重叠或断缝的图层，分别计算 manifest 和几何评分。
+- 预期为视觉交付门禁能反映已确认几何缺陷。当前 quality_ready 主要表达部件与证据条件满足，不能据此认定视觉合格。
+- 根因为证据完整性闸门与几何质量评分尚未接通。
+- 修复为保留证据字段语义，增加版本化几何评估结果与独立视觉判定，按缺陷级别联动交付状态。
+- 验收为来源完整但有断缝、异常重叠、漏底的样本留下明确缺陷和阻断原因，合法接缝重叠保留通过证据。
+- 本轮直接 Core 渲染补证为 `实测产物/20261212-audit/new_u/runtime_ParamAngleX_plus30.png`。与中性图比较，+30 时头颈可见横向条带裂缝或重叠，参数确实驱动画面，当前视觉质量未通过。对应模型仍报告 quality_ready=true，进一步支持门禁缺口。几何根因需结合原始层与顶点数据定位。
+- 证据等级为 S、T。
+
+## AUD-006 · P2 · Python 后端缺少工作台持久化与恢复契约
+
+- 文件与入口为 `api_server.py` 的 FastAPI 路由，参照 `api/main.go:321` 的 `/generate/tasks/:id`、第 354–364 行作品 generations 路由和第 372–374 行 settings 路由。
+- 证据为定向枚举 Python 的全部 `@app` 路由，可见 `/api/generations/latest`，未见与 Go 相同的作品列表增改回收、设置读写和生成任务查询路由。
+- 复现方案为用 Python 服务启动工作台，逐一调用作品列表、设置保存、刷新后的任务恢复入口，核对响应和页面状态。
+- 预期为工作台支持的后端具有相同业务契约或明确能力声明。当前 Python 端仅覆盖部分生成和导出入口。
+- 根因为两套服务入口独立演进，缺少契约一致性测试。
+- 修复为明确支持边界，补齐共享存储与恢复接口或让客户端按能力声明显示可用入口。
+- 验收为前端正常入口可执行作品增改、设置读写、断线恢复，未支持能力返回明确可处理状态。
+- 证据等级为 S，路由缺失来自完整装饰器扫描，UI 行为待动态核验。
+
+## AUD-007 · P2 · 回归入口遗漏 Python 业务与 TS 单测
+
+- 文件与入口为 `.github/workflows/ci.yml` 的 python-checks/frontend-build job、`run_all_tests.sh`、`web/package.json` scripts。
+- 证据为 CI 第 18–95 行只见 Python 安装、许可与架构检查，第 189–195 行运行类型检查和构建。`run_all_tests.sh:33–49` 只执行 Go，`--skip-go` 后无测试退出成功。package.json 第 7–14 行缺少统一单测入口。
+- 复现方案为分别检查 CI 命令和运行本地总测试入口，记录实际收集到的 Python、TS、Go 测试数量。
+- 预期为核心业务回归均进入稳定入口。当前常规 CI 缺 Python 业务与 TS 单测步骤，本地总入口仅覆盖 Go。
+- 根因为测试命令与测试文件没有集中接入。
+- 修复为接入无模型基础回归、可选资源集成测试、TS 编译后单测和非零测试数量校验，保留各套失败码。
+- 验收为三类回归均报告数量，注入任一失败可阻断对应任务，跳过项明确列出。
+- 证据等级为 S，并有主线程提供的 TS 24 项与安全 4 项通过记录 T。
+
+## AUD-008 · P1 · 训练和导出可信性缺陷
+
+### AUD-008-A · 小数据可能零训练
+
+- 文件与函数为 `training/train.py:83` 的 `main`，第 124 行 `drop_last=True`。
+- 复现方案为使用两个有效配对样本和默认 batch=4 运行一轮，记录 optimizer.step 次数。
+- 预期为至少完成一个训练批次或启动时明确拒绝。当前切分后训练样本少于 batch 时 loader 为空，仍执行调度、验证和总结。
+- 根因为尾批丢弃且缺少有效 batch 校验。
+- 修复为支持尾批并校验训练步数，保证最小批次与网络兼容，零步训练不得报告完成。
+- 验收为最小数据配置产生实际梯度更新，非法配置明确失败。
+- 修复状态为已实现，DataLoader 保留尾批。两样本切分后训练集 1 样本、batch=4 的回归实际运行 1 次 optimizer.step，并验证网络参数发生变化。验证张量用于训练机制测试，未用于模型质量结论。
+- 证据等级为 S、T。
+
+### AUD-008-B · 越界标签静默污染
+
+- 文件与函数为 `training/dataset.py:73` 的 `LayeringDataset.__getitem__`，第 85 行 `np.clip`。
+- 复现方案为写入含大于类别上限的像素值的 mask，读取样本并比对标签。
+- 预期为拒绝非法标签，或按明确 ignore 契约处理。当前越界值被压成最后一类后进入训练。
+- 根因为把连续数值裁剪用于离散类别验证。
+- 修复为验证标签集合并报告文件与非法值，显式支持约定的 ignore 值。
+- 验收为合法标签保持原值，非法标签不会变成有效监督，左右增强仍正确。
+- 修复状态为已实现。缩放前检查原始 PNG L 标签，拒绝大于等于 NUM_CLASSES 的值并报告路径及非法值，移除 clip。当前数据契约没有 ignore 标签，255 按非法类别拒绝。主线程复跑 TEMP/audit008_regression.py，合法类别、翻转、9 与 255 非法值及缩放前检查通过。
+- 证据等级为 S、T。
+
+### AUD-008-C · ONNX 回读失败仍退出成功
+
+- 文件与函数为 `training/export.py:31` 的 `main`，第 97–109 行。
+- 复现方案为在成功写出模型后令 onnxruntime 回读或推理失败，记录退出码与成功输出。
+- 预期为导出验证失败返回非零并说明产物未验收。当前捕获异常后只打印 WARN，继续输出 OK 并返回 0。
+- 根因为回读验证被视为可忽略提示。
+- 修复为区分导出与验证状态，回读失败传播非零，验证输出 shape、类型、类别范围和推理一致性。
+- 验收为损坏模型、缺少回读依赖、错误输出契约均无法报告已验收导出，正常产物可被 custom_model 加载。
+- 修复状态为已实现。ORT import/session/run 异常向 CLI 传播，失败退出 1。model.json 写入延后到 ORT 试推理成功之后，注入失败保留原 sentinel 清单。主线程最终运行 TEMP/audit008_regression.py 四组通过，真实 ONNX 写出与 ORT 推理通过，业务 load_manifest + runner.run 对固定随机32×32图逐类bool mask与PyTorch ArgmaxExport完全一致。git diff --check 退出 0。完整训练数据质量、mIoU及真实角色图质量待测。
+- 证据等级为 S、T。
+
+## AUD-009 · P2 · 启动安装最低版本与实际依赖不一致
+
+- 文件与入口为 `start.py:35–37`、`install.py:30–32` 的最低版本常量及版本检查，`api/go.mod:3`，`web/node_modules/next/package.json:137–138`。
+- 证据为 start 接受 Python 3.9、Node 18、Go 1.21，install 接受 Python 3.11、Node 18、Go 1.21。Go 模块要求 1.26.0，本地 Next 包要求 Node >=20.9.0。
+- 复现方案为给版本检查传入边界版本，并在隔离安装环境对比实际依赖约束。
+- 预期为安装和启动提前一致检查有效下限。当前可接受后续构建或依赖安装无法满足的版本。
+- 根因为工具链常量未随依赖清单同步。
+- 修复为建立可维护的版本来源并对检查器增加边界回归。
+- 验收为最低有效版本可运行，低一个边界版本启动即给出准确要求，start/install 保持一致。
+- 证据等级为 S，本地依赖包元数据仅证明当前已安装 Next 的要求。
+
+## AUD-010 · P2 · Tauri 仅凭 TCP 端口判定后端就绪
+
+- 文件与函数为 `desktop/src/lib.rs:81` 的 `is_backend_online` 和第 163 行 `wait_for_backend`。
+- 证据为第 82 行和第 169–170 行只检查 `TcpStream::connect`。
+- 复现方案为先用无关 TCP 服务占用后端端口，再启动桌面端并检查 backend-ready 事件和页面请求。
+- 预期为应用确认服务身份、协议和可用状态后放行。当前端口可连接即可判为在线或就绪。
+- 根因为传输层连通性被用作应用层身份和健康检查。
+- 修复为请求受限时 HTTP 健康探针，校验服务标识与协议版本，展示占用或不兼容原因。
+- 验收为无关服务、旧协议、未完成初始化的服务均不能触发就绪，正常服务可按时进入工作台。
+- 证据等级为 S。
+
+## AUD-011 · P2 · 部分生成结果将全部步骤标记完成
+
+2026-12-13 已用 settleGenerationSteps 替换无条件完成。主图、分层、PSD、模型各按返回字段确认，缺失产物不标完成，QA/优化保留已确认事件。部分结果及占位图分别显示原因。TS 回归和构建通过，实际浏览器交互待验证，完整链路 B。这里验证的是阶段展示，未把路径存在等同宿主验收。以下为原始缺陷记录。
+
+- 文件与函数为 `web/lib/workbench-context.tsx:254` 的 `finishSteps`、第 452 行 `completeGeneration`。
+- 证据为第 474 行无条件执行 `finishSteps(prev.steps, 'done')`，第 256 行将每步设为 done/100。
+- 复现方案为返回仅有主图、缺少分层和模型的合法部分结果，检查工作台步骤列表。
+- 预期为按产物和后端阶段区分完成、跳过、待执行与失败。当前完成回调统一标记全部步骤完成。
+- 根因为请求结束状态与各业务阶段完成状态共用一个布尔式收尾。
+- 修复为按结果产物、阶段事件与执行计划收敛步骤状态，保留未执行阶段。
+- 验收为仅生图、生成加分层、完整导出和断线恢复均显示真实执行范围。
+- 证据等级为 S。
+
+## AUD-012 · P2 · 播放器纹理全部失败仍结束加载
+
+- 源码证据为 web/lib/live2d-player.ts 的 loadModel3，第 415–445 行逐层捕获 PreviewLayers 加载异常，循环结束仍 _fitLayers 并 return，第 448–467 行 atlas 分支同样捕获全部异常后返回。
+- 当前行为由静态核验确认，零成功纹理时没有可用层数量的失败判断，运行复现待执行。
+- 复现为提供合法 model3.json，PreviewLayers 中所有 Texture 指向 404，Bindings 留空，观察初始化结果与空画布。
+- 修复方向为记录实际可渲染层数，零层时传播明确失败，部分缺层展示降级信息并保留失败资源。
+- 验收为全 404 返回加载失败，部分失败准确提示缺层，完整资源正常渲染。
+- 证据等级为 S。
+
+## AUD-013 · P1 · PSD merged alpha 回读差异（已修复，宿主待验收）
+
+- 变更位于 `core/psd/creator.py:182`，`psd._merged_alpha = True`，启用 merged alpha 并触发正确 recomposite。
+- 两份 1024×1536、41层产物同属一个角色输入。逐层层序及 RGBA/alpha 精确。最新 `psd_audit_metrics.json` 中 saved merged preview 对 manifest RGBA MAE 为 0.003410657/0.008328756，alpha MAE 为 0.00014114。
+- force recomposite 的 RGB 差异应结合 alpha 与背景比较。逐层 RGBA 精确与合成图透明度各自单独验收，不以 RGB 单通道结果宣告透明合成通过。
+- 两层半透明小样 RGBA MAE=0。Photoshop/Cubism 宿主回读尚待验证。
+- psd-tools 1.21.0 的 `_merged_alpha` 为私有 API，存在版本兼容风险。
+- 人工回滚仅反向 `core/psd/creator.py` 中新增的这一行，并复跑 PSD roundtrip；反向后会恢复原 merged alpha 行为，本轮未执行回滚。
+- 状态为已实现，库回读验证通过，宿主待测。证据等级 S、T。
+
+## AUD-014 · P1 · 自定义分层模型接入层三个契约缺陷（已修复，真实权重待验收）
+
+- 缺陷 1 位于 `core/custom_model/runner.py` 的 `preprocess`：清单 input C=1 时 `[H,W,1]` 与长度 3 的 mean/std 归一化广播成 `[H,W,3]`，产出 `[1,3,H,W]` 张量，违反清单声明的 NCHW 契约；合成输入修复前实测 shape=(1,3,8,8)。
+- 缺陷 2 位于 `core/custom_model/manifest.py` 的 `validate_manifest` 与 runner 的 masks 分支：kind=masks 的 labels 完全未校验（非数字/负数/空映射静默通过），runner 对越界通道 `continue` 静默丢部件；修复为清单层校验非负整数通道索引与非空值，运行期越界（清单无法预知模型通道数）抛 ValueError。
+- 缺陷 3 位于 `core/segment_engine/semantic.py` 的 `_segment_custom`：空检查在未知部件过滤之前，全部部件名不在 STANDARD_PARTS 时返回 `{}` 且不报错，workflow 静默降级 K-means；修复为过滤后为空抛 ModelUnavailable。缺权重/推理失败的回退策略本轮未改动。
+- 未触碰 `api/` Go 桥与既有未提交改动归属。
+- 验收为 `python -m pytest core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py -v` 14 项通过（含 C=3、BGR、多通道 masks、label_map 混合过滤回归），`python -m pytest core -q` 全量 16 通过，退出码 0。真实 ONNX 权重与宿主端到端仍待验证。
+- 状态为已实现待完整验证（B）。证据等级 S、T。

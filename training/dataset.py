@@ -76,13 +76,14 @@ class LayeringDataset(Dataset):
         image = Image.open(image_path).convert("RGB").resize(
             (self.size, self.size), Image.BILINEAR
         )
-        mask = Image.open(mask_path).convert("L").resize(
-            (self.size, self.size), Image.NEAREST
-        )
+        mask = Image.open(mask_path).convert("L")
+        invalid = np.unique(np.asarray(mask)[np.asarray(mask) >= NUM_CLASSES])
+        if invalid.size:
+            raise ValueError(f"mask {mask_path} 包含非法类别：{invalid.tolist()}")
+        mask = mask.resize((self.size, self.size), Image.NEAREST)
 
         image_array = np.asarray(image, dtype=np.float32) / 255.0
         mask_array = np.asarray(mask, dtype=np.int64)
-        np.clip(mask_array, 0, NUM_CLASSES - 1, out=mask_array)
 
         if self.augment and self._flip():
             image_array, mask_array = mirror_sample(image_array, mask_array)

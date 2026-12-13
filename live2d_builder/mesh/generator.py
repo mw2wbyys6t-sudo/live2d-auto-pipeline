@@ -49,10 +49,12 @@ class MeshGenerator:
         internal_spacing: int = 24,
         contour_spacing: int = 12,
         alpha_threshold: int = 128,
+        full_coverage: bool = True,
     ) -> None:
         self.internal_spacing = max(4, internal_spacing)
         self.contour_spacing = max(4, contour_spacing)
         self.alpha_threshold = max(1, min(255, alpha_threshold))
+        self.full_coverage = bool(full_coverage)
 
     #: 小部件兜底阈值（像素）。轮廓采样与 Delaunay 都要求足够多的边界点，低于这个
     #: 规模的图层会得到 0 顶点、整层从模型里**静默消失**：实测 demo 立绘的嘴 27px、
@@ -65,6 +67,27 @@ class MeshGenerator:
     #: 沿轮廓被蚀掉约 1px，相邻部件之间因此漏出背景（实测躯干 477/506/833 三行
     #: 整行丢失）。放 1px 只影响边界那一圈三角形，掩码之外的像素本来也是透明的。
     FILTER_PAD_PX = 1
+
+    #: 像素级全覆盖（默认开；``MeshGenerator(full_coverage=False)`` 关闭）。质心过滤
+    #: 只看三角形**中心**落在哪：跨在内部洞、狭窄凹口边缘上的三角形，中心在透明区
+    #: 就被整块丢掉，而洞边又没有内部网格点，于是沿边留下约一个三角形宽的不透明
+    #: 像素带 —— 实测真实样例 1.64% 的不透明像素（下装 11.59%）不在任何三角形里，
+    #: 渲染出来就是透明条带。开启后：
+    #:   1. 三角形只要压到 1 个不透明像素就保留（``_touches_opaque``）；
+    #:   2. 剩下的缺口逐像素检查，补顶点重新三角化，最后单像素补片
+    #:      （``complete_coverage``）。
+    #: 两者都只在原先漏掉的像素上增加三角形，已覆盖像素的画法不变。
+
+    #: 覆盖判定的定点精度（位）：顶点放大 2^4 后光栅化，等价于判断**像素中心**
+    #: 是否落在三角形内（GPU 的画法），而不是把顶点取整到整数格再画。
+    COVERAGE_SHIFT = 4
+    #: 兜底的轮数上限、每轮最多补的顶点数、补点之间的最小间距（px）。
+    COVERAGE_MAX_ROUNDS = 4
+    COVERAGE_MAX_SEEDS = 96
+    COVERAGE_SEED_SPACING = 6.0
+    #: 单像素补片的外接圆半径（px）。小于 1，所以只盖住这一个像素，相邻像素
+    #: 不会被重复绘制（半透明边缘重复绘制会在静止帧上叠深）。
+    MICRO_PATCH_RADIUS = 0.8
 
     #: Exclude triangles whose doubled area is below this pixel-space tolerance.
     DEGENERATE_AREA2_EPSILON = 1e-8
@@ -236,11 +259,14 @@ class MeshGenerator:
         image: Image.Image,
         grid_spacing: int = 20,
         contour_spacing: int = 12,
+        full_coverage: Optional[bool] = None,
     ) -> Dict:
         """Generate a mesh combining dense contour boundary and interior grid.
 
         This is the recommended method for most character layers as it
         gives smooth edges while maintaining interior stability.
+
+        ``full_coverage`` 补齐质心过滤漏掉的像素（默认取 ``self.full_coverage``）。
         """
         if image.mode != "RGBA":
             image = image.convert("RGBA")
@@ -251,11 +277,14 @@ class MeshGenerator:
         mask = self._mask(alpha)
         if mask.sum() == 0:
             return self._empty_mesh(w, h)
+        if full_coverage is None:
+            full_coverage = self.full_coverage
 
         vertices: List[Tuple[float, float]] = []
 
         # Dense contour
-        boundary_pts = self._sample_contour(mask, target_spacing=contour_spacing)
+        boundary_pts = self._sample_contour(
+            mask, target_spacing=contour_spacing, include_tiny=full_coverage)
         vertices.extend(boundary_pts)
 
         # Subdivided boundary (insert extra points between consecutive contour pts)
@@ -290,7 +319,7 @@ class MeshGenerator:
                 y += row_step
                 row += 1
 
-        mesh = self._build_delaunay(vertices, mask, w, h)
+        mesh = self._build_delaunay(vertices, mask, w, h, keep_touching=full_coverage)
         if int(mask.sum()) <= self.TINY_FEATURE_PIXELS:
             # 五官这类小图层一律用四顶点面片，**不管 Delaunay 有没有出结果**。
             # 轮廓采样按 12px 间距取点，39×30 的眼睛只取到 6 个边界点，再经
@@ -308,6 +337,8 @@ class MeshGenerator:
                 mesh = quad
         else:
             mesh = self._relax_interior(mesh, mask)
+        if full_coverage:
+            mesh = self.complete_coverage(mesh, mask, w, h)
         return mesh
 
     # ------------------------------------------------------------------
@@ -502,7 +533,8 @@ class MeshGenerator:
         return result["vertices"], result["vertices_norm"], result["indices"]
 
     def _sample_contour(
-        self, mask: np.ndarray, target_spacing: Optional[int] = None
+        self, mask: np.ndarray, target_spacing: Optional[int] = None,
+        include_tiny: bool = False,
     ) -> List[Tuple[float, float]]:
         """Sample points along the alpha contour using OpenCV findContours."""
         spacing = target_spacing or self.contour_spacing
@@ -511,6 +543,11 @@ class MeshGenerator:
         for cnt in contours:
             cnt = cnt.squeeze()
             if cnt.ndim < 2 or len(cnt) < 3:
+                if include_tiny:
+                    # 单像素 / 两像素的小岛：以前整块跳过，岛上的像素永远不在网格里。
+                    # 逐点记下像素中心；单点小岛自成一个顶点，由 complete_coverage 接住。
+                    for pt in cnt.reshape(-1, 2):
+                        pts.append((float(pt[0]), float(pt[1])))
                 continue
             arclen = cv2.arcLength(cnt, True)
             if arclen <= 0:
@@ -641,8 +678,13 @@ class MeshGenerator:
         mask: np.ndarray,
         w: int,
         h: int,
+        keep_touching: Optional[bool] = None,
     ) -> Dict:
-        """Run Delaunay triangulation, filter out-of-mask tris, return mesh dict."""
+        """Run Delaunay triangulation, filter out-of-mask tris, return mesh dict.
+
+        ``keep_touching``：质心落在透明区、但压到不透明像素的三角形也保留
+        （默认取 ``self.full_coverage``；关闭即回到只看质心的旧行为）。
+        """
         if len(vertices) < 3:
             return self._empty_mesh(w, h)
 
@@ -674,6 +716,14 @@ class MeshGenerator:
         else:
             filter_mask = mask
         kept: List[Tuple[int, int, int]] = []
+        if keep_touching is None:
+            keep_touching = self.full_coverage
+        # 触边判定的搜索范围：图像的不透明包围盒。凸包之外的大三角形绝大多数整块
+        # 浮在透明区，先按包围盒排除，不必逐个光栅化。
+        ys, xs = np.where(mask > 0)
+        opaque_box: Optional[Tuple[int, int, int, int]] = None
+        if len(xs):
+            opaque_box = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
         for t in tri.simplices:
             a, b, c = pts[t]
             area2 = abs((b[0] - a[0]) * (c[1] - a[1]) -
@@ -684,7 +734,11 @@ class MeshGenerator:
             cy = int(round(pts[t].mean(axis=0)[1]))
             cx = max(0, min(w - 1, cx))
             cy = max(0, min(h - 1, cy))
-            if filter_mask[cy, cx] > 0:
+            # 质心落在透明区的三角形，只要压到 1 个不透明像素也保留：内部洞、
+            # 狭窄凹口边缘的像素只能由这类三角形盖住。
+            if filter_mask[cy, cx] > 0 or (
+                    keep_touching and opaque_box is not None
+                    and self._touches_opaque(pts[t], mask, opaque_box)):
                 kept.append((int(t[0]), int(t[1]), int(t[2])))
 
         # Normalise to [0,1]
@@ -702,6 +756,134 @@ class MeshGenerator:
             "width": w,
             "height": h,
         }
+
+    # ------------------------------------------------------------------
+    # Pixel-level coverage
+    # ------------------------------------------------------------------
+
+    def _raster_triangle(self, tri: np.ndarray, origin: Tuple[int, int],
+                         shape: Tuple[int, int]) -> np.ndarray:
+        """把一个三角形画进位于 ``origin`` 的 ``shape`` 大小画布（像素中心判定）。"""
+        canvas = np.zeros(shape, dtype=np.uint8)
+        scale = float(1 << self.COVERAGE_SHIFT)
+        poly = np.round((np.asarray(tri, dtype=float) - origin) * scale)
+        cv2.fillPoly(canvas, [poly.astype(np.int32).reshape(-1, 1, 2)], 1,
+                     lineType=cv2.LINE_8, shift=self.COVERAGE_SHIFT)
+        return canvas
+
+    def _touches_opaque(self, tri: np.ndarray, mask: np.ndarray,
+                        box: Tuple[int, int, int, int]) -> bool:
+        """三角形内是否至少压到 1 个不透明像素的**中心**。"""
+        h, w = mask.shape
+        x0 = max(0, box[0], int(math.floor(float(tri[:, 0].min()))))
+        y0 = max(0, box[1], int(math.floor(float(tri[:, 1].min()))))
+        x1 = min(w - 1, box[2], int(math.ceil(float(tri[:, 0].max()))))
+        y1 = min(h - 1, box[3], int(math.ceil(float(tri[:, 1].max()))))
+        if x0 > x1 or y0 > y1:
+            return False
+        sub = mask[y0:y1 + 1, x0:x1 + 1]
+        return bool(np.any(self._raster_triangle(tri, (x0, y0), sub.shape) & sub))
+
+    def coverage_mask(self, mesh: Dict, shape: Tuple[int, int]) -> np.ndarray:
+        """网格三角形盖住的像素（1/0 图，像素中心判定）。"""
+        cover = np.zeros(shape, dtype=np.uint8)
+        h, w = shape
+        verts = np.asarray(mesh["vertices"], dtype=float)
+        for idx in mesh["indices"]:
+            tri = verts[list(idx)]
+            x0 = max(0, int(math.floor(float(tri[:, 0].min()))))
+            y0 = max(0, int(math.floor(float(tri[:, 1].min()))))
+            x1 = min(w - 1, int(math.ceil(float(tri[:, 0].max()))))
+            y1 = min(h - 1, int(math.ceil(float(tri[:, 1].max()))))
+            if x0 > x1 or y0 > y1:
+                continue
+            cover[y0:y1 + 1, x0:x1 + 1] |= self._raster_triangle(
+                tri, (x0, y0), (y1 - y0 + 1, x1 - x0 + 1))
+        return cover
+
+    def _gap_mask(self, mask: np.ndarray, mesh: Dict) -> np.ndarray:
+        """可见像素里没有被任何三角形盖住的部分（1/0 图）。"""
+        if len(mesh["indices"]) == 0:
+            return mask.copy()
+        return ((mask > 0) & (self.coverage_mask(mesh, mask.shape) == 0)
+                ).astype(np.uint8)
+
+    def uncovered_pixels(self, mesh: Dict, alpha: np.ndarray) -> np.ndarray:
+        """可见像素（alpha > 采样下限）里没有被任何三角形盖住的部分。"""
+        return self._gap_mask(self._mask(alpha), mesh)
+
+    def uncovered_count(self, mesh: Dict, image: Image.Image) -> int:
+        """图层里没有被网格盖住的可见像素数（供管线记账与告警）。"""
+        arr = np.asarray(image.convert("RGBA"))
+        return int(self.uncovered_pixels(mesh, arr[:, :, 3]).sum())
+
+    def complete_coverage(self, mesh: Dict, mask: np.ndarray, w: int, h: int) -> Dict:
+        """把网格补到盖住图层的每一个可见像素（见 ``full_coverage``）。"""
+        gaps = self._gap_mask(mask, mesh)
+        for _ in range(self.COVERAGE_MAX_ROUNDS):
+            if int(gaps.sum()) == 0:
+                return mesh
+            seeds = self._gap_seeds(gaps)
+            rebuilt_ok = False
+            if seeds:
+                rebuilt = self._build_delaunay(
+                    [tuple(p) for p in np.asarray(mesh["vertices"], dtype=float)]
+                    + seeds, mask, w, h, keep_touching=True)
+                # 重建反而丢了三角形（共线退化等）：保留原网格，只做单像素补片。
+                if len(rebuilt["indices"]) >= len(mesh["indices"]):
+                    mesh = rebuilt
+                    rebuilt_ok = True
+            if not rebuilt_ok:
+                break
+            gaps = self._gap_mask(mask, mesh)
+        return self._patch_single_pixels(mesh, mask, w, h)
+
+    def _gap_seeds(self, gaps: np.ndarray) -> List[Tuple[float, float]]:
+        """缺口里离已覆盖像素最远的点，按间距挑一批作为新顶点。"""
+        dist = cv2.distanceTransform(gaps, cv2.DIST_L2, 5)
+        peaks = (dist >= cv2.dilate(dist, np.ones((3, 3), np.uint8))) & (gaps > 0)
+        ys, xs = np.where(peaks)
+        if len(xs) == 0:
+            ys, xs = np.where(gaps > 0)
+        order = np.argsort(-dist[ys, xs], kind="stable")
+        picked: List[Tuple[float, float]] = []
+        for idx in order[: self.COVERAGE_MAX_SEEDS * 8]:
+            x, y = float(xs[idx]), float(ys[idx])
+            if all(math.hypot(x - px, y - py) >= self.COVERAGE_SEED_SPACING
+                   for px, py in picked):
+                picked.append((x, y))
+                if len(picked) >= self.COVERAGE_MAX_SEEDS:
+                    break
+        return picked
+
+    def _patch_single_pixels(self, mesh: Dict, mask: np.ndarray, w: int, h: int) -> Dict:
+        """逐像素兜底：还漏掉的每个像素盖一个只含它自己的小三角形。"""
+        gaps = self._gap_mask(mask, mesh)
+        count = int(gaps.sum())
+        if count == 0:
+            return mesh
+        if count > self.COVERAGE_MAX_SEEDS:
+            log.warning(
+                f"mesh coverage: {count} visible pixels were still outside the "
+                f"mesh; patching them one by one")
+        ys, xs = np.where(gaps > 0)
+        radius = self.MICRO_PATCH_RADIUS
+        offsets = np.array([
+            [0.0, -radius],
+            [-radius * math.cos(math.radians(30)), radius * 0.5],
+            [radius * math.cos(math.radians(30)), radius * 0.5]])
+        verts = np.vstack([
+            np.asarray(mesh["vertices"], dtype=float),
+            (np.stack([xs, ys], axis=1)[:, None, :] + offsets[None]).reshape(-1, 2)])
+        indices = list(mesh["indices"]) + [
+            (base, base + 1, base + 2)
+            for base in range(len(mesh["vertices"]), len(verts), 3)]
+        norm = verts.copy()
+        if w > 0 and h > 0:
+            norm[:, 0] /= w
+            norm[:, 1] /= h
+        return {"vertices": verts, "vertices_norm": norm,
+                "indices": indices, "width": w, "height": h}
 
     @staticmethod
     def _empty_mesh(w: int = 0, h: int = 0) -> Dict:

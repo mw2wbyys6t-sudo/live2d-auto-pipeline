@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { APP_NAME, APP_VERSION } from '../lib/brand';
-import { Boxes, LayoutDashboard, Settings } from 'lucide-react';
+import { Boxes, FolderOpen, Home, LayoutDashboard, ListTodo, Mic, PawPrint, Settings } from 'lucide-react';
 
 interface NavItem {
   href: string;
@@ -10,11 +10,15 @@ interface NavItem {
   match?: (pathname: string) => boolean;
 }
 
-// 目前只有这三条真实链路可走；角色库 / AI 对话先撤掉，等做完再放回来。
 const NAV_ITEMS: NavItem[] = [
-  { href: '/studio', label: '工作台', icon: LayoutDashboard, match: (p) => p.startsWith('/studio') },
-  { href: '/models', label: '模型库', icon: Boxes, match: (p) => p.startsWith('/models') },
-  { href: '/settings', label: '设置', icon: Settings, match: (p) => p.startsWith('/settings') },
+  { href: '/', label: '首页', icon: Home },
+  { href: '/characters', label: '我的项目', icon: FolderOpen, match: (p) => p === '/characters' || p.startsWith('/characters/') },
+  { href: '/studio', label: '工作区', icon: LayoutDashboard, match: (p) => ['/studio', '/generate', '/layers', '/live2d', '/preview', '/export'].includes(p) },
+  { href: '/pet', label: '桌宠', icon: PawPrint },
+  { href: '/voice', label: '语音', icon: Mic },
+  { href: '/resources', label: '资源中心', icon: Boxes, match: (p) => p === '/resources' || p === '/models' },
+  { href: '/tasks', label: '任务中心', icon: ListTodo },
+  { href: '/settings', label: '设置', icon: Settings, match: (p) => p === '/settings' || p === '/health' },
 ];
 
 interface SidebarProps {
@@ -57,7 +61,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
             </Link>
           </div>
 
-          <nav className="flex-1 space-y-1 overflow-y-auto p-3">
+          <nav aria-label="全局导航" className="flex-1 space-y-1 overflow-y-auto p-3">
             {NAV_ITEMS.map((item) => {
               const active = item.match ? item.match(router.pathname) : router.pathname === item.href;
               const Icon = item.icon;
@@ -65,6 +69,7 @@ export default function Sidebar({ open, onClose }: SidebarProps) {
                 <Link
                   key={item.href}
                   href={item.href}
+                  aria-current={active ? 'page' : undefined}
                   onClick={onClose}
                   className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors ${
                     active

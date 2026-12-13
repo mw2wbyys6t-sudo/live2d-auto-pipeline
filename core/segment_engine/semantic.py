@@ -270,6 +270,13 @@ class SemanticSegmenter:
             log.warning(f"自定义模型 {manifest.name} 产出了未知部件名，已丢弃：{dropped}")
         masks = {name: np.asarray(mask, dtype=bool)
                  for name, mask in masks.items() if name in known}
+        if not masks:
+            # 过滤前非空、过滤后全空：模型输出的部件名没有一个能被下游使用。
+            # 返回 {} 会让 workflow 静默降级 K-means，必须显式报错。
+            raise ModelUnavailable(
+                f"自定义分层模型 {manifest.name} 输出未包含任何已登记部件："
+                f"模型给出的部件名 {dropped} 均不在标准部件表 "
+                f"{self.STANDARD_PARTS} 中，请修正清单 labels 或部件命名")
 
         self._last_was_fallback = False
         self._last_was_fg_gated = False
@@ -391,6 +398,8 @@ class SemanticSegmenter:
         depth_map: Optional[np.ndarray] = None,
         spine_postprocess: bool = False,
         skeleton_evidence: Optional[Dict] = None,
+        orphan_assign: bool = False,
+        underlay: bool = False,
     ) -> Dict:
         """Segment ``image`` into Live2D parts and export RGBA layer PNGs.
 
@@ -425,6 +434,8 @@ class SemanticSegmenter:
                 image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map,
                 spine_postprocess=spine_postprocess,
                 **({"skeleton_evidence": skeleton_evidence} if skeleton_evidence is not None else {}),
+                **({"orphan_assign": True} if orphan_assign else {}),
+                **({"underlay": True} if underlay else {}),
             )
 
         if self.model_type in ("l2d_sam", "l2d_sam_iter2"):
@@ -433,6 +444,8 @@ class SemanticSegmenter:
                 image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map,
                 spine_postprocess=spine_postprocess,
                 **({"skeleton_evidence": skeleton_evidence} if skeleton_evidence is not None else {}),
+                **({"orphan_assign": True} if orphan_assign else {}),
+                **({"underlay": True} if underlay else {}),
             )
 
         if image.mode != "RGBA":
@@ -480,7 +493,9 @@ class SemanticSegmenter:
             composer = LayerComposer(device=self.device)
             composed = composer.compose(masks, image, str(out), depth_map=depth_map,
                                         spine_postprocess=spine_postprocess,
-                                        skeleton_evidence=skeleton_evidence)
+                                        skeleton_evidence=skeleton_evidence,
+                                        orphan_assign=orphan_assign,
+                                        underlay=underlay)
             ordered = composer.reorder_layers(composed)
         except Exception as exc:
             log.warning(f"LayerComposer failed ({exc}); falling back to direct mask export")

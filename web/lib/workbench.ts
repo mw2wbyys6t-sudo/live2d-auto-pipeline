@@ -221,10 +221,36 @@ export function makeInitialSteps(): GenerationStep[] {
   }));
 }
 
+export function exportProgress(message: unknown, taskId: string, previous: number): number {
+  if (!message || typeof message !== 'object') return previous;
+  const event = message as Record<string, unknown>;
+  if (event.type !== 'progress' || event.task_id !== taskId ||
+      typeof event.progress !== 'number' || !Number.isFinite(event.progress)) return previous;
+  return Math.max(previous, Math.min(99, Math.max(0, event.progress)));
+}
+
+export function settleGenerationSteps(steps: GenerationStep[], result: GenerationResult): GenerationStep[] {
+  const artifacts: Partial<Record<PipelineStatus, boolean>> = {
+    queued: true,
+    generating: !!(result.imagePath || result.imageUrl) && !result.fallback,
+    segmenting: !!result.layersDir,
+    layering: !!result.psdPath,
+    rigging: !!(result.model3Json || result.model3Url),
+    done: !result.incomplete && !result.fallback,
+  };
+  return steps.map((step) => {
+    const proven = artifacts[step.id];
+    if (proven === true || (proven === undefined && step.status === 'done')) {
+      return { ...step, status: 'done', progress: 100 };
+    }
+    return { ...step, status: step.status === 'error' || (result.incomplete && step.status === 'active') ? 'error' : 'pending', progress: 0 };
+  });
+}
+
 // ---------- 图层 ----------
 
 export function toLayerInfo(
-  entries: Array<{ name: string; url?: string }>,
+  entries: Array<{ name: string; url?: string; visible?: boolean; opacity?: number; bbox?: number[]; size?: number[] }>,
   width = 1024,
   height = 1024,
 ): LayerInfo[] {
@@ -232,23 +258,24 @@ export function toLayerInfo(
     id: `layer-${index}-${entry.name}`,
     name: entry.name || `layer_${index}`,
     index,
-    visible: true,
-    opacity: 1,
+    visible: entry.visible ?? true,
+    opacity: entry.opacity ?? 1,
     blendMode: 'normal',
     offsetX: 0,
     offsetY: 0,
     width,
     height,
     imageUrl: entry.url || '',
-    // 分层 PNG 都是整幅画布（内容只在 bbox 内非透明），bounds 覆盖全图。
-    bounds: { x: 0, y: 0, width, height },
+    bounds: entry.bbox?.length === 4
+      ? { x: entry.bbox[0], y: entry.bbox[1], width: entry.size?.[0] ?? entry.bbox[2] - entry.bbox[0] + 1, height: entry.size?.[1] ?? entry.bbox[3] - entry.bbox[1] + 1 }
+      : { x: 0, y: 0, width, height },
     isGroup: false,
   }));
 }
 
 export function layersFromIndex(index: LayersIndex, width = 1024, height = 1024): LayerInfo[] {
   return toLayerInfo(
-    index.layers.map((layer) => ({ name: layer.name, url: layer.url })),
+    index.layers,
     width,
     height,
   );

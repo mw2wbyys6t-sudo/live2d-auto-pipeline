@@ -318,11 +318,15 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		// 生成 & 导出
 		api.POST("/generate", h.GenerateImage)
 		api.POST("/generate/character", h.GenerateCharacter) // v0.10: 角色一致性生成
+		api.GET("/generate/tasks", h.ListGenerationTasks)
 		api.GET("/generate/tasks/:id", h.GetGenerationTask)  // 生成任务恢复/轮询
 		api.POST("/psd-plan", h.CreatePSDPlan)
 		api.POST("/see-through", h.RunSeeThrough)
 		api.POST("/export/live2d", h.ExportLive2D)
 		api.POST("/export/psd", h.ExportPSD)
+		h.RegisterArtworkRoutes(api)
+		h.RegisterManualLayerRoutes(api)
+		h.RegisterRigRoutes(api)
 		api.POST("/deploy/desktop", h.DeployDesktop)
 		api.GET("/deploy/desktop/status", h.DesktopStatus)
 
@@ -351,6 +355,13 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.GET("/tracking/status", h.TrackingStatus)
 
 		// 跨页面流水线接力 v0.10.1：最近生成 / 真实分层 / 图片上传
+		api.GET("/projects", h.ListProjects)
+		api.POST("/projects", h.CreateProject)
+		api.GET("/projects/:id", h.GetProject)
+		api.PATCH("/projects/:id", h.UpdateProject)
+		api.PUT("/projects/:id", h.UpdateProject)
+		api.DELETE("/projects/:id", h.DeleteProject)
+
 		api.GET("/generations", h.ListGenerations)
 		api.POST("/generations", h.CreateGeneration)
 		api.PATCH("/generations", h.UpdateGeneration)
@@ -363,6 +374,7 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.GET("/generations/purge-plan", h.PurgePlanGeneration)
 		api.DELETE("/generations", h.PurgeGeneration)
 		api.GET("/layers", h.ListLayers)
+		api.PUT("/layers", h.UpdateLayers)
 		api.POST("/segment", h.SegmentImage)
 		api.POST("/upload", h.UploadImage)
 

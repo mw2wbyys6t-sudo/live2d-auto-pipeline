@@ -2,10 +2,13 @@ import { Download, ImageOff, Image as ImageIcon, Layers, Loader2, RefreshCw, Wan
 import { useWorkbench } from '../../../lib/workbench-context';
 import { promptExcerpt } from '../../../lib/workbench';
 import StageHeader from '../StageHeader';
+import { useState } from 'react';
+import ArtworkEditor from '../ArtworkEditor';
 
 export default function GenerateStage() {
-  const { current, generation, setStage, setInspector, generate, retryGenerate } = useWorkbench();
+  const { current, currentProject, refreshProject, generation, setStage, setInspector, generate, retryGenerate } = useWorkbench();
   const imageUrl = current?.imageUrl || '';
+  const [editing, setEditing] = useState(false);
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 p-4">
@@ -38,6 +41,7 @@ export default function GenerateStage() {
               >
                 <RefreshCw className="h-3.5 w-3.5" /> 重新生成
               </button>
+              <button onClick={() => setEditing(true)} className="btn-soft">手工修图</button>
               <a href={imageUrl} download={`${current?.characterId || 'character'}-${Date.now()}.png`} className="btn-mint">
                 <Download className="h-3.5 w-3.5" /> 保存图片
               </a>
@@ -51,7 +55,8 @@ export default function GenerateStage() {
         }
       />
 
-      <div className="stage-frame">
+      <div className="stage-frame relative">
+        {editing && imageUrl && current && <ArtworkEditor key={`${currentProject?.project_id || ''}:${current.id}`} source={imageUrl} workId={current.id} projectId={currentProject?.project_id} onSaved={refreshProject} onClose={() => setEditing(false)} />}
         {generation.running ? (
           <div className="w-full max-w-sm space-y-4 px-6">
             <div className="flex items-center gap-2 text-sm text-haze-200">

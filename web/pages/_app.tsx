@@ -7,10 +7,14 @@ import { APP_NAME } from '../lib/brand';
 import '../styles/globals.css';
 
 const PAGE_TITLES: Record<string, string> = {
-  '/': '启动',
-  '/studio': '工作台',
+  '/': '首页',
+  '/studio': '工作区',
   '/models': '模型库',
-  '/characters': '角色库',
+  '/characters': '我的项目',
+  '/pet': '桌宠',
+  '/voice': '语音',
+  '/resources': '资源中心',
+  '/tasks': '任务中心',
   '/generate': '生成',
   '/layers': '分层',
   '/live2d': 'Live2D 预览',
@@ -21,8 +25,8 @@ const PAGE_TITLES: Record<string, string> = {
   '/settings': '设置',
 };
 
-/** 单页工作台自带外壳，不能再套一层带侧边栏的 Layout；启动页同理。 */
-const BARE_ROUTES = new Set(['/', '/studio', '/generate', '/layers', '/live2d', '/preview', '/export']);
+/** 工作区与旧编辑入口自带外壳，继续保留原有路由。 */
+const BARE_ROUTES = new Set(['/studio', '/generate', '/layers', '/live2d', '/preview', '/export']);
 
 function resolveTitle(pathname: string): string {
   if (pathname.startsWith('/characters/')) return '角色编辑';
@@ -53,7 +57,7 @@ export default function App({ Component, pageProps }: AppProps) {
 
   const title = resolveTitle(router.pathname);
 
-  if (BARE_ROUTES.has(router.pathname)) {
+  if (BARE_ROUTES.has(router.pathname) || (router.pathname === '/pet' && router.query.runtime === '1')) {
     return (
       <ErrorBoundary>
         <Component {...pageProps} />

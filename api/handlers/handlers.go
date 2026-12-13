@@ -39,11 +39,16 @@ type Handler struct {
 	capMgr          *services.CapabilityManager
 	settings        *services.SettingsService
 	generationTasks *services.GenerationTaskStore
+	projectSvc      *services.ProjectService
 	// generateCharacter 是生成器调用的最小注入点；生产环境固定走
 	// imageGenerator.GenerateWithCharacter，测试可用确定性结果覆盖失败分支。
 	generateCharacter func(models.GenerateRequest) (*models.GenerateImageResponse, error)
 	exportModel       func(context.Context, string, string, string) (map[string]interface{}, error)
 	startTime         time.Time
+}
+
+func (h *Handler) RegisterRigRoutes(api *gin.RouterGroup) {
+	RegisterRigEditorRoutes(api, services.NewRigEditorService(h.cfg.Output.BaseDir))
 }
 
 func NewHandler(cfg *config.Config, imageGenerator *services.ImageGenerator, cache *services.RequestCache) *Handler {
@@ -58,6 +63,12 @@ func NewHandler(cfg *config.Config, imageGenerator *services.ImageGenerator, cac
 		modelDL:        services.NewModelDownloader(cfg.Python.HfCache),
 		capMgr:         services.NewCapabilityManager(cfg),
 		startTime:      time.Now(),
+	}
+	projectSvc, projectErr := services.NewProjectService(cfg)
+	if projectErr != nil {
+		log.Printf("[warn] 初始化项目存储失败: %v", projectErr)
+	} else {
+		h.projectSvc = projectSvc
 	}
 	h.nativeBridge = services.NewNativeBridge(cfg, h.wsHub)
 	// 设置服务复用同一个 PythonBridge：Key 的读写都经保险库，Go 不落明文。
@@ -422,6 +433,19 @@ func (h *Handler) reportGenerationProgress(taskID, stage string, progress int, m
 }
 
 // GetGenerationTask 查询持久化任务状态，供页面刷新/断线恢复后轮询。
+func (h *Handler) ListGenerationTasks(c *gin.Context) {
+	if h.generationTasks == nil {
+		c.JSON(http.StatusServiceUnavailable, models.Response{Error: "生成任务存储不可用"})
+		return
+	}
+	tasks, skipped, err := h.generationTasks.Recent()
+	if err != nil {
+		h.serverError(c, "读取任务列表", err)
+		return
+	}
+	c.JSON(http.StatusOK, models.Response{Success: true, Data: gin.H{"tasks": tasks, "skipped": skipped}})
+}
+
 func (h *Handler) GetGenerationTask(c *gin.Context) {
 	id := c.Param("id")
 	if !services.ValidGenerationTaskID(id) {
@@ -470,7 +494,9 @@ func (h *Handler) Chat(c *gin.Context) {
 // CreatePSDPlan 创建 PSD 分层规划
 func (h *Handler) CreatePSDPlan(c *gin.Context) {
 	var req models.PSDLayerRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.Response{
 			Success: false,
 			Error:   "请求参数错误: " + err.Error(),
@@ -478,7 +504,11 @@ func (h *Handler) CreatePSDPlan(c *gin.Context) {
 		return
 	}
 
-	result, err := h.pythonBridge.CreatePSDPlan(c.Request.Context(), req.ImagePath)
+	if req.LayersDir == "" && strings.TrimSpace(req.ImagePath) == "" {
+		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "缺少 image_path 或 layers_dir"})
+		return
+	}
+	result, err := h.createRequestedPSD(c.Request.Context(), req)
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrPathOutsideBase):
@@ -688,7 +718,9 @@ func (h *Handler) LatestGeneration(c *gin.Context) {
 	c.JSON(http.StatusOK, models.Response{Success: true, Data: record})
 }
 
-// ListGenerations 返回工作台左栏的作品历史（新的在前）。limit 非法时按默认值。
+// ListGenerations 返回工作台左栏的作品历史（新的在前）。
+// limit/offset 非法时按默认值（limit 默认 20，封顶见 services.maxGenerationHistory）；
+// 两个参数都不传的旧客户端拿到的结果与分页改造前一致。
 func (h *Handler) ListGenerations(c *gin.Context) {
 	limit := 0
 	if raw := c.Query("limit"); raw != "" {
@@ -696,7 +728,13 @@ func (h *Handler) ListGenerations(c *gin.Context) {
 			limit = parsed
 		}
 	}
-	items := services.ListGenerations(h.cfg, limit)
+	offset := 0
+	if raw := c.Query("offset"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			offset = parsed
+		}
+	}
+	items := services.ListGenerationsPage(h.cfg, limit, offset)
 	c.JSON(http.StatusOK, models.Response{Success: true, Data: map[string]interface{}{
 		"generations": items,
 		"count":       len(items),
@@ -752,6 +790,29 @@ func (h *Handler) ListLayers(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, models.Response{Success: true, Data: index})
+}
+
+func (h *Handler) UpdateLayers(c *gin.Context) {
+	var req models.PSDLayerRequest
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "参数错误"})
+		return
+	}
+	index, err := services.SaveLayerEdits(h.cfg, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, models.Response{Success: true, Data: index})
+}
+
+func (h *Handler) createRequestedPSD(ctx context.Context, req models.PSDLayerRequest) (*models.PSDLayerResponse, error) {
+	if req.LayersDir != "" {
+		return h.pythonBridge.ExportEditedPSD(ctx, req)
+	}
+	return h.pythonBridge.CreatePSDPlan(ctx, req.ImagePath)
 }
 
 // UploadImage 接收一张图片（multipart 字段名 file），保存到 output/uploads/
@@ -810,6 +871,11 @@ func (h *Handler) SegmentImage(c *gin.Context) {
 		case errors.Is(err, services.ErrPythonTimeout):
 			// 超时：文案只含预算提示，不含路径，保持既有 504 契约
 			c.JSON(http.StatusGatewayTimeout, models.Response{Success: false, Error: err.Error()})
+		case errors.Is(err, services.ErrCustomModelBlocked):
+			// 自研统一分层模型硬阻断（用户 2026-12-13 定夺）：脚本给出的中文可读
+			// 文案（未登记/推理失败/空掩码 + roots + 修复指引）必须原样透传给
+			// 前端 StatusBar/LayersPanel，不能折叠成「服务暂不可用」。
+			c.JSON(http.StatusUnprocessableEntity, models.Response{Success: false, Error: err.Error()})
 		default:
 			h.serverError(c, "图像分层", err)
 		}
@@ -1054,6 +1120,18 @@ func (h *Handler) ImportPSD(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "PSD 文件超过 500MB 限制"})
 		return
 	}
+	// 可选 project_id：导入成功后把产物追加进项目 links。先校验项目存在，
+	// 避免解析完 PSD 才发现关联不了（与 ExportLive2D 的校验时机一致）。
+	projectID := strings.TrimSpace(c.PostForm("project_id"))
+	if projectID != "" {
+		if !h.projectAvailable(c) {
+			return
+		}
+		if _, err := h.projectSvc.Get(projectID); err != nil {
+			h.projectError(c, err)
+			return
+		}
+	}
 	// 导入预设：minimal / default / full；非法值按 default 处理。
 	preset := strings.ToLower(strings.TrimSpace(c.DefaultPostForm("preset", "default")))
 	switch preset {
@@ -1085,6 +1163,16 @@ func (h *Handler) ImportPSD(c *gin.Context) {
 		}
 	}
 	result["psd_url"] = services.OutputURLFor(h.cfg, path)
+	if projectID != "" {
+		layersDir, _ := result["layers_dir"].(string)
+		if _, err := h.projectSvc.AppendArtifacts(projectID, layersDir, path); err != nil {
+			result["project_id"] = projectID
+			result["project_association_failed"] = true
+			c.JSON(http.StatusInternalServerError, models.Response{Success: false, Error: "PSD 已导入，但保存项目关联失败", Data: result})
+			return
+		}
+		result["project_id"] = projectID
+	}
 	c.JSON(http.StatusOK, models.Response{Success: true, Message: "PSD 导入完成", Data: result})
 }
 
@@ -1101,6 +1189,17 @@ func (h *Handler) ImportPNGs(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "缺少上传文件字段 files"})
 		return
 	}
+	// 可选 project_id：与 ImportPSD 同样先校验项目存在再干活。
+	projectID := strings.TrimSpace(c.PostForm("project_id"))
+	if projectID != "" {
+		if !h.projectAvailable(c) {
+			return
+		}
+		if _, err := h.projectSvc.Get(projectID); err != nil {
+			h.projectError(c, err)
+			return
+		}
+	}
 	dir, layers, err := services.ImportPNGSet(h.cfg, files)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: err.Error()})
@@ -1111,11 +1210,21 @@ func (h *Handler) ImportPNGs(c *gin.Context) {
 			l["url"] = services.OutputURLFor(h.cfg, p)
 		}
 	}
-	c.JSON(http.StatusOK, models.Response{Success: true, Message: "PNG 导入完成", Data: map[string]interface{}{
+	data := map[string]interface{}{
 		"layers_dir":  dir,
 		"layers":      layers,
 		"layer_count": len(layers),
-	}})
+	}
+	if projectID != "" {
+		if _, err := h.projectSvc.AppendArtifacts(projectID, dir, ""); err != nil {
+			data["project_id"] = projectID
+			data["project_association_failed"] = true
+			c.JSON(http.StatusInternalServerError, models.Response{Success: false, Error: "PNG 已导入，但保存项目关联失败", Data: data})
+			return
+		}
+		data["project_id"] = projectID
+	}
+	c.JSON(http.StatusOK, models.Response{Success: true, Message: "PNG 导入完成", Data: data})
 }
 
 // GetAPIInfo 获取 API 信息
@@ -1382,7 +1491,23 @@ func (h *Handler) ExportLive2D(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "参数错误: " + err.Error()})
 		return
 	}
+	if req.ClientTaskID != "" && !services.ValidGenerationTaskID(req.ClientTaskID) {
+		c.JSON(http.StatusBadRequest, models.Response{
+			Success: false,
+			Error:   "client_task_id 只能包含字母、数字、下划线和短横线，长度为 1-80",
+		})
+		return
+	}
 
+	if req.ProjectID != "" {
+		if !h.projectAvailable(c) {
+			return
+		}
+		if _, err := h.projectSvc.Get(req.ProjectID); err != nil {
+			h.projectError(c, err)
+			return
+		}
+	}
 	if req.CharacterID == "" {
 		req.CharacterID = "character"
 	}
@@ -1421,13 +1546,33 @@ func (h *Handler) ExportLive2D(c *gin.Context) {
 			})
 			return
 		}
-		zipBytes, err := zipDirectory(modelDir)
+		if req.Motion != "" {
+			var motion struct {
+				Version int
+				Meta    struct{ Duration float64 }
+				Curves  []struct {
+					Id       string
+					Segments []float64
+				}
+			}
+			if len(req.Motion) > 8<<20 || json.Unmarshal([]byte(req.Motion), &motion) != nil || motion.Version != 3 || motion.Meta.Duration <= 0 || len(motion.Curves) == 0 {
+				c.JSON(http.StatusBadRequest, models.Response{Error: "无效的 motion3 动作"})
+				return
+			}
+			for _, curve := range motion.Curves {
+				if curve.Id == "" || len(curve.Segments) < 2 {
+					c.JSON(http.StatusBadRequest, models.Response{Error: "动作曲线为空"})
+					return
+				}
+			}
+		}
+		zipBytes, err := zipWithMotion(modelDir, req.Motion)
 		if err != nil {
 			h.serverError(c, "模型打包", err)
 			return
 		}
-		if len(zipBytes) == 0 {
-			c.JSON(http.StatusNotFound, models.Response{Success: false, Error: "模型目录为空或不存在"})
+		if err := validateModelArchive(zipBytes); err != nil {
+			c.JSON(http.StatusConflict, models.Response{Success: false, Error: err.Error()})
 			return
 		}
 		c.Header("Content-Disposition",
@@ -1439,7 +1584,9 @@ func (h *Handler) ExportLive2D(c *gin.Context) {
 	// JSON mode (backward compatible).
 	exportModel := h.exportModel
 	if exportModel == nil {
-		exportModel = h.exportLive2DModelTracked
+		exportModel = func(ctx context.Context, characterID, layersDir, outputDir string) (map[string]interface{}, error) {
+			return h.exportLive2DModelTracked(ctx, characterID, layersDir, outputDir, req.ClientTaskID)
+		}
 	}
 	result, err := exportModel(c.Request.Context(), req.CharacterID, req.LayersDir, req.OutputDir)
 	if err != nil {
@@ -1447,6 +1594,9 @@ func (h *Handler) ExportLive2D(c *gin.Context) {
 		return
 	}
 	data := exportResponseData(result)
+	if req.ClientTaskID != "" {
+		data["task_id"] = req.ClientTaskID
+	}
 	if ok, _ := data["success"].(bool); !ok {
 		message, _ := data["message"].(string)
 		if message == "" {
@@ -1486,6 +1636,15 @@ func (h *Handler) ExportLive2D(c *gin.Context) {
 			"runtime_ready": runtimeReady,
 			"created_at":    time.Now().Format(time.RFC3339),
 		})
+	}
+	if req.ProjectID != "" {
+		if _, err := h.projectSvc.Update(req.ProjectID, models.UpdateProjectRequest{WorkID: &workID}); err != nil {
+			data["project_id"] = req.ProjectID
+			data["project_association_failed"] = true
+			c.JSON(http.StatusInternalServerError, models.Response{Success: false, Error: "模型已产生，但保存项目关联失败", Data: data})
+			return
+		}
+		data["project_id"] = req.ProjectID
 	}
 	c.JSON(http.StatusOK, models.Response{Success: true, Message: "模型导出成功", Data: data})
 }
@@ -1657,11 +1816,17 @@ func (h *Handler) resolveExportModelDir(ctx context.Context, req models.ExportMo
 // ExportPSD 导出 PSD 分层文件
 func (h *Handler) ExportPSD(c *gin.Context) {
 	var req models.PSDLayerRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "参数错误: " + err.Error()})
 		return
 	}
-	result, err := h.pythonBridge.CreatePSDPlan(c.Request.Context(), req.ImagePath)
+	if req.LayersDir == "" && strings.TrimSpace(req.ImagePath) == "" {
+		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "缺少 image_path 或 layers_dir"})
+		return
+	}
+	result, err := h.createRequestedPSD(c.Request.Context(), req)
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrPathOutsideBase):

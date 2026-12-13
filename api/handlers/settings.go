@@ -51,6 +51,18 @@ func (h *Handler) settingsPayload(ctx context.Context) gin.H {
 
 // GetSettings 返回设置页需要的全部非敏感配置与 Key 配置状态。
 func (h *Handler) GetSettings(c *gin.Context) {
+	if c.Query("include_runtime") == "false" {
+		settings := h.settings.Get()
+		c.JSON(http.StatusOK, models.Response{Success: true, Data: gin.H{
+			"engines":               settings.Engines,
+			"providers":             settings.Providers,
+			"generation":            settings.Generation,
+			"custom_providers":      settings.CustomProviders,
+			"provider_status":       []map[string]interface{}{},
+			"runtime_status_loaded": false,
+		}})
+		return
+	}
 	c.JSON(http.StatusOK, models.Response{Success: true, Data: h.settingsPayload(c.Request.Context())})
 }
 

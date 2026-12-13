@@ -1,10 +1,15 @@
-import { useRef } from 'react';
-import { ArrowDown, ArrowUp, Eye, EyeOff, FileArchive, ImagePlus, Loader2, Scissors } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { FileArchive, ImagePlus, Loader2, Scissors } from 'lucide-react';
 import { useWorkbench } from '../../../lib/workbench-context';
 import { LAYER_PRESETS as PRESETS } from '../../../lib/catalog';
 import ImageUploader from '../../ImageUploader';
+import LayerList from './LayerList';
 
-export default function LayersPanel() {
+/**
+ * 自动分层面板（草稿 s04 右栏「自动分层/选中层属性/导出 PSD」）。
+ * showList=false 时省略部件列表（左 dock 已用 LayerList 复用呈现）。
+ */
+export default function LayersPanel({ showList = true }: { showList?: boolean }) {
   const {
     current,
     sourceUpload,
@@ -19,16 +24,18 @@ export default function LayersPanel() {
     layersLoading,
     layersError,
     selectedLayer,
-    setSelectedLayerId,
     updateLayer,
-    toggleLayerVisibility,
-    moveLayer,
+    saveLayers,
+    layerSaveState,
   } = useWorkbench();
 
   const psdRef = useRef<HTMLInputElement>(null);
   const pngRef = useRef<HTMLInputElement>(null);
   const canSegment = !!sourceUpload || !!current?.imagePath;
   const busy = segmentation.running || segmentation.importing;
+  const canvasBounds = selectedLayer && selectedLayer.bounds.x === 0 && selectedLayer.bounds.y === 0
+    && selectedLayer.bounds.width === (current?.width || selectedLayer.width)
+    && selectedLayer.bounds.height === (current?.height || selectedLayer.height);
 
   return (
     <div className="space-y-5">
@@ -153,78 +160,7 @@ export default function LayersPanel() {
         </section>
       )}
 
-      <section>
-        <div className="mb-2 flex items-center justify-between">
-          <div className="section-label">图层（顶层在上）</div>
-          <span className="text-[10px] tabular-nums text-haze-600">{layers.length} 层</span>
-        </div>
-        {layersLoading ? (
-          <p className="flex items-center gap-2 text-[11px] text-haze-500">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" /> 正在读取图层…
-          </p>
-        ) : layersError ? (
-          <p className="text-[11px] text-rose-600">{layersError}</p>
-        ) : layers.length === 0 ? (
-          <p className="text-[11px] text-haze-600">尚未分层：运行分层或导入 PSD/PNG。</p>
-        ) : (
-          <ul className="space-y-1">
-            {[...layers].reverse().map((layer) => {
-              const position = layers.findIndex((item) => item.id === layer.id);
-              const active = selectedLayer?.id === layer.id;
-              return (
-                <li
-                  key={layer.id}
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] transition-colors ${
-                    active
-                      ? 'border-sakura-500/40 bg-sakura-500/[0.08] text-haze-100'
-                      : 'border-transparent bg-black/[0.02] text-haze-400 hover:bg-black/[0.05]'
-                  }`}
-                  onClick={() => setSelectedLayerId(layer.id)}
-                >
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggleLayerVisibility(layer.id);
-                    }}
-                    className="text-haze-500 transition-colors hover:text-haze-100"
-                    title={layer.visible ? '隐藏图层' : '显示图层'}
-                  >
-                    {layer.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                  </button>
-                  <span className={`flex-1 truncate ${layer.visible ? '' : 'line-through opacity-50'}`} title={layer.name}>
-                    {layer.name}
-                  </span>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const above = layers[position + 1];
-                      if (above) moveLayer(layer.id, above.id);
-                    }}
-                    disabled={position === layers.length - 1}
-                    className="text-haze-600 transition-colors hover:text-haze-100 disabled:opacity-30"
-                    title="上移一层"
-                  >
-                    <ArrowUp className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const below = layers[position - 1];
-                      if (below) moveLayer(layer.id, below.id);
-                    }}
-                    disabled={position === 0}
-                    className="text-haze-600 transition-colors hover:text-haze-100 disabled:opacity-30"
-                    title="下移一层"
-                  >
-                    <ArrowDown className="h-3.5 w-3.5" />
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
-
+      {showList && <LayerList />}
       {selectedLayer && (
         <section className="card space-y-2 p-2.5">
           <div className="flex items-center justify-between text-[11px]">
@@ -243,6 +179,32 @@ export default function LayersPanel() {
             aria-label="图层不透明度"
             className="w-full accent-sakura-500"
           />
+          <dl className="grid grid-cols-2 gap-1 text-[10px] tabular-nums text-haze-500">
+            <dt>{canvasBounds ? '画布范围坐标' : '图层范围坐标'}</dt>
+            <dd>{selectedLayer.bounds.x}, {selectedLayer.bounds.y} px</dd>
+            <dt>{canvasBounds ? '画布范围尺寸' : '图层范围尺寸'}</dt>
+            <dd>{selectedLayer.bounds.width} × {selectedLayer.bounds.height} px</dd>
+            <dt>PNG 尺寸</dt>
+            <dd>{selectedLayer.width} × {selectedLayer.height} px</dd>
+            <dt>图层偏移</dt>
+            <dd>{selectedLayer.offsetX}, {selectedLayer.offsetY} px</dd>
+          </dl>
+          {canvasBounds && <p className="text-[10px] text-haze-500">当前范围覆盖整幅画布，部件非透明区域边界待提供。</p>}
+          {selectedLayer.imageUrl && (
+            <a href={selectedLayer.imageUrl} download={`${selectedLayer.name}.png`} className="btn-ghost w-full py-2">
+              下载单层 PNG
+            </a>
+          )}
+        </section>
+      )}
+
+      {layers.length > 0 && (
+        <section className="space-y-2">
+          <button onClick={() => void saveLayers()} disabled={layerSaveState.busy || busy || layersLoading} className="btn-primary w-full py-2">
+            {layerSaveState.busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {layerSaveState.busy ? '正在保存…' : '保存图层编辑'}
+          </button>
+          {layerSaveState.message && <p role="status" className="text-[11px] text-haze-500">{layerSaveState.message}</p>}
         </section>
       )}
 

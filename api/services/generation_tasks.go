@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -252,6 +253,33 @@ func (s *GenerationTaskStore) Get(id string) (*GenerationTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readUnlocked(id)
+}
+
+func (s *GenerationTaskStore) Recent() ([]*GenerationTask, int, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	tasks := make([]*GenerationTask, 0)
+	skipped := 0
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		task, err := s.Get(id)
+		if err != nil || task.ID != id {
+			skipped++
+			continue
+		}
+		task.Request, task.Result = nil, nil
+		tasks = append(tasks, task)
+	}
+	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].UpdatedAt.After(tasks[j].UpdatedAt) })
+	if len(tasks) > 100 {
+		tasks = tasks[:100]
+	}
+	return tasks, skipped, nil
 }
 
 func (s *GenerationTaskStore) recoverInterrupted() {

@@ -71,9 +71,15 @@ MAX_DEFECTS = 4
 
 def load_masks(layers_dir: Path) -> Dict[str, np.ndarray]:
     """Every ``<part>.png`` in *layers_dir* as a boolean mask (alpha > 0)."""
+    # 局部导入：composer 在函数内引用本模块，模块级互相引用会成环。
+    from core.segment_engine.composer import LayerComposer
+
     masks: Dict[str, np.ndarray] = {}
+    # 垫底层不参与评分：它按定义压在所有部件的像素之下，算进去会把大批层
+    # 判成「越界扩张」，还会把「前景未被解释」的证据全部盖掉。
+    skipped = ("preview", "composite_preview", LayerComposer.UNDERLAY_LAYER)
     for png in sorted(Path(layers_dir).glob("*.png")):
-        if png.stem in ("preview", "composite_preview"):
+        if png.stem in skipped:
             continue
         alpha = np.asarray(Image.open(png).convert("RGBA"))[..., 3]
         masks[png.stem] = alpha > 0
@@ -795,6 +801,121 @@ def score_masks(masks: Dict[str, np.ndarray],
             if foreground is not None else None
         ),
     }
+
+
+def assess_geometry(layers, canvas, joints=None, foreground=None) -> Dict[str, object]:
+    """Read actual alpha pixels and report conservative delivery blockers.
+
+    Rest-pose alpha cannot prove animation seams or foreground completeness
+    without their respective joint/source evidence. Those checks stay unknown.
+    """
+    checks = {}
+    masks = {}
+    paths = {}
+    unreadable = []
+    invalid = []
+    for layer in layers:
+        name = str(layer.get("name") or "")
+        if not name or _canonical(name)[0] == "body_underlay":
+            continue
+        path = layer.get("path")
+        if not path:
+            unreadable.append(f"{name} 缺少实际 PNG 路径")
+            continue
+        try:
+            with Image.open(path) as image:
+                if "A" not in image.getbands():
+                    unreadable.append(f"{name} 没有 alpha 通道")
+                    continue
+                mask = np.asarray(image.convert("RGBA"))[..., 3] > 0
+        except (OSError, ValueError) as exc:
+            unreadable.append(f"{name} 无法读取 PNG（{type(exc).__name__}）")
+            continue
+        if mask.shape != (canvas[1], canvas[0]):
+            invalid.append(f"{name} 尺寸 {mask.shape} 与画布不一致")
+            continue
+        if not mask.any():
+            invalid.append(f"{name} 实际 alpha 为空")
+            continue
+        masks[name] = mask
+        paths[name] = Path(path)
+
+    def record(name, reasons, unknown=False):
+        checks[name] = {"status": "unknown" if unknown else (
+            "failed" if reasons else "passed"), "reasons": reasons}
+
+    record("pixel_input", invalid + unreadable)
+    if unreadable and not invalid:
+        checks["pixel_input"]["status"] = "unknown"
+    duplicates = []
+    amodal = {_canonical(name)[0] for name in _amodal_parts()}
+    facial = {"face_base", "eyebrow", "eye_white", "eye_iris", "eye_pupil",
+              "eye_highlight", "eyelash", "eyelash_upper", "eyelash_lower",
+              "eyelid", "nose", "mouth", "mouth_cavity", "lip_upper", "lip_lower"}
+    hidden = {"cheek", "tear"}
+    clothing = {"clothes_top", "outer_body", "outer_collar", "collar", "cuff",
+                "shirt_collar", "shirt_fold", "sleeve", "lining", "brooch",
+                "skirt_body", "skirt_inner", "skirt_front", "skirt_back",
+                "skirt_side", "skirt_hem", "clothes_bottom", "waistband"}
+    names = sorted(masks)
+    for i, a in enumerate(names):
+        ca, sa = _canonical(a)
+        for b in names[i + 1:]:
+            cb, sb = _canonical(b)
+            if ca in hidden or cb in hidden or ca in amodal or cb in amodal:
+                continue
+            if ca in facial and cb in facial and not (sa and sb and sa != sb):
+                continue
+            if ca in clothing and cb in clothing:
+                continue
+            if ca == cb and sa == sb:
+                continue
+            # Smaller incidental intersections remain diagnostics in score_masks.
+            pair = _elbow_pair(a, b)
+            if pair and joints:
+                side, upper, lower = pair
+                record_data = joints.get(f"arm_{side}")
+                if _valid_elbow_record(record_data, f"arm_{side}", upper, lower) is None:
+                    continue
+            if _iou(masks[a], masks[b]) >= 0.95:
+                duplicates.append(f"{a} 与 {b} 实际 alpha 几乎完全重复（IoU >= 0.95）")
+    record("duplicate_layers", duplicates, unknown=not bool(masks))
+    record("fragmentation", check_fragmentation({
+        name: mask for name, mask in masks.items()
+        if _canonical(name)[0] not in hidden
+    }), unknown=not bool(masks))
+    joint_errors = [f"关节 {joint_id} 接缝检查 rejected"
+                    for joint_id, record in (joints or {}).items()
+                    if isinstance(record, dict) and record.get("status") == "rejected"]
+    if joints:
+        for directory in {path.parent for path in paths.values()}:
+            joint_errors.extend(joint_overlap_evidence(directory, joints))
+    verified_joints = bool(joints) and all(
+        isinstance(item, dict) and item.get("status") == "passed"
+        for item in joints.values()
+    )
+    record("joint_overlap_evidence", joint_errors,
+           unknown=not joint_errors and not verified_joints)
+    if not joint_errors and not verified_joints:
+        checks["joint_overlap_evidence"]["reasons"] = ["缺少通过的关节证据，未验证运动接缝"]
+    if foreground is None:
+        record("silhouette", ["无源图前景证据，未验证漏底与轮廓外泄漏"], unknown=True)
+    elif tuple(foreground.shape) != (canvas[1], canvas[0]):
+        record("silhouette", ["源图前景尺寸与画布不一致"], unknown=True)
+    elif masks:
+        record("silhouette", check_silhouette_leak(masks, foreground)
+               + check_unexplained(masks, foreground))
+    else:
+        record("silhouette", ["无有效图层"], unknown=True)
+    reasons = [reason for check in checks.values() if check["status"] == "failed"
+               for reason in check["reasons"]]
+    status = "failed" if reasons else (
+        "unknown" if unreadable or not masks else "passed")
+    if status == "unknown" and not unreadable:
+        unreadable = ["没有可检查的实际图层 alpha"]
+    return {"version": "1.0", "status": status, "checks": checks,
+            "reasons": reasons or (unreadable if status == "unknown" else []),
+            "scope": "rest_pose_alpha", "layer_count": len(masks)}
 
 
 def verdict(result: Dict[str, object],

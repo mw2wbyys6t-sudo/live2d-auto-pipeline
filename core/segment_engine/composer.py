@@ -31,6 +31,7 @@ from core.segment_engine.part_split import (
     split_hair_parts,
     split_limb_parts,
 )
+from core.segment_engine.underlay import UNDERLAY_LAYER
 
 log = get_logger("segment.composer")
 
@@ -43,11 +44,18 @@ class LayerComposer:
     foreground hair and effects.
     """
 
+    #: 通用垫底层的层名（见 :mod:`underlay`）。
+    UNDERLAY_LAYER = UNDERLAY_LAYER
+
     STANDARD_LAYER_ORDER: List[str] = [
         # --- l2d_sam_iter2 的 19 类部位名 ---
         # 这些名字来自 See-through 的部位解析模型，跟本表原有的语义名字并存。
         # 不列进来的名字会被 reorder_layers 按字母序追加到最后（=画在所有层之上），
         # 遮挡关系也会反过来，所以每个 19 类名都必须在正确位置显式出现。
+        #
+        # 第 0 位是垫底层（见 underlay.py）：整身底图，必须画在所有层之下。
+        # 它若不在这里显式列出，就会被排到最后 = 盖住整个人物。
+        UNDERLAY_LAYER,
         "wings",
         "tail",
         "scalp",
@@ -365,6 +373,8 @@ class LayerComposer:
         depth_map: Optional[np.ndarray] = None,
         spine_postprocess: bool = False,
         skeleton_evidence: Optional[Dict] = None,
+        orphan_assign: bool = False,
+        underlay: bool = False,
     ) -> Dict[str, Dict]:
         """Extract, complete, and save per-part RGBA layers.
 
@@ -372,6 +382,10 @@ class LayerComposer:
             part_masks: Mapping of part name -> boolean mask ``(H, W)``.
             original_image: Source character image (RGBA or convertible).
             output_dir: Directory in which to write ``<part>.png`` files.
+            orphan_assign: If True, assign visible source pixels owned by no
+                layer to a host layer (see :mod:`orphan_pixels`). Default off.
+            underlay: If True, add a full-body underlay layer beneath every
+                part (see :mod:`underlay`). Default off.
 
         Returns:
             Dict keyed by part name with metadata:
@@ -439,6 +453,18 @@ class LayerComposer:
                 domain_masks=spine_domains,
                 foreground=foreground_of(original_image),
             )
+        orphan_report: Optional[Dict] = None
+        if orphan_assign:
+            from core.segment_engine.orphan_pixels import assign_orphan_pixels
+
+            part_masks, soft_masks, orphan_report = assign_orphan_pixels(
+                part_masks, img_arr, self.STANDARD_LAYER_ORDER, soft_masks)
+            try:
+                (out / "orphan_pixels.json").write_text(
+                    json.dumps(orphan_report, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+            except OSError as exc:
+                log.warning(f"orphan_pixels.json 未写出：{exc}")
         joints_by_layer = {
             layer_name: record
             for record in joint_records.values()
@@ -606,6 +632,10 @@ class LayerComposer:
                 "provenance": ("amodal_completion" if completed
                                else "amodal_untrusted" if completion_rejected else None),
             }
+            # 剩余像素归属的证据：并入该层的孤儿像素数（开关关闭时不存在）。
+            assigned_px = (orphan_report or {}).get("per_layer", {}).get(part)
+            if assigned_px:
+                layers[part]["orphan_assigned_px"] = int(assigned_px)
             if spine_postprocess:
                 proof = dict(spine_evidence[part])
                 proof["planned_pixels"] = proof["inferred_pixels"]
@@ -641,6 +671,11 @@ class LayerComposer:
         synthesized = self.synthesize_face_geometry(layers, h, w, out)
         if synthesized:
             log.info(f"合成表情图层（眼睑/口内）：{synthesized}")
+
+        # 垫底层放在部件循环和合成层之后：它不是被检测/拆出来的部件，不走
+        # 遮挡补画；但要在来源记账之前登记，才会被标成 derived 并留下校验和。
+        if underlay:
+            self._add_underlay(layers, original_image, out)
 
         # 来源记账：拆分/合成出来的层不能冒充检测结果。检测层由调用方（sam2_gd
         # 的 parts_report）补 provenance/confidence；这里只负责把「相对输入新增」
@@ -678,6 +713,29 @@ class LayerComposer:
 
         log.success(f"Composed {len(layers)} layers into {out}")
         return layers
+
+    def _add_underlay(
+        self,
+        layers: Dict[str, Dict],
+        source: Image.Image,
+        dest: Path,
+    ) -> None:
+        """生成通用垫底层，并按合成层的方式落盘登记（见 :mod:`underlay`）。"""
+        # 局部导入与脊柱后处理同理，避免包初始化环。
+        from core.segment_engine.layer_quality import foreground_of
+        from core.segment_engine.underlay import build_underlay
+
+        built = build_underlay(np.array(source), foreground_of(source))
+        if built is None:
+            log.warning("源图没有透明轮廓，无法生成垫底层：已跳过（underlay）")
+            return
+        rgba, stats = built
+        info = self._store_layer(layers, dest, self.UNDERLAY_LAYER, rgba)
+        # 像素全部取自原图，没有任何补画，不算合成层。
+        info["synthesized"] = False
+        info["underlay"] = True
+        info["underlay_stats"] = stats
+        log.info(f"垫底层 {self.UNDERLAY_LAYER}：不透明像素 {stats['solid_pixels']} px")
 
     def synthesize_face_geometry(
         self,

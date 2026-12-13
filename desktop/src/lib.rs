@@ -1,3 +1,5 @@
+mod pet;
+
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -227,9 +229,23 @@ pub fn run() {
             backend: Mutex::new(None),
             backend_error: Mutex::new(None),
         })
-        .invoke_handler(tauri::generate_handler![check_backend, backend_error])
+        .invoke_handler(tauri::generate_handler![check_backend, backend_error, pet::pet_launch, pet::pet_stop, pet::pet_cursor, pet::pet_surfaces, pet::pet_passthrough, pet::pet_drag, pet::pet_move, pet::pet_package])
         .setup(move |app| {
             let handle = app.handle().clone();
+            let menu = tauri::menu::Menu::with_items(app, &[
+                &tauri::menu::MenuItem::with_id(app, "show-main", "打开工作室", true, None::<&str>)?,
+                &tauri::menu::MenuItem::with_id(app, "stop-pets", "停止全部桌宠", true, None::<&str>)?,
+                &tauri::menu::MenuItem::with_id(app, "exit-app", "退出", true, None::<&str>)?,
+            ])?;
+            let mut tray = tauri::tray::TrayIconBuilder::new().tooltip("Pygmalion Studio").menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show-main" => { if let Some(window) = app.get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); } }
+                    "stop-pets" => { let _ = pet::pet_stop(app.clone()); }
+                    "exit-app" => app.exit(0),
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
+            tray.build(app)?;
 
             // 先把后端拉起来，但不再阻塞窗口创建：启动页需要立刻可见。
             // 之前 wait_for_backend 在 setup 里同步等待，最多 30 秒没有任何 UI，
@@ -298,10 +314,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Moved(_) = event { pet::save_position(window); }
             if let tauri::WindowEvent::CloseRequested { .. } = event {
+                pet::save_position(window);
                 if window.label() == "main" {
                     let state: tauri::State<AppState> = window.app_handle().state();
                     kill_backend(&state);
+                    window.app_handle().exit(0);
                 }
             }
         })

@@ -1205,12 +1205,18 @@ class DeformerHierarchy:
          # 侧束有自己的物理参数：与中束共用 ParamHairSwingBack 时内核只保留一条
          # 输出，侧束与中束的相位差被抹平，四束拆分就白拆了。
          "parameters": ["ParamHairSwingSideL"],
-         "targets": ["hair_back_left"]},
+         "targets": ["hair_back_left"],
+         # 分层器会把侧后发再拆出 hair_back_left_outer 这类外层束；上面通用的后发
+         # 摆动已用 exclude_keywords 让出它们，这里必须按关键词接住，否则外层束
+         # 没有任何变形器、不随侧发一起摆。
+         "target_keywords": ("hair_back_left",)},
         {"name": "HairSideSwing_R", "parent": "Head", "under": "HeadRig",
          "rows": 2, "cols": 2,
          "type": "warp", "profile": "hair_sway",
          "parameters": ["ParamHairSwingSideR"],
-         "targets": ["hair_back_right"]},
+         "targets": ["hair_back_right"],
+         # 同上：接住 hair_back_right_outer 这类外层束（实测该层未挂任何变形器）。
+         "target_keywords": ("hair_back_right",)},
         # ---- 兽耳摆动：由 ParamEarSwing 驱动（AnimalEars 物理组的输出）----
         #
         # 只点名**兽耳专属**层名：人类的 ear_left / ear_right 归 HeadRig，
@@ -1491,7 +1497,9 @@ class DeformerHierarchy:
         "name": "LegLowerRotation_L", "parent": "Calf_L", "type": "rotation",
         "pivot_bone": "Calf_L", "under": "LegRotation_L",
         "targets": ["leg_lower_L", "calf_L", "sock_L", "stocking_L",
-                    "boot_L", "shoes_L", "foot_L"],
+                    "boot_L", "boot_cuff_L", "shoes_L", "foot_L"],
+        # 靴口（裤脚/袜口与靴子的交界）跟着小腿转；按关键词兜底其它命名。
+        "target_keywords": ("boot_cuff",),
     }
     LEG_ROTATION_R: Dict = {
         "name": "LegRotation_R", "parent": "Leg_R", "type": "rotation",
@@ -1501,7 +1509,8 @@ class DeformerHierarchy:
         "name": "LegLowerRotation_R", "parent": "Calf_R", "type": "rotation",
         "pivot_bone": "Calf_R", "under": "LegRotation_R",
         "targets": ["leg_lower_R", "calf_R", "sock_R", "stocking_R",
-                    "boot_R", "shoes_R", "foot_R"],
+                    "boot_R", "boot_cuff_R", "shoes_R", "foot_R"],
+        "target_keywords": ("boot_cuff",),
     }
 
     DEFAULT_ROTATION_DEFORMERS: List[Dict] = [
