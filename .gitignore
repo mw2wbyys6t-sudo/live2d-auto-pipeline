@@ -6,6 +6,8 @@ __pycache__/
 # Build artifacts
 .next/
 web/.next-*/
+web/.desktop-backup-*/
+api/webui/.desktop-backup-*/
 web/out/
 dist/
 build/

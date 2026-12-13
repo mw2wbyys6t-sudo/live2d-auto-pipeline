@@ -50,9 +50,14 @@ echo [OK] 前提条件满足
 echo.
 
 REM ---- 第 1 步 ----
+python scripts\check_desktop_web.py prepare
+if errorlevel 1 goto :FAILED
 echo [1/6] 构建前端静态站点 NEXT_STATIC_EXPORT=1 ...
 pushd web
-set NEXT_STATIC_EXPORT=1
+set "NEXT_STATIC_EXPORT=1"
+set "NEXT_DIST_DIR=.next"
+set "NEXT_PUBLIC_API_URL="
+set "NODE_ENV=production"
 call npm run build
 if errorlevel 1 (popd & echo [X] 前端构建失败 & goto :FAILED)
 set NEXT_STATIC_EXPORT=
@@ -69,8 +74,10 @@ echo.
 
 REM ---- 第 3 步 ----
 echo [3/6] 复制到 api\webui\dist ...
-if exist api\webui\dist rmdir /s /q api\webui\dist
+python scripts\check_desktop_web.py export
+if errorlevel 1 goto :FAILED
 mkdir api\webui\dist 2>nul
+type nul > api\webui\dist\.gitkeep
 robocopy web\out api\webui\dist /E /NFL /NDL /NJH /NJS >nul
 if errorlevel 8 (echo [X] 复制失败 & goto :FAILED)
 echo [OK]
@@ -78,7 +85,7 @@ echo.
 
 REM ---- 第 4 步 ----
 echo [4/6] 编译 Go 二进制（内嵌前端，windowsgui 无控制台）...
-taskkill /F /IM live2d-api.exe >nul 2>&1
+REM A running backend is left untouched. A locked output must fail the build.
 pushd api
 go build -trimpath -tags nomsgpack -ldflags "-s -w -H windowsgui" -o live2d-api.exe .
 if errorlevel 1 (popd & echo [X] Go 编译失败 & goto :FAILED)
@@ -122,6 +129,9 @@ echo   首次构建约需 5-10 分钟
 echo   如果 NSIS 首次使用，Tauri 会自动下载编译器（需要网络）
 echo.
 
+python scripts\check_desktop_web.py release --go-exe api\live2d-api.exe
+if errorlevel 1 goto :FAILED
+
 pushd desktop
 cargo tauri build --bundles nsis
 if errorlevel 1 (popd & echo [X] Tauri 构建失败 & goto :FAILED)
@@ -137,7 +147,7 @@ echo    desktop\target\release\bundle\nsis\*.exe
 echo.
 echo  把安装包发给用户，双击即可安装运行。
 echo ==========================================
-goto :END
+endlocal & exit /b 0
 
 :FAILED
 echo.
@@ -147,7 +157,4 @@ echo ==========================================
 echo  请将上方错误信息截图发给开发者
 echo ==========================================
 
-:END
-echo.
-pause
-endlocal
+endlocal & exit /b 1

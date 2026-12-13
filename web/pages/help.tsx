@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
 import { APP_NAME, APP_VERSION } from '../lib/brand';
@@ -13,6 +14,7 @@ const SECTIONS: Section[] = [
   { id: 'shortcuts', title: '快捷键' },
   { id: 'faq', title: '常见问题' },
   { id: 'troubleshooting', title: '故障排查' },
+  { id: 'feedback', title: '邮件反馈' },
   { id: 'about', title: '关于与版本' },
 ];
 
@@ -59,8 +61,8 @@ const FAQ = [
   },
   {
     q: '图层列表里缩略图是空白棋盘格',
-    why: '该作品的分层输入是占位图或尺寸极小的图，切出来的图层本身就是空的（常见为几百字节的 PNG）。',
-    fix: '换成真实立绘后重新分层；已存在的空分层无法靠刷新恢复。',
+    why: '棋盘格可能表示图层透明，也可能与图片加载失败、路径失效或分层结果异常有关。仅凭缩略图空白或 PNG 文件大小无法确定原因。',
+    fix: '先查看原始图层 PNG 的尺寸与透明度，再检查图片请求、路径和分层日志。确认输入或分层异常后再重试，并保留原始素材与日志以便排查。',
   },
   {
     q: '导出 Live2D 包报错或提示预览版不可交付',
@@ -97,7 +99,47 @@ const ROUTES = [
   { href: '/pet', label: '桌宠', note: '透明窗口与互动' },
 ];
 
+const FEEDBACK_EMAIL = (process.env.NEXT_PUBLIC_FEEDBACK_EMAIL || '2643023410@qq.com').trim();
+const FEEDBACK_EMAIL_VALID = /^[^\s@?&#,;<>\r\n]+@[^\s@?&#,;<>\r\n]+\.[^\s@?&#,;<>\r\n]+$/.test(FEEDBACK_EMAIL);
+
 export default function HelpPage() {
+  const [feedbackBody, setFeedbackBody] = useState(
+    `${APP_NAME} v${APP_VERSION} 问题反馈\n\n问题现象\n\n复现步骤\n1. \n\n预期结果\n\n实际结果\n\n运行环境（系统、桌面版或浏览器版本）\n`,
+  );
+  const [feedbackStatus, setFeedbackStatus] = useState('');
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+
+  const copyFeedback = async () => {
+    try {
+      await navigator.clipboard.writeText(feedbackBody);
+      setFeedbackStatus('草稿已复制，请在邮件客户端中粘贴并核对内容。');
+    } catch {
+      setFeedbackStatus('无法访问剪贴板，请在下方草稿框中全选并手动复制。');
+    }
+  };
+
+  const composeFeedback = async () => {
+    if (!FEEDBACK_EMAIL_VALID || feedbackBusy) return;
+    setFeedbackBusy(true);
+    setFeedbackStatus('');
+    try {
+      const desktop = (window as unknown as {
+        __TAURI__?: { core?: { invoke: (command: string, args: { recipient: string; body: string }) => Promise<unknown> } };
+      }).__TAURI__;
+      if (desktop) {
+        if (!desktop.core?.invoke) throw new Error('桌面邮件桥接不可用');
+        await desktop.core.invoke('compose_feedback', { recipient: FEEDBACK_EMAIL, body: feedbackBody });
+      } else {
+        window.location.href = `mailto:${encodeURIComponent(FEEDBACK_EMAIL)}?body=${encodeURIComponent(feedbackBody)}`;
+      }
+      setFeedbackStatus('已请求打开邮件客户端，尚未发送。若未打开，请复制草稿并检查默认邮件应用。');
+    } catch {
+      setFeedbackStatus('无法打开邮件客户端，请复制草稿并手动创建邮件。草稿仍保留在下方。');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
   return (
     <>
       <Head>
@@ -133,11 +175,11 @@ export default function HelpPage() {
           <main className="min-w-0 space-y-6">
             <section id="quickstart" className="card p-5">
               <h1 className="text-lg font-semibold text-haze-100">快速开始</h1>
-              <p className="mt-1 text-xs text-haze-500">从一张立绘到可交付模型，只有下面这几步；每一步都有真实的失败提示，不会静默成功。</p>
+              <p className="mt-1 text-xs text-haze-500">以下是从立绘到模型的主要步骤。请结合任务状态、日志与实际产物检查结果，交付前仍需宿主验收。</p>
               <ol className="mt-4 space-y-3 text-sm">
                 {[
                   ['新建作品并生成', '在工作台输入提示词生成立绘，或用「导入」上传已有图片 / PSD。生成结果若为占位图会被显式标注。'],
-                  ['跑分层', '切到「图层」工作区执行分层，检查缩略图是否真有内容；空白层说明输入图不可用。'],
+                  ['跑分层', '切到「图层」工作区执行分层，检查缩略图与原始图层 PNG；空白层需进一步核查透明度、图片加载和分层日志。'],
                   ['调整并保存图层', '用上移/下移、显隐与透明度整理层序，按 Ctrl+S 写入分层 sidecar。'],
                   ['构建与导出', '在导出对话框构建 Live2D 包或 PSD；未重编译的预览版会被导出校验拒绝。'],
                   ['验收', '在 Live2D 预览页或桌面宿主里确认模型可加载、参数可驱动，再分发。'],
@@ -198,7 +240,7 @@ export default function HelpPage() {
                 {FAQ.map((item) => (
                   <details key={item.q} className="rounded-lg border border-black/[0.06] px-3 py-2">
                     <summary className="cursor-pointer text-sm font-medium text-haze-200">{item.q}</summary>
-                    <p className="mt-2 text-xs text-haze-500"><span className="text-haze-400">原因：</span>{item.why}</p>
+                    <p className="mt-2 text-xs text-haze-500"><span className="text-haze-400">可能原因与说明：</span>{item.why}</p>
                     <p className="mt-1 text-xs text-haze-500"><span className="text-haze-400">处理：</span>{item.fix}</p>
                   </details>
                 ))}
@@ -221,13 +263,41 @@ export default function HelpPage() {
               </div>
             </section>
 
+            <section id="feedback" className="card scroll-mt-20 p-5">
+              <h2 className="text-base font-semibold text-haze-100">邮件反馈</h2>
+              <p className="mt-1 text-xs text-haze-500">仅在点击按钮后请求打开邮件客户端，由你检查并手动发送。不会自动发送邮件或收集日志、密钥与素材，请在发送前删除敏感信息。</p>
+              <p className="mt-3 break-all text-xs text-haze-400">
+                {FEEDBACK_EMAIL_VALID
+                  ? `收件邮箱 ${FEEDBACK_EMAIL}`
+                  : FEEDBACK_EMAIL
+                    ? '反馈邮箱配置格式无效，暂时无法打开反馈邮件。仍可编辑和复制草稿。'
+                    : '此构建未配置反馈邮箱，暂时无法打开反馈邮件。仍可编辑和复制草稿。'}
+              </p>
+              <p className="mt-1 text-xs text-haze-500">收件邮箱由构建时的 NEXT_PUBLIC_FEEDBACK_EMAIL 配置，修改后需重新构建应用。该配置会公开在前端，请勿填入密钥。</p>
+              <label htmlFor="feedback-body" className="mt-4 block text-xs font-medium text-haze-200">反馈草稿</label>
+              <textarea
+                id="feedback-body"
+                value={feedbackBody}
+                onChange={(event) => setFeedbackBody(event.target.value)}
+                rows={12}
+                className="mt-2 w-full rounded-lg border border-black/10 bg-ink-900 p-3 text-sm text-haze-200"
+              />
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button type="button" onClick={() => void composeFeedback()} disabled={!FEEDBACK_EMAIL_VALID || feedbackBusy} className="btn-soft px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-40">
+                  {feedbackBusy ? '正在请求打开…' : '打开邮件客户端'}
+                </button>
+                <button type="button" onClick={() => void copyFeedback()} className="btn-soft px-3 py-1.5 text-xs">复制草稿</button>
+              </div>
+              <p role="status" aria-live="polite" className="mt-2 text-xs text-haze-500">{feedbackStatus}</p>
+            </section>
+
             <section id="about" className="card p-5">
               <h2 className="text-base font-semibold text-haze-100">关于与版本</h2>
               <dl className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
                 <div className="flex justify-between rounded-lg border border-black/[0.06] px-3 py-2"><dt className="text-haze-500">产品</dt><dd className="text-haze-200">{APP_NAME}</dd></div>
                 <div className="flex justify-between rounded-lg border border-black/[0.06] px-3 py-2"><dt className="text-haze-500">版本</dt><dd className="text-haze-200">v{APP_VERSION}</dd></div>
-                <div className="flex justify-between rounded-lg border border-black/[0.06] px-3 py-2"><dt className="text-haze-500">后端</dt><dd className="text-haze-200">127.0.0.1:8080</dd></div>
-                <div className="flex justify-between rounded-lg border border-black/[0.06] px-3 py-2"><dt className="text-haze-500">前端开发</dt><dd className="text-haze-200">localhost:3001</dd></div>
+                <div className="flex justify-between rounded-lg border border-black/[0.06] px-3 py-2"><dt className="text-haze-500">桌面服务</dt><dd className="text-haze-200">本机回环地址，端口以启动日志为准</dd></div>
+                <div className="flex justify-between rounded-lg border border-black/[0.06] px-3 py-2"><dt className="text-haze-500">网页 / 开发地址</dt><dd className="text-haze-200">以当前访问地址与启动配置为准</dd></div>
               </dl>
               <h3 className="mt-5 text-sm font-medium text-haze-200">功能入口</h3>
               <ul className="mt-2 grid gap-2 text-xs sm:grid-cols-2">

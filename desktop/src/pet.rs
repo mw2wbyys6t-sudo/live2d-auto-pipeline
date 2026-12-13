@@ -15,7 +15,8 @@ fn pet(window: &tauri::WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 pub fn pet_launch(app: AppHandle, model_url: String, instance: u8) -> Result<String, String> {
     if instance > 7 { return Err("最多运行八个角色".into()); }
-    let base = tauri::Url::parse("http://127.0.0.1:8080").unwrap();
+    let base = app.state::<super::Runtime>().origin()?;
+    let allowed = base.origin();
     let model = base.join(&model_url).map_err(|e| e.to_string())?;
     if model.origin() != base.origin() { return Err("模型必须来自本机后端".into()); }
     let label = format!("pet-{instance}");
@@ -25,7 +26,7 @@ pub fn pet_launch(app: AppHandle, model_url: String, instance: u8) -> Result<Str
     let window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(url))
         .title("Pygmalion 桌宠").inner_size(360., 480.).decorations(false).transparent(true)
         .always_on_top(true).skip_taskbar(true).resizable(false)
-        .on_navigation(super::is_allowed_navigation)
+        .on_navigation(move |url| url.origin() == allowed)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .build().map_err(|e| e.to_string())?;
     if let Ok(path) = position_file(&app, &label) {

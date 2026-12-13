@@ -1,7 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 
-// 桌面端的开机动画结束后直接进工作台，不再经过网页版启动页。
-const TARGET = 'http://localhost:8080/studio';
+// 工作台地址和会话仅由桌面宿主管理。
 /**
  * 开机动画至少展示这么久：图标旋转一圈 + 品牌字样淡入。
  * 后端已经在跑时也不会只闪一帧。
@@ -66,7 +65,11 @@ export function useLaunch() {
     startTimer = window.setTimeout(() => {
       leaving.value = true;
       leaveTimer = window.setTimeout(() => {
-        window.location.href = TARGET;
+        window.__TAURI_INTERNALS__.invoke('enter_studio').catch((error) => {
+          leaving.value = false;
+          phase.value = 'starting';
+          fail(String(error));
+        });
       }, LEAVE_MS);
     }, Math.max(0, MIN_SHOW - (Date.now() - startedAt)));
   }

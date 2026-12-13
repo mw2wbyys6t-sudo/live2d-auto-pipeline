@@ -3,7 +3,6 @@
   "identifier": "default",
   "description": "Default capability for the main window",
   "windows": ["main", "pet-*"],
-  "remote": { "urls": ["http://127.0.0.1:8080/*", "http://localhost:8080/*"] },
   "permissions": [
     "core:default",
     "core:event:allow-listen",

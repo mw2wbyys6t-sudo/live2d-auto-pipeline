@@ -1,5 +1,16 @@
 # 审计执行日志
 
+## 2026-12-13 · 桌面架构首批验收
+
+Windows PowerShell 5，起始工作树干净，57c0790。P0 清单 desktop-urls.csv 包含开发 30、正式 UI 8、内部 API 240、本机模型 26、外部 1080、浏览器导航 146。含测试和依赖元数据，排除 124 文档和 23 非代码项。开发 start.py 启动 Next 和 Go，生产由 scripts/build_tauri_release.bat 导出静态页面、版本化、Go embed，build_desktop_bundle.py 装配 Python，Tauri NSIS 打包。原 Rust 通过端口判活，启动页和桌宠直接打开固定本机地址。
+
+- P1–P2。desktop/launch 通过 npm ci 和 npm run build 重建 dist/index.html。web 原目录静态导出 EPERM 退出 1，隔离副本 %TEMP%/pyg-native-1213/web 下 npm ci 后 NEXT_STATIC_EXPORT=1 npm run build 退出 0，20 页。node scripts/version-assets.mjs 处理 76 个文本资源。修正生产常量、内联 SVG 误报后 python -B scripts/check_desktop_web.py release --root %TEMP%/pyg-native-1213 --go-exe %TEMP%/pyg-native-1213/live2d-api.exe 退出 0，81 文件，build vGKCUlkIFSqLVSJu0diKz。python -B scripts/test_check_desktop_web.py 退出 0，12 项通过。
+- api/main.go、desktop_managed.go 及测试，隔离 Go 缓存 go test ./... -count=1 退出 0（子任务回报）。desktop/src/lib.rs、runtime.rs、window_state.rs、pet.rs、capabilities/default.json 和 Cargo 配置，cargo test --lib --offline --quiet 7 项通过，cargo build --offline --quiet 退出 0。
+- P3–P4。Windows Start-Process 启动 %TEMP%/pyg-native-1213/pygmalion-studio.exe，隔离 WebView profile，UIAutomationClient 读到工作台标题、八个菜单和全局导航，CloseMainWindow 和 WaitForExit 均 True，同目录核心残留 0，命令退出 0。未实测桌宠常驻和外部邮件客户端。web/pages/help.tsx、MenuBar.tsx 反馈分支 6 项隔离断言通过。voice.tsx 与 public/audio/original-greeting.wav，24 kHz 单声道 3.69 秒 177484 字节，独立 Chrome 播放、停止和 533 帧分析通过，合成音清晰度有限。
+- P5–P6。build_desktop.bat、build_tauri_release.bat、build_desktop_bundle.py 接入 check_desktop_web.py。上述测试针对隔离核心与调试宿主。未生成新 NSIS 安装包，未验证完整 Python 环境和离线全流程。未发现可用 Get-VM、WindowsSandbox.exe、VBoxManage 或 vmrun.exe。
+
+- 后续用户指定公开收件邮箱，前端与 Rust 默认值同步。web 下 npx --no-install tsc --noEmit --incremental false 和 desktop 下 cargo test --lib --offline --quiet 均退出 0，7 项通过。隔离副本再次构建复现 PixiJS EPERM，保留旧缓存并更名后静态导出退出 0，回读 help.html 收件人匹配。此前宿主测试早于邮箱变更。嵌入 CPython 3.12.10、YuNet、ISNet 文件 SHA256 与 scripts/windows/hashes.json 一致，仅说明文件一致，未验随包推理。
+
 ## 2026-12-13 · 菜单、帮助中心与图层撤销增量
 
 - 新增 `web/pages/help.tsx`（/help，六个锚点区块：快速开始、工作区说明、快捷键、常见问题、故障排查、关于）。新增 `web/lib/layer-history.ts` 与 6 项单测。workbench-context 接入图层编辑历史，MenuBar 八个菜单改为真实动作，Workbench 增加 F1 / Ctrl+Z / Ctrl+Shift+Z / Ctrl+S。

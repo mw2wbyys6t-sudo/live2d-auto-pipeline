@@ -820,6 +820,22 @@ def main() -> int:
             "   宿主只能跳过 —— 而 DmlExecutionProvider 这道 GPU 闸门正是冒烟的一部分。\n"
             "   正式出包仍须在 Windows 上装配并跑完整冒烟。")
 
+    # CI calls this assembler directly, so the production UI gate is mandatory
+    # even when native binaries or the Python runtime are being reused.
+    from check_desktop_web import validate_release_web
+
+    try:
+        web_info = validate_release_web(ROOT, Path(args.go_exe))
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Production web gate FAILED: {exc}")
+    web_record = {
+        "build_id": web_info["build_id"],
+        "file_count": len(web_info["files"]),
+        "manifest_sha256": hashlib.sha256(json.dumps(
+            web_info["files"], sort_keys=True).encode("utf-8")).hexdigest(),
+        "go_sha256": web_info["go_sha256"],
+    }
+
     hashes = load_hashes()
     record: dict = {}
     dest.mkdir(parents=True, exist_ok=True)
@@ -952,6 +968,16 @@ def main() -> int:
     if pruned:
         print(f"  [prune] 清掉随包运行时内 {pruned} 项构建期字节码")
 
+    try:
+        final_web = validate_release_web(ROOT, Path(args.go_exe))
+        if final_web != web_info:
+            raise ValueError("装配期间生产静态文件或 Go 二进制发生变化")
+        bundled_go = dest / "live2d-api.exe"
+        if not bundled_go.is_file() or sha256_file(bundled_go) != web_record["go_sha256"]:
+            raise ValueError("随包 Go 二进制与已校验的生产构建不一致")
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Production web gate FAILED: {exc}")
+
     sizes = {
         "python": dir_size(dest / "python"),
         "app": dir_size(dest / "app"),
@@ -960,6 +986,7 @@ def main() -> int:
     }
     info = {
         "product": "Pygmalion Studio",
+        "production_web": web_record,
         "python_embed": PYTHON_VERSION,
         "onnxruntime": ONNXRUNTIME_VERSION,
         # 随包 Python 的分层运行时 provider（装配期实测，不是声明值）。

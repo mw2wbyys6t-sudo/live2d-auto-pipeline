@@ -36,11 +36,33 @@ import (
 func main() {
 	// 命令行参数
 	var (
-		configPath = flag.String("config", "", "配置文件路径")
-		host       = flag.String("host", "", "服务器地址")
-		port       = flag.Int("port", 0, "服务器端口")
+		configPath     = flag.String("config", "", "配置文件路径")
+		host           = flag.String("host", "", "服务器地址")
+		port           = flag.Int("port", 0, "服务器端口")
+		desktopManaged = flag.Bool("desktop-managed", false, "由桌面宿主管理生命周期与会话")
 	)
 	flag.Parse()
+
+	var desktopToken string
+	var desktopInput *bufio.Reader
+	if *desktopManaged {
+		if *port < 1 || *port > 65535 {
+			log.Fatal("desktop-managed requires -port between 1 and 65535")
+		}
+		dist := webui.Dist()
+		if dist == nil {
+			log.Fatal("desktop-managed requires embedded webui")
+		}
+		if _, err := fs.Stat(dist, "studio.html"); err != nil {
+			log.Fatal("desktop-managed requires embedded studio.html")
+		}
+		desktopInput = bufio.NewReader(os.Stdin)
+		var err error
+		desktopToken, err = readDesktopToken(desktopInput)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 
 	// 加载配置
 	cfg, err := config.LoadConfig(*configPath)
@@ -90,6 +112,10 @@ func main() {
 	if *port != 0 {
 		cfg.Server.Port = *port
 	}
+	if *desktopManaged {
+		cfg.Server.Host = "127.0.0.1"
+		cfg.Server.AllowedOrigins = []string{fmt.Sprintf("http://127.0.0.1:%d", *port)}
+	}
 
 	// 显式绑定到非回环地址意味着局域网/公网可达，而本服务无登录鉴权，
 	// 必须在启动横幅里给出明确警告和收紧指引。
@@ -110,6 +136,13 @@ func main() {
 
 	// 创建路由
 	r := gin.Default()
+	if *desktopManaged {
+		// Do not log request URLs: credentials must never enter access logs.
+		r = gin.New()
+		r.Use(gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, _ any) {
+			c.AbortWithStatus(http.StatusInternalServerError)
+		}))
+	}
 
 	// 不信任任何代理转发的客户端 IP 头（X-Forwarded-For / X-Real-IP）。
 	// gin 默认信任所有来源，攻击者可伪造 XFF: 127.0.0.1 绕过限流的回环豁免。
@@ -225,10 +258,14 @@ func main() {
 
 	printServerInfo(cfg, addr)
 
+	var handler http.Handler = r
+	if *desktopManaged {
+		handler = desktopManagedHandler(r, *port, desktopToken)
+	}
 	// 配置高性能 HTTP 服务器
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           r,
+		Handler:           handler,
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
 		ReadTimeout:       cfg.Server.ReadTimeout,
 		WriteTimeout:      cfg.Server.WriteTimeout,
@@ -256,12 +293,34 @@ func main() {
 	// 避免退出时 face_tracker.exe 残留并占用摄像头。
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		log.Println("[main] 收到退出信号，正在关闭面捕子进程...")
-		h.ShutdownNativeBridge()
-		os.Exit(0)
-	}()
+	if *desktopManaged {
+		fmt.Fprintf(os.Stdout, "PYGMALION_READY:%d\n", *port)
+		stdinClosed := make(chan struct{})
+		shutdownDone := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(io.Discard, desktopInput)
+			close(stdinClosed)
+		}()
+		go func() {
+			select {
+			case <-sigCh:
+			case <-stdinClosed:
+			}
+			shutdownDesktopServer(server, h.ShutdownNativeBridge)
+			close(shutdownDone)
+		}()
+		defer func() {
+			signal.Stop(sigCh)
+			<-shutdownDone
+		}()
+	} else {
+		go func() {
+			<-sigCh
+			log.Println("[main] 收到退出信号，正在关闭面捕子进程...")
+			h.ShutdownNativeBridge()
+			os.Exit(0)
+		}()
+	}
 
 	if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("服务器运行异常: %v", err)
@@ -319,7 +378,7 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.POST("/generate", h.GenerateImage)
 		api.POST("/generate/character", h.GenerateCharacter) // v0.10: 角色一致性生成
 		api.GET("/generate/tasks", h.ListGenerationTasks)
-		api.GET("/generate/tasks/:id", h.GetGenerationTask)  // 生成任务恢复/轮询
+		api.GET("/generate/tasks/:id", h.GetGenerationTask) // 生成任务恢复/轮询
 		api.POST("/psd-plan", h.CreatePSDPlan)
 		api.POST("/see-through", h.RunSeeThrough)
 		api.POST("/export/live2d", h.ExportLive2D)

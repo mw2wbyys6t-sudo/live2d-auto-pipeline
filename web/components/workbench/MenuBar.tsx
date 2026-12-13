@@ -159,6 +159,7 @@ export default function MenuBar({ viewMode, onViewModeChange, onOpenExport, onOp
       items: [
         { label: '帮助中心', href: '/help', shortcut: 'F1' },
         { label: '快捷键一览', href: '/help#shortcuts' },
+        { label: '邮件反馈…', href: '/help#feedback' },
         { label: '环境自检', href: '/health' },
         { label: '设置（引擎 / Key）', href: '/settings' },
         { label: '关于与版本', href: '/help#about' },
