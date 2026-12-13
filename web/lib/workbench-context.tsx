@@ -51,6 +51,16 @@ import {
   type Workpiece,
 } from './workbench';
 import {
+  canRedo as historyCanRedo,
+  canUndo as historyCanUndo,
+  emptyLayerHistory,
+  layersSignature,
+  recordEdit,
+  redoEdit,
+  undoEdit,
+  type LayerHistory,
+} from './layer-history';
+import {
   clearActiveGeneration,
   clearInvalidActiveGeneration,
   createGenerationTaskId,
@@ -189,6 +199,11 @@ interface WorkbenchValue {
   updateLayer: (id: string, patch: Partial<LayerInfo>) => void;
   toggleLayerVisibility: (id: string) => void;
   moveLayer: (fromId: string, toId: string) => void;
+  /** 图层编辑撤销/重做：覆盖图层顺序、显隐与透明度，不含像素级编辑 */
+  canUndo: boolean;
+  canRedo: boolean;
+  undo: () => void;
+  redo: () => void;
   saveLayers: () => Promise<void>;
   layerSaveState: { busy: boolean; message: string | null };
   sourceUpload: SourceUpload | null;
@@ -348,6 +363,61 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
   const [layersReloadKey, setLayersReloadKey] = useState(0);
   const [loadedLayersDir, setLoadedLayersDir] = useState('');
+
+  // 图层编辑历史：菜单与快捷键的撤销/重做必须真的能回退，而不是置灰占位。
+  // 历史数组放 ref（避免每次编辑都触发额外渲染），只把「能否撤销/重做」的
+  // 布尔量放进 state 驱动按钮状态。
+  const layersRef = useRef<LayerInfo[]>([]);
+  const layerHistoryRef = useRef<LayerHistory>(emptyLayerHistory());
+  const [layerHistoryCounts, setLayerHistoryCounts] = useState({ undo: 0, redo: 0 });
+
+  const syncLayerHistory = useCallback((history: LayerHistory) => {
+    layerHistoryRef.current = history;
+    setLayerHistoryCounts({ undo: history.past.length, redo: history.future.length });
+  }, []);
+
+  /** 用一批新图层替换当前图层，并清空历史（切换作品、重新分层后的起点）。 */
+  const resetLayers = useCallback(
+    (next: LayerInfo[]) => {
+      layersRef.current = next;
+      setLayers(next);
+      syncLayerHistory(emptyLayerHistory());
+    },
+    [syncLayerHistory],
+  );
+
+  /** 所有图层编辑都走这里：先比对内容，真改了才入历史，避免空操作占用撤销栈。 */
+  const commitLayers = useCallback(
+    (compute: (prev: LayerInfo[]) => LayerInfo[]) => {
+      const previous = layersRef.current;
+      const next = compute(previous);
+      if (next === previous || layersSignature(next) === layersSignature(previous)) return;
+      layersRef.current = next;
+      setLayers(next);
+      syncLayerHistory(recordEdit(layerHistoryRef.current, previous));
+    },
+    [syncLayerHistory],
+  );
+
+  const undoLayerEdit = useCallback(() => {
+    const step = undoEdit(layerHistoryRef.current, layersRef.current);
+    if (!step) return;
+    layersRef.current = step.layers;
+    setLayers(step.layers);
+    syncLayerHistory(step.history);
+  }, [syncLayerHistory]);
+
+  const redoLayerEdit = useCallback(() => {
+    const step = redoEdit(layerHistoryRef.current, layersRef.current);
+    if (!step) return;
+    layersRef.current = step.layers;
+    setLayers(step.layers);
+    syncLayerHistory(step.history);
+  }, [syncLayerHistory]);
+
+  useEffect(() => {
+    layersRef.current = layers;
+  }, [layers]);
 
   const [sourceUpload, setSourceUpload] = useState<SourceUpload | null>(null);
   const sourceUploadRef = useRef<SourceUpload | null>(null);
@@ -777,7 +847,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     setLoadedLayersDir('');
     setLayerSaveState({ busy: false, message: null });
     if (!dir) {
-      setLayers([]);
+      resetLayers([]);
       setLayersPreviewUrl('');
       setLayersError(null);
       setLayersLoading(false);
@@ -798,7 +868,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
           setWorks((prev) => prev.map((work) => work.layersDir === dir ? { ...work, width: actualWidth, height: actualHeight } : work));
         }
         const ordered = [...index.layers].sort((a, b) => (a.draw_index ?? 0) - (b.draw_index ?? 0));
-        setLayers(
+        resetLayers(
           toLayerInfo(
             ordered,
             actualWidth,
@@ -811,7 +881,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       })
       .catch((err) => {
         if (cancelled) return;
-        setLayers([]);
+        resetLayers([]);
         setLayersPreviewUrl('');
         setLayersError(err instanceof Error ? err.message : '读取图层失败');
       })
@@ -1258,18 +1328,18 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   // ---------- 图层编辑 ----------
   const updateLayer = useCallback((id: string, patch: Partial<LayerInfo>) => {
-    setLayers((prev) => prev.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)));
-  }, []);
+    commitLayers((prev) => prev.map((layer) => (layer.id === id ? { ...layer, ...patch } : layer)));
+  }, [commitLayers]);
 
   const toggleLayerVisibility = useCallback((id: string) => {
-    setLayers((prev) =>
+    commitLayers((prev) =>
       prev.map((layer) => (layer.id === id ? { ...layer, visible: !layer.visible } : layer)),
     );
-  }, []);
+  }, [commitLayers]);
 
   const moveLayer = useCallback((fromId: string, toId: string) => {
     if (fromId === toId) return;
-    setLayers((prev) => {
+    commitLayers((prev) => {
       const from = prev.findIndex((layer) => layer.id === fromId);
       const to = prev.findIndex((layer) => layer.id === toId);
       if (from < 0 || to < 0) return prev;
@@ -1278,7 +1348,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       next.splice(to, 0, moved);
       return next.map((layer, i) => ({ ...layer, index: i }));
     });
-  }, []);
+  }, [commitLayers]);
 
   const saveLayers = useCallback(async () => {
     if (!current?.layersDir || loadedLayersDir !== current.layersDir || layersLoading || layerSaveState.busy) return;
@@ -1343,7 +1413,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       if (!isCurrent()) return;
       const width = upload?.width || work?.width || 1024;
       const height = upload?.height || work?.height || 1024;
-      setLayers(toLayerInfo(result.layers || [], width, height));
+      resetLayers(toLayerInfo(result.layers || [], width, height));
       setLayersPreviewUrl(result.composite_preview || '');
       setSelectedLayerId(null);
       const psdFailed = result.psd_success === false && !!result.psd_url;
@@ -1867,6 +1937,10 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       updateLayer,
       toggleLayerVisibility,
       moveLayer,
+      canUndo: historyCanUndo(layerHistoryRef.current) && layerHistoryCounts.undo > 0,
+      canRedo: historyCanRedo(layerHistoryRef.current) && layerHistoryCounts.redo > 0,
+      undo: undoLayerEdit,
+      redo: redoLayerEdit,
       saveLayers,
       layerSaveState,
       sourceUpload,
@@ -1933,6 +2007,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       updateLayer,
       toggleLayerVisibility,
       moveLayer,
+      layerHistoryCounts,
+      undoLayerEdit,
+      redoLayerEdit,
       saveLayers,
       layerSaveState,
       sourceUpload,

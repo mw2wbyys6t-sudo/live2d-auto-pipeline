@@ -1,5 +1,13 @@
 # 审计执行日志
 
+## 2026-12-13 · 菜单、帮助中心与图层撤销增量
+
+- 新增 `web/pages/help.tsx`（/help，六个锚点区块：快速开始、工作区说明、快捷键、常见问题、故障排查、关于）。新增 `web/lib/layer-history.ts` 与 6 项单测。workbench-context 接入图层编辑历史，MenuBar 八个菜单改为真实动作，Workbench 增加 F1 / Ctrl+Z / Ctrl+Shift+Z / Ctrl+S。
+- web 下 `npx --no-install tsc --noEmit --incremental false` 退出 0；`node --test .ci-tests` 57 通过（含新增 6 项）；`NEXT_DIST_DIR=.next-help-check npm run build` 退出 0，产物含 `/help`。
+- Playwright 独立 Edge，viewport 1800×1000，`localhost:3001/studio`：作品库搜索 3→2；图层模式加载 23 行；图层搜索 23→3；隐藏一层后 `编辑→撤销图层改动` 生效（划线数 1→0），`Ctrl+Shift+Z` 重做生效（0→1）；`F1` 跳到 `/help`。`/help` 六个区块各 1 个，快捷键 4 行、FAQ 6 条、入口 10 个。
+- 端到端生成复现（`python -m core.workflow "anime girl, mint short hair, white background, full body" --output %TEMP%\l2d-repro`）退出 0，1024×1536、39 层、PSD 创建成功，证明占位图来自上游限流/子进程失败而非管线不可用。Pollinations 直连 `https://image.pollinations.ai/prompt/...` 返回 200、14261 字节。
+- 环境观测：3001 前端当前代理到的后端仅 3 条真实作品，8080 有 11 条历史（其中 7 条为占位图记录）。未改动任何后端进程与数据。
+
 ## 2026-12-13 · 分层、交付及桌宠陪伴并行增量
 
 - Windows PowerShell 5，nvidia-smi 报 RTX 2060 6144 MiB，可用 5955 MiB，驱动 610.91。ORT 1.24.4 仅列 DML/CPU，未启动训练。

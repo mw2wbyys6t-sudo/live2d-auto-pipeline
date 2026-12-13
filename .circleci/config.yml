@@ -203,6 +203,7 @@ jobs:
               lib/debug-checks.test.ts \
               lib/generation-task-recovery.test.ts \
               lib/layer-edit.test.ts \
+              lib/layer-history.test.ts \
               lib/live2d-motion.test.ts \
               lib/pet-runtime.test.ts \
               lib/rig-editor.test.ts \

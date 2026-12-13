@@ -62,6 +62,9 @@ export default function Workbench() {
     setStage,
     setInspector,
     generation,
+    undo,
+    redo,
+    saveLayers,
   } = useWorkbench();
   const routeApplied = useRef('');
   const [railOpen, setRailOpen] = useState(false);
@@ -87,6 +90,42 @@ export default function Workbench() {
     setExportOpen(false);
     changeMode('modeling');
   };
+
+  // 帮助与图层编辑的键盘入口。只拦本工作台用得到的组合键：
+  // 在输入框里按 Ctrl+Z 仍交给浏览器做文本撤销，不抢用户的光标历史。
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'F1') {
+        event.preventDefault();
+        void router.push('/help');
+        return;
+      }
+      if (!(event.ctrlKey || event.metaKey)) return;
+      const target = event.target as HTMLElement | null;
+      const typing =
+        !!target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+      const key = event.key.toLowerCase();
+      if (key === 'z') {
+        if (typing) return;
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if (key === 'y') {
+        if (typing) return;
+        event.preventDefault();
+        redo();
+        return;
+      }
+      if (key === 's') {
+        event.preventDefault();
+        void saveLayers();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [router, undo, redo, saveLayers]);
 
   useEffect(() => {
     if (stage === 'export') {
