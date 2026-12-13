@@ -104,6 +104,11 @@ var ErrNoImageEngine = errors.New("没有可用的图像引擎")
 // handler 必须以 400 原样回怼，而不是折叠成"服务暂不可用"。
 var ErrInvalidEngineSelection = errors.New("图像引擎参数不合法")
 
+// ErrLayeringQualityGate 表示分层没能从图里分出可用部件。
+// 这是「换图/换描述」就能解决的参数类失败，不是服务不可用；文案固定，
+// 不含本机路径与上游原文。
+var ErrLayeringQualityGate = errors.New("分层质量门禁未通过")
+
 // knownImageProviders 必须与 core/workflow.py 的 --provider choices 保持一致：
 // Go 是把这些值原样拼进 CLI 参数的，多一个少一个都会让 Python 侧 argparse
 // 直接退出（退出码 2、没有 JSON），最终表现为"生成成功但拿到占位图"。
@@ -319,7 +324,10 @@ func (g *ImageGenerator) generateWithWorkflow(req models.GenerateRequest) (*mode
 		args = append(args, prompt)
 	}
 
-	cmd := exec.Command(g.cfg.Python.PythonPath, args...)
+	// -B 关闭字节码写入：安装目录必须只读，嵌入式解释器在 isolated 模式下
+	// 会忽略 PYTHON* 环境变量，只有命令行开关能真正阻止它把 __pycache__
+	// 写进 <res>/python/Lib/site-packages（实测每次启动都会生成）。
+	cmd := exec.Command(g.cfg.Python.PythonPath, append([]string{"-B"}, args...)...)
 	cmd.Dir = g.cfg.Python.ScriptsDir
 	// LIVE2D_PROJECT_ROOT 必须指向项目根：core/logger.py 用它决定日志文件位置，
 	// 缺省回退到 %USERPROFILE%\logs，在受控/沙箱环境下不可写会导致 logging
@@ -387,6 +395,12 @@ func (g *ImageGenerator) generateWithWorkflow(req models.GenerateRequest) (*mode
 		// 可操作的文案。上游错误原文仍不外泄（可能含内部 URL/路径）。
 		if pyResult.ErrorCode == "no_image_engine" {
 			return nil, ErrNoImageEngine
+		}
+		// 分层门禁失败：Python 已经把「为什么」写清楚了，但它属于参数类失败
+		// （图片不是可用立绘），必须原样归到可操作的一类，不能被上游折叠成
+		// 「服务暂不可用，请稍后重试」。
+		if strings.HasPrefix(errMsg, "分层没有产出可用的角色部件") {
+			return nil, ErrLayeringQualityGate
 		}
 		// 部分成功：立绘已经画出来了，只是后续阶段（分层/绑定/PSD）失败。
 		// 以前这里整条判失败，调用方再回退本地占位图 —— 已经拿到的真图被
@@ -569,7 +583,7 @@ func (g *ImageGenerator) generateWithLocalGenerator(req models.GenerateImageRequ
 	// 防止生成脚本挂起（模型加载卡死/等待输入）导致 goroutine 与请求永久泄漏。
 	genCtx, cancelGen := context.WithTimeout(context.Background(), g.cfg.GetPythonTimeout())
 	defer cancelGen()
-	cmd := exec.CommandContext(genCtx, g.cfg.Python.PythonPath, args...)
+	cmd := exec.CommandContext(genCtx, g.cfg.Python.PythonPath, append([]string{"-B"}, args...)...)
 	cmd.Dir = g.cfg.Python.ScriptsDir
 	cmd.Env = append(os.Environ(),
 		"PYTHONIOENCODING=utf-8",
@@ -676,7 +690,7 @@ func (g *ImageGenerator) CheckLocalGeneratorStatus() (bool, string) {
 	// 让状态检查请求永久阻塞。
 	depCtx, cancelDep := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancelDep()
-	cmd := exec.CommandContext(depCtx, g.cfg.Python.PythonPath, "-c", "import diffusers; import torch; import PIL")
+	cmd := exec.CommandContext(depCtx, g.cfg.Python.PythonPath, "-B", "-c", "import diffusers; import torch; import PIL")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if depCtx.Err() == context.DeadlineExceeded {

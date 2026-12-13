@@ -369,6 +369,13 @@ func (h *Handler) GenerateCharacter(c *gin.Context) {
 			httpMessage = noImageEngineMsg
 			logInternal = false
 			log.Printf("[info] 生成被拒：无可用图像引擎")
+		case errors.Is(err, services.ErrLayeringQualityGate):
+			// 分层没保住主体部件：换图比等待有效，不能提示「稍后重试」。
+			status = http.StatusBadRequest
+			safeMessage = "自动分层没能从这张图里分出可用部件：请改用单人、全身、背景干净的立绘重试。"
+			httpMessage = safeMessage
+			logInternal = false
+			log.Printf("[info] 生成被拒：分层质量门禁未通过")
 		case errors.Is(err, services.ErrPythonTimeout):
 			safeMessage = "生成超时，请稍后重试"
 			httpMessage = safeMessage

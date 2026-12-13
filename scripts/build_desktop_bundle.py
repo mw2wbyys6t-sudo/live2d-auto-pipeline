@@ -254,7 +254,10 @@ def source_provenance() -> dict:
         "git_commit": commit,
         "git_describe": git("describe", "--tags", "--always"),
         # 脏 = 产物里有未提交的改动，出问题时不能假定它等于那个 commit。
-        "git_dirty": bool(git("status", "--porcelain")),
+        # 只统计已跟踪文件的改动：CI 在装配前会生成 web/out 并复制进
+        # api/webui/dist，按默认口径会让每个正常构建都变成 git_dirty=True，
+        # 让 BUILD-INFO 看起来像「带着未提交改动打包」。
+        "git_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
     }
 
 
