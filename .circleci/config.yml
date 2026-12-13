@@ -1,0 +1,237 @@
+version: 2.1
+
+# Pygmalion Studio CircleCI 配置
+#
+# 目标：与 .github/workflows/ci.yml 对齐，跑通 Python / Go / TypeScript 三套回归，
+# 让 CircleCI 可以独立承担 CI，而不是只做「能启动」的占位流水线。
+#
+# 约定：
+# - 不使用第三方 orb，避免引入额外许可与不可控的行为漂移；只用官方 cimg 镜像。
+# - 缓存 key 一律由锁文件/清单的 checksum 决定，避免写出「每次都写、永远不命中」的缓存。
+# - 需要权重、官方 Cubism 内核或桌面宿主的验收不放进 CI：那些用例在本机或发布流水线运行，
+#   在无模型容器里跑只会制造假失败。
+# - 与 Actions 的分工：Actions 负责按 requirements.txt 的「下限」逐条验证可安装性，
+#   CircleCI 负责直接消费 requirements.txt，验证清单本身可解析、可安装、业务回归可跑通。
+
+executors:
+  node:
+    docker:
+      - image: cimg/node:20.11
+  go:
+    # 版本与 api/go.mod 的 `go 1.26.0` 保持一致。
+    # 若该 tag 尚未发布到 cimg，改用相近版本并在 steps 中显式安装 Go 1.26。
+    docker:
+      - image: cimg/go:1.26
+
+jobs:
+  python-checks:
+    parameters:
+      python_version:
+        type: string
+        default: "3.11"
+    docker:
+      - image: cimg/python:<< parameters.python_version >>
+    resource_class: medium
+    steps:
+      - checkout
+
+      # 与 Actions 的 python-checks 保持同一份系统依赖（OpenCV / rembg / 音频 / 字体）。
+      - run:
+          name: 安装系统依赖
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              libgl1 libglib2.0-0 libportaudio2 ffmpeg fonts-noto-cjk
+
+      - restore_cache:
+          keys:
+            - pip-<< parameters.python_version >>-v1-{{ checksum "requirements.txt" }}
+            - pip-<< parameters.python_version >>-v1-
+
+      - run:
+          name: 安装 Python 依赖
+          command: |
+            python -m pip install --upgrade pip
+            pip install -r requirements.txt
+            pip install pytest
+
+      # FOSSA 许可证 ID 载体复核门禁：这 4 条是扫描器误判，若出现运行时载体说明依赖结构变了。
+      - run:
+          name: 许可证载体复核门禁
+          command: |
+            python scripts/fossa_license_carrier_check.py --fail-on runtime \
+              --expect numpy:GPL-1.0 \
+              --expect scipy:LGPL-3.0-only \
+              --expect scipy:LGPL-2.0-or-later \
+              --expect pillow:Bitstreamream
+
+      # FF-1 依赖方向 lint：现存历史反向依赖未清零，保持 warn-only，只产报告不阻断。
+      - run:
+          name: FF-1 架构依赖方向 lint（warn-only baseline）
+          command: |
+            mkdir -p reports
+            python scripts/lint_architecture.py --json > ff1-report.json || true
+            cp ff1-report.json reports/ff1-report.json
+
+      - run:
+          name: Python 业务回归
+          command: |
+            mkdir -p reports
+            python -m pytest -q \
+              core/segment_engine/test_segment_custom.py \
+              core/segment_engine/test_api_segment_gate.py \
+              core/custom_model/test_custom_model_contract.py \
+              core/psd/test_edited_psd.py \
+              --junitxml=reports/python.xml \
+              --disable-warnings
+
+      - store_test_results:
+          path: reports
+
+      - store_artifacts:
+          path: reports
+          destination: python-reports
+
+      - save_cache:
+          key: pip-<< parameters.python_version >>-v1-{{ checksum "requirements.txt" }}
+          paths:
+            - ~/.cache/pip
+
+  go-checks:
+    executor: go
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - go-v1-{{ checksum "api/go.sum" }}
+            - go-v1-
+
+      - run:
+          name: 下载模块
+          command: |
+            cd api
+            go mod download
+
+      - save_cache:
+          key: go-v1-{{ checksum "api/go.sum" }}
+          paths:
+            - ~/go/pkg/mod
+            - ~/.cache/go-build
+
+      - run:
+          name: Go vet
+          command: |
+            cd api
+            go vet ./...
+
+      - run:
+          name: Go build
+          # -tags nomsgpack 与 Actions 一致：裁掉从未使用的 gin msgpack 编解码链。
+          command: |
+            cd api
+            go build -trimpath -tags nomsgpack -o /tmp/live2d-api .
+
+      # HealthCheck 会真的探针 Python（python --version + import PIL / numpy）。
+      # 装一个独立 venv，避免污染系统 Python，再通过 LIVE2D_TEST_PYTHON 打开真实路径用例。
+      - run:
+          name: 准备健康探针用的 Python 环境
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3 python3-venv
+            python3 -m venv /tmp/probe
+            /tmp/probe/bin/pip install --quiet --upgrade pip Pillow numpy
+
+      - run:
+          name: Go 测试
+          command: |
+            mkdir -p reports
+            cd api
+            go test -v ./... 2>&1 | tee ../reports/go-test.log
+          environment:
+            LIVE2D_TEST_PYTHON: /tmp/probe/bin/python3
+            GOMEMLIMIT: 4096MiB
+
+      - store_artifacts:
+          path: reports/go-test.log
+          destination: go-test
+
+  web-checks:
+    executor: node
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - npm-v1-{{ checksum "web/package-lock.json" }}
+            - npm-v1-
+
+      - run:
+          name: 安装前端依赖
+          command: |
+            cd web
+            npm ci
+
+      - save_cache:
+          key: npm-v1-{{ checksum "web/package-lock.json" }}
+          paths:
+            - ~/.npm
+            - web/node_modules
+
+      - run:
+          name: 生产依赖漏洞门禁
+          command: |
+            cd web
+            npm run security:audit
+
+      - run:
+          name: TypeScript 类型检查
+          command: |
+            cd web
+            npx tsc --noEmit
+
+      # TS 单测是 node:test + TS 源码，先用 tsc 编译到 .ci-tests 再交给 node --test。
+      # 这里显式列出 .test.ts：lib/ 下还有 .tsx 运行时文件，整体编译会引入 JSX/React 依赖。
+      - run:
+          name: TypeScript 单元测试
+          command: |
+            cd web
+            npx tsc --ignoreConfig \
+              --target ES2020 --module node16 --moduleResolution node16 \
+              --jsx react-jsx --types node --esModuleInterop --skipLibCheck \
+              --outDir .ci-tests \
+              lib/animation-editor.test.ts \
+              lib/api-client-generation.test.ts \
+              lib/debug-checks.test.ts \
+              lib/generation-task-recovery.test.ts \
+              lib/layer-edit.test.ts \
+              lib/live2d-motion.test.ts \
+              lib/pet-runtime.test.ts \
+              lib/rig-editor.test.ts \
+              lib/voice-analysis.test.ts \
+              lib/workbench-layers.test.ts
+            node --test .ci-tests
+            # chat-page.test.mjs 走 next 的 swc 转译真实页面源码，需要 node_modules 已就绪。
+            node --test lib/chat-page.test.mjs
+            # lib/paint-editor.test.mjs 依赖本机 output/ 下的验收图，属于本地验收，不进 CI。
+
+      - run:
+          name: Next.js 构建
+          command: |
+            cd web
+            npm run build
+
+      - run:
+          name: FF-15 许可文件一致性检查
+          command: |
+            ls -l web/public/LICENSE
+            scripts/check-license-bundle.sh web/public
+
+workflows:
+  version: 2
+  build-and-test:
+    jobs:
+      - python-checks:
+          matrix:
+            parameters:
+              python_version: ["3.11", "3.12"]
+      - go-checks
+      - web-checks

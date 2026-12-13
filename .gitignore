@@ -137,6 +137,10 @@ web/.vercel/
 web/.cache/
 # 本地 `next build --distDir .next-verify` 的验证产物（约 66MB，机器本地）
 web/.next-verify/
+# 定向单测的临时 TS 编译输出（本地与 CI 共用目录）
+web/.ci-tests/
+# CircleCI 等到处产生的测试报告目录
+/reports/
 
 # --- Python 扩展模块构建产物 ---
 *.so
