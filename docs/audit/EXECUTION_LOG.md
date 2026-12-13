@@ -1,5 +1,13 @@
 # 审计执行日志
 
+## 2026-12-13 · v0.10.12 正式版发布
+
+- 发布 `v0.10.12`，标签指向 `72d75e4`，安装包 `Pygmalion.Studio_0.10.12_x64-setup.exe` 300,618,479 字节，SHA-256 `97fbceb0…89426`，已上传 `SHA256SUMS.txt`，`/releases/latest` 回读为 v0.10.12。
+- 构建来源：GitHub Actions run `49100772784` 成功，依次完成静态导出、Go 内嵌、随包运行时装配、FF-15 许可闸门与 NSIS 打包；产物经 `gh run download` 取回并本地计算校验值。
+- 过程中修复装配缺陷：`build_desktop_bundle.py` 误删 `scipy/stats/_page_trend_test.py` 导致随包 sklearn 导入失败；改为仅按 `test_` 前缀剔除，新增 5 项回归测试并接入 CircleCI。`desktop_managed_test.go` 在无内嵌工作台时验证拒绝启动守卫，CI Go 任务恢复全绿（run `49100772869` 通过）。
+- 未验证：安装包未做代码签名；未在干净 Windows 机器执行安装、离线与全流程验收；CircleCI 远端未接入状态回报，本机无 CLI 与令牌，运行状态未知；「AI security scan」因 LLM 月度配额耗尽失败，非代码问题。
+- 安全：仓库密钥扫描告警指向 `docs/ui/workbench-wireframe/workbench-wireframe.html` 内 Excalidraw 官方公开演示配置，非本项目凭据，未轮换；处置由用户在其 GitHub 后台完成。
+
 ## 2026-12-13 · 桌面架构首批验收
 
 Windows PowerShell 5，起始工作树干净，57c0790。P0 清单 desktop-urls.csv 包含开发 30、正式 UI 8、内部 API 240、本机模型 26、外部 1080、浏览器导航 146。含测试和依赖元数据，排除 124 文档和 23 非代码项。开发 start.py 启动 Next 和 Go，生产由 scripts/build_tauri_release.bat 导出静态页面、版本化、Go embed，build_desktop_bundle.py 装配 Python，Tauri NSIS 打包。原 Rust 通过端口判活，启动页和桌宠直接打开固定本机地址。
