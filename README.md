@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  简体中文（当前） · <a href="#english-version"><strong>English</strong></a>
+  简体中文（当前） · <a href="#english-version"><strong>English</strong></a> · <a href="#japanese-version"><strong>日本語</strong></a>
 </p>
 
 ---
@@ -504,5 +504,251 @@ Third-party dependencies are mostly permissive, with LGPL and GNU runtimes under
 Live2D Cubism Core bundled in `live2d-py` is proprietary software of Live2D Inc. Per-item licenses,
 carriers and distribution obligations are documented in
 [docs/license-policy.md](docs/license-policy.md) and the root `NOTICE`.
+
+</details>
+
+---
+
+<a id="japanese-version"></a>
+
+<details>
+<summary><strong>日本語</strong> — クリックで展開</summary>
+
+## これは何か
+
+キャラクターを一文で説明すると、あとは自動で進みます：
+
+**イラスト生成 → 自動レイヤー分割 → リギング → moc3 コンパイル → モデル書き出し**
+
+書き出したモデルは **Live2D Cubism** や **VTube Studio** にそのまま読み込めます。デスクトップ版インストーラーは実行環境を同梱しているため、インストール直後から使え、Python の設定は不要です。
+
+![作業台](docs/assets/screenshots/workbench.png)
+
+## 開発の歩み
+
+2026 年 9 月にゼロから開始。自作 moc3 エクスポーターとデスクトップ版インストーラーを先に仕上げ、v0.10.11 から書き出したモデルがブラウザ上で実際に動くようになりました。
+
+> 詳細は [CHANGELOG.md](CHANGELOG.md) を参照してください。
+
+## クイックスタート
+
+1. [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases) を開き `Pygmalion.Studio_0.10.12_x64-setup.exe` をダウンロード
+2. インストール後、スタートメニューから起動
+3. キャラクターの説明を入力し、**生成 → レイヤー → プレビュー → 書き出し** の順に進める
+
+> 既定のインストール先：`%LOCALAPPDATA%\Pygmalion Studio`。旧製品名は `Live2D Master Agent` です。アップグレード前に旧版をアンインストールしてください。
+>
+> インストーラーはコード署名されていません。初回起動時の SmartScreen では「詳細情報 → 実行」を選択してください。
+
+コマンドラインでの実行：
+
+```bash
+pip install -r requirements.txt
+python -m core.cli generate "青髪の猫耳少女、白背景、アニメ調セルシェーディング"
+```
+
+## 処理パイプライン
+
+| 段階 | 内容 | 主な実装 |
+|---|---|---|
+| 1. 生成 | プロンプトからキャラクターの立ち絵を生成（複数候補の選択可） | `core/image_gen/` |
+| 2. レイヤー分割 | 立ち絵を可動パーツに分割し、品質ゲートを適用 | `core/segment_engine/` |
+| 3. リギング | メッシュ、ボーン、デフォーマ、物理パラメータを生成 | `live2d_builder/` |
+| 4. 納品 | moc3 のコンパイル、PSD 生成、モデルとプレビューの梱包 | `live2d_builder/exporter/`、`core/psd/` |
+
+レイヤー分割のバックエンドは差し替え可能です。K-means は追加の重みが不要ですぐ使え、ISNet / SAM のセマンティック分割はモデルの重みが必要で、無い場合は全体を止めずに自動で縮退します。
+
+## 実行アーキテクチャ
+
+```text
+Pygmalion Studio.exe（Tauri / Rust ホスト）
+├── UI：Next.js の静的書き出しを Go サービスに同梱し、同一オリジンで配信
+├── ローカルコア：live2d-api（ループバックのみ）
+│   ├── 業務 API：プロジェクト、レイヤー、タスク、書き出し
+│   └── Python ランタイム + モデル：生成、レイヤー分割、PSD、moc3
+└── デスクトップ機能：ウィンドウ状態、システムトレイ、マスコット
+```
+
+開発時はフロントエンドとバックエンドを分けて起動します（Next dev + Go）。リリース版ではフロントエンドをコアに同梱するため、Node.js も手動でのサービス起動も不要です。
+
+## 主な機能
+
+- **AI 画像生成**：既定は無料の Pollinations。Seedream / SenseTime / OpenAI 互換 API も設定可能
+- **自動レイヤー分割**：高速な K-means、または SAM + ISNet のセマンティック分割
+- **本物の Live2D 書き出し**：自作 moc3 コンパイラで `.moc3` + テクスチャ + `model3.json` を出力
+- **シングルページ作業台**：生成・レイヤー・プレビュー・書き出しを 1 画面で完結
+- **モデルライブラリ**：作品の命名、分類、絞り込み。1 作品に複数モデルを保存可能
+- **ローカル優先**：ネットワークが無くてもローカル側で継続
+
+## 現在の状態
+
+| 機能 | 状態 |
+|---|---|
+| 生成 → レイヤー → 書き出し | 利用可能 |
+| Live2D moc3 書き出し | 利用可能（公式 Cubism Core によるピクセル単位の検証済み） |
+| デスクトップ版インストーラー | 利用可能（ランタイム同梱） |
+| セマンティック分割 | モデルの重みが必要。無い場合は K-means に自動で戻る |
+| 顔キャプチャ | プログラムとモデルは揃っているが、カメラでの実機検証は未完了 |
+| LLM 対話 / 音声 | API キーを自身で用意 |
+
+## インポート検証
+
+書き出したモデルパッケージは、2 つの実在ホストへの読み込みに成功しています：
+
+| Live2D Cubism 5.3 | VTube Studio |
+|---|---|
+| ![Cubism 5.3 読み込み](docs/assets/screenshots/cubism-5.3.png) | ![VTube Studio 読み込み](docs/assets/screenshots/vtube-studio.png) |
+
+## 関連するオープンソースと改良
+
+本プロジェクトは Live2D と AI 画像のオープンソース生態系の上に成り立っています。類似手法と比べた主な改良点：
+
+| プロジェクト | ライセンス | 参考 / 改良 |
+|---|---|---|
+| live2d-py | MIT（Python ラッパー）<br>Cubism Core は Live2D の専有 | 公式 Cubism Core でピクセル単位の検証を実施。moc3 は Cubism Editor を使わず本プロジェクトでコンパイル。同梱の Core バイナリは MIT の対象外で、Live2D Cubism SDK Release License に従う必要があります |
+| pixi-live2d-display | MIT | ブラウザ側の Live2D 再生方法を参考。本プロジェクトのプレイヤーは `bindings.json` を直接読み頂点ごとに変形するため、公式 SDK への依存を減らしています |
+| See-through / l2d_sam_iter2 | Apache-2.0 | パーツ解析の考え方を参考に、任意のレイヤー分割バックエンドとして利用。重みが無い場合は自動で縮退し、主経路を止めません |
+| SAM 2 / GroundingDINO | Apache-2.0 | セマンティック分割のバックエンド。19 分類から 52 レイヤーへの対応付け、遮蔽補完、品質スコアを追加 |
+| MediaPipe | Apache-2.0 | 顔ランドマーク方式を参考。デスクトップ版は Rust + YuNet / ONNX に置き換え、Python や MediaPipe の導入が不要 |
+| rembg / ISNet | MIT / モデルページ参照 | 切り抜きと前景シルエットに使用。重みを直接読み込み、DirectML 版 onnxruntime との競合を回避 |
+| ComfyUI / Stable Diffusion WebUI | GPL-3.0 / AGPL-3.0 | 任意のローカル生成バックエンドとして HTTP 経由で呼び出し、コードリンクはしません |
+
+> 同梱する第三者コンポーネントは MIT / Apache-2.0 / BSD が中心で、弱いコピーレフトや例外付き GNU ランタイムも含みます：
+> `pygame` / `edge-tts`（LGPL、import で利用）、`scipy` 同梱の libgfortran
+> （GPL-3.0-or-later WITH GCC-exception-3.1）と libquadmath（LGPL-2.1-or-later）。
+> `live2d-py` の Python ラッパーは MIT ですが、内部の **Live2D Cubism Core は Live2D Inc. の専有ソフトウェア** であり、
+> 同梱配布は Live2D Cubism SDK Release License に従う必要があります。GPL-2.0-only / SSPL / BUSL などの
+> 強いコピーレフトはインストーラーに含めません。項目ごとの根拠と表示は
+> [docs/license-policy.md](docs/license-policy.md) とルートの `NOTICE` を参照してください。
+
+## 既知の制限
+
+- 自動リギングは「使える出発点」であり、プロの Live2D 技術者による調整の代替にはなりません
+- 無料の画像生成は中程度の品質です。商用レベルの立ち絵には Seedream の利用を推奨します。中国語プロンプトは英語より効果が弱い傾向があります
+- インストーラーのサイズは大きめです（Python ランタイムとモデルを同梱）
+- インストーラーはコード署名されていないため、初回起動時に SmartScreen が表示されます
+- 開発は活発に続いており、インターフェースやデータ構造が変わる可能性があります
+
+### 改善中
+
+- **レイヤー分割**：複雑な立ち絵ではパーツ境界の粗さ、隣接パーツの誤結合（スカートが後ろ髪に統合される等）、大きな画像でのメモリ使用量の増加が残ります。現状は K-means か手動のレイヤー順変更で回避できます
+- **テクスチャ端**：一部のホストでモデル端に白い縁取り / 亀裂が出ます（VTube Studio のスクリーンショットで確認可能）。端の拡張と透明境界を対応中です
+- **首振りの遷移**：あごと襟の間に約 35px の隙間が残ります
+- **物理**：ブラウザ側の物理は自作の近似で、公式ランタイムとビット単位では一致していません
+- **顔キャプチャ**：プログラムとモデルは揃っていますが、カメラでの実機検証は未実施です
+
+## ディレクトリ構成
+
+```text
+api/               Go HTTP サービス：プロジェクト、レイヤー、タスク、書き出し、顔キャプチャ連携
+web/               Next.js 作業台（静的書き出し後 api に同梱）
+desktop/           Tauri デスクトップシェル：ウィンドウ、トレイ、マスコット、ランタイム管理
+core/              Python 主経路：画像生成、レイヤー分割、PSD、品質チェック
+live2d_builder/    メッシュ、ボーン、デフォーマ、物理、moc3 書き出し
+drivers/           顔キャプチャ、デスクトップマスコット、音声などのローカル接続
+native/            Rust / C++ のネイティブ実装（顔キャプチャ、高速処理）
+llm_bridge/        LLM 対話、ASR、TTS の接続
+training/          自作レイヤー分割モデルのデータ、学習、書き出し
+scripts/           ビルド、パッケージング、診断、ライセンス検査
+tools/             検収と証跡のツール（モデル、ピクセル、スコア）
+models/            ローカルモデルの重み（リポジトリには含めません）
+docs/              アーキテクチャ、クイックスタート、ライセンス、監査記録
+```
+
+## データと設定
+
+| 内容 | 場所 |
+|---|---|
+| 設定、ログ、キャラクターデータ | `%APPDATA%\PygmalionStudio` |
+| 生成物 | `ドキュメント\PygmalionStudio\output` |
+| プログラム本体（読み取り専用） | インストール先の `app`、`python`、`models` |
+
+ポータブル用途やテストでは、環境変数 `LIVE2D_DATA_DIR` と `LIVE2D_DOCS_DIR` で上記の場所を上書きできます。
+
+## ソースから実行
+
+前提：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、tauri-cli。
+
+```bash
+# コマンドライン
+pip install -r requirements.txt
+python -m core.cli
+
+# フロントエンドのみ開発
+cd web && npm ci && npm run dev
+
+# Windows でデスクトップ版インストーラーを一括ビルド
+scripts\build_tauri_release.bat
+```
+
+詳細は [docs/QUICKSTART.md](docs/QUICKSTART.md) と [docs/DESKTOP.md](docs/DESKTOP.md) を参照してください。
+
+## 開発とテスト
+
+```bash
+# フロントエンド：型チェックと本番ビルド
+cd web && npx tsc --noEmit && npm run build
+
+# Go サービスと API のテスト
+cd api && go test ./...
+
+# Python 主経路の回帰
+python -m pytest
+
+# デスクトップシェル
+cd desktop && cargo test --lib
+```
+
+リポジトリには GitHub Actions と CircleCI の設定があり、Python / Go / TypeScript の回帰とデスクトップ版インストーラーのビルドをカバーしています。
+
+## よくある問題
+
+| 症状 | 対処 |
+|---|---|
+| 初回起動が SmartScreen で止まる | 「詳細情報 → 実行」を選択。インストーラーは未署名です |
+| ポートが使用中と表示される | 既に別のインスタンスが動作している場合がほとんどです。トレイアイコンを確認して再起動してください |
+| コアコンポーネントが無いと表示される | インストール先が不完全です。インストーラーを再実行してください |
+| 無料の画像生成が失敗する、または遅い | 無料サービスはレート制限があります。別のエンジンに切り替えるか時間を置いて再試行してください |
+| レイヤー分割の結果が良くない | セマンティック分割は重みが無いと K-means に戻ります。設定でローカルモデルを指定してください |
+| 操作説明をすぐ見たい | 作業台で `F1` を押すとヘルプセンターが開きます |
+
+## ドキュメント
+
+| ドキュメント | 内容 |
+|---|---|
+| [QUICKSTART](docs/QUICKSTART.md) | 最短で最初の結果まで |
+| [USER_GUIDE](docs/USER_GUIDE.md) | 作業台の使い方 |
+| [ARCHITECTURE](docs/ARCHITECTURE.md) | モジュールとデータフロー |
+| [LIMITATIONS](docs/LIMITATIONS.md) | 既知の制限と回避策 |
+| [CHANGELOG](CHANGELOG.md) | バージョン履歴 |
+
+## コントリビュート
+
+- issue を立てるときは、OS のバージョン、再現手順、関連ログ（`%APPDATA%\PygmalionStudio\logs`）を添えてください
+- プルリクエストの前に「開発とテスト」のチェックを通してください
+- モデルの重み、学習データ、秘密情報、個人素材はコミットしないでください。これらはアプリ内で必要時にダウンロードします
+- コントリビュートは AGPL-3.0 で配布されます
+
+## 謝辞
+
+このプロジェクトは一人で動いているわけではありません。
+
+- **live2d-py**、**pixi-live2d-display**、**See-through**、**SAM 2**、**GroundingDINO**、**MediaPipe**、**rembg / ISNet** など、オープンソースプロジェクトとモデル作者の皆様に感謝します。あなた方の成果がこのプロジェクトの土台です。
+- **ComfyUI**、**Stable Diffusion WebUI**、各種生成モデルコミュニティに感謝します。ローカル生成の選択肢を提供してくれています。
+- issue を立ててくださった方、インストーラーの試用に協力してくださった方、モデルの品質を報告してくださった方に感謝します。フィードバックはすべてバージョン履歴の一行になりました。
+- そして、自分のキャラクターを一文で説明してくれるすべての方に感謝します。それがこのプロジェクトの存在理由です。
+
+> フィードバック：アプリ内の「ヘルプ → メールでフィードバック」、または本リポジトリの issue をご利用ください。
+
+## ライセンス
+
+本プロジェクトは **AGPL-3.0 + 商用ライセンス** のデュアルライセンスです。
+
+- 個人 / オープンソース利用：[AGPL-3.0](LICENSE) に従ってください
+- 商用のクローズドソース配布：別途商用ライセンスが必要です
+
+第三者依存は主に寛容なライセンスで、ほかに LGPL と GCC 例外付き GNU ランタイムを含みます。`live2d-py` に同梱される
+Live2D Cubism Core は Live2D Inc. の専有ソフトウェアです。項目ごとのライセンス、搭載物、配布義務は
+[docs/license-policy.md](docs/license-policy.md) とルートの `NOTICE` に記載しています。
 
 </details>
