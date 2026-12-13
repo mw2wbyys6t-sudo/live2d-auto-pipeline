@@ -284,6 +284,20 @@ jobs:
           "path=$($f.FullName)" >> $env:GITHUB_OUTPUT
           "name=$($f.Name)" >> $env:GITHUB_OUTPUT
 
+      # 校验文件与安装包同源生成：发布说明里手写哈希会在 CI 重新构建后立刻失效
+      # （实测 0.10.12 出现过说明与附件不一致）。这里统一由构建产物计算。
+      - name: Generate installer checksum
+        id: checksum
+        shell: pwsh
+        run: |
+          $installer = '${{ steps.nsis.outputs.path }}'
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower()
+          $sums = Join-Path (Split-Path $installer) 'SHA256SUMS.txt'
+          "$hash  $([System.IO.Path]::GetFileName($installer))" |
+            Out-File -LiteralPath $sums -Encoding ascii
+          Write-Host "SHA256: $hash"
+          "path=$sums" >> $env:GITHUB_OUTPUT
+
       # 生成自动更新清单。桌面端的 updater 拉取
       # releases/latest/download/latest.json，比对 version 后下载对应平台的包，
       # 并用 tauri.conf.json 里的 pubkey 校验签名。版本号以 tauri.conf.json 为准：
@@ -333,14 +347,27 @@ jobs:
           "signature=$sigPath" >> $env:GITHUB_OUTPUT
           "manifest=$out" >> $env:GITHUB_OUTPUT
 
-      - name: Attach installer to GitHub Release
+      # 发版说明固定取仓库里的 docs/release-notes/current.md，不再让 action
+      # 用「自动生成的 What's Changed」覆盖手写内容。安装包与校验文件每次都由
+      # 本构建产出，因此说明里不再手写哈希，避免构建重跑后对不上。
+      - name: Attach installer and checksum to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          tag_name: ${{ github.ref_name }}
+          body_path: docs/release-notes/current.md
+          files: |
+            ${{ steps.nsis.outputs.path }}
+            ${{ steps.checksum.outputs.path }}
+          fail_on_unmatched_files: true
+
+      # 自动更新产物单独上传：它依赖签名私钥，缺失时不应连累安装包与说明。
+      - name: Attach updater artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/') && vars.L2D_UPDATER_ENABLED == 'true'
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: ${{ github.ref_name }}
-          # setup.exe 给人手动安装；.nsis.zip + .sig + latest.json 给自动更新。
           files: |
-            ${{ steps.nsis.outputs.path }}
             ${{ steps.upd.outputs.artifact }}
             ${{ steps.upd.outputs.signature }}
             ${{ steps.upd.outputs.manifest }}
