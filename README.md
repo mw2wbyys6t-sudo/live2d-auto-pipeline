@@ -60,6 +60,30 @@ pip install -r requirements.txt
 python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐风格"
 ```
 
+### 处理流水线
+
+| 阶段 | 做什么 | 主要实现 |
+|---|---|---|
+| 1. 生成 | 提示词生成角色立绘，可多候选择优 | `core/image_gen/` |
+| 2. 分层 | 把立绘拆成可驱动的部件图层，并做质量门禁 | `core/segment_engine/` |
+| 3. 绑定 | 生成网格、骨骼、变形器与物理参数 | `live2d_builder/` |
+| 4. 交付 | 编译 moc3、生成 PSD、打包模型与预览 | `live2d_builder/exporter/`、`core/psd/` |
+
+分层后端可以替换：K-means 不依赖额外权重，立即可用；ISNet / SAM 语义分层需要模型权重，缺失时自动降级而不是中断整个流程。
+
+### 运行架构
+
+```text
+Pygmalion Studio.exe（Tauri / Rust 宿主）
+├── 前端界面：Next.js 静态导出 → 内嵌进 Go 服务，同源加载
+├── 本地核心：live2d-api（仅监听回环地址）
+│   ├── 业务接口：项目、图层、任务、导出
+│   └── Python 运行时 + 模型：生成、分层、PSD、moc3
+└── 桌面能力：窗口状态、系统托盘、桌宠窗口
+```
+
+开发时前端与后端分开跑（Next dev + Go）；正式安装包把前端资源打进核心，用户不需要 Node.js，也不需要手动启动任何服务。
+
 ### 核心功能
 
 - **AI 生图**：默认免费 Pollinations，也可配置 Seedream / 商汤 / OpenAI 兼容接口
@@ -125,6 +149,34 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 - **物理**：浏览器物理为自研近似，尚未与官方内核逐位一致
 - **面部捕捉**：程序与模型齐备，尚未接摄像头实测
 
+### 目录结构
+
+```text
+api/               Go HTTP 服务：项目、图层、任务、导出、面捕桥接
+web/               Next.js 工作台（静态导出后内嵌进 api）
+desktop/           Tauri 桌面壳：窗口、托盘、桌宠、运行时管理
+core/              Python 主流程：生图、分层、PSD、质量检查
+live2d_builder/    网格、骨骼、变形器、物理与 moc3 导出
+drivers/           面捕、桌面桌宠、音频等本机适配
+native/            Rust / C++ 原生实现（面捕、加速内核）
+llm_bridge/        LLM 对话、ASR、TTS 适配
+training/          自研分层模型的数据、训练与导出
+scripts/           构建、打包、诊断与许可检查脚本
+tools/             验收与取证工具（模型、像素、评分）
+models/            本地模型权重目录（不含在版本库）
+docs/              架构、快速开始、许可与审计记录
+```
+
+### 数据与配置
+
+| 内容 | 位置 |
+|---|---|
+| 配置、日志、角色数据 | `%APPDATA%\PygmalionStudio` |
+| 生成产物 | `文档\PygmalionStudio\output` |
+| 程序本体（只读） | 安装目录下的 `app`、`python`、`models` |
+
+需要便携或测试时，可用环境变量 `LIVE2D_DATA_DIR`、`LIVE2D_DOCS_DIR` 覆盖上述目录。
+
 ### 从源码运行
 
 前置：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、tauri-cli。
@@ -134,11 +186,43 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 pip install -r requirements.txt
 python -m core.cli
 
+# 仅前端开发
+cd web && npm ci && npm run dev
+
 # Windows 一键构建桌面安装包
 scripts\build_tauri_release.bat
 ```
 
 详细步骤见 [docs/QUICKSTART.md](docs/QUICKSTART.md) 与 [docs/DESKTOP.md](docs/DESKTOP.md)。
+
+### 开发与测试
+
+```bash
+# 前端：类型检查与生产构建
+cd web && npx tsc --noEmit && npm run build
+
+# Go 服务与接口测试
+cd api && go test ./...
+
+# Python 主流程回归
+python -m pytest
+
+# 桌面壳
+cd desktop && cargo test --lib
+```
+
+仓库同时提供 GitHub Actions 与 CircleCI 配置，覆盖 Python / Go / TypeScript 三条回归链路，以及桌面安装包构建。
+
+### 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| 首次启动被 SmartScreen 拦截 | 「更多信息 → 仍要运行」，安装包暂未做代码签名 |
+| 提示端口被占用 | 多为已有一个实例在运行，检查托盘图标后重启 |
+| 提示缺少核心组件 | 安装目录不完整，重新运行安装包 |
+| 免费生图失败或很慢 | 免费服务有限流，换用其他引擎或稍后重试 |
+| 分层结果不理想 | 语义分层缺少权重时会退回 K-means，可在设置中配置本地模型 |
+| 想快速找到操作说明 | 工作台内按 `F1` 打开帮助中心 |
 
 ### 文档
 
@@ -149,6 +233,13 @@ scripts\build_tauri_release.bat
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | 模块与数据流 |
 | [LIMITATIONS](docs/LIMITATIONS.md) | 已知局限与规避 |
 | [CHANGELOG](CHANGELOG.md) | 版本变更 |
+
+### 参与贡献
+
+- 提问或报缺陷时，请附上系统版本、复现步骤与相关日志（`%APPDATA%\PygmalionStudio\logs`）
+- 提交代码前请先跑通上面「开发与测试」中的检查
+- 请勿提交模型权重、训练数据、密钥或个人素材；这类内容由应用内按需下载
+- 提交即表示同意以 AGPL-3.0 分发该部分代码
 
 ### 致谢
 
@@ -208,6 +299,30 @@ Command line:
 pip install -r requirements.txt
 python -m core.cli generate "blue-haired catgirl, white background, anime cel shading"
 ```
+
+### Pipeline
+
+| Stage | What happens | Main code |
+|---|---|---|
+| 1. Generate | Turn a prompt into character illustrations, with optional multi-candidate selection | `core/image_gen/` |
+| 2. Layer | Split the illustration into riggable parts, then apply a quality gate | `core/segment_engine/` |
+| 3. Rig | Build meshes, bones, deformers and physics parameters | `live2d_builder/` |
+| 4. Deliver | Compile moc3, produce PSD, pack the model and preview | `live2d_builder/exporter/`, `core/psd/` |
+
+Layering backends are interchangeable: K-means needs no extra weights, while ISNet / SAM semantic layering requires model weights and degrades gracefully when they are missing.
+
+### Runtime Architecture
+
+```text
+Pygmalion Studio.exe (Tauri / Rust host)
+├── UI: Next.js static export embedded in the Go service, served same-origin
+├── Local core: live2d-api (loopback only)
+│   ├── Business API: projects, layers, tasks, export
+│   └── Python runtime + models: generation, layering, PSD, moc3
+└── Desktop: window state, system tray, pet windows
+```
+
+During development the frontend and backend run separately (Next dev + Go). The release installer embeds the frontend into the core, so users need neither Node.js nor any manually started service.
 
 ### Core Features
 
@@ -275,6 +390,34 @@ This project builds on the Live2D and AI image open-source ecosystem. Compared w
 - **Physics**: browser physics is an in-house approximation, not yet bit-identical to the official runtime
 - **Face capture**: code and models are ready, camera verification is still pending
 
+### Repository Layout
+
+```text
+api/               Go HTTP service: projects, layers, tasks, export, face-capture bridge
+web/               Next.js workbench (static export embedded into api)
+desktop/           Tauri shell: windows, tray, pet, runtime management
+core/              Python pipeline: generation, layering, PSD, quality checks
+live2d_builder/    Meshes, bones, deformers, physics and moc3 export
+drivers/           Local adapters: face capture, desktop pet, audio
+native/            Rust / C++ native implementations (face capture, hot loops)
+llm_bridge/        LLM chat, ASR and TTS adapters
+training/          Data, training and export for the in-house layering model
+scripts/           Build, packaging, diagnostics and license checks
+tools/             Acceptance and evidence tooling (models, pixels, scoring)
+models/            Local model weights (not tracked in the repository)
+docs/              Architecture, quick start, license policy and audit records
+```
+
+### Data and Configuration
+
+| Content | Location |
+|---|---|
+| Config, logs, character data | `%APPDATA%\PygmalionStudio` |
+| Generated artifacts | `Documents\PygmalionStudio\output` |
+| Read-only program files | `app`, `python`, `models` under the install directory |
+
+For portable or test setups, override these roots with the `LIVE2D_DATA_DIR` and `LIVE2D_DOCS_DIR` environment variables.
+
 ### Run From Source
 
 Prerequisites: Node.js 20+, Go 1.26+, Rust stable, Python 3.12, tauri-cli.
@@ -284,11 +427,43 @@ Prerequisites: Node.js 20+, Go 1.26+, Rust stable, Python 3.12, tauri-cli.
 pip install -r requirements.txt
 python -m core.cli
 
+# Frontend-only development
+cd web && npm ci && npm run dev
+
 # One-command Windows desktop installer build
 scripts\build_tauri_release.bat
 ```
 
 Details: [docs/QUICKSTART.md](docs/QUICKSTART.md) and [docs/DESKTOP.md](docs/DESKTOP.md).
+
+### Development and Testing
+
+```bash
+# Frontend: type check and production build
+cd web && npx tsc --noEmit && npm run build
+
+# Go service and API tests
+cd api && go test ./...
+
+# Python pipeline regression
+python -m pytest
+
+# Desktop shell
+cd desktop && cargo test --lib
+```
+
+The repository ships both GitHub Actions and CircleCI configurations covering Python, Go and TypeScript regressions, plus the desktop installer build.
+
+### Troubleshooting
+
+| Symptom | What to do |
+|---|---|
+| SmartScreen blocks the first launch | Choose "More info → Run anyway"; the installer is not code-signed yet |
+| The port is reported as occupied | Usually an existing instance is running; check the tray icon and restart |
+| The core component is missing | The install directory is incomplete; run the installer again |
+| Free generation fails or is slow | The free service is rate limited; switch engine or retry later |
+| Layering quality is poor | Semantic layering falls back to K-means without weights; configure local models in settings |
+| Need usage help quickly | Press `F1` inside the workbench to open the help centre |
 
 ### Documentation
 
@@ -299,6 +474,13 @@ Details: [docs/QUICKSTART.md](docs/QUICKSTART.md) and [docs/DESKTOP.md](docs/DES
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | Modules and data flow |
 | [LIMITATIONS](docs/LIMITATIONS.md) | Known limits and workarounds |
 | [CHANGELOG](CHANGELOG.md) | Version history |
+
+### Contributing
+
+- When filing an issue, include OS version, reproduction steps and relevant logs (`%APPDATA%\PygmalionStudio\logs`)
+- Run the checks in "Development and Testing" before opening a pull request
+- Do not commit model weights, training data, secrets or personal assets; those are downloaded on demand inside the app
+- Contributions are distributed under AGPL-3.0
 
 ### Acknowledgements
 
