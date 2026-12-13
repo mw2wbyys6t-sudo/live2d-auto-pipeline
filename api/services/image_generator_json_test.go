@@ -89,3 +89,21 @@ func TestFindWorkflowJSON_SkipsBraceNoise(t *testing.T) {
 	}
 }
 
+func TestWorkflowOutputTail(t *testing.T) {
+	if got := workflowOutputTail("  hello  ", 800); got != "hello" {
+		t.Errorf("应去除首尾空白，得到 %q", got)
+	}
+	// 崩溃输出按字符截断，不能把中文字符切成半个。
+	long := strings.Repeat("错", 900)
+	got := workflowOutputTail(long, 800)
+	if !strings.HasPrefix(got, "…") {
+		t.Errorf("超长输出应带省略前缀: %q", got[:3])
+	}
+	if n := len([]rune(got)); n != 801 {
+		t.Errorf("截断长度应为 801 个字符，实际 %d", n)
+	}
+	if strings.ContainsRune(got, '\uFFFD') {
+		t.Error("截断产生了非法字符，说明按字节切开了 UTF-8")
+	}
+}
+

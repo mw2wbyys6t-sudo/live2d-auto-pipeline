@@ -224,6 +224,20 @@ func workflowOutputDir(cfg *config.Config, characterID string) string {
 	return filepath.Join(cfg.Output.BaseDir, "characters", characterID)
 }
 
+// workflowOutputTail 取子进程输出的末尾片段（按字符而非字节截断，避免切断 UTF-8）。
+//
+// Python 侧崩溃时通常只有 traceback、没有结果 JSON，此时仅报「exit status 1」
+// 无法定位问题；把末尾若干字符带回界面与日志，才能区分缺依赖、缺模型还是
+// 调用参数错误。
+func workflowOutputTail(output string, limit int) string {
+	trimmed := strings.TrimSpace(output)
+	runes := []rune(trimmed)
+	if len(runes) <= limit {
+		return trimmed
+	}
+	return "…" + string(runes[len(runes)-limit:])
+}
+
 // generateWithWorkflow 使用 core/workflow.py 新工作流（v0.10.1: 使用 --json 模式）
 func (g *ImageGenerator) generateWithWorkflow(req models.GenerateRequest) (*models.GenerateImageResponse, error) {
 	scriptPath := filepath.Join(g.cfg.Python.ScriptsDir, "core", "workflow.py")
@@ -346,9 +360,9 @@ func (g *ImageGenerator) generateWithWorkflow(req models.GenerateRequest) (*mode
 	if jsonStart == -1 {
 		fmt.Fprintf(os.Stderr, "[ERROR] 工作流未返回 JSON，输出: %s\n", outputStr)
 		if runErr != nil {
-			return nil, fmt.Errorf("工作流执行失败: %v", runErr)
+			return nil, fmt.Errorf("工作流执行失败: %v\n输出末尾: %s", runErr, workflowOutputTail(outputStr, 800))
 		}
-		return nil, fmt.Errorf("工作流未返回有效结果")
+		return nil, fmt.Errorf("工作流未返回有效结果\n输出末尾: %s", workflowOutputTail(outputStr, 800))
 	}
 	jsonStr := outputStr[jsonStart:jsonEnd]
 
