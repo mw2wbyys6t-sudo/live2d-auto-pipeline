@@ -352,7 +352,7 @@ jobs:
       # 本构建产出，因此说明里不再手写哈希，避免构建重跑后对不上。
       - name: Attach installer and checksum to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           body_path: docs/release-notes/current.md
@@ -364,7 +364,7 @@ jobs:
       # 自动更新产物单独上传：它依赖签名私钥，缺失时不应连累安装包与说明。
       - name: Attach updater artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/') && vars.L2D_UPDATER_ENABLED == 'true'
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           files: |
