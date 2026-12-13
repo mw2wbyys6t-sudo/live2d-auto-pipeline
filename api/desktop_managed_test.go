@@ -18,8 +18,21 @@ import (
 	"testing"
 	"time"
 
+	"io/fs"
+
 	"live2d-api/handlers"
+	"live2d-api/webui"
 )
+
+// embeddedStudioAvailable 报告当前二进制是否内嵌了工作台页面。
+func embeddedStudioAvailable() bool {
+	dist := webui.Dist()
+	if dist == nil {
+		return false
+	}
+	_, err := fs.Stat(dist, "studio.html")
+	return err == nil
+}
 
 const desktopTestToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -115,6 +128,22 @@ func TestDesktopManagedProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cmd.Process.Kill()
+	// CI 的 Go 任务不构建内嵌工作台（webui/dist 仅开发机与打包流程填充）。
+	// 此时必须验证「缺少内嵌资源就拒绝启动」的守卫，而不是等待永远不会到达的就绪信号。
+	if !embeddedStudioAvailable() {
+		_ = stdin.Close()
+		if err := cmd.Wait(); err == nil {
+			t.Fatal("desktop-managed started without embedded studio")
+		}
+		stderrText := stderr.String()
+		if !strings.Contains(stderrText, "embedded webui") && !strings.Contains(stderrText, "embedded studio.html") {
+			t.Fatalf("missing embedded-resource guard: %s", stderrText)
+		}
+		if strings.Contains(stderrText, desktopTestToken) {
+			t.Fatal("token logged")
+		}
+		return
+	}
 	io.WriteString(stdin, desktopTestToken+"\n")
 	ready := make(chan bool, 1)
 	go func() {
