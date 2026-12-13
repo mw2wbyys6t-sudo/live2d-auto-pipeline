@@ -573,8 +573,13 @@ def release_path_excluded(path: Path, relative: Path) -> bool:
     return (
         name in RELEASE_EXCLUDED_FILES
         or name.startswith(".coverage.")
+        # 只按 test_ 前缀剔除测试模块。曾用 stem 以 _test 结尾的规则，
+        # 误删了 scipy/stats/_page_trend_test.py 这类库自身的私有模块，
+        # 导致随包 sklearn 导入失败（实测：No module named
+        # 'scipy.stats._page_trend_test'）。测试目录本身已在
+        # RELEASE_EXCLUDED_DIRS 中整体剔除，不需要再按后缀猜。
         or name.endswith((".py", ".pyi", ".pyc", ".pyo"))
-        and (name.startswith("test_") or path.stem.lower().endswith("_test"))
+        and name.startswith("test_")
         or name.endswith((".orig", ".rej", ".swp", ".swo", "~"))
     )
 

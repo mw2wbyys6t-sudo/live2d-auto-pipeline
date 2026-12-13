@@ -82,6 +82,8 @@ jobs:
               core/segment_engine/test_api_segment_gate.py \
               core/custom_model/test_custom_model_contract.py \
               core/psd/test_edited_psd.py \
+              scripts/test_build_desktop_bundle_prune.py \
+              scripts/test_check_desktop_web.py \
               --junitxml=reports/python.xml \
               --disable-warnings
 
