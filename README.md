@@ -6,9 +6,8 @@
 
 <p align="center">
   <strong>一句话，生成一个会动的 Live2D 角色。</strong><br>
-  <em>One sentence in, one animated Live2D character out.</em><br>
   描述角色 → AI 立绘 → 自动分层 → Live2D 模型 → 导出<br>
-  <em>Describe a character → AI illustration → auto layering → Live2D model → export</em>
+  <em>One sentence in, one animated Live2D character out.</em>
 </p>
 
 <p align="center">
@@ -20,14 +19,12 @@
 </p>
 
 <p align="center">
-  <a href="#中文">简体中文</a> · <a href="#english">English</a>
+  简体中文（当前） · <a href="#english-version"><strong>English</strong></a>
 </p>
 
 ---
 
-<h2 id="中文">中文</h2>
-
-### 这是什么
+## 这是什么
 
 用一句中文描述你想要的角色，它会自动完成：
 
@@ -37,13 +34,13 @@
 
 ![工作台界面](docs/assets/screenshots/workbench.png)
 
-### 开发历程
+## 开发历程
 
 2026 年 9 月从零起步，先后跑通自研 moc3 导出与桌面安装包，v0.10.11 起导出的模型在浏览器里真正动起来。
 
 > 详见 [CHANGELOG.md](CHANGELOG.md)。
 
-### 快速开始
+## 快速开始
 
 1. 打开 [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases)，下载 `Pygmalion.Studio_0.10.12_x64-setup.exe`
 2. 安装后从开始菜单启动
@@ -60,7 +57,7 @@ pip install -r requirements.txt
 python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐风格"
 ```
 
-### 处理流水线
+## 处理流水线
 
 | 阶段 | 做什么 | 主要实现 |
 |---|---|---|
@@ -71,7 +68,7 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 
 分层后端可以替换：K-means 不依赖额外权重，立即可用；ISNet / SAM 语义分层需要模型权重，缺失时自动降级而不是中断整个流程。
 
-### 运行架构
+## 运行架构
 
 ```text
 Pygmalion Studio.exe（Tauri / Rust 宿主）
@@ -84,7 +81,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 
 开发时前端与后端分开跑（Next dev + Go）；正式安装包把前端资源打进核心，用户不需要 Node.js，也不需要手动启动任何服务。
 
-### 核心功能
+## 核心功能
 
 - **AI 生图**：默认免费 Pollinations，也可配置 Seedream / 商汤 / OpenAI 兼容接口
 - **自动分层**：K-means 快速分层，或 SAM + ISNet 语义分层
@@ -93,7 +90,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 - **模型库**：作品命名、分类、筛选，一个作品可保存多个模型
 - **本地优先**：断网也能走本地兜底
 
-### 当前状态
+## 当前状态
 
 | 能力 | 状态 |
 |---|---|
@@ -104,7 +101,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 | 面部捕捉 | 程序与模型齐备，摄像头实测待验证 |
 | LLM 对话 / 语音 | 需自备 API Key |
 
-### 导入验证
+## 导入验证
 
 导出的模型包已在两个真实宿主中导入成功：
 
@@ -112,7 +109,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 |---|---|
 | ![Live2D Cubism 5.3 导入截图](docs/assets/screenshots/cubism-5.3.png) | ![VTube Studio 导入截图](docs/assets/screenshots/vtube-studio.png) |
 
-### 相关开源生态与改进
+## 相关开源生态与改进
 
 这个项目建立在 Live2D 与 AI 图像开源生态之上。和同类方案相比，主要改进：
 
@@ -133,7 +130,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 > 随包分发须遵守 Live2D Cubism SDK Release License。GPL-2.0-only / SSPL / BUSL 等强 copyleft
 > 组件不进入安装包。逐项依据与署名见 [docs/license-policy.md](docs/license-policy.md) 与根目录 `NOTICE`。
 
-### 已知限制
+## 已知限制
 
 - 自动绑定是「可用的起点」，还不能替代专业 Live2D 技术师的精修
 - 免费出图服务为中等质量，商业级立绘建议配 Seedream；中文提示词效果通常弱于英文
@@ -141,7 +138,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 - 安装包未签名，首次运行会触发 SmartScreen 提示
 - 项目仍在快速迭代，接口与数据结构可能变化
 
-#### 正在改进
+### 正在改进
 
 - **分层**：复杂立绘下仍会出现部件边界粗糙、相邻部件误并（如裙摆并入后发）、大图内存占用偏高；当前可先用 K-means 分层或手动调整图层顺序规避
 - **贴图边缘**：部分宿主里模型边缘会出现白色毛边 / 裂纹（VTube Studio 截图可见），正在处理边缘外扩与透明边缘
@@ -149,7 +146,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 - **物理**：浏览器物理为自研近似，尚未与官方内核逐位一致
 - **面部捕捉**：程序与模型齐备，尚未接摄像头实测
 
-### 目录结构
+## 目录结构
 
 ```text
 api/               Go HTTP 服务：项目、图层、任务、导出、面捕桥接
@@ -167,7 +164,7 @@ models/            本地模型权重目录（不含在版本库）
 docs/              架构、快速开始、许可与审计记录
 ```
 
-### 数据与配置
+## 数据与配置
 
 | 内容 | 位置 |
 |---|---|
@@ -177,7 +174,7 @@ docs/              架构、快速开始、许可与审计记录
 
 需要便携或测试时，可用环境变量 `LIVE2D_DATA_DIR`、`LIVE2D_DOCS_DIR` 覆盖上述目录。
 
-### 从源码运行
+## 从源码运行
 
 前置：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、tauri-cli。
 
@@ -195,7 +192,7 @@ scripts\build_tauri_release.bat
 
 详细步骤见 [docs/QUICKSTART.md](docs/QUICKSTART.md) 与 [docs/DESKTOP.md](docs/DESKTOP.md)。
 
-### 开发与测试
+## 开发与测试
 
 ```bash
 # 前端：类型检查与生产构建
@@ -213,7 +210,7 @@ cd desktop && cargo test --lib
 
 仓库同时提供 GitHub Actions 与 CircleCI 配置，覆盖 Python / Go / TypeScript 三条回归链路，以及桌面安装包构建。
 
-### 常见问题
+## 常见问题
 
 | 现象 | 处理 |
 |---|---|
@@ -224,7 +221,7 @@ cd desktop && cargo test --lib
 | 分层结果不理想 | 语义分层缺少权重时会退回 K-means，可在设置中配置本地模型 |
 | 想快速找到操作说明 | 工作台内按 `F1` 打开帮助中心 |
 
-### 文档
+## 文档
 
 | 文档 | 内容 |
 |---|---|
@@ -234,14 +231,14 @@ cd desktop && cargo test --lib
 | [LIMITATIONS](docs/LIMITATIONS.md) | 已知局限与规避 |
 | [CHANGELOG](CHANGELOG.md) | 版本变更 |
 
-### 参与贡献
+## 参与贡献
 
 - 提问或报缺陷时，请附上系统版本、复现步骤与相关日志（`%APPDATA%\PygmalionStudio\logs`）
 - 提交代码前请先跑通上面「开发与测试」中的检查
 - 请勿提交模型权重、训练数据、密钥或个人素材；这类内容由应用内按需下载
 - 提交即表示同意以 AGPL-3.0 分发该部分代码
 
-### 致谢
+## 致谢
 
 这个项目能跑起来，靠的不是我一个人。
 
@@ -252,7 +249,7 @@ cd desktop && cargo test --lib
 
 > 反馈渠道：软件内「帮助 → 邮件反馈」，或在本仓库提交 issue。
 
-### 许可证
+## 许可证
 
 本项目采用 **AGPL-3.0 + 商业授权** 双轨：
 
@@ -265,9 +262,12 @@ Live2D Cubism Core 为 Live2D Inc. 专有软件。逐项许可、载体与分发
 
 ---
 
-<h2 id="english">English</h2>
+<a id="english-version"></a>
 
-### What It Is
+<details>
+<summary><strong>English</strong> — click to expand / 点击展开英文版</summary>
+
+## What It Is
 
 Describe the character you want in one sentence; the pipeline runs the rest:
 
@@ -277,13 +277,13 @@ Exported models can be imported directly into **Live2D Cubism** or **VTube Studi
 
 ![Workbench](docs/assets/screenshots/workbench.png)
 
-### Project History
+## Project History
 
 Started from scratch in September 2026. The custom moc3 exporter and the desktop installer came first; since v0.10.11 exported models actually animate in the browser.
 
 > See [CHANGELOG.md](CHANGELOG.md).
 
-### Quick Start
+## Quick Start
 
 1. Open [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases) and download `Pygmalion.Studio_0.10.12_x64-setup.exe`
 2. Install, then launch from the Start menu
@@ -300,7 +300,7 @@ pip install -r requirements.txt
 python -m core.cli generate "blue-haired catgirl, white background, anime cel shading"
 ```
 
-### Pipeline
+## Pipeline
 
 | Stage | What happens | Main code |
 |---|---|---|
@@ -311,7 +311,7 @@ python -m core.cli generate "blue-haired catgirl, white background, anime cel sh
 
 Layering backends are interchangeable: K-means needs no extra weights, while ISNet / SAM semantic layering requires model weights and degrades gracefully when they are missing.
 
-### Runtime Architecture
+## Runtime Architecture
 
 ```text
 Pygmalion Studio.exe (Tauri / Rust host)
@@ -324,7 +324,7 @@ Pygmalion Studio.exe (Tauri / Rust host)
 
 During development the frontend and backend run separately (Next dev + Go). The release installer embeds the frontend into the core, so users need neither Node.js nor any manually started service.
 
-### Core Features
+## Core Features
 
 - **AI image generation**: free Pollinations by default; Seedream / SenseTime / OpenAI-compatible endpoints are configurable
 - **Automatic layering**: fast K-means layering, or SAM + ISNet semantic layering
@@ -333,7 +333,7 @@ During development the frontend and backend run separately (Next dev + Go). The 
 - **Model library**: naming, categories and filtering; one work can hold several models
 - **Local first**: offline fallbacks still work without a network
 
-### Current Status
+## Current Status
 
 | Capability | Status |
 |---|---|
@@ -344,7 +344,7 @@ During development the frontend and backend run separately (Next dev + Go). The 
 | Face capture | Code and models in place; camera verification pending |
 | LLM chat / voice | Bring your own API key |
 
-### Host Import Verification
+## Host Import Verification
 
 Exported model packages have been imported successfully into two real hosts:
 
@@ -352,7 +352,7 @@ Exported model packages have been imported successfully into two real hosts:
 |---|---|
 | ![Cubism 5.3 import](docs/assets/screenshots/cubism-5.3.png) | ![VTube Studio import](docs/assets/screenshots/vtube-studio.png) |
 
-### Related Open Source and Improvements
+## Related Open Source and Improvements
 
 This project builds on the Live2D and AI image open-source ecosystem. Compared with similar approaches:
 
@@ -374,7 +374,7 @@ This project builds on the Live2D and AI image open-source ecosystem. Compared w
 > such as GPL-2.0-only / SSPL / BUSL are excluded from the installer. Per-item evidence and attribution are in
 > [docs/license-policy.md](docs/license-policy.md) and the root `NOTICE`.
 
-### Known Limitations
+## Known Limitations
 
 - Auto-rigging is a usable starting point, not a replacement for a professional Live2D rigger
 - The free generation service produces medium quality; use Seedream for commercial-grade artwork. Chinese prompts usually perform worse than English ones
@@ -382,7 +382,7 @@ This project builds on the Live2D and AI image open-source ecosystem. Compared w
 - The installer is not code-signed, so the first launch triggers SmartScreen
 - The project iterates quickly; interfaces and data structures may change
 
-#### Work in Progress
+### Work in Progress
 
 - **Layering**: complex illustrations still show rough part boundaries, merged neighbours (e.g. skirt merged into back hair) and high memory use on large images; K-means layering or manual layer ordering works around it
 - **Texture edges**: some hosts show white fringing / seams on model edges (visible in the VTube Studio screenshot); edge dilation and transparent borders are being addressed
@@ -390,7 +390,7 @@ This project builds on the Live2D and AI image open-source ecosystem. Compared w
 - **Physics**: browser physics is an in-house approximation, not yet bit-identical to the official runtime
 - **Face capture**: code and models are ready, camera verification is still pending
 
-### Repository Layout
+## Repository Layout
 
 ```text
 api/               Go HTTP service: projects, layers, tasks, export, face-capture bridge
@@ -408,7 +408,7 @@ models/            Local model weights (not tracked in the repository)
 docs/              Architecture, quick start, license policy and audit records
 ```
 
-### Data and Configuration
+## Data and Configuration
 
 | Content | Location |
 |---|---|
@@ -418,7 +418,7 @@ docs/              Architecture, quick start, license policy and audit records
 
 For portable or test setups, override these roots with the `LIVE2D_DATA_DIR` and `LIVE2D_DOCS_DIR` environment variables.
 
-### Run From Source
+## Run From Source
 
 Prerequisites: Node.js 20+, Go 1.26+, Rust stable, Python 3.12, tauri-cli.
 
@@ -436,7 +436,7 @@ scripts\build_tauri_release.bat
 
 Details: [docs/QUICKSTART.md](docs/QUICKSTART.md) and [docs/DESKTOP.md](docs/DESKTOP.md).
 
-### Development and Testing
+## Development and Testing
 
 ```bash
 # Frontend: type check and production build
@@ -454,7 +454,7 @@ cd desktop && cargo test --lib
 
 The repository ships both GitHub Actions and CircleCI configurations covering Python, Go and TypeScript regressions, plus the desktop installer build.
 
-### Troubleshooting
+## Troubleshooting
 
 | Symptom | What to do |
 |---|---|
@@ -465,7 +465,7 @@ The repository ships both GitHub Actions and CircleCI configurations covering Py
 | Layering quality is poor | Semantic layering falls back to K-means without weights; configure local models in settings |
 | Need usage help quickly | Press `F1` inside the workbench to open the help centre |
 
-### Documentation
+## Documentation
 
 | Document | Content |
 |---|---|
@@ -475,14 +475,14 @@ The repository ships both GitHub Actions and CircleCI configurations covering Py
 | [LIMITATIONS](docs/LIMITATIONS.md) | Known limits and workarounds |
 | [CHANGELOG](CHANGELOG.md) | Version history |
 
-### Contributing
+## Contributing
 
 - When filing an issue, include OS version, reproduction steps and relevant logs (`%APPDATA%\PygmalionStudio\logs`)
 - Run the checks in "Development and Testing" before opening a pull request
 - Do not commit model weights, training data, secrets or personal assets; those are downloaded on demand inside the app
 - Contributions are distributed under AGPL-3.0
 
-### Acknowledgements
+## Acknowledgements
 
 This project does not run on one person alone.
 
@@ -493,7 +493,7 @@ This project does not run on one person alone.
 
 > Feedback: use "Help → Email feedback" inside the app, or open an issue in this repository.
 
-### License
+## License
 
 This project is dual-licensed: **AGPL-3.0 plus a commercial license**.
 
@@ -504,3 +504,5 @@ Third-party dependencies are mostly permissive, with LGPL and GNU runtimes under
 Live2D Cubism Core bundled in `live2d-py` is proprietary software of Live2D Inc. Per-item licenses,
 carriers and distribution obligations are documented in
 [docs/license-policy.md](docs/license-policy.md) and the root `NOTICE`.
+
+</details>
