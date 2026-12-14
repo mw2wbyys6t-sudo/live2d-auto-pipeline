@@ -1,5 +1,13 @@
 # 审计执行日志
 
+## 2026-12-14 · 案例对照与补画可见像素保真
+
+- 基线 3be08b4，起始 git status 干净。Linux，Python 3.14.8，NumPy 2.5.3，OpenCV 5.0.0，Pillow 12.2.0。未调整 API 配置或接入新服务。
+- 新增 core/segment_engine/test_amodal_pixels.py，32×32 合成输入区分蓝色可见部件、红色遮挡物与透明背景。Telea、Laplace、simple_fill 各写出并回读 PNG，验证可见 RGBA 不变、补画不混入遮挡物红色、范围外 alpha 为零。另验证 composer 实际保存的 hair_back PNG 保留源 alpha 与软掩码。
+- 修复前 `python -m pytest -q core/segment_engine/test_amodal_pixels.py --tb=short` 退出 1，4 项均因可见 alpha 255 与预期 96 不符失败。修复后 `python -m pytest -q core/segment_engine/test_amodal_pixels.py core/segment_engine/test_segment_custom.py --tb=short --basetemp=/tmp/layer-pixel-acceptance` 退出 0，14 通过。临时 PNG 位于该 basetemp 各测试子目录。
+- `python tools/score_layering.py --selftest` 退出 0，干净集、7 个故障注入及拆分命名正向检查通过。包含 test_api_segment_gate.py 的组合测试在收集阶段缺少 fastapi，退出 2，未计为通过。
+- 范围 A 为补画可见像素保真的合成 PNG 回读。完整分层仍为 C，未运行真实新图语义推理、PSD 回读、MOC3 编译或 VTube Studio/Cubism 宿主。上传图片路径不存在，视频仅获取公开说明与仓库 README/LICENSE，未宣称完整观看或复现案例。
+
 ## 2026-12-13 · v0.10.12 正式版发布
 
 - 发布 `v0.10.12`，标签指向 `72d75e4`，安装包 `Pygmalion.Studio_0.10.12_x64-setup.exe` 300,618,479 字节，SHA-256 `97fbceb0…89426`，已上传 `SHA256SUMS.txt`，`/releases/latest` 回读为 v0.10.12。

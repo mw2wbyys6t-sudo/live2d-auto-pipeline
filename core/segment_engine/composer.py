@@ -567,12 +567,9 @@ class LayerComposer:
                         occluded_mask=occluded_mask,
                     )
                     completed_arr = np.array(completed_layer)
-                    # Preserve RGB from the original on visible pixels, fill
-                    # alpha as union(mask, occluded_mask)
-                    layer_arr = np.zeros((h, w, 4), dtype=np.uint8)
+                    layer_arr = self._extract_layer(img_arr, soft_masks.get(part, mask))
                     union = mask | occluded_mask
-                    layer_arr[union, :3] = completed_arr[union, :3]
-                    layer_arr[union, 3] = 255
+                    layer_arr[occluded_mask] = completed_arr[occluded_mask]
                     completed = True
                     completed_pixels = int((union & ~mask).sum())
                     completion_method = getattr(self.amodal, "last_method", None) or "unknown"
