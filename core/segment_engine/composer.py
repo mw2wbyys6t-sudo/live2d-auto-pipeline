@@ -94,7 +94,10 @@ class LayerComposer:
         # 五官：真实分层器产出的名字（eyewhite_* / irides_* / eyebrow_*）都要列上，
         # 否则它们会落到"未列出→按字母序追加到最后"，被画到头发和衣服之上。
         "eyes", "eyes_left", "eyes_right",
+        "eye_left", "eye_right",
+        "eye_white_L", "eye_white_R", "eye_white_left", "eye_white_right",
         "eyewhite_left", "eyewhite_right",
+        "eye_iris_L", "eye_iris_R", "eye_iris_left", "eye_iris_right",
         # split_eye_details 输出的是 L/R 后缀，两套命名都要登记：
         # 未登记的层会排到最后，被画到头发和衣服之上。
         "irides_left", "irides_right",
@@ -114,6 +117,12 @@ class LayerComposer:
         # 眼泪：合成层，画在眼睛之上。静止时**不可见**（不透明度 0），
         # 由 ParamTears × ParamTearsL/R 淡入。
         "tear_left", "tear_right",
+        # 眉毛和口鼻与眼睛同属脸部，刘海、眼镜和头饰随后覆盖。
+        "eyebrows", "eyebrow_L", "eyebrow_R",
+        "nose", "nose_mouth",
+        "mouth_cavity",
+        "tongue", "teeth", "lip_lower", "lip_upper",
+        "mouth",
         # 19 类的眼镜：压在眼睛之上、刘海之下。
         "eyewear",
         # 刘海：必须排在闭眼图之后（画在闭眼图前），否则闭眼图的补色会盖住刘海。
@@ -123,13 +132,6 @@ class LayerComposer:
         "hair_front", "hair_bangs",
         # 19 类的头饰：帽子压在头发之上。
         "headwear",
-        "eyebrows", "eyebrow_L", "eyebrow_R",
-        "nose", "nose_mouth",
-        # 口内：合成层，必须在嘴线**之前**（先画腔体，再画嘴唇）。
-        "mouth_cavity",
-        # P1 口部细节（split_mouth_details）：腔体 -> 舌 -> 齿 -> 唇 -> 嘴线。
-        "tongue", "teeth", "lip_lower", "lip_upper",
-        "mouth",
         "neck",
         "clothes_top",
         # 19 类的上衣：与 clothes_top 同层，二者不同时出现（后端二选一）
@@ -223,6 +225,14 @@ class LayerComposer:
         "eyewhite_left", "eyewhite_right", "irides_left", "irides_right",
         "eyelash_left", "eyelash_right", "eye_left", "eye_right",
         "eye_iris_left", "eye_iris_right", "eye_white_left", "eye_white_right",
+        "eye_iris_L", "eye_iris_R", "irides_L", "irides_R",
+        "eyebrow_L", "eyebrow_R",
+        "eye_pupil_left", "eye_pupil_right", "eye_pupil_L", "eye_pupil_R",
+        "eye_highlight_left", "eye_highlight_right", "eye_highlight_L", "eye_highlight_R",
+        "eyelash_L", "eyelash_R",
+        "eyelash_upper_left", "eyelash_upper_right", "eyelash_upper_L", "eyelash_upper_R",
+        "eyelash_lower_left", "eyelash_lower_right", "eyelash_lower_L", "eyelash_lower_R",
+        "nose_mouth", "lip_upper", "lip_lower", "teeth", "tongue",
     )
 
     RIG_REQUIRED_PARTS = frozenset({
@@ -268,12 +278,7 @@ class LayerComposer:
     #: 别的大部件，不是本层被压住的部分——此时保留原层，宁可有缝也不造假层。
     AMODAL_MAX_EXPANSION = 20.0
 
-    #: 「擦边重叠」判据：重叠面积不到前排层自身的这个比例，就不算前排盖住了后排。
-    #:
-    #: 分割掩码在相邻处常互相渗 1~2px。实测 neck 与 clothes_top 只重叠 79px
-    #: （占上衣 0.13%），旧逻辑却因此把整件上衣当作脖子的遮挡区（83 倍膨胀）。
-    #: 真实遮挡的形状与之相反：hair_back 被 face 压住时，重叠占脸面积 4.7%。
-    #: 取 2% 分界，既保住后发被脸遮挡时的整块补画，又不让小渗边触发巨型补画。
+    #: 旧版擦边重叠阈值，保留属性兼容性。补画范围现在统一受局部边界和封闭洞约束。
     GRAZING_OVERLAP_RATIO = 0.02
 
     #: 合成上眼睑：层名 -> 可以作为"眼睛可见区域"的候选层（按优先级）。
@@ -512,21 +517,22 @@ class LayerComposer:
             # a part drawn in front of this one.
             occluded_by = occlusion_map.get(part, {}).get("occluded_by", [])
             occluded_mask = np.zeros((h, w), dtype=bool)
-            adjacent_region = None
+            adjacent_region = self._dilate(mask, self.OCCLUSION_HARD_CUT_MARGIN)
+            # 封闭洞可以深于贴边补画宽度，外部连通区域只能补到边界附近。
+            enclosed = np.zeros_like(mask)
+            try:
+                import cv2
+
+                exterior = np.pad((~mask).astype(np.uint8), 1, constant_values=1)
+                cv2.floodFill(exterior, None, (0, 0), 2)
+                enclosed = exterior[1:-1, 1:-1] == 1
+            except ImportError:  # pragma: no cover
+                pass
+            completion_domain = (adjacent_region | enclosed) & (img_arr[..., 3] > 0)
             for other in occluded_by:
                 if other in part_masks:
                     front = np.asarray(part_masks[other], dtype=bool)
-                    overlap = int((mask & front).sum())
-                    # 只擦到边的重叠不算「整块盖住」：分割掩码在相邻处常互相渗
-                    # 1~2px，若据此把整件前排都当遮挡区，后排层的补画会膨胀几十倍
-                    # 被守卫拦下（实测 neck 因 79px 重叠被判 83 倍 → 记成缺件）。
-                    grazing = overlap < max(1.0, self.GRAZING_OVERLAP_RATIO * int(front.sum()))
-                    if grazing:
-                        if adjacent_region is None:
-                            adjacent_region = self._dilate(
-                                mask, self.OCCLUSION_HARD_CUT_MARGIN)
-                        front = front & adjacent_region
-                    occluded_mask |= front
+                    occluded_mask |= front & completion_domain
             occluded_mask &= ~mask  # only pixels we don't already own
             if spine_postprocess:
                 occluded_mask = spine_fills[part]

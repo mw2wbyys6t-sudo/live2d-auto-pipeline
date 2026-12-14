@@ -1,5 +1,24 @@
 # 审计执行日志
 
+## 2026-12-14 · 分层质量门证据回归
+
+- 保留上轮 composer.py、test_amodal_pixels.py 和两份审计文档的未提交修改。本轮增量仅 layer_manifest.py、layer_quality.py、现有 test_api_segment_gate.py 及两份审计文档。未提交、未改依赖清单和 API 配置。
+- 上次缺 fastapi 已通过临时依赖解决。用户提供的上轮结果为 37 passed，使用 `uv run --no-project --with fastapi --with httpx --with python-multipart --with pytest --with numpy --with opencv-python-headless --with pillow --with scipy python -m pytest -q core/segment_engine --tb=short`。该阻塞已解除，历史失败记录保留作时间线。
+- 使用 128×128 实际 PNG 组成 16 个必需槽位，模型置信度 0.9，局部矩形互不重叠。新增缺嘴、空 PNG、不可读路径、missing 状态、NaN、越界置信度、补画无方法证据、非法 mouth 豁免和裸 absent 等故障注入。首次同命令退出 1，44 通过、9 失败，其中 5 项为实际放行缺陷，4 项为测试把成功 dict 返回误当 Response，已修正测试读取。
+- 最小修复将检测与补画置信度约束为 [0,1]，非有限值归为缺失。补画证据检查同时识别 status、amodal_completed、completed_pixels。status missing 不参与质量放行。N/A 限于现有眉毛与手/腿槽位并须保留非空 reason。check_required 忽略全零掩码。未将缺少前景或关节证据的 unknown 子项升级为全局失败。
+- 25 项新增回归含 4 项直接调用 segment_image，替代模型推理、composer 和 PSD 写出，实际生成 PNG 并落盘/回读 manifest，验证 API 的 quality_ready 与清单一致。有理由的隐藏手和眉毛仍能放行，合法 telea 补画仍能放行。严格 JSON 序列化验证无 NaN。
+- 本轮最终完整执行上述同一 uv 命令退出 0，62 passed in 1.04s。`python tools/score_layering.py --selftest` 退出 0，全部通过。`git diff --check` 退出 0。API 回归 PNG/manifest 位于 `/tmp/pytest-of-root/` 本次测试子目录。
+- 验证范围 A 为质量标志、PNG alpha、证据字段及 Python API 到落盘清单的一致性。无真实模型推理、PSD 写出、Go/前端 HTTP 宿主联调或动态接缝验收。证据 reason 的真实性仍依赖上游分层器，未新增证据格式。整体分层交付 C。
+
+## 2026-12-14 · 局部遮挡和拆分五官像素验收
+
+- 已读取根 AGENTS.md，开始时 `git status --short` 无输出。原有源 RGBA/软掩码保真实现保留，未改 API、依赖或模型，未提交。修改仅 composer.py、现有 test_amodal_pixels.py 和本轮两个审计文档。
+- 先添加合成复现，`python -m pytest core/segment_engine/test_amodal_pixels.py -q` 退出 1，4 通过、17 失败。证据日志位于 `/var/log/tool/command-execution/894503fa36612d08327457bebfb3bc43/output.log`。失败包含贴边透明源变实心、重叠扩散到远处、深封闭洞中心未补及拆分五官残影。
+- composer 补画候选改为前排掩码与后层局部邻域/封闭洞及源 alpha 正值区域交集。对 160×200 合成图验证零交集、8px/12px 重叠，独立远处部件不产生 alpha。120×120 环形后层保留 50×50 深洞的合理补画。PNG 落盘回读相当于直接查看移开前排后的后层，验证可见 RGBA 不变、红色前排不混入蓝色补画、透明源保持零 alpha。
+- 64×64 脸部合成图逐项验证 14 个拆分五官名称，回读移开五官后的 face PNG，深色残影被肤色替换且 alpha 不变。名称全集与绘制顺序检查同时覆盖眼白、虹膜、瞳孔、高光、嘴部子层及刘海覆盖眉毛。
+- Linux Python 3.14.8。`python -m pytest core/segment_engine -q` 收集缺少 fastapi，退出 2。随后 `python -m pytest core/segment_engine -q --ignore=core/segment_engine/test_api_segment_gate.py --basetemp=/tmp/layering-pixel-audit-final` 退出 0，33 通过，其中像素及顺序测试 23 项。PNG 与 metadata 保存在该临时目录的测试子目录。
+- `python tools/score_layering.py --selftest` 退出 0，全部自检通过。首次 diff 检查发现测试末尾多空行，已修正。真实新图推理、PSD、MOC3 与宿主未执行。普通补画仍为传统填色，开放轮廓仅补局部 12px，整体质量保持 C。
+
 ## 2026-12-14 · 案例对照与补画可见像素保真
 
 - 基线 3be08b4，起始 git status 干净。Linux，Python 3.14.8，NumPy 2.5.3，OpenCV 5.0.0，Pillow 12.2.0。未调整 API 配置或接入新服务。

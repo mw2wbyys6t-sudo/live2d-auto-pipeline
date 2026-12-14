@@ -58,3 +58,99 @@ def test_composer_preserves_soft_mask_when_completing(monkeypatch, tmp_path):
     with Image.open(output["hair_back"]["path"]) as image:
         result = np.asarray(image.convert("RGBA"))
     np.testing.assert_array_equal(result[visible > 0], expected[visible > 0])
+
+
+@pytest.fixture
+def isolated_composer(monkeypatch):
+    import core.segment_engine.composer as module
+
+    for name in ("split_limb_parts", "split_eye_parts", "split_hair_parts",
+                 "split_garment_details", "refine_part_masks"):
+        monkeypatch.setattr(module, name, lambda masks, *args, **kwargs: (masks, []))
+    composer = LayerComposer(device="cpu")
+    monkeypatch.setattr(composer, "_stabilize_masks", lambda masks, shape: masks)
+    monkeypatch.setattr(composer, "generate_occlusion_map", lambda masks: {
+        "hair_back": {"occluded_by": ["objects"]}})
+    return composer
+
+
+@pytest.mark.parametrize("overlap", [0, 8, 12])
+def test_large_front_only_completes_near_boundary(isolated_composer, tmp_path, overlap):
+    composer = isolated_composer
+    visible = np.zeros((160, 200), dtype=bool)
+    visible[50:90, 20:40] = True
+    front = np.zeros_like(visible)
+    front[45:140, 40 - overlap:130] = True
+    front[5:25, 165:190] = True
+    arr = np.zeros((*visible.shape, 4), dtype=np.uint8)
+    arr[visible] = (40, 100, 180, 255)
+    arr[front & ~visible] = (240, 20, 30, 255)
+    # A segmentation error on transparent source pixels must not become solid.
+    arr[65:75, 42:48] = 0
+    output = composer.compose({"hair_back": visible, "objects": front},
+                              Image.fromarray(arr), str(tmp_path))
+    proof = output["hair_back"]
+    assert proof["completed"]
+    with Image.open(proof["path"]) as image:
+        moved = np.asarray(image.convert("RGBA"))
+    allowed = composer._dilate(visible, composer.OCCLUSION_HARD_CUT_MARGIN)
+    assert not moved[~allowed, 3].any()
+    assert not moved[65:75, 42:48, 3].any()
+    assert moved[60, 42, 3] == 255
+    assert moved[60, 42, 0] < 100
+    np.testing.assert_array_equal(moved[visible], arr[visible])
+
+
+def test_enclosed_occlusion_keeps_deep_hole(isolated_composer, tmp_path):
+    visible = np.zeros((120, 120), dtype=bool)
+    visible[10:110, 10:110] = True
+    visible[35:85, 35:85] = False
+    front = np.zeros_like(visible)
+    front[35:85, 35:85] = True
+    arr = np.zeros((120, 120, 4), dtype=np.uint8)
+    arr[visible] = (40, 100, 180, 255)
+    arr[front] = (240, 20, 30, 255)
+    output = isolated_composer.compose({"hair_back": visible, "objects": front},
+                                       Image.fromarray(arr), str(tmp_path))
+    with Image.open(output["hair_back"]["path"]) as image:
+        moved = np.asarray(image.convert("RGBA"))
+    assert moved[60, 60, 3] == 255
+    assert moved[60, 60, 0] < 100
+    assert not moved[0, :, 3].any()
+
+
+@pytest.mark.parametrize("name", [
+    "eyebrow_L", "eyebrow_R", "irides_L", "eye_iris_L", "eye_white_L",
+    "eye_pupil_R", "eye_highlight_L", "eyelash_upper_R", "eyelash_lower_L",
+    "lip_upper", "lip_lower", "teeth", "tongue", "nose_mouth",
+])
+def test_split_feature_erased_from_face_png(isolated_composer, tmp_path, name):
+    arr = np.zeros((64, 64, 4), dtype=np.uint8)
+    face = np.zeros((64, 64), dtype=bool)
+    face[5:59, 5:59] = True
+    feature = np.zeros_like(face)
+    feature[28:32, 25:39] = True
+    arr[face] = (235, 180, 150, 255)
+    arr[feature] = (30, 20, 20, 255)
+    composer = isolated_composer
+    output = composer.compose({"face": face, name: feature}, Image.fromarray(arr), str(tmp_path))
+    with Image.open(output["face"]["path"]) as image:
+        moved = np.asarray(image.convert("RGBA"))
+    assert (moved[feature, 0] > 180).all()
+    np.testing.assert_array_equal(moved[..., 3], arr[..., 3])
+    order = list(composer.reorder_layers(output))
+    assert order.index("face") < order.index(name)
+    assert name in composer.STANDARD_LAYER_ORDER
+    assert composer.STANDARD_LAYER_ORDER.index(name) < composer.STANDARD_LAYER_ORDER.index("hair_bangs")
+
+
+def test_feature_order_has_no_duplicates_or_unregistered_names():
+    order = LayerComposer.STANDARD_LAYER_ORDER
+    assert len(order) == len(set(order))
+    assert set(LayerComposer.FACE_FEATURE_PARTS) <= set(order)
+    for back, front in (("face", "eyewhite_left"), ("eyewhite_left", "irides_left"),
+                        ("irides_L", "eye_pupil_L"), ("eye_pupil_L", "eye_highlight_L"),
+                        ("mouth_cavity", "tongue"), ("tongue", "teeth"),
+                        ("teeth", "lip_upper"), ("lip_upper", "mouth"),
+                        ("eyebrow_L", "hair_bangs")):
+        assert order.index(back) < order.index(front)

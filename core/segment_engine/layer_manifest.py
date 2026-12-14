@@ -701,6 +701,8 @@ def build_manifest(
         if confidence is None:
             confidence = layer.get("score")
         confidence_value = float(confidence) if isinstance(confidence, (int, float)) else None
+        if confidence_value is not None and not 0.0 <= confidence_value <= 1.0:
+            confidence_value = None
         if provenance == "unknown":
             status = "manual_required"
         if status == "detected" and confidence_value is None:
@@ -709,6 +711,10 @@ def build_manifest(
             manual_required.append(raw)
         if status == "derived":
             derived_parts.append(raw)
+        completion_confidence = layer.get("completion_confidence")
+        if (not isinstance(completion_confidence, (int, float))
+                or not 0.0 <= completion_confidence <= 1.0):
+            completion_confidence = None
         entries.append(
             LayerEntry(
                 id=raw,
@@ -727,11 +733,7 @@ def build_manifest(
                     str(layer["completion_method"])
                     if layer.get("completion_method") is not None else None
                 ),
-                completion_confidence=(
-                    float(layer["completion_confidence"])
-                    if isinstance(layer.get("completion_confidence"), (int, float))
-                    else None
-                ),
+                completion_confidence=completion_confidence,
                 split_warnings=[str(w) for w in (layer.get("split_warnings") or [])],
                 split_limited=bool(layer.get("split_limited", False)),
                 derived=canonical in DERIVED_PARTS,
@@ -811,7 +813,8 @@ def build_manifest(
     not_applicable: List[str] = []
     brow_slots = ("eyebrow:L", "eyebrow:R")
     evidence = eyebrow_evidence if isinstance(eyebrow_evidence, dict) else {}
-    if evidence.get("absent") and not any(slot in emitted for slot in brow_slots):
+    if (evidence.get("absent") and str(evidence.get("reason") or "").strip()
+            and not any(slot in emitted for slot in brow_slots)):
         not_applicable.extend(brow_slots)
         missing_required = [s for s in missing_required if s not in brow_slots]
         manual_required = [s for s in manual_required if s not in brow_slots]
@@ -827,7 +830,9 @@ def build_manifest(
         slot_absence_evidence if isinstance(slot_absence_evidence, dict) else {}
     )
     for slot, evd in sorted(slot_evidence.items()):
-        if not isinstance(evd, dict) or not evd.get("absent"):
+        if (slot not in {"hand:L", "hand:R", "leg:L", "leg:R"}
+                or not isinstance(evd, dict) or not evd.get("absent")
+                or not str(evd.get("reason") or "").strip()):
             continue
         if slot in emitted or slot in not_applicable:
             continue
@@ -854,7 +859,8 @@ def build_manifest(
     # 补全层含推断像素：如实记录方法与可信度即可导出、可算高质量，但补全区
     # 不计入原画证据（下方警告说明推断像素量）。
     completed_entries = [entry for entry in entries
-                         if entry.status == "completed"]
+                         if entry.status == "completed" or entry.amodal_completed
+                         or entry.completed_pixels > 0]
     if completed_entries:
         inferred = sum(entry.completed_pixels for entry in completed_entries)
         extra_warnings.append(
@@ -863,7 +869,9 @@ def build_manifest(
     # INV-A3：补全层必须带上「用什么方法补的、可信度多少」，否则证据链是断的。
     completion_evidence_missing = [
         entry for entry in completed_entries
-        if not entry.completion_method or entry.completion_confidence is None
+        if (not str(entry.completion_method or "").strip()
+            or entry.completion_confidence is None
+            or not 0.0 <= entry.completion_confidence <= 1.0)
     ]
     if completion_evidence_missing:
         extra_warnings.append(
@@ -890,9 +898,11 @@ def build_manifest(
         if not entry.provenance or entry.provenance in {"unknown", "color_heuristic"}:
             dishonest_evidence.append(entry.id)
             continue
-        if entry.status == "detected" and (
+        if entry.status == "missing":
+            dishonest_evidence.append(entry.id)
+        elif entry.status == "detected" and (
             entry.confidence is None
-            or entry.confidence < DETECTOR_EVIDENCE_FLOOR
+            or not DETECTOR_EVIDENCE_FLOOR <= entry.confidence <= 1.0
         ):
             dishonest_evidence.append(entry.id)
         elif entry.provenance == "synthesized":
