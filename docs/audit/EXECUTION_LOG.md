@@ -1,5 +1,13 @@
 # 审计执行日志
 
+## 2026-12-14 · 真实图片验收尝试
+
+- 起始 git status 干净，用户提供参考画与现有 docs/assets/demo_input.png 目视一致，文件级一致未确认。输入为 600×900 RGB，包含背景、文字和引导线；现有 layer_004/008 为部分 RGBA 产物，语义与完整标注真值未经确认。本轮未外传或上传素材。
+- `python tools/layering_prototype.py --source docs/assets/demo_input.png --output /tmp/real-semantic-acceptance-20261214` 退出1，FileNotFoundError: No custom segmentation model manifest/weights found。模型发现数量0，真实自研推理未执行。未替换已指定的自研模型策略。
+- `PYTHONPATH=/workspace python /tmp/real_layer_acceptance.py` 退出0。脚本以固定ROI与HSV范围对参考图构造人工代理掩码，87014像素；后发几何函数分成38759与48255像素，合并零缺失、零重叠，警告只分开一侧。strand_proxy_overlay.png 显示代理混入背景、领带、裙子，故分割数量与零缺失仅证明代理集合的几何运算，不能证明真实发束语义或复杂卷发能力。
+- 同脚本在原图可见发丝局部人为遮挡126像素，716像素作为可见支持，AmodalCompleter 使用 telea，回读可见 RGBA 完全一致，遮挡区RGB MAE=42.29365079365079/255、最大通道误差109。由 texture_comparison.png 可见发丝线条及明暗仍失真。该试验有原图局部真值，但并非天然遮挡的隐藏区域，更不证明复杂纹理通用能力。
+- Linux Python 3.14.8/OpenCV 5.0.0，生成6张PNG及 report.json，全部PNG通过Pillow回读。输出在 output/real-layer-acceptance-20261214，复现脚本为 /tmp/real_layer_acceptance.py。未写 PSD/MOC3、未验宿主。当前参考画是长直发而非复杂卷发；无自研权重、真实人工部件真值或可确认许可的完整数据集。整体三项为C，真实模型和复杂卷发验收待具备相应输入与权重。
+
 ## 2026-12-14 · 五步分层原型执行
 
 - 起始 git status 干净，未覆盖用户既有修改。本轮保留 API 配置，不下载模型、不提交、不上传。Linux Python 3.14.8、NumPy 2.5.3、OpenCV 5.0.0、Pillow 12.2.0。新增两个独立 CLI 及对应测试，增量修改 runner、composer 及其已有测试，更新本审计记录。
