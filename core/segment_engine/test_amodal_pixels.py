@@ -144,6 +144,54 @@ def test_split_feature_erased_from_face_png(isolated_composer, tmp_path, name):
     assert composer.STANDARD_LAYER_ORDER.index(name) < composer.STANDARD_LAYER_ORDER.index("hair_bangs")
 
 
+def test_face_completes_local_hidden_area(isolated_composer, tmp_path, monkeypatch):
+    visible = np.zeros((64, 64), dtype=bool)
+    visible[20:52, 12:52] = True
+    front = np.zeros_like(visible)
+    front[12:20, 12:52] = True
+    arr = np.zeros((64, 64, 4), dtype=np.uint8)
+    arr[visible] = (235, 180, 150, 255)
+    arr[front] = (80, 50, 100, 255)
+    monkeypatch.setattr(isolated_composer, "generate_occlusion_map", lambda masks: {
+        "face": {"occluded_by": ["hair_bangs"]}})
+    layers = isolated_composer.compose({"face": visible, "hair_bangs": front},
+                                      Image.fromarray(arr), str(tmp_path))
+    assert layers["face"]["completed"]
+    with Image.open(layers["face"]["path"]) as image:
+        pixels = np.asarray(image.convert("RGBA"))
+    assert pixels[18, 32, 3] > 0
+    assert pixels[18, 32, 0] > 180
+    np.testing.assert_array_equal(pixels[visible], arr[visible])
+
+
+def test_pixel_provenance_matches_final_png(isolated_composer, tmp_path):
+    import json
+
+    visible = np.zeros((48, 48), dtype=bool)
+    visible[8:40, 4:20] = True
+    front = np.zeros_like(visible)
+    front[8:40, 20:28] = True
+    arr = np.zeros((48, 48, 4), dtype=np.uint8)
+    arr[visible] = (40, 100, 180, 255)
+    arr[front] = (240, 20, 30, 255)
+    arr[0, 0] = (99, 88, 77, 255)
+    layers = isolated_composer.compose({"hair_back": visible, "objects": front},
+                                      Image.fromarray(arr), str(tmp_path))
+    report = json.loads((tmp_path / "layer_provenance.json").read_text())
+    assert report["pixel_evidence"]["unclaimed_source_pixels"] == 1
+    for name, info in layers.items():
+        proof = report["layers"][name]["pixel_evidence"]
+        with Image.open(info["path"]) as image:
+            pixels = np.asarray(image.convert("RGBA"))
+        altered = np.zeros(visible.shape, dtype=bool)
+        for y, x0, x1 in proof["altered_runs"]:
+            altered[y, x0:x1] = True
+        expected = (pixels[..., 3] > 0) & np.any(pixels != arr, axis=2)
+        np.testing.assert_array_equal(altered, expected)
+        assert proof["copied_pixels"] + proof["altered_pixels"] == int((pixels[..., 3] > 0).sum())
+    assert report["layers"]["hair_back"]["pixel_evidence"]["altered_pixels"] > 0
+
+
 def test_feature_order_has_no_duplicates_or_unregistered_names():
     order = LayerComposer.STANDARD_LAYER_ORDER
     assert len(order) == len(set(order))

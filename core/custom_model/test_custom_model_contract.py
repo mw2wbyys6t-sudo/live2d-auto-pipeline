@@ -11,7 +11,8 @@ from PIL import Image
 
 from core.custom_model.manifest import (InputSpec, OutputSpec, make_manifest_dict,
                                         parse_manifest, validate_manifest)
-from core.custom_model.runner import (postprocess_segmentation, preprocess)
+from core.custom_model.runner import (postprocess_segmentation, preprocess,
+                                      run, run_segmentation_with_evidence)
 
 
 # ------------------------------------------------------------------ 缺陷 1
@@ -213,3 +214,83 @@ def test_parse_manifest_norm_defaults_when_absent():
 def test_parse_manifest_raises_instead_of_silently_falling_back():
     with pytest.raises(ValueError, match="input.mean"):
         parse_manifest(_norm_manifest(3, mean=[0.5]))
+
+
+def test_run_segmentation_with_evidence_preserves_scores_and_reuses_run(monkeypatch):
+    manifest_data = _manifest_dict()
+    manifest_data["input"]["shape"] = [1, 3, 2, 2]
+    manifest = parse_manifest(manifest_data)
+    raw = np.array([[[[0.1, 0.6], [0.2, 0.4]],
+                     [[0.8, 0.3], [0.1, 0.2]]]], dtype=np.float32)
+
+    class FakeSession:
+        calls = 0
+
+        def get_inputs(self):
+            return [type("Input", (), {"name": "image"})()]
+
+        def get_outputs(self):
+            return [type("Output", (), {"name": "output"})()]
+
+        def run(self, _, inputs):
+            self.calls += 1
+            assert inputs["image"].shape == (1, 3, 2, 2)
+            return [raw]
+
+    session = FakeSession()
+    monkeypatch.setattr("core.custom_model.runner._session", lambda _: session)
+    image = Image.new("RGB", (4, 4))
+
+    masks, scores = run_segmentation_with_evidence(manifest, image)
+    assert session.calls == 1
+    assert set(masks) == {"face", "hair_back"}
+    assert masks["face"].dtype == bool
+    assert masks["face"].shape == (4, 4)
+    assert scores["face"].shape == (4, 4)
+    assert scores["face"].dtype == np.float32
+    assert np.array_equal(scores["face"], np.repeat(np.repeat(raw[0, 0], 2, 0), 2, 1))
+    assert scores["face"][0, 0] == pytest.approx(0.1)
+    assert scores["hair_back"][0, 0] == pytest.approx(0.8)
+    assert run(manifest, image)["face"].shape == (4, 4)
+
+
+def test_run_segmentation_with_evidence_rejects_nonfinite_scores(monkeypatch):
+    manifest = parse_manifest(_manifest_dict())
+    raw = np.zeros((1, 2, 2, 2), dtype=np.float32)
+    raw[0, 0, 0, 0] = np.nan
+
+    class FakeSession:
+        def get_inputs(self):
+            return [type("Input", (), {"name": "image"})()]
+
+        def get_outputs(self):
+            return [type("Output", (), {"name": "output"})()]
+
+        def run(self, _, inputs):
+            return [raw]
+
+    monkeypatch.setattr("core.custom_model.runner._session", lambda _: FakeSession())
+    with pytest.raises(ValueError, match="有限"):
+        run_segmentation_with_evidence(manifest, Image.new("RGB", (2, 2)))
+
+
+def test_run_segmentation_with_evidence_label_map_has_no_scores(monkeypatch):
+    data = _manifest_dict()
+    data["output"]["kind"] = "label_map"
+    manifest = parse_manifest(data)
+    raw = np.array([[[[0, 1], [0, 0]]]], dtype=np.int64)
+
+    class FakeSession:
+        def get_inputs(self):
+            return [type("Input", (), {"name": "image"})()]
+
+        def get_outputs(self):
+            return [type("Output", (), {"name": "output"})()]
+
+        def run(self, _, inputs):
+            return [raw]
+
+    monkeypatch.setattr("core.custom_model.runner._session", lambda _: FakeSession())
+    masks, scores = run_segmentation_with_evidence(manifest, Image.new("RGB", (2, 2)))
+    assert set(masks) == {"face", "hair_back"}
+    assert scores is None

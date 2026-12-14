@@ -201,7 +201,7 @@ class LayerComposer:
     #: 它们是被别的层遮挡的对象、不是需要补画的底层。
     AMODAL_PARTS = {
         "hair_back", "hair_back_left", "hair_back_right", "hair_mid",
-        "clothes_top", "clothes_inner", "neck",
+        "clothes_top", "clothes_inner", "neck", "face", "face_base",
         # l2d_sam_iter2
         "hair", "topwear", "bottomwear", "legwear", "neckwear",
     }
@@ -705,12 +705,37 @@ class LayerComposer:
                 np.asarray(Image.open(info["path"]).convert("RGBA"))[:, :, 3].tobytes()
             ).hexdigest(),
         } for name, info in layers.items()}
+        claimed = np.zeros((h, w), dtype=bool)
+        for name, info in layers.items():
+            with Image.open(info["path"]) as image:
+                final = np.asarray(image.convert("RGBA"))
+            occupied = final[..., 3] > 0
+            altered = occupied & np.any(final != img_arr, axis=2)
+            runs = []
+            for y in np.flatnonzero(altered.any(axis=1)):
+                xs = np.flatnonzero(altered[y])
+                groups = np.split(xs, np.flatnonzero(np.diff(xs) > 1) + 1)
+                runs.extend([int(y), int(group[0]), int(group[-1]) + 1]
+                            for group in groups)
+            provenance[name]["pixel_evidence"] = {
+                "copied_pixels": int((occupied & ~altered).sum()),
+                "altered_pixels": int(altered.sum()),
+                "altered_runs": runs,
+                "completion_method": info.get("completion_method"),
+                "completion_rejected": info.get("completion_rejected", ""),
+                "meaning": "RGBA equality to source; copied does not prove semantic ownership",
+            }
+            if name not in self.REST_INVISIBLE_PARTS:
+                claimed |= occupied
         if spine_postprocess:
             for name, info in layers.items():
                 if "spine_postprocess" in info:
                     provenance[name]["spine_postprocess"] = info["spine_postprocess"]
         (out / "layer_provenance.json").write_text(
-            json.dumps({"layers": provenance}, ensure_ascii=False, indent=2),
+            json.dumps({"layers": provenance, "pixel_evidence": {
+                "source_foreground_pixels": int((img_arr[..., 3] > 0).sum()),
+                "unclaimed_source_pixels": int(((img_arr[..., 3] > 0) & ~claimed).sum()),
+            }}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 

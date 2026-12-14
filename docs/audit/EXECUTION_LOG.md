@@ -1,5 +1,17 @@
 # 审计执行日志
 
+## 2026-12-14 · 五步分层原型执行
+
+- 起始 git status 干净，未覆盖用户既有修改。本轮保留 API 配置，不下载模型、不提交、不上传。Linux Python 3.14.8、NumPy 2.5.3、OpenCV 5.0.0、Pillow 12.2.0。新增两个独立 CLI 及对应测试，增量修改 runner、composer 及其已有测试，更新本审计记录。
+- 像素来源新增测试先因缺 pixel_evidence 失败，脸部测试先因 completed=False 失败，随后通过。运动探针 12 项初始失败，主入口测试先失败后实现。审查发现复用了互斥分区合成导致重叠混色，增加真实重叠断言复现 (105,90,115) 与预期 (30,60,140) 不同，改为 PIL source-over 后通过。未改变原 composite_partition 的旧用途。
+- 命令 `uv run --no-project --with fastapi --with httpx --with python-multipart --with pytest --with numpy --with opencv-python-headless --with pillow --with scipy python -m pytest -q core/segment_engine core/custom_model/test_custom_model_contract.py --basetemp=/tmp/five-step-regression` 退出 0，84 passed。`python -m pytest tests/unit -q` 退出 0，23 passed。先前误带不存在 tests/unit/test_deform_stress_gate.py 的命令退出 4、未执行测试，已更正，不能计作通过。
+- `python tools/deform_stress_gate.py` 退出 0，现有6类动作共13样本 safe_ranges 通过，限合成网格。`python tools/score_layering.py --selftest` 退出 0。模型 discover(resolve_roots()) 返回0，真实推理无证据，模型契约测试用替代 session，不能证明权重质量。
+- 临时输入脚本 /tmp/make_layer_prototype_fixture.py 生成自主绘制 256×320 透明受控角色、bool masks.npz 及 stationary_support.png。/tmp/build_prototype_baseline.py 关闭 AMODAL_PARTS 生成对照。最终执行 `python tools/layering_prototype.py --source output/five-step-prototype/source.png --masks output/five-step-prototype/masks.npz --output output/five-step-prototype/verified --expected-support output/five-step-prototype/stationary_support.png` 退出0。6层、7姿态，网格/参数/逐姿态坐标及溯源见 verified/prototype.json、verified/layers/layer_provenance.json、verified/motion/motion.json。
+- 对照执行 `python tools/layer_motion_probe.py --source output/five-step-prototype/source.png --layers output/five-step-prototype/uncompleted/layers --output output/five-step-prototype/uncompleted/motion --expected-support output/five-step-prototype/stationary_support.png` 退出0。-30/-20/-10/0/10/20/30 的漏底352/250/127/0/121/249/351；最终补全相同姿态全部0。两组静态重组MAE/max均0、未认领前景0，仅固定脸衣参考域，不是动态外轮廓真值。未启用underlay或orphan兜底。
+- 仓库 docs/assets/layer_008.png 复制为 existing_layer.png，测试目录手工命名 hair_bangs，仅用于验证已有透明PNG的变形，不证明该图层语义。motion探针CLI退出0，600×900动画7帧。最终受控PNG、GIF全部逐帧/图回读，comparison.png为对比交付图。早期 completed 目录的混色版本保留，不计入最终结果。重复写非空 completed 目录曾按保护逻辑退出1，随后新建 verified 重新执行。
+- 最终合并验证在上述 uv 临时环境执行 `python -m pytest -q core/segment_engine core/custom_model/test_custom_model_contract.py tests/unit --basetemp=/tmp/five-step-final`，退出0，107 passed in 3.19s。`git diff --check` 退出0。
+- 局部状态A限PNG来源、受控邻域补全及离线网格动作。整体C，真实模型、学习式补画、复杂卷发拆分、PSD/MOC3、真实Core和宿主仍待实现或验收。没有新增第三方模型、代码或素材，未改变许可登记。
+
 ## 2026-12-14 · 分层质量门证据回归
 
 - 保留上轮 composer.py、test_amodal_pixels.py 和两份审计文档的未提交修改。本轮增量仅 layer_manifest.py、layer_quality.py、现有 test_api_segment_gate.py 及两份审计文档。未提交、未改依赖清单和 API 配置。
