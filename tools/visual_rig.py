@@ -268,6 +268,9 @@ GLUE_PX = 14.0
 HIP_BLEND_PX = 0.0
 
 #: 胯缝刚性带的半宽（px）：贴缝这个范围内的顶点权重被拉平成同一行。
+SEAM_REFINE_BONES = ("root", "thigh_L", "thigh_R")
+SEAM_CELL_PX = 28.0
+
 HIP_STRIP_PX = 0.0  # 实测无效（胯缝配对多数远离髋枢轴，带没盖住），见审计日志  # 实测开启只会让 hip_L 从 2.79 涨到 3.31（原因见审计日志）
 
 #: 每个顶点给"自己那根骨骼"保留的最小权重份额。跨层平滑会把手脚零件的权重抹给
@@ -561,11 +564,14 @@ def _grid(cols: int, rows: int, box: Sequence[int]) -> List[Tuple[float, float]]
     return [(float(x), float(y)) for y in ys for x in xs]
 
 
-def _cells_for(box: Sequence[int]) -> Tuple[int, int]:
+def _cells_for(box: Sequence[int], cell_px: float = 0) -> Tuple[int, int]:
+    cell = cell_px or CELL_PX
     w = max(1, int(box[2]) - int(box[0]))
     h = max(1, int(box[3]) - int(box[1]))
-    cols = int(min(14, max(2, round(w / CELL_PX))))
-    rows = int(min(18, max(2, round(h / CELL_PX))))
+    # 细化后上限同步放宽（贴缝带层允许更密的网格，其余层仍按 14×18 封顶）
+    cap = (40, 56) if cell < CELL_PX else (14, 18)
+    cols = int(min(cap[0], max(2, round(w / cell))))
+    rows = int(min(cap[1], max(2, round(h / cell))))
     return cols, rows
 
 
@@ -838,7 +844,11 @@ def _layer_entry(
     anchors: Dict[str, Tuple[float, float]],
 ) -> Dict[str, object]:
     """构造单层的形变网格 + 逐顶点蒙皮权重。"""
-    cols, rows = _cells_for(box)
+    # 贴缝带层（root / thigh_*）单独细化：胯缝的裂缝度量比较的是同层 1px 邻点，
+    # 单元内权重梯度造成的 LBS 剪切随单元尺寸线性下降，把这两类层的网格从 48px
+    # 收到 24px，其余层不动（全图细化会把顶点数翻 4 倍、FPS 掉到 40 以下）。
+    cell = SEAM_CELL_PX if bone in SEAM_REFINE_BONES else CELL_PX
+    cols, rows = _cells_for(box, cell)
     verts = _grid(cols, rows, box)
     mesh = {"vertices": np.asarray(verts, dtype=float)}
     skin = mesher.compute_bone_weights(mesh, anchors, bone, parent)
