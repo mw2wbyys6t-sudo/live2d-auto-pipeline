@@ -688,10 +688,42 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
     # 与手臂互借"：肩缝 1.905→4.081px。跨层共享权重是接缝闭合的唯一手段，
     # 头/臂之间那点互借（见 report.json 的 side_evidence/matrix 里 arm 探针对
     # head_top 的位移）是必须付的代价，用数据记录而不是靠过滤掉。
+    assigned_names = [str(layer.get("assigned_bone") or "") for layer in rig_layers]
+
+    def chain(a: str) -> set:
+        """同一骨骼链上的骨骼集合（a 的祖先 + a 的子孙 + a 自己）。"""
+        up, cur = {a}, PARENT.get(a)
+        while cur:
+            up.add(cur)
+            cur = PARENT.get(cur)
+        down, stack = set(), [a]
+        while stack:
+            node = stack.pop()
+            for name, par in PARENT.items():
+                if par == node and name not in down:
+                    down.add(name)
+                    stack.append(name)
+        return up | down
+
+    def same_chain(i: int, j: int) -> bool:
+        """只有同在一条骨骼链上的层才共享权重。
+
+        跨层平滑最初的目的是"接缝两侧连成一片"，但按距离无差别平滑会把不相干
+        的肢体权重抹过来：实测 ``thigh_L`` 层带 0.2239 的 ``thigh_R`` 权重、
+        ``boot_L`` 带 0.1970 的 ``shin_R``、``clothes_top`` 同时带左右手臂
+        0.38~0.41，单骨骼旋转下衣服被拽动 27.4px（AI 素材 81.5px）。同链约束
+        保留全部关节接缝（父↔子/祖孙同链），只切断跨肢体、跨左右、跨"衣服↔
+        腿"这类非接缝关系。
+        """
+        a, b = assigned_names[layer_id[i]], assigned_names[layer_id[j]]
+        if not a or not b:
+            return False
+        return b in chain(a) or a in chain(b)
+
     other_dist = np.full(len(pts), np.inf)
     for i in range(len(pts)):
         near = tree.query_ball_point(pts[i], radius * 2.0)
-        diffs = [j for j in near if layer_id[j] != layer_id[i]]
+        diffs = [j for j in near if layer_id[j] != layer_id[i] and same_chain(i, j)]
         if diffs:
             other_dist[i] = min(float(np.hypot(*(pts[j] - pts[i]))) for j in diffs)
     band = np.exp(-np.square(np.minimum(other_dist, radius * 3) / radius))
@@ -701,7 +733,8 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
         for i in range(len(pts)):
             if band[i] < 1e-3:
                 continue
-            near = tree.query_ball_point(pts[i], radius)
+            near = [j for j in tree.query_ball_point(pts[i], radius)
+                    if layer_id[j] == layer_id[i] or same_chain(i, j)]
             if len(near) <= 1:
                 continue
             lam_i = lam * band[i]
@@ -710,6 +743,23 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
         sums = weights.sum(axis=1, keepdims=True)
         weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
                             where=sums > 1e-12)
+    # 第二遍：只在**紧贴接触带**（<= 0.5 格）内做跨链平滑。同链约束会切断
+    # "头发盖在肩上"这种真实接缝（AI 素材左肩缝 3.297px > 2.0px 阈值），但把
+    # 半径放回 2.5 格又会把衣服和腿的权重搅在一起（单骨骼旋转拽动 27px）。
+    # 折中：宽半径只允许同链，跨链只允许 0.5 格内的像素级接触。
+    contact = CELL_PX * 1.2
+    for _ in range(2):
+        nxt = weights.copy()
+        for i in range(len(pts)):
+            near = tree.query_ball_point(pts[i], contact)
+            if len(near) <= 1:
+                continue
+            nxt[i] = 0.6 * weights[i] + 0.4 * weights[near].mean(axis=0)
+        weights = nxt
+        sums = weights.sum(axis=1, keepdims=True)
+        weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
+                            where=sums > 1e-12)
+
     # 归一化后给"自己的骨骼"压一个下限：跨层平滑的目的是让接缝连成一片，不是
     # 让零件改籍。实测不设限时，合成素材的靴子层 45% 权重跑到 root（靴子贴着裙
     # 摆，平滑把裙子的 root 权重抹了过来），外观表现就是脚不跟腿动——质量侧复核
