@@ -250,6 +250,11 @@ CELL_PX = 48
 #: 反距离权重的锐化指数（1 = 不锐化）。见 ``_layer_entry`` 的说明。
 WEIGHT_SHARPEN = 1.5
 
+#: 定向 glue（按 seams[].pairs 顶点对）与肩线过渡的开关：实测对肩缝无改善且会让
+#: edge_lost 从 0 涨到 2.3k~13.7k px，默认关闭，保留代码与数据供复核。
+TARGETED_GLUE = False
+SHOULDER_BLEND = False
+
 #: glue 的配对半径（px）：接缝两侧顶点在这个距离内就强制共用平均权重。
 GLUE_PX = 14.0
 
@@ -601,6 +606,117 @@ def _weight_anchors(pivots: Dict[str, Tuple[float, float]],
     return out
 
 
+
+def _seam_vertex_pairs(rig_layers: List[Dict[str, object]],
+                       masks: Dict[str, np.ndarray],
+                       canvas: Tuple[int, int]) -> List[Dict[str, object]]:
+    """把验收侧的接缝像素对（``seams[].pairs``）换算成**顶点对**。
+
+    接缝定义与 ``evaluate_deformation`` 完全一致：``dilate(子骨骼掩码) & 父骨骼掩码``
+    里每个接触像素，向四邻域找属于子骨骼的像素 → 一对 (子像素, 父像素)。再各自
+    映射到所属图层网格中**最近的格点**，得到 (层, 顶点) 对。这些对是纯几何量，
+    与权重无关，所以可以在权重生成阶段直接用来做 glue。
+    """
+    import cv2
+
+    shape = (canvas[1], canvas[0])
+    bone_mask: Dict[str, np.ndarray] = {}
+    bone_layers: Dict[str, List[int]] = {}
+    grids: Dict[int, np.ndarray] = {}
+    for i, layer in enumerate(rig_layers):
+        mask = masks.get(str(layer["name"]))
+        if mask is None:
+            continue
+        bone = str(layer.get("assigned_bone") or "")
+        bone_mask[bone] = bone_mask.get(bone, np.zeros(shape, dtype=bool)) | mask
+        bone_layers.setdefault(bone, []).append(i)
+        pts = np.zeros((int(layer["rows"]) + 1, int(layer["cols"]) + 1, 2))
+        box = layer["box"]
+        for r in range(int(layer["rows"]) + 1):
+            for c in range(int(layer["cols"]) + 1):
+                pts[r, c] = (box[0] + (box[2] - box[0]) * c / int(layer["cols"]),
+                             box[1] + (box[3] - box[1]) * r / int(layer["rows"]))
+        grids[i] = pts.reshape(-1, 2)
+
+    kernel = np.ones((3, 3), dtype=np.uint8)
+
+    def nearest_vertex(layer_ids: List[int], x: int, y: int) -> Optional[Tuple[int, int]]:
+        best = None
+        for li in layer_ids:
+            pts = grids.get(li)
+            if pts is None:
+                continue
+            d = np.hypot(pts[:, 0] - x, pts[:, 1] - y)
+            k = int(np.argmin(d))
+            if best is None or d[k] < best[0]:
+                best = (float(d[k]), li, k)
+        return (best[1], best[2]) if best else None
+
+    out: List[Dict[str, object]] = []
+    for joint, region, parent_bone, child_bone in SEAMS:
+        child = bone_mask.get(child_bone)
+        parent = bone_mask.get(parent_bone)
+        if child is None or parent is None:
+            continue
+        contact = cv2.dilate(child.astype(np.uint8), kernel).astype(bool) & parent
+        ys, xs = np.nonzero(contact)
+        pairs: List[Dict[str, object]] = []
+        for y, x in zip(ys.tolist(), xs.tolist()):
+            for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                yy, xx = y + dy, x + dx
+                if 0 <= yy < shape[0] and 0 <= xx < shape[1] and child[yy, xx]:
+                    a = nearest_vertex(bone_layers.get(child_bone, []), xx, yy)
+                    b = nearest_vertex(bone_layers.get(parent_bone, []), x, y)
+                    if a and b:
+                        pairs.append({"child_xy": [xx, yy], "parent_xy": [x, y],
+                                      "child": [rig_layers[a[0]]["name"], a[1]],
+                                      "parent": [rig_layers[b[0]]["name"], b[1]]})
+                    break
+        out.append({"joint": joint, "region": region, "pairs": pairs})
+    return out
+
+
+def glue_seam_pairs(rig_layers: List[Dict[str, object]],
+                    seam_pairs: List[Dict[str, object]],
+                    iterations: int = 2) -> Dict[str, object]:
+    """定向 glue：对每个接缝顶点对把两侧权重行**取平均并同时写回**。
+
+    与"最近邻 glue"的区别：配对来自验收侧接缝口径（骨骼掩码接触 + 四邻域），
+    所以被平均的正是裂缝度量用的那两行，而不是几何上碰巧最近的顶点。
+    """
+    rows: Dict[int, np.ndarray] = {
+        i: np.asarray(layer["weights"], dtype=float) for i, layer in enumerate(rig_layers)}
+    links: List[Tuple[int, int, int, int]] = []
+    for seam in seam_pairs:
+        for pair in seam.get("pairs") or []:
+            li = next(i for i, l in enumerate(rig_layers) if l["name"] == pair["child"][0])
+            lj = next(i for i, l in enumerate(rig_layers) if l["name"] == pair["parent"][0])
+            links.append((li, int(pair["child"][1]), lj, int(pair["parent"][1])))
+    glued = 0
+    for _ in range(max(1, iterations)):
+        changed = 0
+        for li, vi, lj, vj in links:
+            if vi >= rows[li].shape[0] or vj >= rows[lj].shape[0]:
+                continue          # 层网格尺寸与顶点索引不一致时跳过（不该发生）
+            a, b = rows[li][vi], rows[lj][vj]
+            if a.shape != b.shape:
+                continue
+            avg = (a + b) / 2.0
+            if np.abs(avg - a).max() > 1e-9 or np.abs(avg - b).max() > 1e-9:
+                rows[li][vi] = avg
+                rows[lj][vj] = avg
+                changed += 1
+        glued = changed
+        if not changed:
+            break
+    for i, layer in enumerate(rig_layers):
+        w = rows[i]
+        sums = w.sum(axis=1, keepdims=True)
+        w = np.divide(w, sums, out=np.zeros_like(w), where=sums > 1e-12)
+        layer["weights"] = np.round(w, 6).tolist()
+    return {"links": len(links), "updated_last_pass": glued}
+
+
 def _layer_entry(
     mesher: MeshGenerator,
     filename: str,
@@ -641,7 +757,9 @@ def _layer_entry(
 
 def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.0,
                         iterations: int = 2, lam: float = 0.6,
-                        top_k: int = 4) -> Dict[str, object]:
+                        top_k: int = 4,
+                        pivots: Optional[Dict[str, Tuple[float, float]]] = None
+                        ) -> Dict[str, object]:
     """跨层平滑蒙皮权重：接缝两侧共享一套权重，关节才不会被拉开。
 
     只按「所属骨骼 + 父骨骼」分层权重时，接缝两侧是两个互不相干的刚体：头层
@@ -692,6 +810,11 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
     # 头/臂之间那点互借（见 report.json 的 side_evidence/matrix 里 arm 探针对
     # head_top 的位移）是必须付的代价，用数据记录而不是靠过滤掉。
     assigned_names = [str(layer.get("assigned_bone") or "") for layer in rig_layers]
+    bone_index_of = {name: i for i, name in enumerate(bone_names)}
+    cursor0 = 0
+    for layer, block in zip(rig_layers, blocks):
+        layer["_row_start"] = cursor0
+        cursor0 += block.shape[0]
 
     def chain(a: str) -> set:
         """同一骨骼链上的骨骼集合（a 的祖先 + a 的子孙 + a 自己）。"""
@@ -854,6 +977,45 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
             continue
         weights[i] = rest * ((1.0 - MIN_OWN_SHARE) / rest_sum)
         weights[i, col] = MIN_OWN_SHARE
+    # ---- 肩线过渡：上臂最上一段权重向 chest 收敛（Live2D 的"肩垫"做法）----
+    # 肩缝的残差不是权重不连续（glue 已把两侧顶点行抹平），而是**两张网格各自
+    # 插值**的差异：袖子属于 chest、上臂属于 arm_upper，两者绕不同枢轴转，1px 的
+    # 接缝像素对在插值后必然张开。把上臂靠近肩枢轴的顶点权重向 chest 收敛，肩部
+    # 那一段就跟着躯干走、由下面几行承担旋转，缝自然合上。
+    pivots = pivots or {}
+    shoulder_blend: Dict[str, int] = {}
+    if not SHOULDER_BLEND:
+        _skip = True
+    for layer, block in ([] if not SHOULDER_BLEND else zip(rig_layers, blocks)):
+        own = str(layer.get("assigned_bone") or "")
+        if not own.startswith("arm_upper_"):
+            continue
+        col_chest = bone_index_of.get("chest")
+        if col_chest is None:
+            continue
+        start = layer.get("_row_start", 0)
+        piv = pivots.get(own)
+        if piv is None:
+            continue
+        touched = 0
+        for k in range(block.shape[0]):
+            i = start + k
+            vy = pts[i][1]
+            d = abs(float(vy) - float(piv[1]))
+            t = max(0.0, 1.0 - d / (1.5 * CELL_PX))
+            if t <= 0:
+                continue
+            row = weights[i].copy()
+            row = (1.0 - t) * row
+            row[col_chest] += t
+            weights[i] = row
+            touched += 1
+        if touched:
+            shoulder_blend[own] = touched
+    sums = weights.sum(axis=1, keepdims=True)
+    weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
+                        where=sums > 1e-12)
+
     # ---- 同侧约束：带侧别的零件只能吃同侧骨骼权重 ----
     # 对侧权重是"经躯干层中转"传进来的：裙摆层(root，跨中线)在宽半径平滑里同时
     # 拿到 shin_L 与 shin_R，再经接触带/glue 把 shin_R 抹给 boot_L。实测 boot_L
@@ -921,7 +1083,8 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
     return {"vertices": int(len(pts)), "radius": radius, "iterations": iterations,
             "lambda": lam, "max_weight_delta": round(changed, 4),
             "glue_px": GLUE_PX, "glued_pairs": int(glued),
-            "side_cleared_vertices": int(side_cleared)}
+            "side_cleared_vertices": int(side_cleared),
+            "shoulder_blend_vertices": shoulder_blend}
 
 
 def build_rig(
@@ -1053,7 +1216,14 @@ def build_rig(
     smooth_radius = CELL_PX * 2.5 * max(canvas) / 1600.0
     smooth_radius = float(np.clip(smooth_radius, CELL_PX * 1.2, CELL_PX * 3.0))
     smoothing = smooth_seam_weights(rig_layers, radius=smooth_radius,
-                                   iterations=4, lam=0.6)
+                                   iterations=4, lam=0.6,
+                                   pivots=bone_positions)
+    # 定向 glue：按接缝口径的像素对做权重平均（见 _seam_vertex_pairs）
+    seam_pairs = _seam_vertex_pairs(rig_layers, masks, canvas)
+    glue_info = (glue_seam_pairs(rig_layers, seam_pairs) if TARGETED_GLUE
+                 else {"links": 0, "updated_last_pass": 0, "disabled": True})
+    smoothing = {**smoothing, "seam_glue": glue_info,
+                 "seam_pair_counts": {s["joint"]: len(s["pairs"]) for s in seam_pairs}}
     param_layer_map = {
         name: {**spec, "layers": mouth_targets}
         for name, spec in PARAM_LAYER_MAP.items()
