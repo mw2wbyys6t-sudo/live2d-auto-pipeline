@@ -8,7 +8,8 @@
  * 每帧做的事：
  *   1. 按动作曲线求各骨骼通道值（旋转/平移），用父先子后的顺序做正向运动学；
  *   2. 每个图层把「网格格点」用线性混合蒙皮（LBS）变换到当前姿态；
- *   3. 每个格子拆成两个三角形，用 canvas 的 clip + setTransform 做纹理映射。
+ *   3. 每个格子用 canvas 的 clip + setTransform 做纹理映射（一个四边形一次
+ *      clip + 一次 drawImage，而不是拆两个三角形画两遍）。
  *
  * 权重不自造：Python 侧直接调 live2d_builder.mesh.generator.compute_bone_weights，
  * 与 moc3 参数键形用的是同一套「所属骨骼 + 父骨骼、按枢轴距离倒数加权」。
@@ -193,22 +194,29 @@
 
   // ------------------------------------------------------------ 绘制
 
-  const SEAM = 0.6;   // 三角形外扩像素：抵消 clip 的抗锯齿缝
+  const SEAM = 0.6;   // 四边形外扩像素：抵消 clip 的抗锯齿缝
 
-  /** 把源图上的三角形 (s0,s1,s2) 贴到目标三角形 (d0,d1,d2)。 */
-  function drawTriangle(img, s0, s1, s2, d0, d1, d2) {
-    const den = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
+  /** 把源图上的四边形 (s00,s10,s11,s01) 贴到目标四边形 (d00,d10,d11,d01)。
+   *
+   * 同一网格单元的上下两个三角形合成一个四边形：**一次 clip + 一次
+   * drawImage**，每格绘制调用从 2 次降到 1 次（整层调用数减半）。四边形在
+   * LBS 下一般不是严格平行四边形，仿射矩阵由 (s00,s10,s01)→(d00,d10,d01)
+   * 三点定出（与拆分时上三角的取法完全相同），d11 只参与裁剪路径，所以格与
+   * 格的边界仍是真实形变后的顶点位置，不会因为合并而错位或撕裂。
+   */
+  function drawQuad(img, s00, s10, s11, s01, d00, d10, d11, d01) {
+    const den = (s10[0] - s00[0]) * (s01[1] - s00[1]) - (s01[0] - s00[0]) * (s10[1] - s00[1]);
     if (Math.abs(den) < 1e-9) return;
-    const a = ((d1[0] - d0[0]) * (s2[1] - s0[1]) - (d2[0] - d0[0]) * (s1[1] - s0[1])) / den;
-    const b = ((d1[1] - d0[1]) * (s2[1] - s0[1]) - (d2[1] - d0[1]) * (s1[1] - s0[1])) / den;
-    const c = ((d2[0] - d0[0]) * (s1[0] - s0[0]) - (d1[0] - d0[0]) * (s2[0] - s0[0])) / den;
-    const d = ((d2[1] - d0[1]) * (s1[0] - s0[0]) - (d1[1] - d0[1]) * (s2[0] - s0[0])) / den;
-    const e = d0[0] - a * s0[0] - c * s0[1];
-    const f = d0[1] - b * s0[0] - d * s0[1];
+    const a = ((d10[0] - d00[0]) * (s01[1] - s00[1]) - (d01[0] - d00[0]) * (s10[1] - s00[1])) / den;
+    const b = ((d10[1] - d00[1]) * (s01[1] - s00[1]) - (d01[1] - d00[1]) * (s10[1] - s00[1])) / den;
+    const c = ((d01[0] - d00[0]) * (s10[0] - s00[0]) - (d10[0] - d00[0]) * (s01[0] - s00[0])) / den;
+    const d = ((d01[1] - d00[1]) * (s10[0] - s00[0]) - (d10[1] - d00[1]) * (s01[0] - s00[0])) / den;
+    const e = d00[0] - a * s00[0] - c * s00[1];
+    const f = d00[1] - b * s00[0] - d * s00[1];
 
-    // 目标三角形沿质心外扩，避免三角形之间出现 1px 透明缝
-    const cx = (d0[0] + d1[0] + d2[0]) / 3;
-    const cy = (d0[1] + d1[1] + d2[1]) / 3;
+    // 目标四边形沿质心外扩，避免相邻单元之间出现 1px 透明缝
+    const cx = (d00[0] + d10[0] + d11[0] + d01[0]) / 4;
+    const cy = (d00[1] + d10[1] + d11[1] + d01[1]) / 4;
     const grow = (p) => {
       const vx = p[0] - cx;
       const vy = p[1] - cy;
@@ -216,9 +224,10 @@
       const k = (len + SEAM) / len;
       return [cx + vx * k, cy + vy * k];
     };
-    const q0 = grow(d0);
-    const q1 = grow(d1);
-    const q2 = grow(d2);
+    const q0 = grow(d00);
+    const q1 = grow(d10);
+    const q2 = grow(d11);
+    const q3 = grow(d01);
     const rs = state.renderScale || 1;
 
     ctx.save();
@@ -226,17 +235,18 @@
     ctx.moveTo(q0[0], q0[1]);
     ctx.lineTo(q1[0], q1[1]);
     ctx.lineTo(q2[0], q2[1]);
+    ctx.lineTo(q3[0], q3[1]);
     ctx.closePath();
     ctx.clip();
     // 模型坐标 -> 设备像素：把渲染缩放乘进仿射矩阵（setTransform 会覆盖基础
     // 缩放，所以必须自己乘上 renderScale）
     ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs, f * rs);
-    // 只画三角形对应的源矩形：整幅 drawImage 再裁剪会让每帧对 900×1600 的
+    // 只画该单元对应的源矩形：整幅 drawImage 再裁剪会让每帧对 900×1600 的
     // 图做上百次全图采样（实测 AI 素材因此掉到 34fps）。
-    const sx0 = Math.max(0, Math.floor(Math.min(s0[0], s1[0], s2[0])));
-    const sy0 = Math.max(0, Math.floor(Math.min(s0[1], s1[1], s2[1])));
-    const sx1 = Math.min(img.width, Math.ceil(Math.max(s0[0], s1[0], s2[0])));
-    const sy1 = Math.min(img.height, Math.ceil(Math.max(s0[1], s1[1], s2[1])));
+    const sx0 = Math.max(0, Math.floor(Math.min(s00[0], s10[0], s11[0], s01[0])));
+    const sy0 = Math.max(0, Math.floor(Math.min(s00[1], s10[1], s11[1], s01[1])));
+    const sx1 = Math.min(img.width, Math.ceil(Math.max(s00[0], s10[0], s11[0], s01[0])));
+    const sy1 = Math.min(img.height, Math.ceil(Math.max(s00[1], s10[1], s11[1], s01[1])));
     if (sx1 > sx0 && sy1 > sy0) {
       ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0, sx0, sy0, sx1 - sx0, sy1 - sy0);
     }
@@ -280,8 +290,7 @@
         const u1 = sx(i + 1);
         const v0 = sy(j);
         const v1 = sy(j + 1);
-        drawTriangle(img, [u0, v0], [u1, v0], [u1, v1], p0, p1, p2);
-        drawTriangle(img, [u0, v0], [u1, v1], [u0, v1], p0, p2, p3);
+        drawQuad(img, [u0, v0], [u1, v0], [u1, v1], [u0, v1], p0, p1, p2, p3);
 
         if (state.showGrid) {
           ctx.save();
