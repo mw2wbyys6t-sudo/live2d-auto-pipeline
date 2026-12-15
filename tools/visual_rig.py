@@ -265,7 +265,10 @@ SHOULDER_BLEND = False
 GLUE_PX = 14.0
 
 #: 髋辅助骨的过渡半径（px）：髋关节附近这个范围内的顶点分一部分权重给 leg_hip_*。
-HIP_BLEND_PX = 0.0  # 实测开启只会让 hip_L 从 2.79 涨到 3.31（原因见审计日志）
+HIP_BLEND_PX = 0.0
+
+#: 胯缝刚性带的半宽（px）：贴缝这个范围内的顶点权重被拉平成同一行。
+HIP_STRIP_PX = 0.0  # 实测无效（胯缝配对多数远离髋枢轴，带没盖住），见审计日志  # 实测开启只会让 hip_L 从 2.79 涨到 3.31（原因见审计日志）
 
 #: 每个顶点给"自己那根骨骼"保留的最小权重份额。跨层平滑会把手脚零件的权重抹给
 #: 邻居（合成素材靴子层 45% 跑到 root，脚就不跟腿动了）；下限保证每层主导骨骼
@@ -1153,6 +1156,28 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
     weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
                         where=sums > 1e-12)
 
+    # ---- 胯缝刚性带：把贴缝一圈的权重**拉平**（同层内梯度归零）----
+    # 诊断：hip_L 的 1029 对像素里 68.7% 两侧同属一个图层，跨层 glide/glue 对它们
+    # 无效——同一图层内两个像素在 1px 距离上位移不同，只能来自"单元内权重梯度"
+    # 造成的 LBS 剪切。把贴缝带宽内的顶点权重拉平成同一个行（局部刚体），
+    # 该带内任意两点的相对距离在旋转下保持不变 → 裂缝归零。
+    strip_stats: Dict[str, int] = {}
+    if HIP_STRIP_PX > 0:
+        for side in ("L", "R"):
+            piv = pivots.get(f"thigh_{side}")
+            if piv is None:
+                continue
+            rows_idx = [i for i in range(len(pts))
+                        if assigned_names[row_layer[i]] in ("root", f"thigh_{side}")
+                        and abs(float(pts[i][1]) - float(piv[1])) <= HIP_STRIP_PX
+                        and abs(float(pts[i][0]) - float(piv[0])) <= 3.0 * CELL_PX]
+            if len(rows_idx) < 2:
+                continue
+            mean_row = weights[rows_idx].mean(axis=0)
+            mean_row = mean_row / max(1e-9, mean_row.sum())
+            weights[rows_idx] = mean_row
+            strip_stats[f"hip_{side}"] = len(rows_idx)
+
     # ---- 同侧约束：带侧别的零件只能吃同侧骨骼权重 ----
     # 对侧权重是"经躯干层中转"传进来的：裙摆层(root，跨中线)在宽半径平滑里同时
     # 拿到 shin_L 与 shin_R，再经接触带/glue 把 shin_R 抹给 boot_L。实测 boot_L
@@ -1222,7 +1247,8 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
             "glue_px": GLUE_PX, "glued_pairs": int(glued),
             "side_cleared_vertices": int(side_cleared),
             "shoulder_blend_vertices": shoulder_blend,
-            "hip_blend_vertices": hip_blend}
+            "hip_blend_vertices": hip_blend,
+            "hip_rigid_strip_vertices": strip_stats}
 
 
 def build_rig(
