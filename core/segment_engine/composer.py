@@ -210,7 +210,14 @@ class LayerComposer:
     #: 实测：`face.png` 在 (308,155) 的像素与 `irides_left.png` 完全相同，
     #: 于是 ParamEyeLOpen=0 时眼睛确实被压扁了，脸层又把瞳孔原样露出来。
     FACE_PARTS = ("face", "face_base")
-
+    #: 眼内细节层的前缀与闭运算半径：这些层常被高光/睫毛/明暗线切成十几块，
+    #: 导出前做闭运算把缝封住（半径 3 = 7×7 椭圆核，实测眼皮 18 块 → 3 块）。
+    EYE_DETAIL_PARTS = ("eyelid", "eyewhite", "eye_white", "eye_iris", "eye_pupil",
+                        "irides", "eye")
+    EYE_DETAIL_CLOSE = 3
+    #: 头发同理：发丝明暗把一块头发切成几块（实测 hair_back_left 5 块/0.52 →
+    #: 闭 5px 后 2 块/1.00）。头发是大块，闭运算不会吃掉结构。
+    HAIR_DETAIL_CLOSE = 0
     #: 画在脸上的五官层。导出脸底层时这些区域的像素要被肤色补掉。
     #:
     #: 19 类命名的 ``eyes`` 也要列上：该后端（已移除）实测在同一张立绘上
@@ -507,6 +514,23 @@ class LayerComposer:
             for _name in self.FACE_PARTS:
                 if _name in part_masks:
                     part_masks[_name] = np.asarray(part_masks[_name], dtype=bool) | face_features
+
+        # 眼内细节层（眼皮/眼白/虹膜/瞳孔）会被高光、睫毛与明暗线切成十几块，
+        # 质量门按 fragmentation 记缺陷（实测生成素材：眼皮 18 块、最大块 0.33）。
+        # 闭运算把 ≤3px 的缝封住，再与**原始**角色剪影求交，避免长出轮廓。
+        silhouette = np.zeros((h, w), dtype=bool)
+        for _m in part_masks.values():
+            silhouette |= np.asarray(_m, dtype=bool)
+        for _name in list(part_masks):
+            head = _name.split("_")[0]
+            if head in self.EYE_DETAIL_PARTS:
+                radius = self.EYE_DETAIL_CLOSE
+            elif head in ("hair", "bangs") and self.HAIR_DETAIL_CLOSE > 0:
+                radius = self.HAIR_DETAIL_CLOSE
+            else:
+                continue
+            part_masks[_name] = self._close(
+                np.asarray(part_masks[_name], dtype=bool), radius) & silhouette
 
         layers: Dict[str, Dict] = {}
         for part, mask in part_masks.items():

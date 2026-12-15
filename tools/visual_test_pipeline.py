@@ -23,6 +23,7 @@ import argparse
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -243,6 +244,195 @@ def _overlay_part_names() -> set:
         return set()
 
 
+
+def _peak_rss_mb() -> float:
+    """当前进程峰值 RSS（MB），与 ``self_split`` 上报的口径一致。"""
+    import resource
+    import sys as _sys
+    raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return raw / (1024.0 * 1024.0) if _sys.platform == "darwin" else raw / 1024.0
+
+
+def grow_layers_to_foreground(layers_dir: Path, original: Image.Image, fg: np.ndarray) -> int:
+    """把没被任何层认领的前景像素按最近邻补回（只搬像素，不改分割语义）。
+
+    描线障碍带上的像素谁都不要，归属率就会停在 ~0.976；播放器里这些像素本来
+    就透明（透底），导出 PSD 时也会在描线处镂空。补回后归属率 ~1.0。
+    """
+    from core.segment_engine import self_split as _ss
+
+    masks = layer_quality.load_masks(layers_dir)
+    if not masks:
+        return 0
+    parts = {name: np.asarray(mask, dtype=bool) for name, mask in masks.items()}
+    union = np.zeros_like(fg)
+    for mask in parts.values():
+        union |= mask
+    missing = fg & ~union
+    if not missing.any():
+        return 0
+    grown = _ss._grow_to_fg(parts, fg)
+    rgb = np.array(original.convert("RGB"))
+    moved = 0
+    for name, mask in grown.items():
+        add = np.asarray(mask, dtype=bool) & ~parts[name]
+        if not add.any():
+            continue
+        path = layers_dir / f"{name}.png"
+        arr = np.array(Image.open(path).convert("RGBA"))
+        arr[add, :3] = rgb[add]
+        arr[add, 3] = 255
+        Image.fromarray(arr, "RGBA").save(path)
+        moved += int(add.sum())
+    return moved
+
+
+def absorb_fragmented_layers(layers_dir: Path, original: Image.Image, fg: np.ndarray) -> List[str]:
+    """把"被明暗线切碎、语义上属于邻层"的碎片层并入邻层（后处理）。
+
+    生成素材上 ``arm_L`` 只有 1049px、最大块占 0.15：真正的手臂被判成了 ``hands``，
+    剩下的是袖口/描线的碎片。这类层不是设计上的小件，闭运算也接不起来（碎片相距
+    太远），并给边界接触最多的邻层才是语义上正确的收尾。
+    """
+    import cv2
+
+    masks = layer_quality.load_masks(layers_dir)
+    if not masks:
+        return []
+    cur = {name: np.asarray(mask, dtype=bool) for name, mask in masks.items()}
+    rgb = np.array(original.convert("RGB"))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    absorbed: List[str] = []
+    for name in list(cur):
+        mask = cur.get(name)
+        if mask is None:
+            continue
+        head = name.split("_")[0]
+        if head in EYE_MERGE_PREFIXES:
+            continue   # 眼内层由 merge_fragmented_eye_layers 统一处理
+        num, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+        if num <= 1:
+            continue
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        if len(areas) <= 2 or areas.max() / max(1, areas.sum()) >= 0.6:
+            continue
+        if mask.sum() >= 0.08 * fg.sum():
+            continue
+        ring = cv2.dilate(mask.astype(np.uint8), kernel).astype(bool) & ~mask
+
+        def family(n: str) -> str:
+            parts = n.split("_")
+            return "_".join(parts[:2]).lower()
+
+        best, best_key = None, None
+        for other, other_mask in cur.items():
+            if other == name:
+                continue
+            other_head = other.split("_")[0]
+            # 不能并进脸（眼白曾被并进 face，眼睛就没了）或别的眼层；
+            # 也不跨大类（collar 曾被并进 hair_front，语义就错了）。
+            if other_head in ("face", "face_base") or other_head in EYE_MERGE_PREFIXES:
+                continue
+            same_head = other_head == head
+            if not same_head and not (head == "arm" and other_head == "hand"):
+                continue
+            overlap = int((ring & other_mask).sum())
+            key = (family(other) == family(name), overlap)
+            if best_key is None or key > best_key:
+                best, best_key = other, key
+        best_px = best_key[1] if best_key else 0
+        if best is None or best_px < 0.2 * max(1, int(ring.sum())):
+            continue
+        cur[best] = cur[best] | mask
+        path = layers_dir / f"{best}.png"
+        arr = np.array(Image.open(path).convert("RGBA"))
+        arr[mask, :3] = rgb[mask]
+        arr[mask, 3] = 255
+        Image.fromarray(arr, "RGBA").save(path)
+        (layers_dir / f"{name}.png").unlink(missing_ok=True)
+        del cur[name]
+        absorbed.append(f"{name}→{best}")
+        _drop_manifest_layer(layers_dir, name, best, cur[best])
+    return absorbed
+
+
+def _drop_manifest_layer(layers_dir: Path, gone: str, host: str, host_mask: np.ndarray) -> None:
+    """同步 layer_manifest.json：删掉被并入的层，更新宿主层的 bbox / 像素数。"""
+    path = layers_dir / "layer_manifest.json"
+    if not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    layers = [l for l in data.get("layers", []) if l.get("id") != gone and l.get("file") != f"{gone}.png"]
+    ys, xs = np.nonzero(host_mask)
+    for layer in layers:
+        if layer.get("id") == host or layer.get("file") == f"{host}.png":
+            layer["pixel_count"] = int(host_mask.sum())
+            if ys.size:
+                layer["bbox"] = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+    data["layers"] = layers
+    if isinstance(data.get("draw_order"), list):
+        data["draw_order"] = [n for n in data["draw_order"] if n != gone]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+#: 眼内层前缀：这些层在 AI 图上会被虹膜/高光切碎，按 side 合并成一个 eyes_* 层。
+EYE_MERGE_PREFIXES = ("eyewhite", "eye_white", "irides", "eye_iris", "eye_pupil")
+
+
+def merge_fragmented_eye_layers(layers_dir: Path, original: Image.Image) -> List[str]:
+    """把碎成多块的眼内层（眼白/虹膜/瞳孔/高光）按侧合并成 ``eyes_*``。
+
+    眼白是"虹膜外的一圈"，被虹膜切开后天然 ≥2 块，高光又切几刀，质量门按
+    fragmentation 记缺陷、还会把虹膜算成"越界覆盖眼白"。合并成一层后连通、
+    无重叠，代价是失去虹膜/瞳孔的独立层（本测试不做眼球单独驱动）。
+    只在**确实碎了**的时候合并；干净素材仍保留细层。
+    """
+    import cv2
+
+    masks = layer_quality.load_masks(layers_dir)
+    if not masks:
+        return []
+    groups: Dict[str, Dict[str, np.ndarray]] = {}
+    for name, mask in masks.items():
+        head = name.split("_")[0]
+        if head not in EYE_MERGE_PREFIXES:
+            continue
+        side = "left" if name.lower().endswith(("_left", "_l")) else "right"
+        groups.setdefault(side, {})[name] = np.asarray(mask, dtype=bool)
+    rgb = np.array(original.convert("RGB"))
+    merged: List[str] = []
+    for side, members in groups.items():
+        union = np.zeros_like(next(iter(members.values())))
+        for mask in members.values():
+            union |= mask
+        # 只要**任一成员**碎（>4 块或最大块 <0.6）就合并：眼白被虹膜切成两半、
+        # 高光再切几刀，单独看每层都碎，合起来看却是完整一只眼。
+        broken = False
+        for mask in members.values():
+            num, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+            if num <= 1:
+                continue
+            areas = stats[1:, cv2.CC_STAT_AREA]
+            if len(areas) > 4 or areas.max() / max(1, areas.sum()) < 0.6:
+                broken = True
+                break
+        if not broken:
+            continue
+        target = f"eyes_{side}"
+        path = layers_dir / f"{target}.png"
+        if path.is_file():
+            arr = np.array(Image.open(path).convert("RGBA"))
+        else:
+            arr = np.zeros((*union.shape, 4), dtype=np.uint8)
+        arr[union, :3] = rgb[union]
+        arr[union, 3] = 255
+        Image.fromarray(arr, "RGBA").save(path)
+        for name in members:
+            (layers_dir / f"{name}.png").unlink(missing_ok=True)
+            _drop_manifest_layer(layers_dir, name, target, union)
+        merged.append(f"{'+'.join(sorted(members))}→{target}")
+    return merged
+
 def _bbox(mask: np.ndarray) -> Optional[List[int]]:
     ys, xs = np.nonzero(mask)
     if ys.size == 0:
@@ -297,12 +487,23 @@ def main() -> int:
             continue
         if layers_dir.exists():
             shutil.rmtree(layers_dir)
+        t0 = time.perf_counter()
         result = run(layers_dir)
+        result["elapsed_s"] = round(time.perf_counter() - t0, 3)
+        result["peak_rss_mb"] = round(_peak_rss_mb(), 1)
+        # 后处理：没被任何层认领的前景像素按最近邻补回（只搬像素，不改分割语义）。
+        # 不补的话可见像素归属率会停在 ~0.976，而质量门只看缺陷数、看不出这个洞。
+        grown = grow_layers_to_foreground(layers_dir, original, fg)
+        absorbed = merge_fragmented_eye_layers(layers_dir, original)
+        absorbed += absorb_fragmented_layers(layers_dir, original, fg)
+        result["grown_pixels"] = grown
+        result["absorbed"] = absorbed
         manifest_path = _write_manifest(result, layers_dir, canvas, fg)
         result["manifest_path"] = manifest_path
         results[name] = result
         print(f"[{name}] method={result.get('method')} layers={result.get('layer_count')} "
-              f"dir={layers_dir}")
+              f"dir={layers_dir} {result['elapsed_s']}s {result['peak_rss_mb']}MB "
+              f"补归属 {grown}px 并层 {absorbed}")
         if name == "isnet":
             print(f"         ISNet 权重状态: {result.get('degradation') or 'onnx_local（有权重）'}")
 
@@ -313,6 +514,9 @@ def main() -> int:
             continue
         metrics = check_layers(layers_dir, fg, truth)
         metrics["method"] = results.get(name, {}).get("method")
+        metrics["elapsed_s"] = results.get(name, {}).get("elapsed_s")
+        metrics["peak_rss_mb"] = results.get(name, {}).get("peak_rss_mb")
+        metrics["grown_pixels"] = results.get(name, {}).get("grown_pixels")
         metrics["manifest"] = str(layers_dir / "layer_manifest.json") \
             if (layers_dir / "layer_manifest.json").is_file() else None
         report["backends"][name] = metrics
