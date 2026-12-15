@@ -717,6 +717,102 @@ def glue_seam_pairs(rig_layers: List[Dict[str, object]],
     return {"links": len(links), "updated_last_pass": glued}
 
 
+def glue_seam_strip(rig_layers: List[Dict[str, object]],
+                    masks: Dict[str, np.ndarray],
+                    canvas: Tuple[int, int]) -> Dict[str, object]:
+    """共享权重的过渡网格条带（按接缝像素对做**重心插值级** glue）。
+
+    裂缝度量比较的是两个像素（子侧/父侧各一个）的位移，而像素位移是所在单元四个
+    顶点权重的重心插值；只把最近顶点抹平，两侧插值仍可能不同（残差来自插值）。
+    这里：① 对接缝像素对求各自单元的重心坐标；② 用重心坐标采样两侧权重行取平均；
+    ③ 按重心权重累加回两侧 4 个格点。等价于沿接缝铺一条共享权重的过渡带，
+    两侧像素按同一套权重插值 → 位移一致。只影响贴缝一圈顶点。
+    """
+    import cv2
+
+    shape = (canvas[1], canvas[0])
+    bone_mask: Dict[str, np.ndarray] = {}
+    bone_layers: Dict[str, List[int]] = {}
+    for i, layer in enumerate(rig_layers):
+        mask = masks.get(str(layer["name"]))
+        if mask is None:
+            continue
+        bone = str(layer.get("assigned_bone") or "")
+        bone_mask[bone] = bone_mask.get(bone, np.zeros(shape, dtype=bool)) | mask
+        bone_layers.setdefault(bone, []).append(i)
+
+    def cell_of(layer, x, y):
+        box = layer["box"]
+        cols, rows = int(layer["cols"]), int(layer["rows"])
+        dx = (box[2] - box[0]) / max(1, cols)
+        dy = (box[3] - box[1]) / max(1, rows)
+        fx = min(max((x - box[0]) / dx, 0.0), cols - 1e-6)
+        fy = min(max((y - box[1]) / dy, 0.0), rows - 1e-6)
+        c, r = int(fx), int(fy)
+        tx, ty = fx - c, fy - r
+        stride = cols + 1
+        idx = [r * stride + c, r * stride + c + 1,
+               (r + 1) * stride + c, (r + 1) * stride + c + 1]
+        w = np.asarray([(1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty])
+        return idx, w
+
+    def owner(bone, x, y):
+        for li in bone_layers.get(bone, []):
+            mask = masks.get(str(rig_layers[li]["name"]))
+            if mask is not None and mask[y, x]:
+                return li
+        return None
+
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    acc: Dict[Tuple[int, int], List[np.ndarray]] = {}
+    stats: Dict[str, int] = {}
+    for joint, _region, parent_bone, child_bone in SEAMS:
+        child = bone_mask.get(child_bone)
+        parent = bone_mask.get(parent_bone)
+        if child is None or parent is None:
+            continue
+        contact = cv2.dilate(child.astype(np.uint8), kernel).astype(bool) & parent
+        ys, xs = np.nonzero(contact)
+        used = 0
+        for y, x in zip(ys.tolist(), xs.tolist()):
+            for dy_, dx_ in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                yy, xx = y + dy_, x + dx_
+                if not (0 <= yy < shape[0] and 0 <= xx < shape[1]) or not child[yy, xx]:
+                    continue
+                ci, pi = owner(child_bone, xx, yy), owner(parent_bone, x, y)
+                if ci is None or pi is None:
+                    continue
+                cidx, cw = cell_of(rig_layers[ci], xx, yy)
+                pidx, pw = cell_of(rig_layers[pi], x, y)
+                crows = np.asarray(rig_layers[ci]["weights"], dtype=float)
+                prows = np.asarray(rig_layers[pi]["weights"], dtype=float)
+                if crows.shape[1] != prows.shape[1]:
+                    continue
+                shared = (cw @ crows[cidx] + pw @ prows[pidx]) / 2.0
+                for vi, wi in zip(cidx, cw):
+                    acc.setdefault((ci, int(vi)), []).append(shared * float(wi))
+                for vi, wi in zip(pidx, pw):
+                    acc.setdefault((pi, int(vi)), []).append(shared * float(wi))
+                used += 1
+                break
+        stats[joint] = used
+
+    touched = 0
+    for li in {li for (li, _vi) in acc}:
+        rows = np.asarray(rig_layers[li]["weights"], dtype=float)
+        for (layer_i, vi), samples in acc.items():
+            if layer_i != li or vi >= rows.shape[0]:
+                continue
+            total = sum(samples)
+            if total.sum() > 1e-12:
+                rows[vi] = total / total.sum()
+                touched += 1
+        sums = rows.sum(axis=1, keepdims=True)
+        rows = np.divide(rows, sums, out=rows, where=sums > 1e-12)
+        rig_layers[li]["weights"] = np.round(rows, 6).tolist()
+    return {"seam_pixel_pairs": stats, "stabilised_vertices": touched}
+
+
 def _layer_entry(
     mesher: MeshGenerator,
     filename: str,
@@ -1220,7 +1316,7 @@ def build_rig(
                                    pivots=bone_positions)
     # 定向 glue：按接缝口径的像素对做权重平均（见 _seam_vertex_pairs）
     seam_pairs = _seam_vertex_pairs(rig_layers, masks, canvas)
-    glue_info = (glue_seam_pairs(rig_layers, seam_pairs) if TARGETED_GLUE
+    glue_info = (glue_seam_strip(rig_layers, masks, canvas) if TARGETED_GLUE
                  else {"links": 0, "updated_last_pass": 0, "disabled": True})
     smoothing = {**smoothing, "seam_glue": glue_info,
                  "seam_pair_counts": {s["joint"]: len(s["pairs"]) for s in seam_pairs}}
