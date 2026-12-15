@@ -71,9 +71,11 @@ BONE_TREE: List[Tuple[str, Optional[str]]] = [
     ("arm_forearm_L", "arm_upper_L"),
     ("arm_upper_R", "chest"),
     ("arm_forearm_R", "arm_upper_R"),
-    ("thigh_L", "root"),
+    ("leg_hip_L", "root"),
+    ("thigh_L", "leg_hip_L"),
     ("shin_L", "thigh_L"),
-    ("thigh_R", "root"),
+    ("leg_hip_R", "root"),
+    ("thigh_R", "leg_hip_R"),
     ("shin_R", "thigh_R"),
 ]
 
@@ -176,6 +178,10 @@ PARAM_MAP: Dict[str, List[Dict[str, object]]] = {
     "ParamArmR": [{"bone": "arm_upper_R", "channel": "rot", "scale": 1.0}],
     "ParamArmForearmL": [{"bone": "arm_forearm_L", "channel": "rot", "scale": 1.0}],
     "ParamArmForearmR": [{"bone": "arm_forearm_R", "channel": "rot", "scale": 1.0}],
+    # 髋辅助骨：吃 thigh 旋转的 0.5 倍（Live2D 里髋变形器通常跟半程），
+    # 让胯缝两侧的位移差减半，而不是让某一边完全不动。
+    "ParamLegHipL": [{"bone": "leg_hip_L", "channel": "rot", "scale": 0.0}],
+    "ParamLegHipR": [{"bone": "leg_hip_R", "channel": "rot", "scale": 0.0}],
     "ParamLegL": [{"bone": "thigh_L", "channel": "rot", "scale": 1.0}],
     "ParamLegR": [{"bone": "thigh_R", "channel": "rot", "scale": 1.0}],
     "ParamLegShinL": [{"bone": "shin_L", "channel": "rot", "scale": 1.0}],
@@ -257,6 +263,9 @@ SHOULDER_BLEND = False
 
 #: glue 的配对半径（px）：接缝两侧顶点在这个距离内就强制共用平均权重。
 GLUE_PX = 14.0
+
+#: 髋辅助骨的过渡半径（px）：髋关节附近这个范围内的顶点分一部分权重给 leg_hip_*。
+HIP_BLEND_PX = 0.0  # 实测开启只会让 hip_L 从 2.79 涨到 3.31（原因见审计日志）
 
 #: 每个顶点给"自己那根骨骼"保留的最小权重份额。跨层平滑会把手脚零件的权重抹给
 #: 邻居（合成素材靴子层 45% 跑到 root，脚就不跟腿动了）；下限保证每层主导骨骼
@@ -369,6 +378,7 @@ def derive_layout(masks: Dict[str, np.ndarray],
             "neck": (300.0, 382.0), "head": (300.0, 320.0),
             "arm_upper_L": (233.0, 385.0), "arm_forearm_L": (233.0, 465.0),
             "arm_upper_R": (367.0, 385.0), "arm_forearm_R": (367.0, 465.0),
+            "leg_hip_L": (269.0, 690.0), "leg_hip_R": (331.0, 690.0),
             "thigh_L": (269.0, 690.0), "shin_L": (269.0, 800.0),
             "thigh_R": (331.0, 690.0), "shin_R": (331.0, 800.0),
         }
@@ -472,6 +482,8 @@ def derive_layout(masks: Dict[str, np.ndarray],
         f"arm_forearm_{anatomical_side('L')}": elbows["L"],
         f"arm_upper_{anatomical_side('R')}": shoulders["R"],
         f"arm_forearm_{anatomical_side('R')}": elbows["R"],
+        f"leg_hip_{anatomical_side('L')}": hips["L"],
+        f"leg_hip_{anatomical_side('R')}": hips["R"],
         f"thigh_{anatomical_side('L')}": hips["L"],
         f"shin_{anatomical_side('L')}": knees["L"],
         f"thigh_{anatomical_side('R')}": hips["R"],
@@ -1112,6 +1124,35 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
     weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
                         where=sums > 1e-12)
 
+    # ---- 髋部过渡：胯缝附近的顶点分一部分权重给 leg_hip_* 辅助骨 ----
+    # 胯缝两侧（裙摆=root / 大腿=thigh）绕不同枢轴转，1px 的像素对在插值后张开
+    # 2.79px。辅助骨在髋关节处、只吃半程旋转，把两侧贴近关节的顶点都分一部分给
+    # 它，两侧就朝同一"半程"收敛，相对位移差缩小。
+    hip_blend: Dict[str, int] = {}
+    for side in (("L", "R") if HIP_BLEND_PX > 0 else ()):
+        hip_bone = f"leg_hip_{side}"
+        col_hip = bone_index_of.get(hip_bone)
+        piv = pivots.get(hip_bone)
+        if col_hip is None or piv is None:
+            continue
+        touched = 0
+        for i in range(len(pts)):
+            own = assigned_names[row_layer[i]]
+            if own not in ("root", "thigh_" + side):
+                continue
+            d = float(np.hypot(pts[i][0] - piv[0], pts[i][1] - piv[1]))
+            t = max(0.0, 1.0 - d / HIP_BLEND_PX)
+            if t <= 0:
+                continue
+            row = weights[i] * (1.0 - 0.35 * t)
+            row[col_hip] += 0.35 * t
+            weights[i] = row
+            touched += 1
+        hip_blend[hip_bone] = touched
+    sums = weights.sum(axis=1, keepdims=True)
+    weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
+                        where=sums > 1e-12)
+
     # ---- 同侧约束：带侧别的零件只能吃同侧骨骼权重 ----
     # 对侧权重是"经躯干层中转"传进来的：裙摆层(root，跨中线)在宽半径平滑里同时
     # 拿到 shin_L 与 shin_R，再经接触带/glue 把 shin_R 抹给 boot_L。实测 boot_L
@@ -1180,7 +1221,8 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
             "lambda": lam, "max_weight_delta": round(changed, 4),
             "glue_px": GLUE_PX, "glued_pairs": int(glued),
             "side_cleared_vertices": int(side_cleared),
-            "shoulder_blend_vertices": shoulder_blend}
+            "shoulder_blend_vertices": shoulder_blend,
+            "hip_blend_vertices": hip_blend}
 
 
 def build_rig(

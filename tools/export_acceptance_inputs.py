@@ -65,6 +65,15 @@ def build_rig(rig: Dict[str, object]) -> Dict[str, object]:
             "default": 0.0,
             "max": float(spec.get("max", 1.0)),
         })
+    # 动作里出现的参数必须都在 model3 里声明，否则 motion_contract 判"未声明参数"。
+    # param_table 是权威表，但动作定义（rig["motions"]）可能引用表外参数，这里做并集。
+    declared = {p["id"] for p in parameters}
+    for part in (rig.get("motions") or {}).values():
+        for name in part:
+            if name not in declared:
+                parameters.append({"id": name, "min": -1.0, "default": 0.0, "max": 1.0})
+                declared.add(name)
+
     meshes = []
     canvas = rig["canvas"]
     for layer in rig["layers"]:
