@@ -497,6 +497,11 @@ class LayerEntry:
     #: 两者必须成对出现，否则视为证据缺失，不得宣称高质量。
     completion_method: Optional[str] = None
     completion_confidence: Optional[float] = None
+    #: 补全内容证据（与上面的方法先验分开）：本块补画的边界连续性与调色板
+    #: 一致性综合分，以及实际补画的洞面积。None = 没补画或旧产物没有该字段。
+    completion_content_score: Optional[float] = None
+    completion_boundary_score: Optional[float] = None
+    completion_hole_pixels: Optional[int] = None
     #: 拆分降级证据：部件无法按语义安全拆分时的原因原文（只导出候选，不算高质量）。
     split_warnings: List[str] = field(default_factory=list)
     split_limited: bool = False
@@ -527,6 +532,9 @@ class LayerEntry:
             "completed_pixels": int(self.completed_pixels),
             "completion_method": self.completion_method,
             "completion_confidence": self.completion_confidence,
+            "completion_content_score": self.completion_content_score,
+            "completion_boundary_score": self.completion_boundary_score,
+            "completion_hole_pixels": self.completion_hole_pixels,
             "split_warnings": list(self.split_warnings),
             "split_limited": bool(self.split_limited),
             "derived": bool(self.derived),
@@ -732,6 +740,21 @@ def build_manifest(
                     if isinstance(layer.get("completion_confidence"), (int, float))
                     else None
                 ),
+                completion_content_score=(
+                    float(layer["completion_content_score"])
+                    if isinstance(layer.get("completion_content_score"), (int, float))
+                    else None
+                ),
+                completion_boundary_score=(
+                    float(layer["completion_boundary_score"])
+                    if isinstance(layer.get("completion_boundary_score"), (int, float))
+                    else None
+                ),
+                completion_hole_pixels=(
+                    int(layer["completion_hole_pixels"])
+                    if isinstance(layer.get("completion_hole_pixels"), (int, float))
+                    else None
+                ),
                 split_warnings=[str(w) for w in (layer.get("split_warnings") or [])],
                 split_limited=bool(layer.get("split_limited", False)),
                 derived=canonical in DERIVED_PARTS,
@@ -869,6 +892,20 @@ def build_manifest(
         extra_warnings.append(
             "补全层缺少方法/可信度证据："
             + "、".join(entry.id for entry in completion_evidence_missing)
+        )
+    # 内容评分与方法先验分开记录后，低分不再被方法先验掩盖。只作为可核对的
+    # 警告，不改变 quality_ready 口径（阈值尚未用真实样本标定）。
+    low_content = [
+        entry for entry in completed_entries
+        if entry.completion_content_score is not None
+        and entry.completion_content_score < 0.35
+    ]
+    if low_content:
+        extra_warnings.append(
+            "补全内容评分偏低（边界/调色板证据不足）："
+            + "、".join(
+                f"{entry.id}={entry.completion_content_score:.2f}"
+                for entry in low_content)
         )
     # INV-A1/A2：拆分降级原因已随层写入；原因说明本身就是证据，不再一票否决，
     # 仅作提示（真正的高风险项走 manual_required / dishonest_evidence）。

@@ -46,6 +46,9 @@
 | AUD-012 | 播放器 | 全纹理失败仍返回 | P2 | 空画布无明确加载失败 | S，loadModel3 | 零层失败、部分降级提示 |
 | AUD-013 | PSD 合成 | composite alpha 合成差异，已修复并待宿主验收 | P1 | 回读merged图曾出现不透明alpha，背景比较易误判 | T，最新psd_audit_metrics.json | 强制merged alpha后复测逐层及merged透明度 |
 | AUD-014 | custom_model 接入层 | 单通道预处理广播越界、masks 通道索引静默、空部件静默放行，已修复 | P1 | 自定义分层模型契约失真或被 K-means 静默降级 | S/T，合成输入 14 项回归通过 | C=1 归一化裁通道、masks 清单校验+越界报错、过滤后空结果抛 ModelUnavailable |
+| AUD-015 | 网格三角化 | 多连通域被跨空隙桥接，已修复 | P1 | 透明区被大三角形覆盖、长宽比异常、权重跨空隙插值 | S/T，合成与真实图层对拍 | 按连通域补点、跨连通域三角形过滤 |
+| AUD-016 | 蒙皮权重 | 非有限顶点得到全 0 权重，已修复 | P1 | 顶点不属于任何骨骼却不报错 | S/T，NaN/Inf 与随机网格回归 | 非有限顶点退回 assigned=1，向量化保持契约 |
+| AUD-017 | 分层降级路径 | 推理 OOM 被当作无模型静默降级，已修复 | P1 | 大图得到坏分层且只留 warning | S/T，OOM 重试与失败传播回归 | 降采样有界重试、降级原因结构化留痕 |
 
 ## AUD-001 · P0 · PSD 创建失败被转换为成功
 
@@ -86,6 +89,8 @@
 - 证据等级为 S。
 
 ## AUD-004 · P1 · 学习式遮挡重建缺失且置信度未校准
+
+2026-12-15 增量：方法先验与内容评分已分开。`AmodalCompleter.content_evidence` 记录洞面积、边界连续性、调色板一致性与综合内容评分（`last_evidence`），Composer 与 `layer_manifest` 分别写出 `completion_content_score`/`completion_boundary_score`/`completion_hole_pixels`，方法先验 `completion_confidence` 语义不变。内容评分只作证据与低分警告（<0.35），未改 `quality_ready` 口径，阈值尚未用真实样本标定。学习式权重、真实推理与样本级质量评估仍未完成，状态保持 C。以下为原始记录。
 
 - 文件与函数为 `core/segment_engine/amodal.py:93` 的 `AmodalCompleter.complete`、第 190 行 `_diffusion_fill`、第 255 行 `_inpaint_pix2gestalt`。
 - 证据为第 274–283 行默认模型为空且加载仅占位，第 166–171 行选择 Laplace 或 Telea，第 197–200 行明确 Laplace 邻域均值算法，第 59–65 行为固定方法置信度。
@@ -227,3 +232,34 @@
 - 未触碰 `api/` Go 桥与既有未提交改动归属。
 - 验收为 `python -m pytest core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py -v` 14 项通过（含 C=3、BGR、多通道 masks、label_map 混合过滤回归），`python -m pytest core -q` 全量 16 通过，退出码 0。真实 ONNX 权重与宿主端到端仍待验证。
 - 状态为已实现待完整验证（B）。证据等级 S、T。
+
+## AUD-015 · P1 · 多连通域图层被跨空隙三角形桥接（已修复）
+
+- 文件与函数为 `live2d_builder/mesh/generator.py` 的 `MeshGenerator._contour_polylines`、`_subdivide_boundary`、`_build_delaunay`。
+- 证据：修复前 `_sample_contour` 把所有连通域的轮廓拉平成一个列表，`_subdivide_boundary` 把上一块末点接到下一块首点，沿空隙插出假顶点；Delaunay 再用这些顶点连出跨空隙三角形。两块 60×60 掩码实测空隙里多出 4 个顶点、12 条跨界三角形，透明区被覆盖 10912px，最大长宽比 48.4（阈值 20）。
+- 修复：轮廓按连通域分别返回并逐条补点；`_build_delaunay` 用 `cv2.connectedComponents` 给顶点标连通域，顶点分属不同连通域的三角形直接丢弃。
+- 验收：同输入透明区覆盖 10912→0px、最大长宽比 48.4→0.92、可见像素未覆盖仍为 0。真实样例 `docs/assets/layer_000.png` 透明区误覆盖 171425→64695px、最大长宽比 21529→16.61；`layer_008.png` 214409→3809px、1190→6.96。回归见 `live2d_builder/mesh/test_mesh_quality.py`。
+- 状态 A（限所列合成与三个真实图层样例）；真实角色整模与 Cubism 宿主视觉验收仍待补。证据等级 S、T。
+
+## AUD-016 · P1 · 非有限网格顶点得到全 0 蒙皮权重（已修复）
+
+- 文件与函数为 `live2d_builder/mesh/generator.py` 的 `MeshGenerator.compute_bone_weights`。
+- 证据：顶点坐标为 NaN/Inf 时距离为 NaN，倒数分配的总和被判为非法，整行权重保持 0，破坏「每行和为 1」契约且不报错。复现输入 `[[NaN,10],[5,5],[20,20]]` 修复前首行 `[0.0, 0.0]`。
+- 修复：距离与分配改为向量化计算，非有限顶点退回 assigned 骨骼独占（权重 1.0），其余语义（枢轴重合平均分配、父骨骼缺席）不变。
+- 验收：同输入首行 `[1.0, 0.0]`、所有行和为 1；400 顶点随机网格与旧逐顶点实现最大差 2.2e-16；5000 顶点耗时 0.0084s→0.0017s。回归见 `live2d_builder/bones/test_bone_weights.py`。
+- 状态 A（限权重函数契约与等价性）；真实导出与宿主变形验收另计。证据等级 S、T。
+
+## AUD-017 · P1 · 分层后端 OOM 被当作「无模型」静默降级（已修复）
+
+- 文件与函数为 `core/segment_engine/semantic.py` 的 `SemanticSegmenter.segment`、`_segment_isnet`、`_segment_sam`、`_segment_rembg`、`_run_backend_with_oom_retry`。
+- 证据：后端推理的 `except Exception` 把 `MemoryError` 一并吞掉并返回空掩码，随后静默走 HSV 颜色启发式；日志只有 warning，调用方与清单无法区分「缺权重」与「推理爆内存」。
+- 修复：`MemoryError` 单独传播，按 0.5/0.25 比例降采样重试并最近邻放大掩码；重试成功记录 `oom_retry` 与比例，全部失败抛出 `MemoryError`。缺权重、推理异常、无掩码、分类失败分别记录 `model_unavailable`/`backend_error`/`no_masks`/`classify_error`，`layer()` 返回值新增 `degradation`。
+- 验收：合成 64×48 输入首轮 OOM、半分辨率成功的用例得到原尺寸掩码与 `oom_retry`；始终 OOM 时抛 `MemoryError`；通用异常仍降级但保留原因。回归见 `core/segment_engine/test_semantic_degradation.py`。
+- 状态 A（限合成输入与接口契约）；真实大图与 GPU 显存耗尽场景待验。证据等级 S、T。
+
+## 2026-12-15 · 大图 K-means 峰值内存
+
+- 文件与函数为 `core/segment_engine/kmeans.py` 的 `KMeansLayerer.layer`、`_sklearn_kmeans`。
+- 变更：不透明像素保持 uint8，仅在采样与 `predict` 分块（`PREDICT_CHUNK=262144`）内转 float64；标签与旧全量实现逐位一致。
+- 验收：1500×2600（3.9MP）合成 RGBA、k=12，`tracemalloc` 峰值 171.7MB→93.0MB（-46%），层数同为 12，耗时 7.85s→7.68s；300k 像素标签与旧实现完全一致。回归见 `core/segment_engine/test_kmeans_memory.py`。
+- 状态 A（限该合成尺寸与内存口径）；16MP 真实立绘与宿主内存峰值待补。证据等级 S、T。

@@ -100,8 +100,11 @@ class KMeansLayerer:
         alpha = img_array[:, :, 3]
         opaque_mask = alpha > self.alpha_threshold
 
-        # Get opaque pixels for clustering
-        rgb_pixels = img_array[opaque_mask][:, :3].astype(np.float64)
+        # Get opaque pixels for clustering。保持 uint8：一张 16MP 立绘有
+        # 约 1200 万不透明像素，先转 float64 就是 288MB 的整幅副本；转成
+        # float64 只在采样/预测的当前分块里做（见 ``_sklearn_kmeans``），
+        # 峰值内存与图片面积解耦成「一块」的量级。
+        rgb_pixels = img_array[:, :, :3][opaque_mask]
 
         if len(rgb_pixels) == 0:
             log.warning("No opaque pixels found in image")
@@ -276,8 +279,17 @@ class KMeansLayerer:
 
     # --------------------------------------------------------------- internal
 
+    #: ``predict`` 每次处理的像素数。``sklearn`` 的 ``predict`` 会按整块输入
+    #: 做 ``check_array``，大图上传入全部像素等于再复制一份整幅 float64 数据。
+    #: 分块后单块只占 ``PREDICT_CHUNK * 3 * 8`` 字节（默认约 6MB）。
+    PREDICT_CHUNK = 262_144
+
     def _sklearn_kmeans(self, pixels: np.ndarray, k: int) -> np.ndarray:
-        """Run sklearn KMeans clustering on an ``(N, 3)`` float64 array."""
+        """Run sklearn KMeans clustering on an ``(N, 3)`` array.
+
+        ``pixels`` 可以是 uint8（生产路径）或 float64（旧调用）；
+        拟合与预测都在局部转成 float64，标签与旧实现逐位一致。
+        """
         log.debug(f"Running sklearn KMeans with k={k}, n_pixels={len(pixels)}")
         max_pixels = 100_000
         if len(pixels) > max_pixels:
@@ -285,15 +297,22 @@ class KMeansLayerer:
             # 会采到不同子集，KMeans 标签随之变化 —— 表现为"链路跑通了，但
             # 每次产物不一样"，是最难排查的一类不稳定。
             indices = np.linspace(0, len(pixels) - 1, max_pixels).astype(np.int64)
-            sample_pixels = pixels[indices]
+            sample_pixels = np.asarray(pixels[indices], dtype=np.float64)
         else:
-            sample_pixels = pixels
+            sample_pixels = np.asarray(pixels, dtype=np.float64)
             indices = None
 
         kmeans = SKLearnKMeans(n_clusters=k, random_state=42, n_init=10, max_iter=100)
         kmeans.fit(sample_pixels)
-        labels = kmeans.predict(pixels) if indices is not None else kmeans.labels_
-        return labels.astype(np.int32)
+        if indices is None:
+            return kmeans.labels_.astype(np.int32)
+
+        labels = np.empty(len(pixels), dtype=np.int32)
+        for start in range(0, len(pixels), self.PREDICT_CHUNK):
+            chunk = np.asarray(
+                pixels[start:start + self.PREDICT_CHUNK], dtype=np.float64)
+            labels[start:start + len(chunk)] = kmeans.predict(chunk)
+        return labels
 
     def _simple_quantization(self, pixels: np.ndarray, k: int) -> np.ndarray:
         """Fallback color quantization when sklearn is not available."""

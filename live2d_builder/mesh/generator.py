@@ -282,13 +282,12 @@ class MeshGenerator:
 
         vertices: List[Tuple[float, float]] = []
 
-        # Dense contour
-        boundary_pts = self._sample_contour(
-            mask, target_spacing=contour_spacing, include_tiny=full_coverage)
-        vertices.extend(boundary_pts)
-
-        # Subdivided boundary (insert extra points between consecutive contour pts)
-        vertices = self._subdivide_boundary(vertices, target_spacing=contour_spacing)
+        # Dense contour —— 按连通域逐条补点，绝不跨块连线（见
+        # ``_contour_polylines`` 的说明）。
+        for line in self._contour_polylines(
+                mask, target_spacing=contour_spacing, include_tiny=full_coverage):
+            vertices.extend(
+                self._subdivide_boundary(line, target_spacing=contour_spacing))
 
         # Hexagonal staggered interior grid (borrowed from Cubism auto-mesh):
         # odd rows offset half a step, row spacing = step*sqrt(3)/2. Delaunay of a
@@ -391,40 +390,42 @@ class MeshGenerator:
             return {"bone_names": [assigned_bone],
                     "weights": [[1.0]] * len(vertices)}
 
-        weights: List[List[float]] = []
-        for x, y in vertices:
-            x, y = float(x), float(y)
-            # 距离为 0 => 该骨骼独占（其余骨骼分文不取）；否则按距离倒数分配。
-            at_pivot = []
-            dists = []
-            for pivot in pivots:
-                if pivot is None:
-                    at_pivot.append(False)
-                    dists.append(float("inf"))
-                    continue
-                d = math.hypot(x - pivot[0], y - pivot[1])
-                if d <= 1e-9:
-                    at_pivot.append(True)
-                    dists.append(0.0)
-                else:
-                    at_pivot.append(False)
-                    dists.append(d)
+        points = np.asarray(vertices, dtype=float).reshape(-1, 2)
+        n = len(points)
+        finite = np.isfinite(points).all(axis=1)
+        # 逐骨骼距离；缺席的枢轴保持 inf（不参与分配）。
+        dists = np.full((n, len(names)), np.inf, dtype=float)
+        for j, pivot in enumerate(pivots):
+            if pivot is None:
+                continue
+            with np.errstate(invalid="ignore", over="ignore"):
+                dists[:, j] = np.hypot(points[:, 0] - pivot[0],
+                                       points[:, 1] - pivot[1])
+        dists[~finite] = np.inf
 
-            row = [0.0] * len(names)
-            if any(at_pivot):
-                # 多个枢轴重合（父子骨骼同点）时平均分配，仍严格和为 1。
-                hit = [i for i, flag in enumerate(at_pivot) if flag]
-                share = 1.0 / len(hit)
-                for i in hit:
-                    row[i] = share
-            else:
-                inv = [0.0 if math.isinf(d) else 1.0 / d for d in dists]
-                total = sum(inv)
-                if total > 0.0 and math.isfinite(total):
-                    row = [v / total for v in inv]
-            weights.append(row)
+        # 距离为 0 => 该骨骼独占；多个枢轴重合（父子骨骼同点）时平均分配。
+        at_pivot = dists <= 1e-9
+        hit_count = at_pivot.sum(axis=1)
+        weights = np.zeros((n, len(names)), dtype=float)
+        pinned = hit_count > 0
+        weights[pinned] = (at_pivot[pinned]
+                           / hit_count[pinned, None].astype(float))
 
-        return {"bone_names": names, "weights": weights}
+        inv = np.zeros_like(dists)
+        np.divide(1.0, dists, out=inv,
+                  where=np.isfinite(dists) & (dists > 1e-9))
+        total = inv.sum(axis=1)
+        assign = (~pinned) & np.isfinite(total) & (total > 0.0)
+        weights[assign] = inv[assign] / total[assign, None]
+
+        # 非有限顶点（NaN/Inf 坐标）无法算距离：退回「整点跟随 assigned」。
+        # 以前这种行会留下全 0 权重 —— 归一化契约（每行和为 1）被破坏，
+        # 导出侧拿到一个既不属于任何骨骼、又不报错的顶点。
+        weights[~finite] = 0.0
+        weights[~finite, 0] = 1.0
+
+        return {"bone_names": names,
+                "weights": weights.tolist()}
 
     # ------------------------------------------------------------------
     # Mesh quality validation
@@ -532,22 +533,36 @@ class MeshGenerator:
             return None, None, []
         return result["vertices"], result["vertices_norm"], result["indices"]
 
-    def _sample_contour(
+    def _contour_polylines(
         self, mask: np.ndarray, target_spacing: Optional[int] = None,
         include_tiny: bool = False,
-    ) -> List[Tuple[float, float]]:
-        """Sample points along the alpha contour using OpenCV findContours."""
+    ) -> List[List[Tuple[float, float]]]:
+        """按**连通域**返回轮廓折线，每条折线单独闭合。
+
+        分开返回而不是拉平成一个大列表：一个图层常有多块互不相连的像素
+        （双马尾、左右手、分离的饰品）。拉平之后 ``_subdivide_boundary``
+        会把上一块的末点接到下一块的首点，沿两块之间的透明空隙插出一串
+        假顶点——实测两块 60×60 方块之间凭空多出 4 个顶点，Delaunay 再
+        用它们和两侧顶点连成跨空隙的大三角形（透明区被盖 10912px，
+        最大长宽比 48.4）。按折线分别补点后，每块只在自己的轮廓上加点。
+        """
         spacing = target_spacing or self.contour_spacing
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        pts: List[Tuple[float, float]] = []
+        binary = np.asarray(mask)
+        if binary.dtype != np.uint8:
+            binary = (binary > 0).astype(np.uint8)
+        contours, _ = cv2.findContours(
+            binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        lines: List[List[Tuple[float, float]]] = []
         for cnt in contours:
             cnt = cnt.squeeze()
             if cnt.ndim < 2 or len(cnt) < 3:
                 if include_tiny:
                     # 单像素 / 两像素的小岛：以前整块跳过，岛上的像素永远不在网格里。
                     # 逐点记下像素中心；单点小岛自成一个顶点，由 complete_coverage 接住。
-                    for pt in cnt.reshape(-1, 2):
-                        pts.append((float(pt[0]), float(pt[1])))
+                    pts = [(float(pt[0]), float(pt[1]))
+                           for pt in cnt.reshape(-1, 2)]
+                    if pts:
+                        lines.append(pts)
                 continue
             arclen = cv2.arcLength(cnt, True)
             if arclen <= 0:
@@ -557,9 +572,26 @@ class MeshGenerator:
             approx = cv2.approxPolyDP(cnt, eps_px, True).squeeze()
             if approx.ndim == 1:
                 approx = approx[np.newaxis, :]
-            for pt in approx:
-                pts.append((float(pt[0]), float(pt[1])))
-        return pts
+            pts = [(float(pt[0]), float(pt[1])) for pt in approx]
+            if pts:
+                lines.append(pts)
+        return lines
+
+    def _sample_contour(
+        self, mask: np.ndarray, target_spacing: Optional[int] = None,
+        include_tiny: bool = False,
+    ) -> List[Tuple[float, float]]:
+        """Sample points along the alpha contour using OpenCV findContours.
+
+        返回值是拉平后的点集（旧调用方的契约）。需要保留连通域边界的
+        调用方请用 :meth:`_contour_polylines`。
+        """
+        return [
+            point
+            for line in self._contour_polylines(
+                mask, target_spacing=target_spacing, include_tiny=include_tiny)
+            for point in line
+        ]
 
     @staticmethod
     def _subdivide_boundary(
@@ -672,6 +704,35 @@ class MeshGenerator:
             "height": mesh["height"],
         }
 
+    @staticmethod
+    def _vertex_component_labels(
+        points: np.ndarray, components: np.ndarray, radius: int = 2,
+    ) -> np.ndarray:
+        """给每个顶点标上它所属的掩码连通域 id（0 = 附近没有掩码像素）。
+
+        顶点按最近像素取标签，再在 ``radius`` 邻域里兜底：轮廓点落在掩码
+        像素中心，可以直接命中；``_subdivide_boundary`` 插出来的点可能落在
+        两个轮廓点连线的像素上，邻域查找能把它归到同一块。
+        """
+        h, w = components.shape
+        xi = np.clip(np.rint(points[:, 0]).astype(int), 0, w - 1)
+        yi = np.clip(np.rint(points[:, 1]).astype(int), 0, h - 1)
+        labels = components[yi, xi].astype(int)
+        unknown = labels == 0
+        for dy in range(-radius, radius + 1):
+            if not unknown.any():
+                break
+            for dx in range(-radius, radius + 1):
+                if dy == 0 and dx == 0:
+                    continue
+                sy = np.clip(yi + dy, 0, h - 1)
+                sx = np.clip(xi + dx, 0, w - 1)
+                values = components[sy, sx]
+                take = unknown & (values > 0)
+                labels[take] = values[take]
+                unknown &= ~take
+        return labels
+
     def _build_delaunay(
         self,
         vertices: List[Tuple[float, float]],
@@ -708,6 +769,18 @@ class MeshGenerator:
             log.debug(f"Delaunay failed ({exc}); returning empty mesh")
             return self._empty_mesh(w, h)
 
+        # 连通域过滤：Delaunay 只认点集，会把互不相连的两块（双马尾、左右手、
+        # 分离饰品）用跨越透明空隙的三角形连起来；只要三角形各压到 1 个不透明
+        # 像素，``keep_touching`` 就会保留它。实测两块 60×60 方块被 12 条跨界
+        # 大三角形桥接（最大长宽比 48.4、透明区被盖 10912px），变形时顶点权重
+        # 还会跨空隙插值。顶点分属不同连通域就丢弃该三角形。
+        n_components, component_map = cv2.connectedComponents(
+            np.asarray(mask).astype(np.uint8), connectivity=8)
+        vertex_components: Optional[np.ndarray] = None
+        if int(n_components) > 2:  # 背景 + 至少两块前景
+            vertex_components = self._vertex_component_labels(pts, component_map)
+
+        cross_component_skipped = 0
         # Keep only triangles whose centroid is inside mask
         if self.FILTER_PAD_PX > 0:
             k = 2 * self.FILTER_PAD_PX + 1
@@ -725,6 +798,12 @@ class MeshGenerator:
         if len(xs):
             opaque_box = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
         for t in tri.simplices:
+            if vertex_components is not None:
+                owned = {int(vertex_components[i]) for i in t
+                         if vertex_components[i] > 0}
+                if len(owned) > 1:
+                    cross_component_skipped += 1
+                    continue
             a, b, c = pts[t]
             area2 = abs((b[0] - a[0]) * (c[1] - a[1]) -
                         (b[1] - a[1]) * (c[0] - a[0]))
@@ -740,6 +819,10 @@ class MeshGenerator:
                     keep_touching and opaque_box is not None
                     and self._touches_opaque(pts[t], mask, opaque_box)):
                 kept.append((int(t[0]), int(t[1]), int(t[2])))
+        if cross_component_skipped:
+            log.debug(
+                f"mesh: dropped {cross_component_skipped} triangles bridging "
+                f"disconnected mask components")
 
         # Normalise to [0,1]
         if w > 0 and h > 0:
@@ -785,20 +868,26 @@ class MeshGenerator:
         return bool(np.any(self._raster_triangle(tri, (x0, y0), sub.shape) & sub))
 
     def coverage_mask(self, mesh: Dict, shape: Tuple[int, int]) -> np.ndarray:
-        """网格三角形盖住的像素（1/0 图，像素中心判定）。"""
+        """网格三角形盖住的像素（1/0 图，像素中心判定）。
+
+        每个三角形直接画进同一张画布，不再逐三角形分配子画布、再把切片
+        OR 回去。坐标按 ``COVERAGE_SHIFT`` 放大交给 ``shift`` 解释，与
+        :meth:`_raster_triangle` 的像素中心判定逐位一致（有回归测试对拍）。
+
+        注意**不能**把所有三角形放进一次 ``cv2.fillPoly`` 调用：多轮廓
+        fillPoly 用的是 even-odd 规则，三角形之间的重叠会互相抵消（实测
+        60 个随机三角形少覆盖 20%）。逐次调用是并集，才是网格覆盖的语义。
+        """
         cover = np.zeros(shape, dtype=np.uint8)
-        h, w = shape
+        if not len(mesh.get("indices") or []):
+            return cover
         verts = np.asarray(mesh["vertices"], dtype=float)
+        scale = float(1 << self.COVERAGE_SHIFT)
         for idx in mesh["indices"]:
-            tri = verts[list(idx)]
-            x0 = max(0, int(math.floor(float(tri[:, 0].min()))))
-            y0 = max(0, int(math.floor(float(tri[:, 1].min()))))
-            x1 = min(w - 1, int(math.ceil(float(tri[:, 0].max()))))
-            y1 = min(h - 1, int(math.ceil(float(tri[:, 1].max()))))
-            if x0 > x1 or y0 > y1:
-                continue
-            cover[y0:y1 + 1, x0:x1 + 1] |= self._raster_triangle(
-                tri, (x0, y0), (y1 - y0 + 1, x1 - x0 + 1))
+            poly = np.round(verts[list(idx)] * scale).astype(
+                np.int32).reshape(-1, 1, 2)
+            cv2.fillPoly(cover, [poly], 1, lineType=cv2.LINE_8,
+                         shift=self.COVERAGE_SHIFT)
         return cover
 
     def _gap_mask(self, mask: np.ndarray, mesh: Dict) -> np.ndarray:

@@ -11,7 +11,7 @@ pix2gestalt-style model.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 from PIL import Image
@@ -65,6 +65,11 @@ class AmodalCompleter:
         "unknown": 0.0,
     }
 
+    #: 边界色差达到这个 RGB 均值绝对差时，边界连续性记为 0。
+    BOUNDARY_TOLERANCE = 48.0
+    #: 调色板一致性的通道余量下限（可见区通道跨度很窄时也要留出抗锯齿余量）。
+    PALETTE_MARGIN = 16
+
     def __init__(self, device: str = "auto") -> None:
         """Initialize the completer.
 
@@ -77,6 +82,10 @@ class AmodalCompleter:
         #: 最近一次 :meth:`complete` 实际使用的补画方法（供 composer 记入
         #: manifest；``None`` 表示还没调用过）。
         self.last_method: Optional[str] = None
+        #: 最近一次补画的**内容证据**：洞面积、边界连续性、调色板一致性与
+        #: 综合内容评分。与 ``COMPLETION_CONFIDENCE``（方法先验）分开记录：
+        #: 先验说明「这个方法一般多可信」，这里说明「这一块补得怎么样」。
+        self.last_evidence: Optional[Dict] = None
         log.debug(f"AmodalCompleter ready (cv2={HAS_CV2}, torch={HAS_TORCH}, device={self.device})")
 
     @staticmethod
@@ -125,10 +134,19 @@ class AmodalCompleter:
         if occ.shape != (h, w):
             raise ValueError(f"occluded_mask shape {occ.shape} != image shape {(h, w)}")
 
+        self.last_evidence = None
         # Nothing to fill
         if not occ.any():
             log.debug("complete: no occluded pixels; returning image unchanged")
             self.last_method = "none"
+            self.last_evidence = {
+                "method": "none",
+                "hole_pixels": 0,
+                "visible_pixels": int(vis.sum()),
+                "boundary_score": None,
+                "palette_score": None,
+                "content_score": None,
+            }
             return image
 
         target_pixels = vis | occ
@@ -183,7 +201,72 @@ class AmodalCompleter:
 
         out_alpha = np.where(target_pixels, 255, 0).astype(np.uint8)
         out = np.dstack([out_rgb, out_alpha])
+
+        evidence = self.content_evidence(rgb, vis, occ)
+        evidence["method"] = self.last_method
+        self.last_evidence = evidence
         return Image.fromarray(out, "RGBA")
+
+    @classmethod
+    def content_evidence(
+        cls,
+        filled_rgb: np.ndarray,
+        visible_mask: np.ndarray,
+        occluded_mask: np.ndarray,
+    ) -> Dict:
+        """给「这一块补得怎么样」打分，与方法先验分开。
+
+        为什么需要：``COMPLETION_CONFIDENCE`` 只按方法名给固定分（学习式 0.9、
+        Telea 0.6……），同一方法在平涂小洞和复杂遮挡上得分完全一样，既不能
+        用于交付判断，也无法暴露补画失败。这里只看补画结果本身：
+
+        * ``boundary_score``：洞内侧一圈与洞外可见一圈的**平均色差**。补画的
+          边界应该和四周衔接；色差越大越可能是错色/条纹。
+        * ``palette_score``：补出来的像素有多少落在可见区颜色范围（含余量）
+          之外。整块灰底、越界色渗出都会在这里掉分。
+        * ``content_score``：两者加权（各 0.6 / 0.4，边界缺失时只用调色板）。
+
+        分数不代表语义正确（那需要真实学习式补全与标注评估），但它把「方法
+        先验」和「本块内容证据」分成了两个可独立核对的字段。
+        """
+        vis = np.asarray(visible_mask, dtype=bool)
+        occ = np.asarray(occluded_mask, dtype=bool)
+        rgb = np.asarray(filled_rgb)
+        evidence: Dict = {
+            "hole_pixels": int(occ.sum()),
+            "visible_pixels": int(vis.sum()),
+            "boundary_score": None,
+            "palette_score": None,
+            "content_score": None,
+        }
+        if not occ.any() or not vis.any():
+            return evidence
+
+        filled = rgb[occ].astype(np.float32)
+        known = rgb[vis].astype(np.float32)
+        if HAS_CV2:
+            kernel = np.ones((3, 3), np.uint8)
+            ring_out = cv2.dilate(occ.astype(np.uint8), kernel).astype(bool) & vis
+            ring_in = cv2.dilate(vis.astype(np.uint8), kernel).astype(bool) & occ
+            if ring_out.any() and ring_in.any():
+                delta = float(np.abs(rgb[ring_in].astype(np.float32).mean(axis=0)
+                                     - rgb[ring_out].astype(np.float32).mean(axis=0)).mean())
+                evidence["boundary_score"] = round(
+                    max(0.0, 1.0 - delta / cls.BOUNDARY_TOLERANCE), 4)
+
+        low = known.min(axis=0)
+        high = known.max(axis=0)
+        margin = np.maximum(cls.PALETTE_MARGIN, (high - low) * 0.15)
+        outside = ((filled < low - margin) | (filled > high + margin)).any(axis=1)
+        evidence["palette_score"] = round(1.0 - float(outside.mean()), 4)
+
+        boundary = evidence["boundary_score"]
+        palette = evidence["palette_score"]
+        if boundary is None:
+            evidence["content_score"] = palette
+        else:
+            evidence["content_score"] = round(0.6 * boundary + 0.4 * palette, 4)
+        return evidence
 
     # --------------------------------------------------------------- internal
 

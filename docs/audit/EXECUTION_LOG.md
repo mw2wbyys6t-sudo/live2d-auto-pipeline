@@ -434,3 +434,21 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 命令与退出码 | python -m pytest core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py -v → 14 passed，退出码 0；python -m pytest core -q → 16 passed，退出码 0 |
 | 保留归属 | runner.py 的 git 状态仅为行尾差异，semantic.py 既有未提交 diff（orphan_assign/underlay 透传）未触碰；api/ Go 桥与缺权重/推理失败回退策略未改动 |
 | 待验证 | 真实权重端到端（本机无权重）、宿主 workflow 失败传播表现 |
+
+## 2026-12-15 · 分层与网格绑定模块增量（分层后端 / 网格三角化 / 蒙皮权重）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5，临时 venv；numpy 2.5.3、opencv-python-headless 4.13.0、scikit-learn、pytest；未使用 GPU、未下载模型权重。psd-tools 镜像最高 1.18.0，低于仓库要求的 >=1.26.0，故本次不把 PSD 用例计入结论 |
+| 基线 | `python -m pytest core/segment_engine core/custom_model -q` → 31 passed，退出码 0 |
+| 网格多连通域 | 复现：两块 60×60 掩码，修复前轮廓被当成一条折线，空隙里插出 4 个假顶点，Delaunay 产生 12 条跨空隙三角形；透明区被覆盖 10912px，最大长宽比 48.4。修复后同输入：透明区覆盖 0px、最大长宽比 0.92、三角形 91→50、可见像素未覆盖仍为 0。真实样例 `docs/assets/layer_000.png`：透明区误覆盖 171425→64695px、最大长宽比 21529→16.61、耗时 2.05s→1.19s；`layer_008.png` 214409→3809px、1190→6.96、0.72s→0.31s。三例 uncovered 均为 0 |
+| 网格光栅化 | 共享画布逐三角形 fillPoly 与旧「子画布+OR」逐像素一致（回归用例对拍 40 顶点/60 三角形）。注意多轮廓一次 fillPoly 为 even-odd，会抵消重叠，已写入实现注释。`layer_000.png` 9780 三角形覆盖检测 0.133s→0.055s |
+| 真实产物端到端 | `docs/assets/demo_input.png` 经 KMeansLayerer k=12 生成 12 张真实分层 PNG（600×900），再逐层跑 `generate_combined_mesh`。旧实现：透明区误覆盖 2867833px、244604 三角形、最大长宽比 15604.77、30.61s；新实现：307489px、106838 三角形、374.2、8.88s；两组可见像素未覆盖均为 0。12 层 KMeans 结果经 `build_manifest` 成功写出，rig_ready/quality_ready 均为 false（颜色聚类按既有规则不可绑定，符合预期） |
+| 蒙皮权重 | 非有限顶点（NaN/Inf）修复前得到全 0 权重行（和=0）；修复后退回 assigned=1，所有行和为 1。向量化结果与旧逐顶点实现最大差 2.2e-16；5000 顶点 0.0084s→0.0017s |
+| K-means 大图内存 | 3.9MP（1500×2600）合成 RGBA，k=12：`tracemalloc` 峰值 171.7MB→93.0MB（-46%），层数同为 12，耗时 7.85s→7.68s。标签与旧「全量 float64 一次 predict」逐位一致（300k 像素回归） |
+| 分层降级路径 | 后端推理 `MemoryError` 现在按 0.5/0.25 降采样重试并把掩码放大回原尺寸；重试成功记录 `oom_retry` 与比例，全部失败抛 `MemoryError` 而不再静默退 HSV。缺权重/推理异常/无掩码/分类失败分别记录 `model_unavailable`/`backend_error`/`no_masks`/`classify_error`，`layer()` 返回值新增 `degradation` 字段 |
+| 遮挡补全证据 | `AmodalCompleter` 新增 `last_evidence`：洞面积、边界连续性、调色板一致性、内容评分；`COMPLETION_CONFIDENCE` 方法先验语义保持不变。Composer 写 `completion_content_score`/`completion_boundary_score`/`completion_hole_pixels`，清单新增对应字段并对 <0.35 的内容评分写警告（未改 quality_ready 口径）。合成器实测 hair_back 被 face 遮挡时 `completed=True` 且内容评分为有限值 |
+| 新增测试 | `live2d_builder/mesh/test_mesh_quality.py`（5）、`live2d_builder/bones/test_bone_weights.py`（4）、`core/segment_engine/test_kmeans_memory.py`（4）、`core/segment_engine/test_semantic_degradation.py`（7）、`core/segment_engine/test_amodal_evidence.py`（5） |
+| 命令与退出码 | `python -m pytest core/segment_engine core/custom_model live2d_builder scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → 73 passed、4 subtests passed，退出码 0。`python3 -m py_compile` 六个改动文件退出码 0 |
+| 未纳入结论 | 完整 `core` 套件中 `core/psd/test_edited_psd.py` 因本机 psd-tools 1.18.0 与仓库要求 >=1.26.0 不匹配而失败（merged alpha 私有 API 行为差异），与本次改动无关。未跑 Go、TS、桌面宿主、真实 ONNX/SAM2 推理与 Cubism 宿主验收 |
+| 未完成 | 学习式遮挡重建（pix2gestalt 权重与推理）、复杂遮挡样本级评估、真实角色图的网格/绑定端到端验收、`_build_delaunay` 少量极端细长三角形的质量上限 |

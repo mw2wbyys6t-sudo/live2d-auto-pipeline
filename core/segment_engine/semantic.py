@@ -102,6 +102,10 @@ class SemanticSegmenter:
         "accessories",
     ]
 
+    #: 后端推理抛 ``MemoryError`` 时的降采样重试比例（相对原图长边）。
+    #: 只在**模型已经加载**、推理阶段放不下时触发；缺权重仍走原有降级路径。
+    OOM_RETRY_SCALES: Tuple[float, ...] = (0.5, 0.25)
+
     def __init__(self, device: str = "auto", model_type: str = "isnet") -> None:
         #: 用户侧的原始请求（"auto" / "cpu" / "cuda"）。:meth:`_ort_providers`
         #: 用它区分「auto 可以上 GPU」与「明确要 CPU」，不能被解析后的值代替。
@@ -132,6 +136,11 @@ class SemanticSegmenter:
         self._face_box: Optional[Tuple[int, int, int, int]] = None
         #: 模型加载时确定的前景来源（模型只加载一次，跨多次 segment 复用）
         self._fg_source = "none"
+        #: 最近一次运行的降级事实（模型缺失 / 推理异常 / 大图 OOM 重试）。
+        #: 形如 ``{"kind": "model_unavailable", "backend": "isnet", "detail": ...}``。
+        #: 与 ``_last_was_fallback`` 不同：那个只说「结果是不是颜色启发式」，
+        #: 这个说明**为什么**降级，供 workflow / manifest 如实记录。
+        self._last_degradation: Optional[Dict[str, Any]] = None
         log.info(f"SemanticSegmenter initialized (backend={self.model_type}, device={self.device})")
 
     def _resolve_backend(self, model_type: str) -> str:
@@ -323,21 +332,39 @@ class SemanticSegmenter:
         self._last_was_fallback = False
         self._last_was_fg_gated = False
         self._last_fg_synthesised = False
-        try:
-            if self.model_type == "isnet":
-                masks = self._segment_isnet(image)
-            elif self.model_type == "sam":
-                masks = self._segment_sam(image)
-            elif self.model_type == "rembg":
-                masks = self._segment_rembg(image)
-            else:
-                log.warning(f"Unknown model_type '{self.model_type}'; falling back")
-        except Exception as exc:
-            log.warning(f"Backend '{self.model_type}' failed: {exc}")
+        self._last_degradation = None
+        runner = self._backend_runner()
+        if runner is None:
+            log.warning(f"Unknown model_type '{self.model_type}'; falling back")
+            self._last_degradation = {
+                "kind": "unknown_backend",
+                "backend": self.model_type,
+                "detail": "未登记的后端名，按颜色启发式处理",
+            }
+        else:
+            try:
+                masks = self._run_backend_with_oom_retry(runner, image)
+            except MemoryError:
+                # 大图连降采样重试都放不下：不再悄悄用颜色启发式冒充分层，
+                # 让调用方拿到真实失败。降级事实已经写进 _last_degradation。
+                raise
+            except Exception as exc:
+                self._last_degradation = {
+                    "kind": "backend_error",
+                    "backend": self.model_type,
+                    "detail": f"{type(exc).__name__}: {exc}",
+                }
+                log.warning(f"Backend '{self.model_type}' failed: {exc}")
 
         if not masks:
             log.info("No learned masks produced; using HSV color fallback")
             self._last_was_fallback = True
+            if self._last_degradation is None:
+                self._last_degradation = {
+                    "kind": "no_masks",
+                    "backend": self.model_type,
+                    "detail": "后端没有产出任何掩码",
+                }
             return self._fallback_color_segment(image)
 
         if len(masks) == 1 and str(masks[0].get("label", "")) == "foreground":
@@ -368,6 +395,11 @@ class SemanticSegmenter:
             try:
                 parts = self._classify_masks_anime(masks, np.array(image.convert("RGB")))
             except Exception as exc:
+                self._last_degradation = {
+                    "kind": "classify_error",
+                    "backend": self.model_type,
+                    "detail": f"掩码分类失败: {type(exc).__name__}: {exc}",
+                }
                 log.warning(f"Mask classification failed ({exc}); using fallback")
                 self._last_was_fallback = True
                 return self._fallback_color_segment(image)
@@ -485,6 +517,8 @@ class SemanticSegmenter:
                 "layer_count": 0,
                 "k_clusters": 0,
                 "segmentation_mask": None,
+                # 真实降级原因（模型缺失 / 推理异常 / OOM 重试 / 无掩码）。
+                "degradation": getattr(self, "_last_degradation", None),
             }
 
         # 2. Use LayerComposer to do amodal completion + ordered PNG export
@@ -568,6 +602,8 @@ class SemanticSegmenter:
             "guide_path": str(guide_path) if guide_path.exists() else None,
             # 眉毛是否适用于这份源素材的可复核证据（见 _eyebrow_evidence_of）。
             "eyebrow_evidence": getattr(self, "_eyebrow_evidence", None),
+            # 真实降级原因（模型缺失 / 推理异常 / OOM 重试 / 无掩码）。
+            "degradation": getattr(self, "_last_degradation", None),
         }
 
     def _direct_mask_export(
@@ -702,6 +738,11 @@ class SemanticSegmenter:
             "install the anime-segmentation package."
         )
         self._model = None
+        self._last_degradation = {
+            "kind": "model_unavailable",
+            "backend": "isnet",
+            "detail": "未找到本地 ONNX 前景权重，anime_segmentation 包也不可用",
+        }
 
     def _ort_providers(self) -> List[str]:
         """onnxruntime 执行提供方：``auto`` 优先 GPU（CUDA > DirectML），回落 CPU。
@@ -783,16 +824,101 @@ class SemanticSegmenter:
 
     # -------------------------------------------------------- backend runners
 
+    def _backend_runner(self):
+        """当前 ``model_type`` 对应的推理函数；未登记返回 ``None``。"""
+        return {
+            "isnet": self._segment_isnet,
+            "sam": self._segment_sam,
+            "rembg": self._segment_rembg,
+        }.get(self.model_type)
+
+    def _run_backend_with_oom_retry(self, runner, image: Image.Image) -> List[Dict]:
+        """跑后端；推理阶段 OOM 时按 ``OOM_RETRY_SCALES`` 降采样重试。
+
+        大图把后端推理撑爆时，以前 ``_segment_isnet`` 的 ``except Exception``
+        会把它当成「没有模型」，静默退回 HSV 颜色启发式 —— 用户拿到的是一套
+        坏分层，日志里只有一句 warning。这里改成有界重试：
+        * 重试成功：掩码按最近邻放大回原尺寸，``_last_degradation`` 如实记录
+          重试比例，调用方/清单能看出「这一版是半分辨率推出来的」；
+        * 全部重试仍 OOM：写下降级事实并**向上抛 MemoryError**，由调用方
+          决定失败，而不是用颜色启发式冒充学习式结果。
+        """
+        try:
+            return runner(image)
+        except MemoryError:
+            pass
+
+        last_exc: Optional[MemoryError] = None
+        for scale in self.OOM_RETRY_SCALES:
+            size = (max(1, int(round(image.width * scale))),
+                    max(1, int(round(image.height * scale))))
+            if size == image.size:
+                continue
+            try:
+                masks = runner(image.resize(size, Image.LANCZOS))
+                masks = self._resize_masks(masks, image.size)
+            except MemoryError as exc:
+                last_exc = exc
+                continue
+            self._last_degradation = {
+                "kind": "oom_retry",
+                "backend": self.model_type,
+                "scale": scale,
+                "detail": f"后端推理显存/内存不足，按 {scale:g} 倍降采样后重试并放大掩码",
+            }
+            log.warning(
+                f"Backend '{self.model_type}' ran out of memory; retried at "
+                f"{scale:g}x scale ({size[0]}x{size[1]}) and upscaled masks")
+            return masks
+
+        self._last_degradation = {
+            "kind": "oom",
+            "backend": self.model_type,
+            "detail": "后端推理内存不足，降采样重试仍失败",
+        }
+        raise last_exc or MemoryError(
+            f"backend '{self.model_type}' exhausted memory")
+
+    def _resize_masks(
+        self, masks: List[Dict], size: Tuple[int, int]
+    ) -> List[Dict]:
+        """把降采样后端产出的掩码放大回目标 ``(width, height)``。"""
+        width, height = int(size[0]), int(size[1])
+        out: List[Dict] = []
+        for mask in masks or []:
+            seg = mask.get("segmentation")
+            if seg is not None and np.asarray(seg).shape != (height, width):
+                mask = {**mask, "segmentation": self._resize_mask(
+                    np.asarray(seg), (width, height))}
+            out.append(mask)
+        return out
+
     def _segment_isnet(self, image: Image.Image) -> List[Dict]:
         """Run the foreground/part segmentation model, returning SAM-style dicts."""
         self._load_isnet()
         if self._model is None:
+            if self._last_degradation is None:
+                # 模型只在首次加载；后续调用走「已加载但为空」的缓存分支，
+                # 这里补回同一个降级原因，避免第二次调用变成含糊的 no_masks。
+                self._last_degradation = {
+                    "kind": "model_unavailable",
+                    "backend": "isnet",
+                    "detail": "没有可用的前景分割模型",
+                }
             return []
         model = self._model
 
         try:
             pred = model.predict(image)
+        except MemoryError:
+            # 交给 _run_backend_with_oom_retry 做有界降采样重试。
+            raise
         except Exception as exc:
+            self._last_degradation = {
+                "kind": "backend_error",
+                "backend": "isnet",
+                "detail": f"前景模型推理失败: {type(exc).__name__}: {exc}",
+            }
             log.warning(f"Foreground model predict failed: {exc}")
             return []
 
@@ -841,19 +967,37 @@ class SemanticSegmenter:
         """Run SAM automatic mask generation."""
         self._load_sam()
         if self._model is None:
+            if self._last_degradation is None:
+                self._last_degradation = {
+                    "kind": "model_unavailable",
+                    "backend": "sam",
+                    "detail": "没有可用的 SAM 权重或 segment_anything 依赖",
+                }
             return []
         rgb = np.array(image.convert("RGB"))
         try:  # pragma: no cover - external
             masks = self._model.generate(rgb)
             # SAM masks already have: segmentation (bool HxW), bbox, area, etc.
             return masks
+        except MemoryError:
+            raise
         except Exception as exc:
+            self._last_degradation = {
+                "kind": "backend_error",
+                "backend": "sam",
+                "detail": f"SAM 推理失败: {type(exc).__name__}: {exc}",
+            }
             log.warning(f"SAM inference failed: {exc}")
             return []
 
     def _segment_rembg(self, image: Image.Image) -> List[Dict]:
         """Run rembg foreground extraction (returns a single mask)."""
         if not HAS_REMBG:
+            self._last_degradation = {
+                "kind": "model_unavailable",
+                "backend": "rembg",
+                "detail": "未安装 rembg",
+            }
             return []
         try:  # pragma: no cover - optional
             cutout = rembg.remove(image)  # type: ignore[union-attr]
@@ -861,7 +1005,14 @@ class SemanticSegmenter:
                 cutout = cutout.convert("RGBA")
             fg = (np.array(cutout)[:, :, 3] > 0).astype(bool)
             return [{"segmentation": fg, "label": "foreground"}] if fg.any() else []
+        except MemoryError:
+            raise
         except Exception as exc:
+            self._last_degradation = {
+                "kind": "backend_error",
+                "backend": "rembg",
+                "detail": f"rembg 推理失败: {type(exc).__name__}: {exc}",
+            }
             log.warning(f"rembg inference failed: {exc}")
             return []
 

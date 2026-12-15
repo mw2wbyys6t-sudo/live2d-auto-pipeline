@@ -559,6 +559,7 @@ class LayerComposer:
             completed = False
             completed_pixels = 0
             completion_method: Optional[str] = None
+            completion_evidence: Optional[Dict] = None
             if attempts_completion and occluded_mask.any():
                 try:
                     completed_layer = self.amodal.complete(
@@ -576,6 +577,7 @@ class LayerComposer:
                     completed = True
                     completed_pixels = int((union & ~mask).sum())
                     completion_method = getattr(self.amodal, "last_method", None) or "unknown"
+                    completion_evidence = getattr(self.amodal, "last_evidence", None)
                 except Exception as exc:
                     log.warning(f"Amodal completion failed for '{part}': {exc}")
                     completion_rejected = f"amodal 补画失败: {exc}"
@@ -623,6 +625,20 @@ class LayerComposer:
                 "completion_confidence": (
                     self.amodal.COMPLETION_CONFIDENCE.get(completion_method, 0.0)
                     if completion_method else None
+                ),
+                # 内容证据与上面的方法先验分开：先验是「这个方法一般多可信」，
+                # 这里记录「这一块补得怎么样」（边界连续性 + 调色板一致性）。
+                "completion_content_score": (
+                    completion_evidence.get("content_score")
+                    if completion_evidence else None
+                ),
+                "completion_boundary_score": (
+                    completion_evidence.get("boundary_score")
+                    if completion_evidence else None
+                ),
+                "completion_hole_pixels": (
+                    int(completion_evidence.get("hole_pixels", 0))
+                    if completion_evidence else None
                 ),
                 # 拆分降级证据：部件无法按语义安全拆分时，原因原文随层写出。
                 "split_warnings": list(split_degraded.get(part, [])),
