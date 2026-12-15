@@ -693,6 +693,7 @@ class SemanticSegmenter:
 
         # 1) 本地 ONNX 权重（桌面安装包内置）
         model_path = isnet_onnx.find_model()
+        load_errors: List[str] = []
         if model_path is not None:
             # GPU provider 在列表里 ≠ 建得起会话（无 DX12 设备、驱动异常、
             # GPU 被独占都会失败）。此时必须退回 CPU 继续用学出来的掩码，
@@ -713,6 +714,7 @@ class SemanticSegmenter:
                     return
                 except Exception as exc:
                     log.warning(f"ONNX load with {providers} failed: {exc}")
+                    load_errors.append(f"{providers[0] if providers else '?'}: {exc}")
         else:
             log.info(
                 "No local foreground model found; will try anime_segmentation package"
@@ -738,10 +740,17 @@ class SemanticSegmenter:
             "install the anime-segmentation package."
         )
         self._model = None
+        if model_path is not None and load_errors:
+            # 权重找到了却建不起会话（文件截断、Protobuf 损坏、算子不兼容）：
+            # 不能报成"未找到权重"，否则排查方向完全错。
+            detail = (f"本地权重 {model_path} 加载失败（{load_errors[0][:160]}），"
+                      f"anime_segmentation 包也不可用")
+        else:
+            detail = "未找到本地 ONNX 前景权重，anime_segmentation 包也不可用"
         self._last_degradation = {
             "kind": "model_unavailable",
             "backend": "isnet",
-            "detail": "未找到本地 ONNX 前景权重，anime_segmentation 包也不可用",
+            "detail": detail,
         }
 
     def _ort_providers(self) -> List[str]:

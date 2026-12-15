@@ -1,11 +1,16 @@
 # Pygmalion Studio 项目真实状态档案
 
-## 2026-12-15 分层与网格绑定增量
+## 2026-12-15 分层与网格绑定增量（六项未完成项推进）
 
-- 网格 B（限合成与示例图层）：AUD-015 多连通域跨空隙桥接已修复，示例图层透明区误覆盖最多从 214409px 降到 3809px，最大长宽比 1190→6.96，可见像素未覆盖保持 0。真实角色整模、Cubism 宿主与极端细长三角形质量仍待验。
+- 网格 A-（限 12 层真实样例与合成用例）：AUD-018 KMeans 碎点与极端细长三角形已处理。同一输入同一脚本：三角形 106838→37163（-65.2%）、顶点 304741→50719（-83.4%）、最大长宽比 374.2→29.93、长宽比 >30 的三角形 21→0、可见像素未覆盖 0→0、透明区误覆盖 307489→304850px、分层合成图逐位不变。碎点归还开销约 0.05~0.2s/600×900（预热对照），耗时波动见日志。真实角色整模、Cubism 宿主变形仍未验。
+- 网格 B（限合成与示例图层）：AUD-015 多连通域跨空隙桥接已修复，示例图层透明区误覆盖最多从 214409px 降到 3809px，最大长宽比 1190→6.96，可见像素未覆盖保持 0。
 - 绑定 A（限权重函数）：AUD-016 非有限顶点全 0 权重已修复，向量化结果与旧实现等价；真实导出后的逐参数变形验收另计。
-- 分层 C：AUD-017 后端 OOM 不再静默降级，新增降采样重试与结构化原因；K-means 大图峰值内存 3.9MP 样例 -46%。学习式遮挡重建与真实权重/宿主端到端仍未完成；AUD-004 仅完成方法先验与内容评分分离。
-- 本次验证环境：Linux/Python 3.13.5 临时 venv，73 项 Python 测试通过；psd-tools 1.18.0 低于仓库要求，PSD 用例失败未计入本次结论。详见 EXECUTION_LOG 同日条目。
+- 分层 B：AUD-017 后端 OOM 不再静默降级；K-means 大图峰值内存 -46%；AUD-019 内容评分边界分改为局部紧邻色差中位数并按 298 个有真值样本把告警阈值标定到 0.45（未补/噪声 110/110 拦下，可用样本误报 4.2%，明显错误漏报 25.3%，最近邻填充属已知盲区）。
+- 真实权重 A（限本机实测）：ISNet anime ONNX（176MB，sha256 f15622d8…）真实推理 1.2s/1.1GB，端到端 `semantic_fg_gated_color` 36 层 6.6s；SAM2 hiera-small + GroundingDINO tiny（HF 镜像 835MB）CPU 单图 194s/2.6GB、42 部件、未检测部件如实告警。缺权重与权重损坏两条降级路径均实测，损坏时原因已改为"加载失败"而不是"未找到"。
+- 遮挡重建 C：AUD-004 已提供适配器注入 / `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_AMODAL_LEARNED=off` 开关与逐次降级原因；pix2gestalt 官方权重为 CC-BY-NC-4.0（禁止商用，不在许可清单），未下载、未接入真实学习式推理。
+- 宿主 A（限本机可跑范围）：Go `go test ./...` 全过（0.1~8.9s）；Web `tsc --noEmit` 通过、`next build` 与静态导出通过、security:audit 报 npm audit 无法确认 + 构建期 picomatch CVE；`check_desktop_web.py prepare` 通过；本机无 Rust/Windows/NSIS，Tauri 打包与 Windows 冒烟未跑，待验清单见 EXECUTION_LOG。
+- 本次验证环境：Linux/Python 3.13.5 临时 venv，85 项 Python 测试通过；psd-tools 1.28.0 已从官方源装上，PSD 用例通过（`composite(force=True)` 口径修复）。详见 EXECUTION_LOG 同日条目。
+
 
 ## 2026-12-13 桌面宿主第一批改造
 
@@ -306,7 +311,7 @@ sequenceDiagram
 | SAM2/GroundingDINO 语义分层 | A，历史样例限定 | F:\前沿虚拟偶像\实测产物\20261211-全链路复跑\链路运行日志.log，第 123 行及此前模型加载段；core\segment_engine\sam2_gd.py | 历史 CPU 加载记录及 39 层输出存在，同时记录 11 条分层缺陷 | 固定多角色样本检查部位准确率、碎片及泄漏 |
 | See-through 的 SemanticSam | B | F:\前沿虚拟偶像\core\segment_engine\l2d_sam.py，第 168–215 行 | 调用 SemanticSam、init_model_from_pretrained 和 inference。本地源码与 checkpoint 存在，缺明确归属该后端的完整实跑报告 | 留加载标识、模型哈希、输入输出与逐层评分 |
 | See-through 完整生成与深度管线 | C | C:\Users\Administrator\.cache\live2d\see-through\see-through-main\README.md，第 122 行起；F:\前沿虚拟偶像\core\segment_engine\l2d_sam.py，第 168–215 行 | 上游完整管线涉及 LayerDiff/Marigold，当前适配只接部位解析 | 明确完整推理入口、依赖和显存约束后分别接入验证 |
-| pix2gestalt 学习式补全 | D | F:\前沿虚拟偶像\core\segment_engine\amodal.py，第 255–291 行 | 默认模型构造注释占位，无已注入对象时返回 None | 实现权重加载与真实推理，保存遮挡区域补全证据 |
+| pix2gestalt 学习式补全 | C（接入点与降级已实现，真实权重未接） | core/segment_engine/amodal.py 的 `set_learned_backend`/`_ensure_learned_backend`；docs/audit/EXECUTION_LOG.md 2026-12-15 条目 | 支持注入适配器或 `LIVE2D_AMODAL_ADAPTER` 工厂 + `LIVE2D_PIX2GESTALT_CKPT`，`LIVE2D_AMODAL_LEARNED=off` 可关；不可用/失败/返回 None 均降级并写 `last_evidence.learned_backend.reason`，4 项回归通过。官方权重 `cvlab/pix2gestalt-weights` 为 CC-BY-NC-4.0，未下载 | 许可决策后在允许范围内接真实权重并保存遮挡区补全证据 |
 | Laplace 算法执行及补全降级实现 | A 限 Laplace 记录，其他分支 B | F:\前沿虚拟偶像\core\segment_engine\amodal.py，第 144–239 行；C:\Users\Administrator\AppData\Local\Temp\seam_fringe2\verify\u\new_u\layers_1797052015\layer_manifest.json，第 169 行 | manifest 记录 diffusion，代码实际为 Laplace 调和填充，方法置信度是固定基线 | 保存洞区掩码、方法、面积和前后对照 |
 | 补全视觉质量 | C | F:\前沿虚拟偶像\core\segment_engine\amodal.py，第 56–63、190–239 行；实测产物\20261211-全链路复跑\运行时验收证据\ParamAngleX-max.png，PNG 无行号 | 固定方法置信度未度量内容正确性。现存 PNG 可见头颈与发丝缺口、边缘低细节块和腿部异色区域，成因仍需逐层归因 | 对照原图、分层 PNG 和极端姿态定位补全与绑定贡献 |
 | Qwen 对话 | B | F:\前沿虚拟偶像\llm_bridge\providers\router.py，第 84 行起 | 本地 Ollama 默认 qwen2.5:3b，缺对应实测对话产物 | 固定模型版本并记录多轮流式对话 |

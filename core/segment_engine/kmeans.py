@@ -36,6 +36,12 @@ try:
 except ImportError:  # pragma: no cover
     HAS_SCIPY = False
 
+try:
+    import cv2  # type: ignore
+    HAS_CV2 = True
+except ImportError:  # pragma: no cover
+    HAS_CV2 = False
+
 
 class KMeansLayerer:
     """K-means color clustering for Live2D layer separation (v6).
@@ -63,6 +69,61 @@ class KMeansLayerer:
         self.output_dir: Optional[Path] = Path(output_dir) if output_dir else None
 
     # ------------------------------------------------------------------ public
+
+    #: 碎点判据：同一簇内部连通块面积低于阈值即视为碎点，归还给最近的其它簇
+    #: 像素。绝对下限 8px；大图上按画面面积放大到约 0.004% 像素（600×900 时
+    #: 为 21px），避免 4K 立绘上几千个 20px 的噪点仍然各成一簇。
+    SPECK_MIN_AREA_ABS = 8
+    SPECK_MIN_AREA_RATIO = 0.00004
+
+    def _reassign_specks(self, label_map: np.ndarray) -> Tuple[np.ndarray, Dict]:
+        """把每个簇内部的小连通块归还给最近的其它簇像素。
+
+        只改**归属**，不改任何像素的颜色或 alpha：导出时图层像素直接取自源图，
+        所以合成结果逐位不变（有回归测试比对合成图）。返回值第二项是记账，
+        供日志/清单核对归还了多少像素。没有 cv2/scipy 时原样返回。
+        """
+        report: Dict = {"status": "skipped", "reason": "cv2_or_scipy_unavailable",
+                        "speck_pixels": 0, "threshold": 0}
+        if not (HAS_CV2 and HAS_SCIPY):
+            return label_map, report
+        h, w = label_map.shape
+        threshold = max(self.SPECK_MIN_AREA_ABS,
+                        int(self.SPECK_MIN_AREA_RATIO * h * w))
+        report["threshold"] = threshold
+        owned = label_map >= 0
+        if not owned.any():
+            report["reason"] = "no_owned_pixels"
+            return label_map, report
+
+        small = np.zeros((h, w), dtype=bool)
+        for label in np.unique(label_map[owned]):
+            member = (label_map == label).astype(np.uint8)
+            count, comp, stats, _ = cv2.connectedComponentsWithStats(
+                member, 8, cv2.CV_32S)
+            if count <= 2:
+                continue
+            keep = stats[:, cv2.CC_STAT_AREA] >= threshold
+            keep[0] = True  # 0 是「不属于该簇」的背景，不能算碎点
+            small |= (member > 0) & ~keep[comp]
+        report["speck_pixels"] = int(small.sum())
+        if report["speck_pixels"] == 0:
+            report["status"] = "no_specks"
+            return label_map, report
+
+        anchor = owned & ~small
+        if not anchor.any():
+            report["reason"] = "no_anchor_pixels"
+            return label_map, report
+        _, (iy, ix) = ndi.distance_transform_edt(~anchor, return_indices=True)
+        out = label_map.copy()
+        out[small] = label_map[iy[small], ix[small]]
+        report["status"] = "applied"
+        report.pop("reason", None)
+        log.info(
+            f"碎点归还：{report['speck_pixels']}px（阈值 {threshold}px）"
+            f"并入最近的其它簇像素，合成图不变")
+        return out, report
 
     def layer(
         self,
@@ -123,6 +184,14 @@ class KMeansLayerer:
         label_map = np.full((h, w), -1, dtype=np.int32)
         label_map[opaque_mask] = labels_flat
 
+        # 碎点归还：K-means 是逐像素颜色聚类，抗锯齿/描线边缘会切出成千上万个
+        # 1~3px 的孤立同色块（实测 12 层 5944px 的一层里就有 2963 个连通块，
+        # 其中 1914 个只有 1 个像素）。这些碎点各自成层时在 Live2D 里是游离
+        # 小点，网格阶段还要给每个像素补一个三顶点微片——上一轮实测 12 层
+        # 10.68 万个三角形里约 9.8 万个来自这些补片。把碎点归还给最近的其它
+        # 簇像素：像素颜色随像素走，合成图逐位不变，只是换了个图层归属。
+        label_map, speck_report = self._reassign_specks(label_map)
+
         # Calculate cluster colors (centers)
         unique_labels = sorted(set(labels_flat.tolist()))
         cluster_colors: Dict[int, np.ndarray] = {}
@@ -177,6 +246,7 @@ class KMeansLayerer:
             "guide_path": str(guide_path),
             "layer_count": len(exported_layers),
             "k_clusters": actual_k,
+            "speck_reassign": speck_report,
         }
 
     def layer_to_standard_parts(

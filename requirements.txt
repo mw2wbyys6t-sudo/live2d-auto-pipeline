@@ -42,6 +42,9 @@ aiohttp>=3.14.5
 aiofiles>=25.1.0
 websockets>=17.3
 psd-tools>=1.26.0
+# 注意：部分国内镜像（实测 mirrors.volces.com）只同步到 psd-tools 1.18.0，
+# 装不上这里的下限；遇到 "No matching distribution" 时换官方源：
+#   pip install --index-url https://pypi.org/simple "psd-tools>=1.26.0"
 scipy>=1.15.3
 scikit-learn>=1.9.1
 cryptography>=50.0.2

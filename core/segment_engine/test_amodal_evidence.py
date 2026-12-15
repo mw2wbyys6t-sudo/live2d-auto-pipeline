@@ -106,3 +106,108 @@ def test_manifest_exposes_content_score_and_low_warning(tmp_path):
     assert entry["completion_content_score"] == 0.2
     assert entry["completion_hole_pixels"] == 64
     assert any("内容评分偏低" in w for w in manifest.warnings)
+
+
+def test_injected_learned_adapter_is_used():
+    image, vis, occ = _occluded_input()
+
+    def adapter(rgb, mask):
+        out = rgb.copy()
+        out.paste((30, 200, 90), mask=mask)
+        return out
+
+    completer = AmodalCompleter(device="cpu")
+    completer.set_learned_backend(adapter)
+    completed = completer.complete(image, vis, occ)
+
+    assert completer.last_method == "pix2gestalt"
+    pixel = np.array(completed)[occ][0]
+    assert tuple(int(v) for v in pixel[:3]) == (30, 200, 90)
+    backend = completer.last_evidence["learned_backend"]
+    assert backend["used"] is True and backend["reason"] is None
+
+
+def test_learned_adapter_failure_degrades_with_reason():
+    image, vis, occ = _occluded_input()
+
+    def boom(rgb, mask):
+        raise RuntimeError("cuda out of memory")
+
+    completer = AmodalCompleter(device="cpu")
+    completer.set_learned_backend(boom)
+    completed = completer.complete(image, vis, occ)
+
+    assert completer.last_method in {"diffusion", "telea"}
+    assert np.array(completed)[occ][:, 3].min() == 255
+    backend = completer.last_evidence["learned_backend"]
+    assert backend["used"] is False
+    assert "cuda out of memory" in backend["reason"]
+
+
+def test_learned_backend_switch_off(monkeypatch):
+    image, vis, occ = _occluded_input()
+    monkeypatch.setenv(AmodalCompleter.LEARNED_ADAPTER_ENV, "nowhere.module:factory")
+
+    completer = AmodalCompleter(device="cpu", learned_backend="off")
+    completer.complete(image, vis, occ)
+    assert completer.last_method in {"diffusion", "telea"}
+    assert completer.last_evidence["learned_backend"]["configured"] is False
+    assert completer.last_evidence["learned_backend"]["reason"] == "disabled_by_config"
+
+
+def test_learned_backend_reports_missing_checkpoint(monkeypatch, tmp_path):
+    image, vis, occ = _occluded_input()
+    monkeypatch.setenv(AmodalCompleter.LEARNED_ADAPTER_ENV, "nowhere.module:factory")
+    missing = tmp_path / "pix2gestalt.ckpt"
+    monkeypatch.setenv(AmodalCompleter.LEARNED_CKPT_ENV, str(missing))
+
+    completer = AmodalCompleter(device="cpu")
+    completer.complete(image, vis, occ)
+    reason = completer.last_evidence["learned_backend"]["reason"]
+    assert reason.startswith("checkpoint_missing:"), reason
+    assert completer.last_method in {"diffusion", "telea"}
+
+
+def _content_score_cases():
+    """四种补画 archetype + 已知真值：完美、Telea、未补、随机噪声。"""
+    from core.segment_engine import amodal as amodal_module
+
+    h = w = 120
+    gt = np.zeros((h, w, 3), dtype=np.uint8)
+    gt[...] = (210, 130, 90)
+    gt[:, w // 2:] = (40, 70, 160)          # 洞两侧本来是两种颜色
+    occ = np.zeros((h, w), dtype=bool)
+    occ[45:75, 45:75] = True
+    vis = ~occ
+    occluder = gt.copy()
+    occluder[occ] = (20, 40, 220)           # 前排层颜色，没补画就会留在洞里
+    telea = occluder.copy()
+    if amodal_module.HAS_CV2:
+        import cv2
+        sub = telea[37:83, 37:83]
+        telea[37:83, 37:83] = AmodalCompleter()._inpaint_cv2(
+            sub, occ[37:83, 37:83].astype(np.uint8) * 255)
+    rng = np.random.default_rng(4)
+    noise = occluder.copy()
+    noise[occ] = rng.integers(0, 256, size=(int(occ.sum()), 3), dtype=np.uint8)
+    return {"perfect": gt, "telea": telea, "no_fill": occluder, "noise": noise}, vis, occ
+
+
+def test_content_score_threshold_is_calibrated():
+    """评分阈值必须把"没补/乱补"判低分，同时放过真值补画。
+
+    标定数据见 ``CONTENT_SCORE_WARN_THRESHOLD``：0.45 时未补与噪声 110/110
+    全部拦下，真值补画只在强边界处偶有误报。
+    """
+    from core.segment_engine.layer_manifest import CONTENT_SCORE_WARN_THRESHOLD
+
+    cases, vis, occ = _content_score_cases()
+    scores = {name: AmodalCompleter.content_evidence(rgb, vis, occ)["content_score"]
+              for name, rgb in cases.items()}
+
+    assert scores["perfect"] >= 0.8, scores
+    assert scores["no_fill"] < CONTENT_SCORE_WARN_THRESHOLD, scores
+    assert scores["noise"] < CONTENT_SCORE_WARN_THRESHOLD, scores
+    assert scores["telea"] >= CONTENT_SCORE_WARN_THRESHOLD, scores
+
+

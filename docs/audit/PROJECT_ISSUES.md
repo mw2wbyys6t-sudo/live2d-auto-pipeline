@@ -90,7 +90,10 @@
 
 ## AUD-004 · P1 · 学习式遮挡重建缺失且置信度未校准
 
-2026-12-15 增量：方法先验与内容评分已分开。`AmodalCompleter.content_evidence` 记录洞面积、边界连续性、调色板一致性与综合内容评分（`last_evidence`），Composer 与 `layer_manifest` 分别写出 `completion_content_score`/`completion_boundary_score`/`completion_hole_pixels`，方法先验 `completion_confidence` 语义不变。内容评分只作证据与低分警告（<0.35），未改 `quality_ready` 口径，阈值尚未用真实样本标定。学习式权重、真实推理与样本级质量评估仍未完成，状态保持 C。以下为原始记录。
+2026-12-15 增量（二）：学习式接入点、开关与降级已落地。`AmodalCompleter.set_learned_backend(adapter)` 注入适配器，或 `LIVE2D_AMODAL_ADAPTER=pkg.module:factory`（工厂 `factory(device, checkpoint)`）+ `LIVE2D_PIX2GESTALT_CKPT`；`LIVE2D_AMODAL_LEARNED=off`/`learned_backend="off"` 关闭。不可用或推理失败一律返回 `None` 落回扩散/Telea，并把 `{configured, used, reason}` 写进 `last_evidence["learned_backend"]`（`disabled_by_config`/`adapter_not_configured`/`checkpoint_missing`/`adapter_import_failed`/`inference_failed`/`adapter_returned_none`）。回归 4 项在 `core/segment_engine/test_amodal_evidence.py`。内容评分阈值已标定为 0.45（见 AUD-019）。**真实 pix2gestalt 推理仍未做**：官方权重 `cvlab/pix2gestalt-weights` 为 CC-BY-NC-4.0（禁止商用）且不在许可清单内，按边界不下载/不入库/不改清单，需要许可决策后才能接真实权重。状态仍为 C（接口与降级 A，真实学习式重建 D）。
+
+2026-12-15 增量：方法先验与内容评分已分开。`AmodalCompleter.content_evidence` 记录洞面积、边界连续性、调色板一致性与综合内容评分（`last_evidence`），Composer 与 `layer_manifest` 分别写出 `completion_content_score`/`completion_boundary_score`/`completion_hole_pixels`，方法先验 `completion_confidence` 语义不变。内容评分只作证据与低分警告（阈值见 AUD-019），未改 `quality_ready` 口径。以下为原始记录。
+
 
 - 文件与函数为 `core/segment_engine/amodal.py:93` 的 `AmodalCompleter.complete`、第 190 行 `_diffusion_fill`、第 255 行 `_inpaint_pix2gestalt`。
 - 证据为第 274–283 行默认模型为空且加载仅占位，第 166–171 行选择 Laplace 或 Telea，第 197–200 行明确 Laplace 邻域均值算法，第 59–65 行为固定方法置信度。
@@ -221,6 +224,7 @@
 - force recomposite 的 RGB 差异应结合 alpha 与背景比较。逐层 RGBA 精确与合成图透明度各自单独验收，不以 RGB 单通道结果宣告透明合成通过。
 - 两层半透明小样 RGBA MAE=0。Photoshop/Cubism 宿主回读尚待验证。
 - psd-tools 1.21.0 的 `_merged_alpha` 为私有 API，存在版本兼容风险。
+- 2026-12-15 增量：环境侧 `psd-tools` 1.28.0 已从官方源装上（`mirrors.volces.com` 最高 1.18.0），仓库下限 `>=1.26.0` 无需修改。装上 1.28.0 后 `core/psd/test_edited_psd.py::test_edited_psd_roundtrip` 仍失败 `assert 255 == 0`，根因不是版本过低：psd-tools ≥1.26 的 `composite()` 默认返回文件里存好的**合并预览**（写入时 alpha 被压平成 255），`composite(force=True)` 才会按图层重新合成。测试改为 `force=True` 并补 alpha 0/128/200 与 RGB 断言，`pytest core/psd -q` → 2 passed。残留风险：合并预览的 alpha 压平来自 psd-tools 写入行为，图层数据与 Photoshop/Cubism 回读不受影响，但缩略图可能丢透明背景；本轮未改 `creator.py`，需要时另行评估。
 - 人工回滚仅反向 `core/psd/creator.py` 中新增的这一行，并复跑 PSD roundtrip；反向后会恢复原 merged alpha 行为，本轮未执行回滚。
 - 状态为已实现，库回读验证通过，宿主待测。证据等级 S、T。
 
@@ -263,3 +267,21 @@
 - 变更：不透明像素保持 uint8，仅在采样与 `predict` 分块（`PREDICT_CHUNK=262144`）内转 float64；标签与旧全量实现逐位一致。
 - 验收：1500×2600（3.9MP）合成 RGBA、k=12，`tracemalloc` 峰值 171.7MB→93.0MB（-46%），层数同为 12，耗时 7.85s→7.68s；300k 像素标签与旧实现完全一致。回归见 `core/segment_engine/test_kmeans_memory.py`。
 - 状态 A（限该合成尺寸与内存口径）；16MP 真实立绘与宿主内存峰值待补。证据等级 S、T。
+
+## AUD-018 · P1 · KMeans 碎点导致网格碎片化与极端细长三角形（已修复）
+
+- 文件与函数为 `core/segment_engine/kmeans.py` 的 `KMeansLayerer.layer`/`_reassign_specks`，`live2d_builder/mesh/generator.py` 的 `complete_coverage`/`_patch_gaps`/`_fan_patch`/`_local_patch`/`_drop_needles`/`_split_slivers`/`_compact`。
+- 证据：K-means 逐像素聚类沿抗锯齿边切出大量 1~3px 孤立块（600×900 样例单层 5944px 有 2963 个连通块，其中 1914 个仅 1 像素）。每个碎点像素需要一个三顶点微片，12 层 106838 个三角形里约 9.8 万个是微片；最大长宽比 374.2（细线上实测 154px 长、0.01px 高的针状三角形，另一路复现到 2829）。
+- 修复：① 碎点归还——簇内面积 < max(8px, 0.004% 画布) 的连通块改归最近的其它簇像素（距离变换取最近锚点），只改归属、像素颜色与 alpha 不动，合成图逐位不变；② 缺口按连通块补——近凸块用凸包扇形、大凹陷块做局部 Delaunay、只有 1~2px 碎片才逐像素微片，补片压到已覆盖不透明像素时退回微片（避免重复绘制加重半透明边）；③ 针状三角形（高度 < 0.5px）剔除后补微片；④ 长宽比 > 30 且最长边 > 8px 的三角形做红绿细分（顶点落在原边上，覆盖并集不变，共享边两侧同时劈开，无 T 形接缝）；⑤ 压掉未引用顶点。
+- 验收（同一输入同一脚本，`git archive HEAD` 为改动前）：三角形 106838→37163（-65.2%）、顶点 304741→50719（-83.4%）、最大长宽比 374.2→29.93、长宽比 > 30 的三角形 21→0、可见像素未覆盖 0→0、透明区误覆盖 307489→304850px、合成图逐位一致（12 层，max diff 0）。耗时：冷启动波动 2.6~6.5s（分层）/8.6~12.2s（网格），预热对照碎点归还本身约 0.05~0.2s，网格总耗时与改动前同量级。
+- 回归：`live2d_builder/mesh/test_mesh_quality.py`（1px 细线、孤立 16×16 块扇形补、分离岛）、`core/segment_engine/test_kmeans_despeckle.py`（只改归属、合成逐位一致）。
+- 状态 A（限该真实样例与合成用例）；真实角色整模、Cubism 宿主变形验收另计。证据等级 S、T。
+
+## AUD-019 · P1 · 补全内容评分边界分算法有偏且阈值未标定（已修复）
+
+- 文件与函数为 `core/segment_engine/amodal.py` 的 `content_evidence`（边界分），`core/segment_engine/layer_manifest.py` 的 `CONTENT_SCORE_WARN_THRESHOLD`。
+- 证据：原边界分比较"洞内圈均值 vs 洞外圈均值"，渐变或两色交界处即使补画完全正确也差很多，标定集里真值补画只有 0.798 分；阈值 0.35 从未标定。
+- 修复：边界分改为每个洞边像素与其 3×3 紧邻可见像素比色差、取中位数（真值补画 0.860、Telea 0.853、未补 0.155、噪声 0.165），阈值按 298 个有真值样本标定为 0.45。
+- 标定数据：12 张真实图层（最大连通块挖 28/64px 方洞）× 6 种补画 + 3 类合成图 × 2 种洞大小 × 6 种补画；洞内 MAE ≤ 24 记可用、> 48 记错。0.45 时未补 54/54 与噪声 56/56 全部判低分；可用 118 个误报 5 个（4.2%）；错误 150 个漏报 38 个（25.3%），其中 25 个是最近邻填充（局部连续但语义错，纯局部指标识别不了，属已知边界）。剔除最近邻：错误 125 漏报 13（10.4%）、可用 96 误报 5（5.2%）。旧阈值 0.35 同集漏报 73/150。
+- 只写警告，不改 `quality_ready` 口径。回归 `test_content_score_threshold_is_calibrated`。
+- 状态 A（限标定集）；真实遮挡补全的语义正确性仍无标注样本，需人工评估。证据等级 S、T。

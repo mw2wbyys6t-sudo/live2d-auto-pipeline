@@ -11,7 +11,10 @@ pix2gestalt-style model.
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+import importlib
+import os
+from pathlib import Path
+from typing import Callable, Dict, Optional
 
 import numpy as np
 from PIL import Image
@@ -70,15 +73,41 @@ class AmodalCompleter:
     #: 调色板一致性的通道余量下限（可见区通道跨度很窄时也要留出抗锯齿余量）。
     PALETTE_MARGIN = 16
 
-    def __init__(self, device: str = "auto") -> None:
+    #: 学习式补全（pix2gestalt 一类）开关：``auto`` 有适配器就用，``off`` 禁用。
+    LEARNED_BACKEND_ENV = "LIVE2D_AMODAL_LEARNED"
+    #: 适配器工厂入口（``pkg.module:factory``）。工厂签名
+    #: ``factory(device: str, checkpoint: str | None) -> callable``，返回的可调用
+    #: 对象接收 ``(rgb_image, mask_image)`` 并返回 RGB 图或 ``None``。
+    #:
+    #: 为什么用「外部注册 + 环境变量」而不是直接 import pix2gestalt：它的权重
+    #: ``cvlab/pix2gestalt-weights`` 是 **CC-BY-NC-4.0（非商用）**，不能随桌面
+    #: 安装包分发，也不在本仓库许可清单里。这里只提供确定性的接入点与降级，
+    #: 是否安装、用哪套权重由使用方在许可允许的范围内决定。
+    LEARNED_ADAPTER_ENV = "LIVE2D_AMODAL_ADAPTER"
+    #: 适配器权重路径；不设置或文件不存在时跳过学习式补全并记录原因。
+    LEARNED_CKPT_ENV = "LIVE2D_PIX2GESTALT_CKPT"
+
+    def __init__(self, device: str = "auto", learned_backend: Optional[str] = None) -> None:
         """Initialize the completer.
 
         Args:
             device: Torch device string (``"auto"``, ``"cpu"``, ``"cuda"``).
-                Only meaningful for the learned pix2gestalt stub.
+                Only meaningful for the learned backend.
+            learned_backend: ``"auto"``（默认，配置了就尝试学习式补全）或
+                ``"off"``（禁用，只用扩散/Telea）。不传时读
+                ``LIVE2D_AMODAL_LEARNED``。
         """
         self.device = self._resolve_device(device)
-        self._pix2gestalt = None  # lazily loaded
+        self._pix2gestalt = None  # injected or env-registered adapter
+        #: 学习式后端开关：显式参数 > 环境变量 > ``auto``。
+        self.learned_backend = (
+            learned_backend
+            or os.environ.get(self.LEARNED_BACKEND_ENV, "auto")
+        ).strip().lower()
+        self._learned_loader_tried = False
+        #: 学习式补全没被采用的原因（``None`` 表示用上了或还没尝试）。
+        #: 这是"为什么没用学习式"的唯一结构化来源，会写进 ``last_evidence``。
+        self.last_learned_reason: Optional[str] = None
         #: 最近一次 :meth:`complete` 实际使用的补画方法（供 composer 记入
         #: manifest；``None`` 表示还没调用过）。
         self.last_method: Optional[str] = None
@@ -146,6 +175,12 @@ class AmodalCompleter:
                 "boundary_score": None,
                 "palette_score": None,
                 "content_score": None,
+                "learned_backend": {
+                    "configured": (self.learned_backend
+                                   not in ("off", "none", "disabled", "0", "false")),
+                    "used": False,
+                    "reason": "no_occlusion",
+                },
             }
             return image
 
@@ -204,6 +239,14 @@ class AmodalCompleter:
 
         evidence = self.content_evidence(rgb, vis, occ)
         evidence["method"] = self.last_method
+        # 「为什么没用学习式补全」与「用了哪种方法」一起记：方法名只说结果，
+        # 这里说原因（未配置适配器 / 权重缺失 / 推理失败 / 显式关闭）。
+        evidence["learned_backend"] = {
+            "configured": (self.learned_backend
+                           not in ("off", "none", "disabled", "0", "false")),
+            "used": self.last_method == "pix2gestalt",
+            "reason": self.last_learned_reason,
+        }
         self.last_evidence = evidence
         return Image.fromarray(out, "RGBA")
 
@@ -220,8 +263,9 @@ class AmodalCompleter:
         Telea 0.6……），同一方法在平涂小洞和复杂遮挡上得分完全一样，既不能
         用于交付判断，也无法暴露补画失败。这里只看补画结果本身：
 
-        * ``boundary_score``：洞内侧一圈与洞外可见一圈的**平均色差**。补画的
-          边界应该和四周衔接；色差越大越可能是错色/条纹。
+        * ``boundary_score``：洞内侧一圈每个像素与它紧邻可见像素的**平均色差**
+          （不是两圈均值之差——渐变、两色交界处均值天生差很多，真值补画也会
+          被误判）。补画的边界应该和四周衔接；色差越大越可能是错色/条纹。
         * ``palette_score``：补出来的像素有多少落在可见区颜色范围（含余量）
           之外。整块灰底、越界色渗出都会在这里掉分。
         * ``content_score``：两者加权（各 0.6 / 0.4，边界缺失时只用调色板）。
@@ -246,13 +290,26 @@ class AmodalCompleter:
         known = rgb[vis].astype(np.float32)
         if HAS_CV2:
             kernel = np.ones((3, 3), np.uint8)
-            ring_out = cv2.dilate(occ.astype(np.uint8), kernel).astype(bool) & vis
             ring_in = cv2.dilate(vis.astype(np.uint8), kernel).astype(bool) & occ
-            if ring_out.any() and ring_in.any():
-                delta = float(np.abs(rgb[ring_in].astype(np.float32).mean(axis=0)
-                                     - rgb[ring_out].astype(np.float32).mean(axis=0)).mean())
-                evidence["boundary_score"] = round(
-                    max(0.0, 1.0 - delta / cls.BOUNDARY_TOLERANCE), 4)
+            if ring_in.any() and vis.any():
+                # 每个洞边像素只与它**紧邻**的可见像素比色差，而不是比两圈均值：
+                # 洞两侧本来就是不同颜色（渐变、两色交界）时，环均值天生差很多，
+                # 连"完美补画"都拿不到高分（标定时真值补画只有 0.798）。
+                vis_f = vis.astype(np.float32)
+                num = cv2.boxFilter(
+                    rgb.astype(np.float32) * vis_f[..., None], -1, (3, 3),
+                    normalize=False)
+                den = cv2.boxFilter(vis_f, -1, (3, 3), normalize=False)
+                ok = ring_in & (den > 0)
+                if ok.any():
+                    local = num[ok] / den[ok][:, None]
+                    # 取中位数而不是均值：真值补画在层内描线/阴影交界处也有少数
+                    # 像素色差很大，均值会被这些离群点拉低（标定时真值补画只能
+                    # 拿 0.73），中位数才反映"整圈是否衔接得上"。
+                    delta = float(np.median(np.abs(
+                        rgb[ok].astype(np.float32) - local).mean(axis=1)))
+                    evidence["boundary_score"] = round(
+                        max(0.0, 1.0 - delta / cls.BOUNDARY_TOLERANCE), 4)
 
         low = known.min(axis=0)
         high = known.max(axis=0)
@@ -335,43 +392,97 @@ class AmodalCompleter:
         result_bgr = cv2.inpaint(bgr, mask, radius, cv2.INPAINT_TELEA)
         return cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
 
+    def set_learned_backend(
+        self,
+        adapter: Optional[Callable[[Image.Image, Image.Image], Optional[Image.Image]]],
+    ) -> None:
+        """注入学习式补全适配器（``adapter(rgb, mask) -> RGB | None``）。
+
+        嵌入方（桌面/服务/测试）用它在不改变调用方的前下接入 pix2gestalt 一类
+        模型。传 ``None`` 清空。
+        """
+        self._pix2gestalt = adapter
+        self._learned_loader_tried = True
+        self.last_learned_reason = None if adapter is not None else "adapter_cleared"
+
+    def _ensure_learned_backend(self):
+        """按开关与配置装载学习式后端；失败时记录原因并返回 ``None``。"""
+        if self._pix2gestalt is not None:
+            return self._pix2gestalt
+        if self._learned_loader_tried:
+            return None
+        self._learned_loader_tried = True
+
+        if self.learned_backend in ("off", "none", "disabled", "0", "false"):
+            self.last_learned_reason = "disabled_by_config"
+            return None
+        entry = (os.environ.get(self.LEARNED_ADAPTER_ENV) or "").strip()
+        if not entry:
+            self.last_learned_reason = "adapter_not_configured"
+            log.debug(
+                "未配置学习式补全适配器（LIVE2D_AMODAL_ADAPTER）；"
+                "遮挡区按扩散/Telea 补画")
+            return None
+        ckpt = (os.environ.get(self.LEARNED_CKPT_ENV) or "").strip() or None
+        if ckpt is not None and not Path(ckpt).is_file():
+            self.last_learned_reason = f"checkpoint_missing:{ckpt}"
+            log.warning(f"学习式补全权重不存在：{ckpt}；改用扩散/Telea")
+            return None
+        module_name, _, attr = entry.partition(":")
+        if not module_name or not attr:
+            self.last_learned_reason = f"adapter_spec_invalid:{entry}"
+            return None
+        try:
+            factory = getattr(importlib.import_module(module_name), attr)
+        except Exception as exc:
+            self.last_learned_reason = f"adapter_import_failed:{exc}"
+            log.warning(f"学习式补全适配器导入失败（{entry}）：{exc}")
+            return None
+        try:
+            adapter = factory(device=self.device, checkpoint=ckpt)
+        except Exception as exc:
+            self.last_learned_reason = f"adapter_factory_failed:{exc}"
+            log.warning(f"学习式补全适配器初始化失败（{entry}）：{exc}")
+            return None
+        if adapter is None:
+            self.last_learned_reason = "adapter_factory_returned_none"
+            return None
+        self._pix2gestalt = adapter
+        self.last_learned_reason = None
+        log.success(f"学习式遮挡补全已启用：{entry}")
+        return adapter
+
     def _inpaint_pix2gestalt(
         self,
         image: Image.Image,
         occluded_mask: np.ndarray,
     ) -> Optional[Image.Image]:
-        """Stub for a learned pix2gestalt-style amodal completion model.
+        """用学习式补全后端（pix2gestalt 一类）补遮挡区。
 
-        This hook exists so that future integration of a generative inpainter
-        does not require changing call sites. It currently returns ``None``
-        (meaning "not available") unless a ``_pix2gestalt`` object has been
-        injected with a callable ``__call__(image, mask) -> Image``.
-
-        Args:
-            image: RGB source image.
-            occluded_mask: Boolean mask of pixels to fill.
-
-        Returns:
-            Filled RGB PIL Image or ``None`` if no model is available.
+        只负责"调用与降级"：后端从 :meth:`set_learned_backend` 注入，或由
+        ``LIVE2D_AMODAL_ADAPTER``（``pkg.module:factory``）创建。任何不可用
+        情况都返回 ``None`` 并把原因写进 ``last_learned_reason``，由调用方继续
+        走扩散/Telea 路径——不会静默假装补过。
         """
-        if self._pix2gestalt is None:
-            # Try to load gracefully
-            try:  # pragma: no cover - optional integration
-                import importlib  # noqa: F401 (placeholder for future model)
-                # from somemodule import Pix2Gestalt  # type: ignore
-                # self._pix2gestalt = Pix2Gestalt(device=self.device)
-            except Exception:
-                return None
-            if self._pix2gestalt is None:
-                return None
-
-        try:  # pragma: no cover - optional integration
-            mask_img = Image.fromarray((occluded_mask.astype(np.uint8) * 255), "L")
-            result = self._pix2gestalt(image, mask_img)  # type: ignore[misc]
-            return result.convert("RGB") if hasattr(result, "convert") else result
-        except Exception as exc:
-            log.warning(f"pix2gestalt call failed: {exc}")
+        adapter = self._ensure_learned_backend()
+        if adapter is None:
             return None
+        try:
+            mask_img = Image.fromarray((occluded_mask.astype(np.uint8) * 255), "L")
+            result = adapter(image, mask_img)
+        except Exception as exc:
+            self.last_learned_reason = f"inference_failed:{exc}"
+            log.warning(f"学习式补全推理失败（{exc}）；改用扩散/Telea")
+            return None
+        if result is None:
+            self.last_learned_reason = "adapter_returned_none"
+            return None
+        if not hasattr(result, "convert"):
+            self.last_learned_reason = "adapter_bad_output"
+            log.warning(f"学习式补全返回类型异常：{type(result).__name__}")
+            return None
+        self.last_learned_reason = None
+        return result.convert("RGB")
 
     def _simple_fill(
         self,

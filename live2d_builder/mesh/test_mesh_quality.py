@@ -114,3 +114,43 @@ def test_single_component_coverage_is_complete(name, mask):
     mesh = generator.generate_combined_mesh(image)
     assert len(mesh["vertices"]) > 0
     assert generator.uncovered_count(mesh, image) == 0
+
+
+def test_needle_triangles_dropped_without_losing_coverage():
+    """1px 细线不能靠针状三角形覆盖，也不能因此漏像素。
+
+    修复前：细线的 cv2 轮廓两侧坐标几乎共线，剖分出的三角形 154px 长、
+    0.01px 高（长宽比 2829）；现在针状三角形被剔除，改由逐像素微片覆盖，
+    长宽比压到 ``SLIVER_AR`` 以下且覆盖仍是 100%。
+    """
+    mask = np.zeros((240, 320), dtype=bool)
+    mask[40:120, 30:110] = True
+    mask[200, 20:300] = True  # 200px 长的 1px 细线
+    image = _layer(mask)
+    generator = MeshGenerator()
+    mesh = generator.generate_combined_mesh(image)
+
+    assert generator.uncovered_count(mesh, image) == 0
+    quality = generator.validate_mesh_quality(
+        np.asarray(mesh["vertices"]), mesh["indices"])
+    assert quality["max_aspect_ratio"] <= generator.SLIVER_AR, quality["warnings"]
+
+
+def test_isolated_gap_blob_is_fanned_not_patched_per_pixel():
+    """孤立小块用凸包扇形补，而不是 1 像素 1 个三角形。"""
+    mask = np.zeros((200, 320), dtype=bool)
+    mask[20:100, 20:110] = True
+    mask[120:136, 220:236] = True  # 16×16 的孤立块（256px）
+    image = _layer(mask)
+    generator = MeshGenerator()
+    mesh = generator.generate_combined_mesh(image)
+
+    assert generator.uncovered_count(mesh, image) == 0
+    verts = np.asarray(mesh["vertices"], dtype=float)
+    tris = np.asarray(mesh["indices"], dtype=int)
+    inside = np.all((verts[tris][:, :, 0] >= 218) & (verts[tris][:, :, 0] <= 238)
+                    & (verts[tris][:, :, 1] >= 118) & (verts[tris][:, :, 1] <= 138),
+                    axis=1)
+    blob_tris = int(inside.sum())
+    assert 0 < blob_tris <= 16, f"孤立块用了 {blob_tris} 个三角形（逐像素补片会是 256 个）"
+

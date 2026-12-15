@@ -82,6 +82,24 @@ def test_missing_model_is_labelled(monkeypatch):
     assert seg._last_degradation["kind"] == "model_unavailable"
 
 
+def test_corrupt_weight_reports_load_failure_not_missing(monkeypatch, tmp_path):
+    """权重存在但加载失败，不能报成"未找到权重"（排查方向完全不同）。"""
+    bad = tmp_path / "isnet-anime.onnx"
+    bad.write_bytes(b"not an onnx model" * 64)
+    seg = SemanticSegmenter(model_type="isnet")
+    monkeypatch.setattr(isnet_onnx, "find_model", lambda *a, **k: bad)
+
+    class Broken:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("INVALID_PROTOBUF: Protobuf parsing failed")
+
+    monkeypatch.setattr(isnet_onnx, "OnnxForegroundModel", Broken)
+    assert seg._segment_isnet(_image()) == []
+    detail = seg._last_degradation["detail"]
+    assert "加载失败" in detail
+    assert "INVALID_PROTOBUF" in detail
+
+
 def test_generic_backend_error_falls_back_with_reason(monkeypatch):
     seg = SemanticSegmenter(model_type="isnet")
 

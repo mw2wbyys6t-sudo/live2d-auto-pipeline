@@ -57,6 +57,23 @@ _RIG_CAPABLE_SOURCES = frozenset({
 #: 会把健康链路判红。证据诚实度只要求「有数值且不是噪声」，故取 0.1。
 DETECTOR_EVIDENCE_FLOOR = 0.1
 
+#: 遮挡补全内容评分的告警阈值（低于它写警告，不改变 quality_ready）。
+#:
+#: 标定证据（2026-12-15，298 个样本，均有补画真值）：
+#: 12 张真实图层（KMeans 分层的最大连通块内挖 28px/64px 方洞）+ 3 类合成
+#: 图（平涂/双色/渐变）× 2 种洞大小 × 6 种补画方式（扩散、Telea、最近邻、
+#: 未补、随机噪声、真值）。以洞内平均色差 MAE≤24 记"可用"、MAE>48 记"错"：
+#:
+#: * 0.45：未补 54/54、随机噪声 56/56 全部被判低分（拦下）；
+#:   可用样本 118 个里误报 5 个（4.2%，2 个真值补画在强边界处）；
+#:   明显错误 150 个里漏报 38 个（25%）。
+#: * 漏报集中在"最近邻填充"（25 个）：它把邻域颜色抹过去，局部边界与调色板
+#:   都连续，纯局部指标无法识别语义错误——这是该指标的已知边界，写进警告
+#:   文案而不是假装能拦。（剔除最近邻后：错误 125 个漏报 13 个 = 10.4%，
+#:   可用 96 个误报 5 个 = 5.2%。）
+#: * 0.35 是没标定过的旧值：同样样本上漏报 73/150，明显更差。
+CONTENT_SCORE_WARN_THRESHOLD = 0.45
+
 #: 允许走合成通道且不算伪件的基名：这些本来就是「源图没有、必须合成」的表情
 #: 辅助层（闭眼图、泪痕、腮红、口内、有证据时兜底的眉毛）。眼睛/手等应检测
 #: 的部件若出现 ``synthesized`` 来源，即为伪造缺件，必须挡在高质量闸门外。
@@ -894,11 +911,12 @@ def build_manifest(
             + "、".join(entry.id for entry in completion_evidence_missing)
         )
     # 内容评分与方法先验分开记录后，低分不再被方法先验掩盖。只作为可核对的
-    # 警告，不改变 quality_ready 口径（阈值尚未用真实样本标定）。
+    # 警告，不改变 quality_ready 口径。阈值 0.45 由真实+合成样本标定（见
+    # CONTENT_SCORE_WARN_THRESHOLD 的说明与 docs/audit 的标定记录）。
     low_content = [
         entry for entry in completed_entries
         if entry.completion_content_score is not None
-        and entry.completion_content_score < 0.35
+        and entry.completion_content_score < CONTENT_SCORE_WARN_THRESHOLD
     ]
     if low_content:
         extra_warnings.append(

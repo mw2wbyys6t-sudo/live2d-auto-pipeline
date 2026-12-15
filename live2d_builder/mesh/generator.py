@@ -89,6 +89,32 @@ class MeshGenerator:
     #: 不会被重复绘制（半透明边缘重复绘制会在静止帧上叠深）。
     MICRO_PATCH_RADIUS = 0.8
 
+    #: 缺口块补片策略（见 ``_patch_gaps``）：
+    #: 逐像素补片的最小三角形就是 1 个像素 1 个三角形，缺口一多三角形数就爆
+    #: （上一轮实测 12 层 10.68 万三角形里约 9.8 万个是这种微片）。改成按连通
+    #: 块补：形状接近凸的块用凸包扇形（k 个顶点 → k-2 个三角形），大的凹陷块
+    #: 单独做一次局部 Delaunay，只有 1~2 像素的碎片才退回逐像素微片。
+    #: 补片会盖到块外透明像素，所以必须检查它没有压到**已被覆盖的不透明像素**
+    #: （重复绘制会让半透明边变深）——压到就退回微片。
+    GAP_HULL_RATIO = 1.5
+    GAP_LOCAL_DELAUNAY_PIXELS = 64
+    #: 凸包扇形顶点向外扩的距离（px）。扇形顶点就是缺口像素中心，像素中心正好
+    #: 落在三角形边界上，光栅化按边界含不含会差一个像素；外扩后严格在内。
+    GAP_HULL_INFLATE = 0.5
+
+    #: 细长针状三角形的高度下限（px，= 2×面积/最长边）。低于它的三角形两条
+    #: 长边几乎重合、只覆盖一两个像素，却贡献了最大长宽比：实测 154px 长、
+    #: 0.01px 高、长宽比 2829（1px 宽的孤立描线，cv2 轮廓两侧坐标几乎共线，
+    #: 任何三角剖分都是针状）。丢弃后由 ``_patch_gaps`` 补回那几个像素，
+    #: 微片长宽比接近 1，三角形总数只多一两个。
+    NEEDLE_HEIGHT_PX = 0.5
+    #: 长宽比（``longest² / (4√3·area)``，等边三角形 = 1）超过 ``SLIVER_AR``
+    #: 且最长边长于 ``SLIVER_MIN_EDGE`` 的三角形沿最长边作红绿细分：共享边两侧
+    #: 同时劈开，顶点落在原边上，覆盖面积逐位不变、不留 T 形接缝。
+    SLIVER_AR = 30.0
+    SLIVER_MIN_EDGE = 8.0
+    SLIVER_MAX_ROUNDS = 6
+
     #: Exclude triangles whose doubled area is below this pixel-space tolerance.
     DEGENERATE_AREA2_EPSILON = 1e-8
 
@@ -907,25 +933,43 @@ class MeshGenerator:
         return int(self.uncovered_pixels(mesh, arr[:, :, 3]).sum())
 
     def complete_coverage(self, mesh: Dict, mask: np.ndarray, w: int, h: int) -> Dict:
-        """把网格补到盖住图层的每一个可见像素（见 ``full_coverage``）。"""
+        """把网格补到盖住图层的每一个可见像素（见 ``full_coverage``）。
+
+        顺序：缺口种子重建 → 按连通块补片 → 剔除针状三角形 → 只给丢弃处补
+        微片 → 细长三角形细分 → 压掉未引用顶点。后两步只改三角形形状、不改
+        覆盖面积（细分顶点落在原边上），所以覆盖率不会因为"治理碎片"而下降。
+        """
         gaps = self._gap_mask(mask, mesh)
         for _ in range(self.COVERAGE_MAX_ROUNDS):
             if int(gaps.sum()) == 0:
-                return mesh
-            seeds = self._gap_seeds(gaps)
-            rebuilt_ok = False
-            if seeds:
-                rebuilt = self._build_delaunay(
-                    [tuple(p) for p in np.asarray(mesh["vertices"], dtype=float)]
-                    + seeds, mask, w, h, keep_touching=True)
-                # 重建反而丢了三角形（共线退化等）：保留原网格，只做单像素补片。
-                if len(rebuilt["indices"]) >= len(mesh["indices"]):
-                    mesh = rebuilt
-                    rebuilt_ok = True
-            if not rebuilt_ok:
                 break
+            seeds = self._gap_seeds(gaps)
+            if not seeds:
+                break
+            rebuilt = self._build_delaunay(
+                [tuple(p) for p in np.asarray(mesh["vertices"], dtype=float)]
+                + seeds, mask, w, h, keep_touching=True)
+            # 重建反而丢了三角形（共线退化等）：保留原网格，交给补片。
+            if len(rebuilt["indices"]) < len(mesh["indices"]):
+                break
+            mesh = rebuilt
             gaps = self._gap_mask(mask, mesh)
-        return self._patch_single_pixels(mesh, mask, w, h)
+        mesh = self._patch_gaps(mesh, mask, w, h)
+        # 「剔除针状 → 补微片 → 细分细长」迭代两轮：细分会把一个 h≈0.5px 的
+        # 三角形劈成两个 h≈0.25px 的子三角形（相似形，长宽比不变），所以细分
+        # 之后还要再剔一次，不能只做一轮。
+        for _ in range(2):
+            mesh = self._drop_needles(mesh, w, h)
+            if int(self._gap_mask(mask, mesh).sum()):
+                # 针状三角形只覆盖一两个像素，丢弃后必须用微片补回，不能再交给
+                # ``_patch_gaps``：那里会重新长出同样的针状三角形。
+                mesh = self._patch_gaps(mesh, mask, w, h, micro_only=True)
+            mesh = self._split_slivers(mesh, w, h)
+        mesh = self._drop_needles(mesh, w, h)
+        if int(self._gap_mask(mask, mesh).sum()):
+            # 细分顶点落在原边上，像素中心恰好压在切分线上时会差一个像素。
+            mesh = self._patch_gaps(mesh, mask, w, h, micro_only=True)
+        return self._compact(mesh, w, h)
 
     def _gap_seeds(self, gaps: np.ndarray) -> List[Tuple[float, float]]:
         """缺口里离已覆盖像素最远的点，按间距挑一批作为新顶点。"""
@@ -945,34 +989,323 @@ class MeshGenerator:
                     break
         return picked
 
-    def _patch_single_pixels(self, mesh: Dict, mask: np.ndarray, w: int, h: int) -> Dict:
-        """逐像素兜底：还漏掉的每个像素盖一个只含它自己的小三角形。"""
+    # ------------------------------------------------------------------
+    # Gap repair / triangle shape cleanup
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _mesh_arrays(mesh: Dict) -> Tuple[np.ndarray, np.ndarray]:
+        """网格 → ``(vertices (N,2), indices (M,3))``，空网格返回空数组。"""
+        verts = np.asarray(mesh.get("vertices"), dtype=float)
+        if verts.ndim != 2 or len(verts) == 0:
+            verts = np.zeros((0, 2), dtype=float)
+        indices = np.asarray(mesh.get("indices"), dtype=int)
+        if indices.ndim != 2 or len(indices) == 0:
+            indices = np.zeros((0, 3), dtype=int)
+        return verts, indices
+
+    @staticmethod
+    def _normalise(verts: np.ndarray, w: int, h: int) -> np.ndarray:
+        norm = np.array(verts, dtype=float, copy=True)
+        if w > 0 and h > 0 and len(norm):
+            norm[:, 0] /= w
+            norm[:, 1] /= h
+        return norm
+
+    @classmethod
+    def _triangle_metrics(cls, verts: np.ndarray, tris: np.ndarray) -> Dict:
+        p0, p1, p2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
+        e01 = np.linalg.norm(p1 - p0, axis=1)
+        e12 = np.linalg.norm(p2 - p1, axis=1)
+        e20 = np.linalg.norm(p0 - p2, axis=1)
+        area = 0.5 * np.abs(
+            (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1])
+            - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
+        longest = np.maximum(np.maximum(e01, e12), e20)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            aspect = np.where(
+                area > 1e-9,
+                longest ** 2 / (4.0 * math.sqrt(3.0) * np.maximum(area, 1e-9)),
+                np.inf)
+            height = np.where(
+                longest > 1e-9, 2.0 * area / np.maximum(longest, 1e-9), 0.0)
+        return {"e01": e01, "e12": e12, "e20": e20, "area": area,
+                "longest": longest, "aspect": aspect, "height": height}
+
+    def _patch_gaps(self, mesh: Dict, mask: np.ndarray, w: int, h: int,
+                    micro_only: bool = False) -> Dict:
+        """按连通块给缺口补三角形（``micro_only`` 时退回逐像素微片）。"""
         gaps = self._gap_mask(mask, mesh)
-        count = int(gaps.sum())
-        if count == 0:
+        if int(gaps.sum()) == 0:
             return mesh
-        if count > self.COVERAGE_MAX_SEEDS:
-            log.warning(
-                f"mesh coverage: {count} visible pixels were still outside the "
-                f"mesh; patching them one by one")
-        ys, xs = np.where(gaps > 0)
+        verts, tris = self._mesh_arrays(mesh)
+        base = len(verts)
+        new_pts: List[np.ndarray] = []
+        new_tris: List[Tuple[int, int, int]] = []
+        cover = self.coverage_mask(mesh, mask.shape)
+        mask_bool = np.asarray(mask).astype(np.uint8) > 0
+        scale = float(1 << self.COVERAGE_SHIFT)
+
+        def add(points: List[np.ndarray]) -> None:
+            nonlocal base
+            ids = []
+            for p in points:
+                new_pts.append(np.asarray(p, dtype=float))
+                ids.append(base)
+                base += 1
+            new_tris.append((ids[0], ids[1], ids[2]))
+            poly = np.round(np.asarray(points, dtype=float) * scale).astype(
+                np.int32).reshape(-1, 1, 2)
+            cv2.fillPoly(cover, [poly], 1, lineType=cv2.LINE_8,
+                         shift=self.COVERAGE_SHIFT)
+
+        count, labels, _, _ = cv2.connectedComponentsWithStats(
+            gaps.astype(np.uint8), 8, cv2.CV_32S)
+        ys, xs = np.nonzero(gaps)
+        comp = labels[ys, xs]
+        order = np.argsort(comp, kind="stable")
+        ys, xs, comp = ys[order], xs[order], comp[order]
+        ends = np.searchsorted(comp, np.arange(count + 1), side="right")
+
         radius = self.MICRO_PATCH_RADIUS
         offsets = np.array([
             [0.0, -radius],
             [-radius * math.cos(math.radians(30)), radius * 0.5],
             [radius * math.cos(math.radians(30)), radius * 0.5]])
-        verts = np.vstack([
-            np.asarray(mesh["vertices"], dtype=float),
-            (np.stack([xs, ys], axis=1)[:, None, :] + offsets[None]).reshape(-1, 2)])
-        indices = list(mesh["indices"]) + [
-            (base, base + 1, base + 2)
-            for base in range(len(mesh["vertices"]), len(verts), 3)]
-        norm = verts.copy()
-        if w > 0 and h > 0:
-            norm[:, 0] /= w
-            norm[:, 1] /= h
-        return {"vertices": verts, "vertices_norm": norm,
-                "indices": indices, "width": w, "height": h}
+        stats = {"micro": 0, "fan": 0, "local": 0, "micro_pixels": 0}
+        for j in range(1, count):
+            start, end = int(ends[j - 1]), int(ends[j])
+            if start >= end:
+                continue
+            cy, cx = ys[start:end], xs[start:end]
+            if bool((cover[cy, cx] > 0).all()):
+                continue  # 已被前面的补片顺带盖住
+            pixel_area = end - start
+            patch: Optional[List[np.ndarray]] = None
+            if not micro_only and pixel_area >= 3:
+                patch = self._fan_patch(cx, cy, cover, mask_bool)
+                if patch is not None:
+                    stats["fan"] += 1
+                elif pixel_area >= self.GAP_LOCAL_DELAUNAY_PIXELS:
+                    patch = self._local_patch(cx, cy, mask, w, h, cover, mask_bool)
+                    if patch is not None:
+                        stats["local"] += 1
+            if patch is not None:
+                for tri in patch:
+                    add(list(tri))
+                continue
+            stats["micro"] += 1
+            stats["micro_pixels"] += int(pixel_area)
+            for x, y in zip(cx, cy):
+                tri = (np.array([x, y], dtype=float) + offsets)
+                add([tri[0], tri[1], tri[2]])
+        if not new_tris:
+            return mesh
+        merged_verts = np.vstack([verts, np.asarray(new_pts, dtype=float)]) \
+            if len(verts) else np.asarray(new_pts, dtype=float)
+        merged = {
+            "vertices": merged_verts,
+            "vertices_norm": self._normalise(merged_verts, w, h),
+            "indices": [tuple(int(i) for i in t) for t in tris] + new_tris,
+            "width": w, "height": h,
+        }
+        log.debug(
+            f"mesh coverage: patched {count - 1} gap components "
+            f"(fan {stats['fan']}, local {stats['local']}, micro {stats['micro']})")
+        if stats["micro_pixels"] > self.COVERAGE_MAX_SEEDS:
+            log.warning(
+                f"mesh coverage: {stats['micro_pixels']} visible pixels were "
+                f"only coverable one by one (thin 1px strokes or sub-3px "
+                f"specks); triangle count grows with them")
+        return merged
+
+    def _fan_patch(self, cx: np.ndarray, cy: np.ndarray, cover: np.ndarray,
+                   mask_bool: np.ndarray) -> Optional[List[np.ndarray]]:
+        """用缺口块像素中心的凸包扇形覆盖整块，压到已覆盖不透明像素就放弃。"""
+        pts = np.stack([cx, cy], axis=1).astype(np.float32)
+        if len(pts) < 3:
+            return None
+        hull = cv2.convexHull(pts).reshape(-1, 2)
+        if len(hull) < 3:
+            return None
+        hull_area = float(cv2.contourArea(hull))
+        if hull_area <= 0.0 or hull_area > self.GAP_HULL_RATIO * len(pts):
+            return None
+        centre = hull.mean(axis=0)
+        delta = hull - centre
+        norm = np.linalg.norm(delta, axis=1, keepdims=True)
+        delta = np.divide(delta, norm, out=np.zeros_like(delta),
+                          where=norm > 1e-6)
+        hull = hull + delta * self.GAP_HULL_INFLATE
+        tris = [np.array([hull[0], hull[i], hull[i + 1]], dtype=float)
+                for i in range(1, len(hull) - 1)]
+        if self._patch_overlaps(tris, cover, mask_bool):
+            return None
+        return tris
+
+    def _local_patch(self, cx: np.ndarray, cy: np.ndarray, mask: np.ndarray,
+                     w: int, h: int, cover: np.ndarray,
+                     mask_bool: np.ndarray) -> Optional[List[np.ndarray]]:
+        """大缺口块单独做一次局部 Delaunay（轮廓 + 内部点，只认本块的点）。"""
+        x0, x1 = int(cx.min()), int(cx.max())
+        y0, y1 = int(cy.min()), int(cy.max())
+        sub = np.zeros((y1 - y0 + 1, x1 - x0 + 1), dtype=np.uint8)
+        sub[cy - y0, cx - x0] = 1
+        pts = np.stack([cx, cy], axis=1).astype(np.float32)
+        hull = cv2.convexHull(pts).reshape(-1, 2)
+        hull_area = float(cv2.contourArea(hull)) if len(hull) >= 3 else 0.0
+        # 细条（1px 描线、弧形边）凸包面积接近 0：任何剖分都是针状三角形，
+        # 交给逐像素微片，长宽比才可能接近 1。
+        if hull_area < 0.2 * len(pts):
+            return None
+        spacing = max(4.0, min(float(self.contour_spacing), 8.0))
+        local: List[Tuple[float, float]] = []
+        for line in self._contour_polylines(sub, target_spacing=int(spacing)):
+            local.extend(self._subdivide_boundary(line, target_spacing=spacing))
+        dist = cv2.distanceTransform(sub, cv2.DIST_L2, 3)
+        step = 6
+        for yy in range(step, sub.shape[0], step):
+            for xx in range(step, sub.shape[1], step):
+                if sub[yy, xx] and dist[yy, xx] >= 1.5:
+                    local.append((float(xx), float(yy)))
+        if len(local) < 3:
+            return None
+        points = [(p[0] + x0, p[1] + y0) for p in local]
+        local_mesh = self._build_delaunay(points, mask, w, h, keep_touching=False)
+        lv, lt = self._mesh_arrays(local_mesh)
+        if len(lt) == 0:
+            return None
+        tris = [np.asarray(lv[t], dtype=float) for t in lt]
+        if self._patch_overlaps(tris, cover, mask_bool):
+            return None
+        return tris
+
+    def _patch_overlaps(self, tris: List[np.ndarray], cover: np.ndarray,
+                        mask_bool: np.ndarray) -> bool:
+        """补片是否压到**已被覆盖的不透明像素**（重复绘制会让半透明边变深）。"""
+        pts = np.concatenate(tris, axis=0)
+        h, w = cover.shape
+        x0 = max(0, int(math.floor(float(pts[:, 0].min()))))
+        y0 = max(0, int(math.floor(float(pts[:, 1].min()))))
+        x1 = min(w - 1, int(math.ceil(float(pts[:, 0].max()))))
+        y1 = min(h - 1, int(math.ceil(float(pts[:, 1].max()))))
+        if x0 > x1 or y0 > y1:
+            return False
+        canvas = np.zeros((y1 - y0 + 1, x1 - x0 + 1), dtype=np.uint8)
+        scale = float(1 << self.COVERAGE_SHIFT)
+        for tri in tris:
+            poly = np.round((np.asarray(tri, dtype=float) - (x0, y0)) * scale)
+            cv2.fillPoly(canvas, [poly.astype(np.int32).reshape(-1, 1, 2)], 1,
+                         lineType=cv2.LINE_8, shift=self.COVERAGE_SHIFT)
+        hit = canvas & cover[y0:y1 + 1, x0:x1 + 1] & \
+            mask_bool[y0:y1 + 1, x0:x1 + 1].astype(np.uint8)
+        return bool(hit.any())
+
+    def _drop_needles(self, mesh: Dict, w: int, h: int) -> Dict:
+        """剔除针状三角形：长边几乎重合、只覆盖一两个像素的退化片。"""
+        verts, tris = self._mesh_arrays(mesh)
+        if len(tris) == 0:
+            return mesh
+        metrics = self._triangle_metrics(verts, tris)
+        keep = (metrics["height"] >= self.NEEDLE_HEIGHT_PX) & \
+               (metrics["area"] > self.DEGENERATE_AREA2_EPSILON)
+        dropped = int((~keep).sum())
+        if dropped == 0:
+            return mesh
+        log.debug(f"mesh: dropped {dropped} needle triangles "
+                  f"(height < {self.NEEDLE_HEIGHT_PX}px)")
+        return {
+            "vertices": verts,
+            "vertices_norm": self._normalise(verts, w, h),
+            "indices": [tuple(int(i) for i in t) for t in tris[keep]],
+            "width": w, "height": h,
+        }
+
+    def _split_slivers(self, mesh: Dict, w: int, h: int) -> Dict:
+        """沿最长边作红绿细分，把长宽比压到 ``SLIVER_AR`` 附近。
+
+        顶点插在原边中点上，三角形并集逐位不变，所以覆盖不受影响；共享边两侧
+        同时劈开，不会留下 T 形接缝。每轮只处理"又细又长"的三角形，最多
+        ``SLIVER_MAX_ROUNDS`` 轮，避免碎片化失控。
+        """
+        verts, tris = self._mesh_arrays(mesh)
+        if len(tris) == 0:
+            return mesh
+        verts = verts.copy()
+        tri_list = [tuple(int(i) for i in t) for t in tris]
+        total_split = 0
+        for _ in range(self.SLIVER_MAX_ROUNDS):
+            arr = np.asarray(tri_list, dtype=int)
+            metrics = self._triangle_metrics(verts, arr)
+            bad = np.flatnonzero((metrics["aspect"] > self.SLIVER_AR)
+                                 & (metrics["longest"] > self.SLIVER_MIN_EDGE))
+            if len(bad) == 0:
+                break
+            edge_mid: Dict[Tuple[int, int], int] = {}
+            for t in bad:
+                a, b, c = tri_list[t]
+                edges = ((a, b, metrics["e01"][t]), (b, c, metrics["e12"][t]),
+                         (c, a, metrics["e20"][t]))
+                i, j, _ = max(edges, key=lambda item: item[2])
+                key = (i, j) if i < j else (j, i)
+                if key not in edge_mid:
+                    edge_mid[key] = len(verts)
+                    verts = np.vstack([verts, ((verts[i] + verts[j]) / 2.0)[None]])
+            if not edge_mid:
+                break
+
+            def mid(i: int, j: int) -> Optional[int]:
+                return edge_mid.get((i, j) if i < j else (j, i))
+
+            new_tris: List[Tuple[int, int, int]] = []
+            for a, b, c in tri_list:
+                ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+                cut = (ab is not None) + (bc is not None) + (ca is not None)
+                if cut == 0:
+                    new_tris.append((a, b, c))
+                elif cut == 3:
+                    new_tris += [(a, ab, ca), (ab, b, bc),
+                                 (ca, bc, c), (ab, bc, ca)]
+                elif cut == 1:
+                    if ab is not None:
+                        new_tris += [(a, ab, c), (ab, b, c)]
+                    elif bc is not None:
+                        new_tris += [(b, bc, a), (bc, c, a)]
+                    else:
+                        new_tris += [(c, ca, b), (ca, a, b)]
+                else:
+                    if ab is None:
+                        new_tris += [(b, bc, a), (bc, c, ca), (bc, ca, a)]
+                    elif bc is None:
+                        new_tris += [(c, ca, b), (ca, a, ab), (ca, ab, b)]
+                    else:
+                        new_tris += [(a, ab, c), (ab, b, bc), (ab, bc, c)]
+            total_split += len(bad)
+            tri_list = new_tris
+        if total_split:
+            log.debug(f"mesh: split {total_split} sliver triangles "
+                      f"(aspect > {self.SLIVER_AR:g})")
+        return {
+            "vertices": verts,
+            "vertices_norm": self._normalise(verts, w, h),
+            "indices": tri_list,
+            "width": w, "height": h,
+        }
+
+    def _compact(self, mesh: Dict, w: int, h: int) -> Dict:
+        """压掉没有被任何三角形引用的顶点（针状三角形剔除后会留下孤立点）。"""
+        verts, tris = self._mesh_arrays(mesh)
+        if len(tris) == 0:
+            return self._empty_mesh(w, h)
+        used, inverse = np.unique(tris.reshape(-1), return_inverse=True)
+        kept = verts[used]
+        return {
+            "vertices": kept,
+            "vertices_norm": self._normalise(kept, w, h),
+            "indices": [tuple(int(i) for i in row)
+                        for row in inverse.reshape(-1, 3)],
+            "width": w, "height": h,
+        }
 
     @staticmethod
     def _empty_mesh(w: int = 0, h: int = 0) -> Dict:

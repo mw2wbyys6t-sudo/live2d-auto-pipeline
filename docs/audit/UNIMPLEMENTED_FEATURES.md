@@ -25,14 +25,14 @@
 | 字段 | 内容 |
 |---|---|
 | 能力目标 | 保留可见像素并重建遮挡部件 |
-| 当前实现 | 空 pix2gestalt hook，Telea、Laplace 和简单填充 |
-| 缺失内容 | 模型加载、推理、质量评估与资源降级 |
-| 用户影响 | 大片隐藏区域缺乏语义纹理证据 |
-| 源码证据 | core/segment_engine/amodal.py、composer.py，AUD-004 |
+| 当前实现 | 可插拔学习式后端：`AmodalCompleter.set_learned_backend` 注入，或 `LIVE2D_AMODAL_ADAPTER=pkg.module:factory` + `LIVE2D_PIX2GESTALT_CKPT`；`LIVE2D_AMODAL_LEARNED=off` 关闭。默认仍是扩散、Telea、最近邻填充 |
+| 缺失内容 | 真实学习式权重与推理（pix2gestalt 官方权重为 CC-BY-NC-4.0，未下载、不在许可清单）、遮挡区语义质量标注评估 |
+| 用户影响 | 大片隐藏区域仍缺乏语义纹理证据；学习式后端不可用时逐次记录原因（`last_evidence.learned_backend.reason`）而不是静默降级 |
+| 源码证据 | core/segment_engine/amodal.py、composer.py，AUD-004；EXECUTION_LOG 2026-12-15 |
 | 实施入口 | AmodalCompleter、composer、模型能力配置 |
-| 前置依赖 | 授权评测样本、权重许可、固定几何基线 |
-| 验收方法 | 可见像素保持，隐藏区逐层评估，方法与失败可追踪 |
-| 状态与优先级 | 学习重建尚缺，P1 |
+| 前置依赖 | 授权评测样本、权重许可（禁止商用需法务决策）、固定几何基线 |
+| 验收方法 | 可见像素保持，隐藏区逐层评估，方法与失败可追踪；降级原因断言（4 项回归） |
+| 状态与优先级 | 接入点/开关/降级已完成（C），真实学习式重建未接（D），P1 |
 | 推荐算法 | 传统填充作基线，See-through 重建候选作单变量对照 |
 | 推荐技术 | 演进方案中的可插拔重建契约、独立推理进程、固定 revision |
 | 硬件要求 | RTX 2060 6GB 未验证，8GB 仅为 See-through 官方特定 offload 配置参考，本机适配待测。pix2gestalt 许可含非商业限制 |
