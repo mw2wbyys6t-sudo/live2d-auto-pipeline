@@ -32,8 +32,11 @@
 * 无学习式前景时按边框色自估剪影，并过滤与角色不连通的背景孤岛（标注文字、
   浮标、格子）；与 ISNet 前景对照 precision 0.951 / recall 0.748，差异主要在
   ISNet 的软边与发丝；
-* 几何先验全部按图幅比例推导，4K 大画布上部件归属会退化（实测 legs 只剩
-  436px、neck 涨到 352392px），大图建议仍用 ISNet 前景或显式传 alpha；
+* 几何先验全部按图幅比例推导：等比放大的 4K 画布与 600×900 行为一致，但
+  **非等比拉伸**（600×900 → 16:9）后检测框会落到头发/躯干上，靠框内肤色覆盖率
+  校验 + 头部 ROI 候选兜底（见 :func:`_validate_anchors`）把脸高占角色比从 0.31
+  拉回 0.13；兜底仍失败时 ``geometry.degraded=True``，上层应改用 ISNet 前景或
+  显式传 alpha；
 * 输出仍是**可见像素**掩码，遮挡区由 :class:`core.segment_engine.composer.LayerComposer`
   的补全路径处理。
 """
@@ -43,7 +46,7 @@ from __future__ import annotations
 import resource
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -74,9 +77,8 @@ MIN_COMPONENT_PX = 24
 #: （睫毛、手指）的连通性。
 EDGE_DILATE = 1
 
-#: 判定「贴着嘴角/下巴」等几何带时用的脸部比例系数。
+#: 判定「贴着嘴角」等几何带时用的脸部比例系数。
 MOUTH_BAND_RATIO = 0.16
-BROW_BAND_RATIO = 0.22
 
 #: 无学习式前景时，与边框背景色的 RGB 欧氏距离阈值。
 FG_BORDER_TOLERANCE = 48.0
@@ -107,13 +109,46 @@ GEOMETRY_MAX_FACE_RATIO = 0.28
 #: 眼/眉补切椭圆与矩形相对双眼间距的尺寸系数（rx/ry 与眉带上下界）。
 EYE_RX_RATIO = 0.55
 EYE_RY_RATIO = 0.38
+#: 眼白判定：灰度 ≥ 肤色灰度 × 该比例（且本身是非肤色证据），用来把眼睛上边界
+#: 钉在眼白最高行，从而与紧邻的眉毛分开。少于 ``EYE_SCLERA_MIN_PX`` 个像素时
+#: 认为这张图没有眼白（纯描边眼），退回"最大暗块"。
+EYE_SCLERA_RATIO = 0.88
+EYE_SCLERA_MIN_PX = 3
 BROW_X_RATIO = 0.52
-BROW_TOP_RATIO = 0.72
-BROW_BOTTOM_RATIO = 0.24
 #: 眉毛必须是横向细线：宽 ≥ 该倍数 × 高（把发丝团挡在外面）。
 BROW_ELONGATION = 1.2
-#: 眉毛面积上限（相对同侧眼掩码）：超过说明抓到的是刘海/发丝，不是眉毛。
-BROW_MAX_EYE_RATIO = 1.2
+#: 眉毛判定的多证据参数：
+#: * 位置：眼顶以上 ``BELOW``~``ABOVE`` 个眼间距（不打到眼睛也不打到额头）；
+#: * 颜色：比肤色暗 ``DARK_DROP`` 灰度以上，且与发色均值距离 > ``HAIR_DIST``；
+#: * 形状：高度 ≤ ``THICK`` × 眼间距，宽 ≥ ``ELONGATION`` × 高；无发色参照时
+#:   用更严的 ``STRICT_ELONGATION`` 重试一次。
+#: 眉毛必须两侧成对且量级相当：只找到一侧（另一侧被刘海完全遮住/被误切）时
+#: 宁可不输出眉毛层，也不要把一块头发当眉毛导出。
+#: * ``BROW_SYMMETRY_RATIO``：左右眉毛像素数的最大比值；
+#: * ``BROW_TOTAL_EYE_RATIO``：眉毛总像素 ≤ 双眼像素之和 × 该比例。
+BROW_SYMMETRY_RATIO = 2.5
+BROW_TOTAL_EYE_RATIO = 0.6
+#: ``BROW_RY_RATIO`` 是拿不到眼掩码时估眼顶的比例（与 EYE_RY_RATIO 一致）。
+BROW_ABOVE_RATIO = 0.55
+BROW_BELOW_RATIO = 0.06
+BROW_DARK_DROP = 12.0
+BROW_HAIR_DIST = 30.0
+BROW_THICK_RATIO = 0.30
+BROW_STRICT_ELONGATION = 2.5
+BROW_RY_RATIO = 0.38
+#: 锚点可信度校验：脸框内肤色像素占比低于该值，认为定位落在了头发/躯干/背景
+#: 纹理上。实测可信框都在 0.41~0.45（demo、4K 等比、YuNet 与肤色两条路都一样）；
+#: 4K **非等比拉伸**画布上 YuNet 给出 0.16（框落在发丝上）、肤色启发式给出 0.25
+#: （框落在躯干上），只有这两个场景跌破 0.30。
+FACE_SKIN_MIN_COVERAGE = 0.30
+#: 头部 ROI 候选：按角色高度从顶部取带，在带内找肤色块当脸框。脸被刘海压住时
+#: 22% 的带里可能只有额头一条，故依次放宽；第一个同时满足「脸高占角色 6%~28%」
+#: 与「框内肤色 ≥ ``FACE_SKIN_MIN_COVERAGE``」的候选胜出。
+HEAD_BAND_RATIOS = (0.22, 0.30, 0.40)
+#: 头部带内把被描线切成横条的肤色重新连通用的竖直闭运算核（占角色高度的比例）。
+#: 非等比拉伸后脸上的描线也被横向拉长，一条线就能把脸切成上下两块，不闭运算
+#: 就只剩一条 170px 高的横条（实测）。
+HEAD_BAND_CLOSE_RATIO = 0.02
 
 
 def _peak_rss_mb() -> float:
@@ -228,6 +263,10 @@ class SelfSplitSegmenter:
                 (int(w * 0.38), int(h * 0.18), int(w * 0.62), int(h * 0.42))
             )
             face_source = "estimated_box"
+        # 检测框仍可能落在头发/躯干上（4K 非等比拉伸实测），用框内肤色证据复核，
+        # 不可信时换成头部 ROI 候选，并把两个候选的框与覆盖率写进报告。
+        anchors, face_source, anchor_note = _validate_anchors(
+            anchors, rgb, fg_mask, face_source)
 
         barrier = _edge_barrier(rgb, self.edge_dilate)
         labels, comps = _components(fg_mask & ~barrier, rgb)
@@ -250,7 +289,7 @@ class SelfSplitSegmenter:
         parts = _carve_face_features(parts, rgb, geometry, fg_mask)
         report = self._build_report(
             parts, merged, fg_mask, geometry, fg_source, face_source,
-            elapsed=time.time() - t0, fg_note=fg_note,
+            elapsed=time.time() - t0, fg_note=fg_note, anchor_note=anchor_note,
         )
         self.last_report = report
         return parts, report
@@ -267,6 +306,7 @@ class SelfSplitSegmenter:
         face_source: str,
         elapsed: float,
         fg_note: Optional[Dict[str, object]] = None,
+        anchor_note: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
         total_fg = int(fg.sum())
         attributed = int((np.any(list(parts.values()), axis=0) & fg).sum()) if parts else 0
@@ -307,6 +347,8 @@ class SelfSplitSegmenter:
             "overlap_rate": round(overlap / max(1, total_fg), 4),
             "face_source": face_source,
             "face_box": [int(v) for v in geometry.box],
+            # 锚点可信度证据：检测框与头部 ROI 候选的框/肤色覆盖率、最终取舍原因。
+            "anchors": dict(anchor_note or {}),
             "geometry": {
                 "body_height": body_h,
                 "face_height_ratio": round(face_ratio, 4),
@@ -363,6 +405,134 @@ def _detect_anchors_scaled(
         left_mouth=(anchors.left_mouth[0] * kx, anchors.left_mouth[1] * ky),
         source=anchors.source + "_scaled" if anchors.source else "scaled",
     )
+
+
+def _box_skin_coverage(skin: np.ndarray, box: Sequence[int]) -> float:
+    """脸框内肤色像素占比。"""
+    x0, y0, x1, y1 = (int(v) for v in box)
+    sub = skin[max(0, y0):max(0, y1) + 1, max(0, x0):max(0, x1) + 1]
+    if sub.size == 0:
+        return 0.0
+    return float(sub.mean())
+
+
+def _head_band_anchors(
+    rgb: np.ndarray,
+    fg: np.ndarray,
+    skin: Optional[np.ndarray] = None,
+) -> Tuple[Optional["face_detect.FaceAnchors"], Dict[str, object]]:
+    """在角色顶部 ROI 里找脸框（不依赖检测器给出的框）。
+
+    为什么需要这条路径：锚点定位在**非等比拉伸**的画布上会两头失效——YuNet 是
+    真人脸先验，拉伸后把发丝当成人脸（脸框内肤色只有 0.16）；肤色启发式的
+    「脸偏方」形状约束（宽高比 0.5~2.0）也会因为脸被横向拉宽而挑错块，选到躯干
+    （肤色 0.25、脸高占角色 31%）。两者都会让按脸高推出来的颈线/腰线整体错位。
+
+    这里换一个不依赖宽高比先验的证据链：立绘的**头一定在角色顶部**，所以按角色
+    高度取顶部带，在带内取肤色、用竖直闭运算把被（同样被拉长的）描线切成横条的
+    脸重新连通，取最大块作为脸框候选，再按「脸高占角色 6%~28%」与「框内肤色
+    ≥ ``FACE_SKIN_MIN_COVERAGE``」验收。
+
+    Returns:
+        ``(anchors, evidence)``；没有可用候选时 ``anchors`` 为 ``None``，
+        ``evidence`` 里仍带着每个被拒候选的框与覆盖率，便于审计。
+    """
+    if not HAS_CV2 or not fg.any():
+        return None, {"band": "skipped"}
+    if skin is None:
+        skin = face_detect.skin_mask(rgb) & fg
+    rows = np.nonzero(fg.any(axis=1))[0]
+    if rows.size == 0:
+        return None, {"band": "empty_fg"}
+    y_top, y_bottom = int(rows.min()), int(rows.max())
+    body_h = y_bottom - y_top + 1
+    kernel_h = max(1, int(round(body_h * HEAD_BAND_CLOSE_RATIO)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, kernel_h))
+    tried: List[Dict[str, object]] = []
+    for ratio in HEAD_BAND_RATIOS:
+        band_y1 = min(y_bottom + 1, y_top + max(2, int(round(body_h * ratio))))
+        band = skin[y_top:band_y1, :]
+        if not band.any():
+            tried.append({"band_ratio": ratio, "box": None, "reason": "no_skin"})
+            continue
+        closed = cv2.morphologyEx(band.astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(closed, 8)
+        if num <= 1:
+            tried.append({"band_ratio": ratio, "box": None, "reason": "no_component"})
+            continue
+        best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        keep = (labels == best) & band          # 只取闭运算后仍属肤色的像素
+        ys, xs = np.nonzero(keep)
+        if ys.size == 0:  # pragma: no cover - 闭运算不会删像素
+            tried.append({"band_ratio": ratio, "box": None, "reason": "empty_component"})
+            continue
+        box = (int(xs.min()), int(y_top + ys.min()), int(xs.max()), int(y_top + ys.max()))
+        face_ratio = (box[3] - box[1] + 1) / float(body_h)
+        cover = _box_skin_coverage(skin, box)
+        # 上下界都要卡：只卡上界时，被刘海切成一条额头的候选会以 1.9% 的脸高胜出
+        # （实测 ``_character()`` 的 22% 带只剩 4 行肤色），五官锚点全挤在额头。
+        ok = (
+            face_detect.FG_FACE_MIN_RATIO <= face_ratio <= GEOMETRY_MAX_FACE_RATIO
+            and cover >= FACE_SKIN_MIN_COVERAGE
+        )
+        tried.append({
+            "band_ratio": ratio, "box": list(box),
+            "face_height_ratio": round(face_ratio, 4),
+            "skin_coverage": round(cover, 3), "accepted": bool(ok),
+        })
+        if ok:
+            anchors = face_detect.estimate_anchors_from_box(box)
+            anchors = replace(anchors, source="head_band")
+            return anchors, {"band_tried": tried, "band_ratio": ratio}
+    return None, {"band_tried": tried}
+
+
+def _validate_anchors(
+    anchors: "face_detect.FaceAnchors",
+    rgb: np.ndarray,
+    fg: np.ndarray,
+    source: str,
+) -> Tuple["face_detect.FaceAnchors", str, Dict[str, object]]:
+    """校验检测框的肤色证据，不可信时改用头部 ROI 候选。
+
+    判据只有一条：脸框内肤色占比 < ``FACE_SKIN_MIN_COVERAGE`` 就认为框没落在
+    脸上（头发/躯干/背景纹理），此时用 :func:`_head_band_anchors` 的候选替换，
+    并在报告里留两个候选的框与覆盖率。替换不成功就原样返回——宁可让
+    ``geometry.degraded`` 如实报出来，也不把兜底框冒充检测结果。
+
+    Returns:
+        ``(anchors, source, note)``。``note`` 写进 ``report["anchors"]``。
+    """
+    skin = face_detect.skin_mask(rgb) & fg if fg.any() else face_detect.skin_mask(rgb)
+    cover = _box_skin_coverage(skin, anchors.box)
+    note: Dict[str, object] = {
+        "detected_source": source,
+        "detected_box": [int(v) for v in anchors.box],
+        "detected_skin_coverage": round(cover, 3),
+    }
+    if cover >= FACE_SKIN_MIN_COVERAGE:
+        note["chosen"] = source
+        return anchors, source, note
+    band_anchors, band_note = _head_band_anchors(rgb, fg, skin=skin)
+    note.update(band_note)
+    note["reason"] = (
+        f"detected skin coverage {cover:.3f} < {FACE_SKIN_MIN_COVERAGE}"
+    )
+    if band_anchors is None:
+        note["chosen"] = source
+        note["fallback"] = "none"
+        return anchors, source, note
+    band_cover = _box_skin_coverage(skin, band_anchors.box)
+    note.update({
+        "chosen": "head_band",
+        "band_box": [int(v) for v in band_anchors.box],
+        "band_skin_coverage": round(band_cover, 3),
+    })
+    log.info(
+        "self_split: 脸框肤色覆盖率 %.2f 过低，改用头部 ROI 候选 %s（覆盖率 %.2f）"
+        % (cover, band_anchors.box, band_cover)
+    )
+    return band_anchors, "head_band", note
 
 
 def _resolve_foreground(
@@ -872,12 +1042,28 @@ def _carve_face_features(
     host = np.zeros(face.shape, dtype=bool)
     for name in host_names:
         host |= parts[name]
-    base = host & ~claimed_other
+    # 还允许"前景里没有任何部件认领"的像素参与：细描线（眼线、眉线、嘴线）整条
+    # 落在 Canny 障碍带里，既不在 face 也不在任何部件上，只按 face 取会一条都切
+    # 不出来（实测合成脸上眉毛 320px 只有 140px 落在 face 内，其余全在障碍带）。
+    claimed_any = np.zeros(face.shape, dtype=bool)
+    for mask in parts.values():
+        claimed_any |= mask
+    base = (host | (fg & ~claimed_any)) & ~claimed_other
 
     h, w = face.shape
     mid_x = geo.mid_x
     gap = geo.eye_gap
     carved: Dict[str, np.ndarray] = {}
+    brow_sides: List[np.ndarray] = []
+    eye_sides: Dict[str, np.ndarray] = {}
+    # 发色参照：眉毛常与头发同色，但形状不同；把"与发色的距离"作为眉判定的
+    # 一个证据维度，可以在刘海压住眉毛时仍挑出细线（见 _brow_candidate）。
+    hair_px = [parts[n] for n in ("hair_front", "hair_back")
+               if n in parts and parts[n] is not None and int(parts[n].sum()) > 50]
+    hair_ref = None
+    if hair_px:
+        stacked = np.concatenate([rgb[m] for m in hair_px], axis=0)
+        hair_ref = stacked.mean(axis=0)
 
     def _grab(region: np.ndarray, min_px: int, keep_largest: bool,
               elongation: float = 0.0) -> Optional[np.ndarray]:
@@ -920,33 +1106,60 @@ def _carve_face_features(
         ("right", (geo.eye_x_right, False, True)),
     ):
         name = f"eyes_{side}"
+        side_cols = _side_mask(w, mid_x, dir_left)
         region = _ellipse(ax, geo.eye_y, gap * EYE_RX_RATIO, gap * EYE_RY_RATIO, dir_left, dir_right)
         picked = _grab(region, EYE_MIN_PX, keep_largest=True)
-        eye_area = 0
-        if picked is not None:
-            carved[name] = (parts[name] | picked) if name in parts else picked
-            # 眼掩码只含本侧：用于下面眉毛的尺寸上限
-            eye_area = int((carved[name] & _side_mask(w, mid_x, dir_left)).sum())
+        existing = parts.get(name)
+        eye_mask = picked if picked is not None else existing
+        if picked is not None and existing is not None:
+            eye_mask = existing | picked
+        if eye_mask is not None:
+            carved[name] = eye_mask
+            eye_sides[side] = eye_mask
 
-        brow = np.zeros((h, w), dtype=bool)
-        y0 = int(round(geo.eye_y - gap * BROW_TOP_RATIO))
-        y1 = int(round(geo.eye_y - gap * BROW_BOTTOM_RATIO))
-        x0 = int(round(ax - gap * BROW_X_RATIO))
-        x1 = int(round(ax + gap * BROW_X_RATIO))
-        if y1 > y0 and x1 > x0:
-            brow[max(0, y0):min(h, y1), max(0, x0):min(w, x1)] = True
-            if dir_left:
-                brow &= _column_band(w, 0, mid_x)
-            if dir_right:
-                brow &= _column_band(w, mid_x, w)
-            picked = _grab(brow, BROW_MIN_PX, keep_largest=True, elongation=BROW_ELONGATION)
-            # 眉毛一定比眼睛细：眉带抓到的块比同侧眼掩码还大时，那是刘海/发丝，
-            # 不是眉毛（实测 YuNet 锚点下抓到 433px 的刘海，isnet 的眉毛只有 36px）。
-            if picked is not None and eye_area > 0 and \
-                    int(picked.sum()) > BROW_MAX_EYE_RATIO * eye_area:
-                picked = None
-            if picked is not None:
-                carved["eyebrows"] = (parts["eyebrows"] | picked) if "eyebrows" in parts else picked
+        # 眼顶：用眼中的**眼白**定位。眉毛只有暗色、眼睛里有高亮眼白，所以"眼白
+        # 最高行"比"掩码最高行"更接近真实眼顶——组件路径常把眉毛一起标成 eyes_*，
+        # 用掩码顶部会把眉毛带推到眼睛上方之外，永远框不到。
+        eye_top = None
+        # 眼白本身常常已经被标进 eyes_*（于是不在 base 里），取眼白时要把同侧
+        # 眼部件一起算进来，否则眼顶会被低估成"眼睛中段"。
+        sclera_usable = base if existing is None else (base | existing)
+        sclera = region & sclera_usable & evidence & (lum >= skin_lum * EYE_SCLERA_RATIO)
+        if int(sclera.sum()) >= EYE_SCLERA_MIN_PX:
+            ys_s, _ = np.nonzero(sclera)
+            eye_top = float(ys_s.min())
+        if eye_top is None and eye_mask is not None:
+            ys_e, _ = np.nonzero(eye_mask & side_cols)
+            if ys_e.size:
+                eye_top = float(ys_e.min())
+
+        # 眉毛：位置（眼上方）、颜色（暗于肤色、且不像发色）、形状（横向细线）、
+        # 与眼睛的相对几何（同一 x 跨度、必须高于眼顶）。刘海与眉毛常常同色，
+        # 所以"不像发色"只是必要条件之一，最终由形状+位置决定。
+        eye_xs = None
+        if eye_mask is not None:
+            _, xs_e = np.nonzero(eye_mask & side_cols)
+            if xs_e.size:
+                eye_xs = (int(xs_e.min()), int(xs_e.max()))
+        picked_brow = _brow_candidate(
+            eye_top=eye_top, eye_xs=eye_xs, anchor_x=ax, eye_y=geo.eye_y, gap=gap,
+            shape=(h, w), lum=lum, skin_lum=skin_lum, rgb=rgb, hair_ref=hair_ref,
+            base=base, allow=existing, left=dir_left, mid_x=mid_x,
+        )
+        if picked_brow is not None:
+            brow_sides.append(picked_brow)
+
+    # 眉毛成对性判定：两侧都要有、量级相当、总量不超过双眼的 60%。
+    if len(brow_sides) == 2:
+        a1, a2 = int(brow_sides[0].sum()), int(brow_sides[1].sum())
+        eye_total = int(sum(int(m.sum()) for m in eye_sides.values()))
+        ratio = max(a1, a2) / max(1, min(a1, a2))
+        total = a1 + a2
+        if ratio <= BROW_SYMMETRY_RATIO and total <= max(EYE_MIN_PX, eye_total * BROW_TOTAL_EYE_RATIO):
+            merged_brow = brow_sides[0] | brow_sides[1]
+            if "eyebrows" in parts:
+                merged_brow = merged_brow | parts["eyebrows"]
+            carved["eyebrows"] = merged_brow
 
     mouth_region = _ellipse(geo.mid_x, geo.mouth_y, gap * 0.45, gap * 0.22)
     # 嘴线多是低频的明度差，色差证据常常不够：单独用明度下限再判一次。
@@ -991,10 +1204,115 @@ def _carve_face_features(
     return out
 
 
+def _brow_candidate(
+    *,
+    eye_top: Optional[float],
+    eye_xs: Optional[Tuple[int, int]],
+    anchor_x: float,
+    eye_y: float,
+    gap: float,
+    shape: Tuple[int, int],
+    lum: np.ndarray,
+    skin_lum: float,
+    rgb: np.ndarray,
+    hair_ref: Optional[np.ndarray],
+    base: np.ndarray,
+    allow: Optional[np.ndarray],
+    left: bool,
+    mid_x: float,
+) -> Optional[np.ndarray]:
+    """多证据眉毛判定：位置 + 颜色 + 形状 + 与眼睛的相对几何。
+
+    为什么不能只用"眼上方一条暗带"：
+    * 刘海正好压在眉毛上，同一条带里既有眉毛也有发丝，两者颜色接近；
+    * 锚点有 4~24px 偏差，眼带位置跟着漂，固定的比例带会框到额头或眼睛。
+    所以这里以**已切出的眼掩码**为基准（拿不到时才退回锚点）：
+    * 位置：只取眼顶以上 0.06~0.55 个眼间距；
+    * 相对几何：x 跨度 = 眼掩码 x 跨度外扩 0.12 个眼间距（眉毛与眼同宽略长）；
+    * 颜色：比肤色暗 ≥ 12 灰度，且与发色均值距离 > ``BROW_HAIR_DIST``（排除刘海）；
+    * 形状：高度 ≤ 0.30 个眼间距、宽 ≥ 2 倍高（眉毛是横向细线）、面积不小于 6px。
+    若带发色过滤后一无所获（例如没有头发部件、或眉毛本身就是发色），再用更严的
+    形状（宽 ≥ 2.5 倍高）重试一次，避免直接放弃。
+    """
+    h, w = shape
+    if eye_xs is not None:
+        band_x0, band_x1 = eye_xs[0] - 0.12 * gap, eye_xs[1] + 0.12 * gap
+    else:
+        band_x0 = anchor_x - gap * BROW_X_RATIO
+        band_x1 = anchor_x + gap * BROW_X_RATIO
+    if eye_top is None:
+        eye_top = eye_y - BROW_RY_RATIO * gap
+    y0 = int(np.floor(eye_top - BROW_ABOVE_RATIO * gap))
+    y1 = int(np.ceil(eye_top - BROW_BELOW_RATIO * gap))
+    x0 = int(np.floor(band_x0))
+    x1 = int(np.ceil(band_x1))
+    if y1 <= y0 or x1 <= x0:
+        return None
+    y0, x0 = max(0, y0), max(0, x0)
+    y1, x1 = min(h, y1), min(w, x1)
+    if y1 <= y0 or x1 <= x0:
+        return None
+
+    region = np.zeros((h, w), dtype=bool)
+    region[y0:y1, x0:x1] = True
+    if left:
+        region &= _column_band(w, 0, mid_x)
+    else:
+        region &= _column_band(w, mid_x, w)
+
+    # 眉毛常常已经被组件路径标成了 eyes_*（两者都是"脸上的小暗块"），所以
+    # 允许从同侧眼部件里"借"像素；最终去重时眉毛优先，眼掩码会被扣掉这部分。
+    usable = base if allow is None else (base | allow)
+    dark = lum < skin_lum - BROW_DARK_DROP
+    if hair_ref is not None:
+        crop = rgb[y0:y1, x0:x1].astype(np.float32)
+        hair_dist = np.sqrt(((crop - hair_ref.astype(np.float32)) ** 2).sum(axis=2))
+        not_hair = np.ones((h, w), dtype=bool)
+        not_hair[y0:y1, x0:x1] = hair_dist > BROW_HAIR_DIST
+        seeds = region & usable & dark & not_hair
+    else:
+        seeds = region & usable & dark
+
+    def _pick(cand: np.ndarray, elongation: float) -> Optional[np.ndarray]:
+        if int(cand.sum()) < BROW_MIN_PX:
+            return None
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cand.astype(np.uint8), connectivity=8)
+        found = []
+        for label in range(1, num):
+            x, y, bw, bh, area = (int(v) for v in stats[label])
+            if area < BROW_MIN_PX:
+                continue
+            if bh > max(3.0, BROW_THICK_RATIO * gap):        # 太厚 = 发丝团/眼影
+                continue
+            if bw < elongation * max(1, bh):                  # 不够细长
+                continue
+            found.append((area, label))
+        if not found:
+            return None
+        found.sort(reverse=True)
+        picked = np.zeros_like(cand)
+        for _, label in found[:2]:                            # 眉毛常被刘海切成两段
+            picked |= labels == label
+        return picked if picked.any() else None
+
+    picked = _pick(seeds, BROW_ELONGATION)
+    if picked is None:
+        picked = _pick(region & usable & dark, BROW_STRICT_ELONGATION)
+    return picked
+
+
 def _column_band(width: int, x0: float, x1: float) -> np.ndarray:
     """构造 ``[x0, x1)`` 的列掩码，用于把左右眼/眉按中线分开。"""
     band = np.zeros((1, width), dtype=bool)
     band[0, max(0, int(round(x0))):min(width, int(round(x1)))] = True
+    return band
+
+
+def _row_band(height: int, y0: int, y1: int) -> np.ndarray:
+    """构造 ``[y0, y1)`` 的行掩码，用于按高度裁剪掩码。"""
+    band = np.zeros((height, 1), dtype=bool)
+    band[max(0, int(y0)):min(height, int(y1)), 0] = True
     return band
 
 

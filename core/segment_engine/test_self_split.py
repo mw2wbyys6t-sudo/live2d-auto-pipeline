@@ -177,10 +177,11 @@ def test_large_canvas_split_stays_bounded():
 
 
 def test_geometry_degraded_flag_when_face_fills_body(monkeypatch):
-    """脸框占满角色高度时必须报 geometry.degraded，而不是悄悄输出错层。
+    """脸框占满角色高度、且没有更可信的候选时，必须报 geometry.degraded。
 
     4K 非等比放大 + 无 YuNet 时实测脸高占角色 31%，颈 352416px、腿 436px；
-    上层据此提示改用 ISNet 前景或传 alpha。
+    上层据此提示改用 ISNet 前景或传 alpha。这里把头部 ROI 兜底也关掉，确保
+    退化时**如实上报**这条路径本身没被兜底掩盖（兜底路径另有专门用例）。
     """
     from core.segment_engine import face_detect
     from core.segment_engine import self_split as ss
@@ -191,11 +192,147 @@ def test_geometry_degraded_flag_when_face_fills_body(monkeypatch):
         source="test",
     )
     monkeypatch.setattr(ss, "_detect_anchors_scaled", lambda *a, **k: huge)
+    monkeypatch.setattr(ss, "_head_band_anchors", lambda *a, **k: (None, {"band": "disabled"}))
     _, report = ss.SelfSplitSegmenter().segment_detailed(_character())
 
     geom = report["geometry"]
     assert geom["face_height_ratio"] > 0.28, geom
     assert geom["degraded"] is True, geom
+    assert report["face_source"] == "test"          # 不被兜底框冒充
+    assert report["anchors"]["chosen"] == "test"
+    assert report["anchors"]["fallback"] == "none"
+
+
+def test_untrusted_face_box_is_replaced_by_head_band(monkeypatch):
+    """框内几乎没有肤色时（落在头发/躯干上）改用头部 ROI 候选，并留下证据。
+
+    这是 4K 非等比拉伸的实测形态：YuNet 框内肤色 0.16、肤色启发式 0.25，都
+    跌破了 ``FACE_SKIN_MIN_COVERAGE``；换成头部 ROI 候选后脸高占角色比例从
+    0.31 回到 0.13，颈/腿的尺寸随之恢复正常。
+    """
+    from core.segment_engine import face_detect
+    from core.segment_engine import self_split as ss
+
+    hair_box = face_detect.FaceAnchors(          # 落在头发表面，框内基本没肤色
+        box=(40, 20, 120, 59), right_eye=(60.0, 35.0), left_eye=(100.0, 35.0),
+        nose=(80.0, 45.0), right_mouth=(72.0, 52.0), left_mouth=(88.0, 52.0),
+        source="test",
+    )
+    monkeypatch.setattr(ss, "_detect_anchors_scaled", lambda *a, **k: hair_box)
+    _, report = ss.SelfSplitSegmenter().segment_detailed(_character())
+
+    assert report["face_source"] == "head_band", report["anchors"]
+    note = report["anchors"]
+    assert note["chosen"] == "head_band"
+    assert note["detected_skin_coverage"] < ss.FACE_SKIN_MIN_COVERAGE, note
+    assert note["band_skin_coverage"] >= ss.FACE_SKIN_MIN_COVERAGE, note
+    # 换框后脸仍然落在角色的脸部色块（肤色块 x 40..119、y 60..99）上
+    x0, y0, x1, y1 = report["face_box"]
+    assert 40 <= x0 and x1 <= 119, report["face_box"]
+    assert 55 <= y0 and y1 <= 105, report["face_box"]
+    assert report["geometry"]["degraded"] is False, report["geometry"]
+
+
+def test_trusted_face_box_is_left_untouched(monkeypatch):
+    """框内肤色足够时不许替换检测结果（避免把健康的 YuNet 框换成兜底框）。"""
+    from core.segment_engine import face_detect
+    from core.segment_engine import self_split as ss
+
+    good = face_detect.FaceAnchors(
+        box=(45, 62, 115, 98), right_eye=(65.0, 75.0), left_eye=(95.0, 75.0),
+        nose=(80.0, 85.0), right_mouth=(72.0, 93.0), left_mouth=(88.0, 93.0),
+        source="test",
+    )
+    monkeypatch.setattr(ss, "_detect_anchors_scaled", lambda *a, **k: good)
+    _, report = ss.SelfSplitSegmenter().segment_detailed(_character())
+
+    assert report["face_source"] == "test"
+    assert report["face_box"] == [45, 62, 115, 98]
+    assert report["anchors"]["chosen"] == "test"
+
+
+# ------------------------------------------------------------------ 眉毛真值
+
+
+def _synthetic_face(bangs: bool, cover_brows: bool = False):
+    """合成一张透明背景的脸：眼白/瞳孔/眉毛/嘴的真值掩码全部已知。
+
+    为什么不用 isnet 掩码当真值：demo 立绘上 isnet 的"眉"只有 36px、落在两眉
+    之间的中央发丝上（人的眉毛在两侧），拿它衡量眉毛提取只会奖励错误答案。
+    合成图里眉毛是真的细横线，precision / recall / 质心误差才有意义。
+    """
+    w, h = 240, 320
+    arr = np.zeros((h, w, 4), np.uint8)                 # 透明背景（立绘输出常态）
+    arr[40:280, 60:180] = (248, 214, 194, 255)          # 脸
+    truth = {
+        "eyes_left": np.zeros((h, w), bool),
+        "eyes_right": np.zeros((h, w), bool),
+        "eyebrows": np.zeros((h, w), bool),
+        "mouth": np.zeros((h, w), bool),
+    }
+    for x0 in (78, 128):                                # 眼白 + 瞳孔
+        arr[120:140, x0:x0 + 34] = (250, 250, 250, 255)
+        arr[122:138, x0 + 10:x0 + 24] = (40, 45, 70, 255)
+    truth["eyes_left"][118:142, 76:114] = True
+    truth["eyes_right"][118:142, 126:164] = True
+    for x0 in (80, 130):                                # 眉毛：细横线，发色系
+        arr[104:107, x0:x0 + 30] = (64, 74, 104, 255)
+        truth["eyebrows"][103:108, x0 - 1:x0 + 31] = True
+    arr[186:189, 108:132] = (168, 104, 104, 255)        # 嘴
+    truth["mouth"][185:190, 107:133] = True
+    if bangs or cover_brows:
+        arr[40:100, 56:184] = (78, 90, 120, 255)        # 刘海压在额头上
+    if cover_brows:
+        arr[100:118, 56:184] = (78, 90, 120, 255)       # 刘海继续压到眉毛上
+        truth["eyebrows"][...] = False                  # 眉毛已完全被遮住
+    return Image.fromarray(arr, "RGBA"), truth
+
+
+def _brow_scores(mask, truth):
+    if mask is None or not mask.any():
+        return 0, 0.0, None
+    inter = int((mask & truth).sum())
+    ys, xs = np.nonzero(mask)
+    ys2, xs2 = np.nonzero(truth)
+    err = float(np.hypot(xs.mean() - xs2.mean(), ys.mean() - ys2.mean()))
+    return int(mask.sum()), inter / max(1, int(mask.sum())), err
+
+
+def test_eyebrows_match_truth_mask_without_bangs():
+    """无刘海：眉毛要贴着真值，不能把眼白/皮肤当成眉毛。"""
+    image, truth = _synthetic_face(bangs=False)
+    parts = SelfSplitSegmenter().segment(image)
+
+    assert "eyebrows" in parts, sorted(parts)
+    px, precision, err = _brow_scores(parts["eyebrows"], truth["eyebrows"])
+    assert px <= int(truth["eyebrows"].sum() * 1.2), px
+    assert precision >= 0.9, (px, precision)
+    assert err is not None and err <= 1.5, err
+    # 眉毛不能与眼睛重叠（导出层会重复叠色）
+    assert not (parts["eyebrows"] & (parts["eyes_left"] | parts["eyes_right"])).any()
+
+
+def test_eyebrows_are_rejected_when_bangs_cover_them():
+    """刘海盖到眉毛上时宁可不输出眉毛层，也不把发丝碎片当眉毛导出。"""
+    image, truth = _synthetic_face(bangs=False, cover_brows=True)
+    parts = SelfSplitSegmenter().segment(image)
+
+    assert truth["eyebrows"].sum() == 0
+    assert "eyebrows" not in parts, int(parts["eyebrows"].sum())
+    # 眼睛仍要正常切出来（说明拒绝的是眉毛，不是整张脸的补切）
+    assert {"eyes_left", "eyes_right"} <= set(parts)
+
+
+def test_eyebrows_survive_bangs_above_them():
+    """刘海在眉毛上方（眉毛仍可见）：要切出眉毛，且不能把刘海算进眉毛。"""
+    image, truth = _synthetic_face(bangs=True)
+    parts = SelfSplitSegmenter().segment(image)
+
+    assert "eyebrows" in parts, sorted(parts)
+    px, precision, err = _brow_scores(parts["eyebrows"], truth["eyebrows"])
+    assert precision >= 0.5, (px, precision)
+    assert err is not None and err <= 3.0, err
+    assert px < int(truth["eyebrows"].sum() * 2), px
 
 
 def test_normal_character_geometry_is_not_flagged_degraded():

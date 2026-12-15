@@ -1,5 +1,13 @@
 # Pygmalion Studio 项目真实状态档案
 
+## 2026-12-15 眉毛多证据判定 + 4K 非等比锚点回退（优先于同日及此前条目）
+
+- 改动范围 A（限本机静态核对 + 真实跑测）：`core/segment_engine/self_split.py` 的 `_carve_face_features`（眼白定眼顶、眉带重写、左右眉累加、成对性闸门）、新增 `_brow_candidate`、`_box_skin_coverage` / `_head_band_anchors` / `_validate_anchors`、`report["anchors"]`；`core/segment_engine/test_self_split.py` 12→17 项。未动 `moc3` 编译器、Cubism 官方 Core 验收链路、许可清单与发版流程。
+- 眉毛 B（合成透明画布为真值口径，有/无 YuNet 两配置一致）：无刘海 180px / precision 1.0 / recall 0.562 / 质心误差 0.0px；刘海在眉上方 276px / precision 0.652 / recall 0.562 / 质心误差 2.1px；刘海压住眉 → 不输出眉毛层。demo 有刘海两配置都**不输出眉毛**（改动前 15~433px 刘海碎片，对人工眉框 precision 0、质心误差 11.6~14.8px）。修正此前「isnet 眉 36px 是缺陷」的判读：那 36px 落在两眉之间的中央发丝上，**不是可用真值**。
+- 4K B（3840×2160，demo 放大，CPU）：等比画布改动前后逐项一致（15 部件 / 归属率 1.0 / legs 130537~131428 / 1.7~2.3s / 0.72~0.76GB）。非等比拉伸（600×900 → 16:9，压力用例）改动前 YuNet 框落发丝（face 12752px）、肤色框落躯干（脸高占角色 0.3106、`degraded=true`、neck 352416 / legs 436）；改动后两配置统一走头部 ROI 框 (1665,258,2175,521)：16 部件 / 归属率 0.9971 / 脸高占比 0.1293 / `degraded=false` / legs 360669 / face 60984 / 2.92~3.12s / 758~779MB，与同画布 oracle（legs 363673 / face 66754）量级一致。
+- 回归 A：`pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → 107 passed + 4 subtests；`cd api && go test -count=1 ./...` 全 ok；`cd web && npx tsc --noEmit` 退出 0。
+- 未验证：ISNet 真实权重本机不可得（isnet 列全为 `semantic_hsv_fallback` 掩码）；无真实 4K 立绘（4K 均为放大）；拉伸画布 `mouth` 仍偏大一个量级；重度刘海遮脸的真实画稿与 Windows/Cubism 宿主未跑。**本轮改动未提交、未推送。**
+
 ## 2026-12-15 分层架构收敛：SAM 系后端与学习式补全移除（优先于同日及此前条目）
 
 - 产品决定：分层不再使用 SAM/SAM2+GroundingDINO，也不接 pix2gestalt；只保留 KMeans + ISNet 前景 + 自有颜色/语义/边缘拆分，遮挡补全只走扩散/Telea/最近邻 + 内容评分。
