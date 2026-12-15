@@ -29,6 +29,7 @@
     bg: 'checker',
     visible: new Map(),
     blend: null,      // {from, start}：动作切换的交叉淡入
+    checker: null,    // 离屏棋盘格缓存
     fps: 0,
   };
 
@@ -59,44 +60,76 @@
 
   // ------------------------------------------------------------ 动作求值
 
-  /** 把某个动作组合求值成 {bone: {rot, tx, ty}}（rot 为度）。 */
-  function channelsFor(rig, key, t) {
+  /** 按动作组合 + 容器时间求**参数**值（含范围夹取，左右参数互不合并）。
+   *
+   * 动作曲线定义在参数空间（ParamArmL/R、ParamLegL/R、ParamMouthOpenY…），
+   * 不是直接写骨骼通道：这样幅度表里的上下限（ParamArm ±6°、ParamMouth ±0.15）
+   * 才真正生效，`all`/`full` 叠加时也不会把手臂推到 8°。
+   */
+  function paramsAt(rig, key, t) {
     const preset = rig.motion_presets[key];
     const parts = (preset && preset.parts) || [];
-    const out = Object.create(null);
+    const raw = Object.create(null);
     for (const part of parts) {
       const def = rig.motions[part] || {};
-      for (const bone of Object.keys(def)) {
-        const acc = out[bone] || (out[bone] = { rot: 0, tx: 0, ty: 0 });
-        for (const ch of Object.keys(def[bone])) {
-          const cfg = def[bone][ch];
-          const phase = 2 * Math.PI * (cfg.freq * t + (cfg.phase || 0));
-          acc[ch] += (cfg.amp || 0) * state.amp * Math.sin(phase);
-        }
+      for (const param of Object.keys(def)) {
+        const cfg = def[param];
+        const period = cfg.period || 4;
+        const phase = 2 * Math.PI * (t / period + (cfg.phase || 0));
+        raw[param] = (raw[param] || 0) + (cfg.amp || 0) * state.amp * Math.sin(phase);
+      }
+    }
+    const out = Object.create(null);
+    for (const param of Object.keys(raw)) {
+      const spec = (rig.param_table || {})[param] || {};
+      const lo = spec.min === undefined ? -1e9 : spec.min;
+      const hi = spec.max === undefined ? 1e9 : spec.max;
+      out[param] = Math.min(hi, Math.max(lo, raw[param]));
+    }
+    return out;
+  }
+
+  /** 参数 -> 骨骼通道（度 / 像素），与 Python 验收脚本同一套映射。 */
+  function channelsFrom(params, rig) {
+    const out = Object.create(null);
+    for (const param of Object.keys(params)) {
+      const targets = (rig.param_map || {})[param] || [];
+      for (const target of targets) {
+        const acc = out[target.bone] || (out[target.bone] = { rot: 0, tx: 0, ty: 0 });
+        acc[target.channel] += params[param] * (target.scale === undefined ? 1 : target.scale);
       }
     }
     return out;
   }
 
-  /** 切换动作时在 ``BLEND_SEC`` 内把旧姿态淡出、新姿态淡入，避免瞬间跳变。 */
-  function channelsAt(rig, t) {
-    const cur = channelsFor(rig, state.motion, t);
+  /** 切换动作时按容器的 ``switch_fade_s``（0.5s）在参数层交叉淡入，避免瞬跳。 */
+  function paramsBlended(rig, t) {
+    const cur = paramsAt(rig, state.motion, t);
     if (!state.blend) return cur;
-    const w = Math.min(1, (performance.now() - state.blend.start) / (BLEND_SEC * 1000));
+    const fade = (rig.container && rig.container.switch_fade_s) || 0.5;
+    const w = Math.min(1, (performance.now() - state.blend.start) / (fade * 1000));
     if (w >= 1) {
       state.blend = null;
       return cur;
     }
-    const prev = channelsFor(rig, state.blend.from, t);
+    const prev = paramsAt(rig, state.blend.from, t);
     const out = Object.create(null);
-    const bones = new Set([...Object.keys(prev), ...Object.keys(cur)]);
-    const mix = (a, b) => a * (1 - w) + b * w;
-    for (const bone of bones) {
-      const a = prev[bone] || { rot: 0, tx: 0, ty: 0 };
-      const b = cur[bone] || { rot: 0, tx: 0, ty: 0 };
-      out[bone] = { rot: mix(a.rot, b.rot), tx: mix(a.tx, b.tx), ty: mix(a.ty, b.ty) };
+    const names = new Set([...Object.keys(prev), ...Object.keys(cur)]);
+    for (const param of names) {
+      out[param] = (prev[param] || 0) * (1 - w) + (cur[param] || 0) * w;
     }
     return out;
+  }
+
+  /** 嘴这类没有骨骼的参数：按参数做图层缩放（ParamMouthOpenY ±0.15）。 */
+  function layerParamScale(rig, layer, params) {
+    const map = rig.param_layer_map || {};
+    for (const param of Object.keys(map)) {
+      const spec = map[param] || {};
+      if (!(spec.layers || []).includes(layer.name)) continue;
+      return { axis: spec.axis || 'y', k: 1 + (spec.scale || 0) * (params[param] || 0) };
+    }
+    return null;
   }
 
   /** 正向运动学：父先子后，得到每根骨骼的 world 矩阵。 */
@@ -160,7 +193,6 @@
   // ------------------------------------------------------------ 绘制
 
   const SEAM = 0.6;   // 三角形外扩像素：抵消 clip 的抗锯齿缝
-  const BLEND_SEC = 0.35;  // 动作切换的交叉淡入时长（秒）
 
   /** 把源图上的三角形 (s0,s1,s2) 贴到目标三角形 (d0,d1,d2)。 */
   function drawTriangle(img, s0, s1, s2, d0, d1, d2) {
@@ -186,6 +218,7 @@
     const q0 = grow(d0);
     const q1 = grow(d1);
     const q2 = grow(d2);
+    const rs = state.renderScale || 1;
 
     ctx.save();
     ctx.beginPath();
@@ -194,12 +227,22 @@
     ctx.lineTo(q2[0], q2[1]);
     ctx.closePath();
     ctx.clip();
-    ctx.setTransform(a, b, c, d, e, f);
-    ctx.drawImage(img, 0, 0);
+    // 模型坐标 -> 设备像素：把渲染缩放乘进仿射矩阵（setTransform 会覆盖基础
+    // 缩放，所以必须自己乘上 renderScale）
+    ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs, f * rs);
+    // 只画三角形对应的源矩形：整幅 drawImage 再裁剪会让每帧对 900×1600 的
+    // 图做上百次全图采样（实测 AI 素材因此掉到 34fps）。
+    const sx0 = Math.max(0, Math.floor(Math.min(s0[0], s1[0], s2[0])));
+    const sy0 = Math.max(0, Math.floor(Math.min(s0[1], s1[1], s2[1])));
+    const sx1 = Math.min(img.width, Math.ceil(Math.max(s0[0], s1[0], s2[0])));
+    const sy1 = Math.min(img.height, Math.ceil(Math.max(s0[1], s1[1], s2[1])));
+    if (sx1 > sx0 && sy1 > sy0) {
+      ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0, sx0, sy0, sx1 - sx0, sy1 - sy0);
+    }
     ctx.restore();
   }
 
-  function drawLayer(layer, mats) {
+  function drawLayer(layer, mats, params) {
     const img = state.images.get(layer.src);
     if (!img || !img.complete) return;
     const pts = deformLayer(layer, mats);
@@ -209,8 +252,18 @@
     const by = layer.box[1];
     const bw = layer.box[2] - layer.box[0];
     const bh = layer.box[3] - layer.box[1];
-    const sx = (i) => bx + (bw * i) / cols - bx;   // 源图坐标（图层 PNG 已裁到 box）
-    const sy = (j) => by + (bh * j) / rows - by;
+    // 参数驱动的图层缩放（嘴）：只改源坐标采样，不改网格
+    const scale = layerParamScale(state.rig, layer, params);
+    const cy = by + bh / 2;
+    const cx = bx + bw / 2;
+    const sx = (i) => {
+      const v = bx + (bw * i) / cols;
+      return scale && scale.axis === 'x' ? cx + (v - cx) * scale.k - bx : v - bx;
+    };
+    const sy = (j) => {
+      const v = by + (bh * j) / rows;
+      return scale && scale.axis !== 'x' ? cy + (v - cy) * scale.k - by : v - by;
+    };
 
     for (let j = 0; j < rows; j++) {
       for (let i = 0; i < cols; i++) {
@@ -247,8 +300,9 @@
   }
 
   function drawSkeleton(rig, mats) {
+    const rs = state.renderScale || 1;
     ctx.save();
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2 / rs;
     for (const bone of rig.bones) {
       const m = mats[bone.name];
       if (!m) continue;
@@ -267,32 +321,41 @@
       }
       ctx.fillStyle = bone.parent ? '#ffd166' : '#ff6b6b';
       ctx.beginPath();
-      ctx.arc(self[0], self[1], bone.parent ? 4 : 5, 0, Math.PI * 2);
+      ctx.arc(self[0], self[1], (bone.parent ? 4 : 5) / rs, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = 'rgba(232,235,242,.9)';
-      ctx.font = '11px system-ui, sans-serif';
-      ctx.fillText(bone.name, self[0] + 6, self[1] - 5);
+      ctx.font = `${11 / rs}px system-ui, sans-serif`;
+      ctx.fillText(bone.name, self[0] + 6 / rs, self[1] - 5 / rs);
     }
     ctx.restore();
   }
 
   function paintBackground() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     const w = canvas.width;
     const h = canvas.height;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, w, h);
     if (state.bg === 'checker') {
       // 棋盘格必须真的画出来：只 clearRect 时画布是透明的，"棋盘"和"透明"看起来
       // 一样，也就分不清"角色没画上去"和"背景是透明的"。
-      const s = 16;
-      ctx.fillStyle = '#3a4150';
-      ctx.fillRect(0, 0, w, h);
-      ctx.fillStyle = '#2b303a';
-      for (let y = 0; y < h; y += s) {
-        for (let x = ((y / s) % 2) * s; x < w; x += s * 2) {
-          ctx.fillRect(x, y, s, s);
+      // 逐帧画上千个格子会吃掉 20fps 以上，所以离屏画一次复用。
+      if (!state.checker) {
+        const off = document.createElement('canvas');
+        off.width = w;
+        off.height = h;
+        const g = off.getContext('2d');
+        const s = Math.max(8, Math.round(16 * (state.renderScale || 1)));
+        g.fillStyle = '#3a4150';
+        g.fillRect(0, 0, w, h);
+        g.fillStyle = '#2b303a';
+        for (let y = 0; y < h; y += s) {
+          for (let x = ((y / s) % 2) * s; x < w; x += s * 2) {
+            g.fillRect(x, y, s, s);
+          }
         }
+        state.checker = off;
       }
+      ctx.drawImage(state.checker, 0, 0);
     } else if (state.bg === 'white') {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, w, h);
@@ -301,7 +364,7 @@
       ctx.fillRect(0, 0, w, h);
     } else if (state.bg === 'original') {
       const img = state.images.get('original.png');
-      if (img && img.complete) ctx.drawImage(img, 0, 0);
+      if (img && img.complete) ctx.drawImage(img, 0, 0, w, h);
     }
   }
 
@@ -328,22 +391,38 @@
     frame.last = now;
     if (state.playing) state.time += dt * state.speed;
 
-    const channels = channelsAt(rig, state.time);
-    const mats = boneMatrices(rig, channels);
+    // 容器：12s / 30fps。循环按容器时长回绕，动作时间按 1/fps 量化——30fps 的
+    // 曲线喂给 60Hz 的屏幕只会多画同样的帧，量化后播放器里看到的才是规范定的
+    // 那 360 帧，验收脚本算的抖动也是这 360 帧上的。
+    const dur = (rig.container && rig.container.duration_s) || 12;
+    const animFps = (rig.container && rig.container.fps) || 30;
+    if (state.time >= dur) state.time -= dur * Math.floor(state.time / dur);
+    const tq = Math.min(dur - 1 / animFps, Math.floor(state.time * animFps) / animFps);
+
+    const params = paramsBlended(rig, tq);
+    const mats = boneMatrices(rig, channelsFrom(params, rig));
 
     paintBackground();
+    // 模型坐标 -> 设备像素：后面的图层/骨架/网格都按模型坐标画，缩放由这里统一给
+    const rs = state.renderScale || 1;
+    ctx.setTransform(rs, 0, 0, rs, 0, 0);
     for (const layer of rig.layers) {
       if (state.visible.get(layer.name) === false) continue;
-      drawLayer(layer, mats);
+      drawLayer(layer, mats, params);
     }
     if (state.showSkeleton) drawSkeleton(rig, mats);
 
     const fps = dt > 0 ? 1 / dt : 0;
     state.fps = state.fps ? state.fps * 0.9 + fps * 0.1 : fps;
+    state.lastParams = params;
     const preset = rig.motion_presets[state.motion];
+    const arm = params.ParamArmL || 0;
+    const leg = params.ParamLegL || 0;
+    const mouth = params.ParamMouthOpenY || 0;
     statusEl.textContent =
-      `${state.playing ? '播放中' : '已暂停'}  ${state.fps.toFixed(0)} fps\n` +
-      `动作 ${preset ? preset.label : state.motion} · 时间 ${state.time.toFixed(2)}s\n` +
+      `${state.playing ? '播放中' : '已暂停'}  渲染 ${state.fps.toFixed(0)}fps / 动作 ${animFps}fps\n` +
+      `动作 ${preset ? preset.label : state.motion} · 容器 ${tq.toFixed(2)}s / ${dur}s\n` +
+      `臂 ${arm.toFixed(2)}° 腿 ${leg.toFixed(2)}° 嘴 ${mouth.toFixed(3)}\n` +
       `层 ${rig.layers.length} · 骨 ${rig.bones.length}`;
   }
 
@@ -482,6 +561,20 @@
     canvas.width = rig.canvas[0];
     canvas.height = rig.canvas[1];
 
+    // 渲染分辨率贴合显示尺寸。900×1600 的画布在 413px 宽的位置上是 4.7 倍
+    // 超采样（每帧 144 万像素），实测只有 34fps；按显示尺寸渲染后像素量降到
+    // 约 1/5，同时画面仍然是 1:1，不会发虚。
+    const applyRenderScale = () => {
+      const cssW = canvas.clientWidth || rig.canvas[0];
+      const k = Math.min(1, Math.max(0.25, cssW / rig.canvas[0]));
+      state.renderScale = k;
+      canvas.width = Math.max(1, Math.round(rig.canvas[0] * k));
+      canvas.height = Math.max(1, Math.round(rig.canvas[1] * k));
+      state.checker = null;   // 画布尺寸变了，离屏棋盘作废
+    };
+    applyRenderScale();
+    window.addEventListener('resize', applyRenderScale);
+
     const srcs = new Set(rig.layers.map((l) => l.src));
     srcs.add('original.png');
     await Promise.all([...srcs].map(async (src) => {
@@ -493,18 +586,22 @@
     buildBoneList(rig);
     bindControls(rig);
     noteEl.textContent =
-      `骨骼 ${rig.bones.length} 根（root/spine/head/上臂/前臂/大腿/小腿）、` +
-      `形变层 ${rig.layers.length} 个；权重由 compute_bone_weights 生成，` +
-      `每顶点最多两根骨骼混合。来源后端：${rig.source_prefix}。`;
+      `骨骼 ${rig.bones.length} 根（root/spine/chest/neck/head/上臂/前臂/大腿/小腿）、` +
+      `形变层 ${rig.layers.length} 个；容器 ` +
+      `${(rig.container && rig.container.duration_s) || 12}s / ` +
+      `${(rig.container && rig.container.fps) || 30}fps，` +
+      `切换淡入 ${(rig.container && rig.container.switch_fade_s) || 0.5}s；` +
+      `权重由 compute_bone_weights 生成并做接缝跨层平滑。来源后端：${rig.source_prefix}。`;
     document.getElementById('play').textContent = state.playing ? '暂停' : '播放';
     // 自动化测试探针：让 CDP 能直接读到时间/骨骼关节点，而不是只靠"看截图"。
     state.jointProbe = () => {
-      const ch = channelsAt(rig, state.time);
-      const mats = boneMatrices(rig, ch);
+      const params = paramsBlended(rig, state.time);
+      const mats = boneMatrices(rig, channelsFrom(params, rig));
       const out = {};
       for (const b of rig.bones) out[b.name] = apply(mats[b.name], b.pivot[0], b.pivot[1]);
       return out;
     };
+    state.paramsProbe = () => paramsBlended(rig, state.time);
     window.__player = state;
     requestAnimationFrame(frame);
   }

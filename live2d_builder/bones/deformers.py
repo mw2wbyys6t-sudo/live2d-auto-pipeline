@@ -335,6 +335,12 @@ class BoneHierarchy:
     def __init__(self) -> None:
         self._tree: Dict[str, Dict] = {}
         self._layer_assignments: Dict[str, str] = {}
+        #: ``build()`` 实际产出的扁平静列表（含 x/y）与枢轴表。``to_json`` 只能
+        #: 导出这里的东西：以前它从 ``STANDARD_BONES`` 重建，导出的 32 根骨骼
+        #: 全带 ``x=y=length=0`` —— 每根骨骼的枢轴都钉在画布左上角，导入编辑器后
+        #: 所有旋转都绕着 (0,0) 甩。
+        self._flat: List[Dict] = []
+        self._positions: Dict[str, Tuple[float, float]] = {}
 
     def build(
         self,
@@ -411,6 +417,8 @@ class BoneHierarchy:
 
         self._tree = by_name.get("Root", {"name": "Root", "children": []})
         self._layer_assignments = assignments
+        self._flat = flat
+        self._positions = {b["name"]: (float(b["x"]), float(b["y"])) for b in flat}
 
         log.info(f"Built bone hierarchy with {len(flat)} bones")
         return {
@@ -420,36 +428,61 @@ class BoneHierarchy:
         }
 
     def to_json(self) -> List[Dict]:
-        """Export bones in a Cubism Editor import-friendly format.
+        """Export the bones produced by :meth:`build` for Cubism Editor import.
 
         Returns:
             List of bone dicts with keys: name, parent, x, y, length,
             index, parent_index.
+
+        ``x``/``y`` 是 ``build()`` 解出的枢轴（图像坐标）；``length`` 是到第一个
+        子骨骼枢轴的距离，没有子骨骼时回退为到父骨骼的距离（叶骨骼的长度就是
+        自己那一段）。**不再**把未建出来的标准骨骼也导出：旧实现从
+        ``STANDARD_BONES`` 重建整张 32 骨表，坐标与长度恒为 0 —— 导入编辑器后
+        每根骨骼的枢轴都钉在画布左上角，任何旋转都绕着 (0,0) 甩出去。
         """
+        if self._flat:
+            flat = [{"name": b["name"], "parent": b["parent"],
+                     "x": float(b.get("x", 0.0)), "y": float(b.get("y", 0.0))}
+                    for b in self._flat]
+        else:
+            # 没建过树（单元测试直接构造）：用标准层级 + 比例模型枢轴，
+            # 坐标仍然是真的，不是 0。
+            positions = self._proportion_positions()
+            flat = [{"name": name, "parent": info["parent"],
+                     "x": float(positions.get(name, (0.0, 0.0))[0]),
+                     "y": float(positions.get(name, (0.0, 0.0))[1])}
+                    for name, info in self.STANDARD_BONES.items()]
+
+        by_name = {b["name"]: b for b in flat}
+        idx_of = {b["name"]: i for i, b in enumerate(flat)}
+        children: Dict[str, List[str]] = {}
+        for b in flat:
+            if b["parent"]:
+                children.setdefault(b["parent"], []).append(b["name"])
+
         result: List[Dict] = []
-        flat_bones: List[Dict] = []
-
-        def _collect(node: Dict) -> None:
-            flat_bones.append(node)
-            for child_name in node.get("children", []):
-                # children are names, look up from _tree
-                pass
-
-        # Rebuild from STANDARD_BONES ordering
-        for name, info in self.STANDARD_BONES.items():
-            flat_bones.append({"name": name, "parent": info["parent"]})
-
-        name_to_idx = {b["name"]: i for i, b in enumerate(flat_bones)}
-        for i, b in enumerate(flat_bones):
-            parent_idx = name_to_idx.get(b["parent"], -1) if b["parent"] else -1
+        for i, b in enumerate(flat):
+            parent_idx = -1
+            if b["parent"] and b["parent"] in by_name:
+                parent_idx = idx_of[b["parent"]]
+            length = 0.0
+            for target in (children.get(b["name"]) or []) + (
+                    [b["parent"]] if b["parent"] in by_name else []):
+                other = by_name.get(target)
+                if other is None:
+                    continue
+                span = math.hypot(other["x"] - b["x"], other["y"] - b["y"])
+                if span > 0.0:
+                    length = round(span, 2)
+                    break
             result.append({
                 "name": b["name"],
                 "parent": b["parent"] or "",
                 "index": i,
                 "parent_index": parent_idx,
-                "x": 0.0,
-                "y": 0.0,
-                "length": 0.0,
+                "x": round(b["x"], 2),
+                "y": round(b["y"], 2),
+                "length": length,
             })
         return result
 

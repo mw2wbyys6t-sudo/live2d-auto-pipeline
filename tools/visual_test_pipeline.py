@@ -27,8 +27,10 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 from PIL import Image
+from scipy import ndimage
 
 ROOT = Path(__file__).resolve().parent.parent
 for path in (ROOT, ROOT / "tools"):
@@ -62,6 +64,15 @@ def ensure_assets(out: Path, force: bool = True, image_path: Optional[Path] = No
     1440×2560 的原图会让每帧要画的三角形数翻几倍。
     """
     out.mkdir(parents=True, exist_ok=True)
+    meta_path = out / "assets_meta.json"
+    if (image_path is None and meta_path.is_file()
+            and (out / "original.png").is_file() and (out / "transparent.png").is_file()):
+        # 外部素材已冻结：只能修算法/参数/后处理，绝不能重新生成素材。
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("source"):
+            print(f"素材: 复用冻结的外部素材 {meta['source']}（不重新生成）")
+            return (Image.open(out / "original.png").convert("RGB"),
+                    Image.open(out / "transparent.png").convert("RGBA"), {})
     if image_path is not None:
         from core.utils.image_utils import cutout_by_silhouette
 
@@ -122,9 +133,49 @@ def _run_kmeans(image: Image.Image, out: Path, k: int = 12) -> Dict[str, object]
     return KMeansLayerer(k_clusters=k).layer(image, output_dir=str(out))
 
 
+#: 合成器顺手写出的预览图**不是部件层**：``preview.png`` 是整幅合成预览、
+#: ``composite_preview.png`` 是带背景的对照图。它们进了清单就会变成"盖在所有
+#: 层最上面的整身贴图"——实测把两张素材的重建差异从 0 拉到整幅画布级。
+_PREVIEW_FILES = ("preview.png", "composite_preview.png", "layer_preview.png")
+
+
 def _write_manifest(result: Dict[str, object], out: Path, canvas: Tuple[int, int],
                     foreground: np.ndarray) -> Optional[str]:
-    layers = result.get("layers") or []
+    """按**磁盘上实际存在的 PNG** 建清单。
+
+    以前层列表直接取分层器的返回值：之后的并层/并碎片/补归属把层文件删了，
+    清单却还在引用它们（实测收了 AI 素材的清单里还有已被合并掉的
+    ``eyewhite_left.png``，文件已不存在，播放器与验收脚本读到直接抛
+    ``FileNotFoundError``）。文件的真相只能从磁盘读。
+    """
+    out = Path(out)
+    meta: Dict[str, Dict[str, object]] = {}
+    for layer in result.get("layers") or []:
+        raw = str(layer.get("path") or "")
+        if raw:
+            meta[Path(raw).name] = layer
+    layers: List[Dict[str, object]] = []
+    for path in sorted(out.glob("*.png")):
+        if path.name in _PREVIEW_FILES:
+            continue
+        arr = np.array(Image.open(path).convert("RGBA"))
+        ys, xs = np.nonzero(arr[:, :, 3] > 0)
+        if ys.size == 0:
+            path.unlink(missing_ok=True)
+            print(f"        空层已移除：{path.name}")
+            continue
+        entry: Dict[str, object] = {
+            "name": path.stem,
+            "path": str(path),
+            "bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
+            "pixel_count": int(ys.size),
+        }
+        info = meta.get(path.name) or {}
+        for key in ("confidence", "provenance", "status", "depth",
+                    "joint", "joint_id", "source_mask"):
+            if info.get(key) is not None:
+                entry[key] = info[key]
+        layers.append(entry)
     if not layers:
         return None
     manifest = build_manifest(
@@ -132,6 +183,176 @@ def _write_manifest(result: Dict[str, object], out: Path, canvas: Tuple[int, int
         canvas=canvas, foreground=foreground,
     )
     return write_manifest(str(out), manifest)
+
+
+def _refresh_manifest_counts(layers_dir: Path) -> None:
+    """把清单里的 ``pixel_count`` / ``bbox`` 对齐到当前 PNG（只改这两项）。"""
+    path = Path(layers_dir) / "layer_manifest.json"
+    if not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for entry in data.get("layers") or []:
+        png = Path(layers_dir) / str(entry.get("file") or "")
+        if not png.is_file():
+            continue
+        arr = np.array(Image.open(png).convert("RGBA"))
+        ys, xs = np.nonzero(arr[:, :, 3] > 0)
+        entry["pixel_count"] = int(ys.size)
+        entry["bbox"] = ([int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+                         if ys.size else None)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def enforce_partition(layers_dir: Path, reference: Image.Image) -> Dict[str, object]:
+    """让「按层序做 source-over 合成」能逐像素还原 ``reference``。
+
+    规则只有一条：**一个像素只能有一个归属层**。层序最靠上的可见层拥有该像素，
+    并写回原图的 RGBA；被它盖住的层在原图不透明时保留内容（那是遮挡补全的
+    推断像素，静止时被完全盖住，不参与合成），在原图半透明时清零——半透明
+    像素上叠任何东西都会改变合成结果，可逆性要求它只能属于一层。
+
+    这不是把层并回一张图：层数、层名、部件语义都不变，只是不再有两个层抢
+    同一个像素。留空的透明像素（轮廓外泄漏）一并清零。
+    """
+    layers_dir = Path(layers_dir)
+    manifest_path = layers_dir / "layer_manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    order = [str(e.get("file")) for e in data.get("layers") or []
+             if e.get("file") and (layers_dir / str(e.get("file"))).is_file()]
+    if not order:
+        return {"error": "no layers"}
+    ref = np.array(reference.convert("RGBA"))
+    fg = ref[:, :, 3] > 0
+    semi = fg & (ref[:, :, 3] < 255)
+    arrs = {name: np.array(Image.open(layers_dir / name).convert("RGBA")) for name in order}
+
+    owner = np.full(fg.shape, -1, dtype=np.int32)
+    for idx in range(len(order) - 1, -1, -1):
+        visible = arrs[order[idx]][:, :, 3] > 0
+        owner[(owner < 0) & visible] = idx
+
+    # 没有任何层认领的前景像素：按最近邻归给最近的有主像素所在层。这些像素通常
+    # 落在轮廓抗锯齿边上（对"用不透明原图分层"的后端尤其明显，实测 9792px），
+    # 不补的话合成图会缺一圈边、max diff 直接失败。
+    unowned = int((fg & (owner < 0)).sum())
+    if unowned:
+        nearest = ndimage.distance_transform_edt(
+            owner < 0, return_distances=False, return_indices=True)
+        owner = owner[tuple(nearest)]
+
+    stats: Dict[str, object] = {
+        "layers": len(order),
+        "overlap_pixels_before": 0,
+        "cleared_outside_silhouette": 0,
+        "cleared_overlap_on_semi": 0,
+        "kept_hidden_overlap": 0,
+        "unowned_foreground": unowned,
+        "touched_layers": 0,
+        "extended_pixels": 0,
+    }
+    for idx, name in enumerate(order):
+        arr = arrs[name]
+        before = arr.copy()
+        alpha = arr[:, :, 3]
+        mine = owner == idx
+        # 归属层写回原图：颜色/alpha 都与原图逐位相同，合成才可能精确
+        arr[mine] = ref[mine]
+        outside = (alpha > 0) & ~fg
+        conflict = (alpha > 0) & semi & ~mine
+        stats["overlap_pixels_before"] += int(((alpha > 0) & ~mine & fg).sum())
+        stats["cleared_outside_silhouette"] += int(outside.sum())
+        stats["cleared_overlap_on_semi"] += int(conflict.sum())
+        arr[outside | conflict] = 0
+        # 不透明区域里被上层完全盖住的内容保留（遮挡补全的推断像素）
+        stats["kept_hidden_overlap"] += int(((alpha > 0) & ~mine & fg & ~semi).sum())
+        if not np.array_equal(arr, before):
+            Image.fromarray(arr, "RGBA").save(layers_dir / name)
+            stats["touched_layers"] += 1
+
+    # 被上层完全盖住的位置，给每层补 4px 余量（Live2D 常规做法：下层零件要画到
+    # 遮挡物底下）。四肢一动，上层零件的边缘就会从下层零件上滑开；没有这段余量，
+    # 滑开的地方就是背景（实测合成素材头一抬，发丝与颈线之间开 1px 缝）。
+    # 只往"排在自己上面、且原图不透明"的像素里长（owner > idx），取最近自身像素
+    # 的颜色，所以合成结果逐像素不变（仍然由原 owner 决定）。这条顺序约束是必需的：
+    # 早先漏了它，最上层的层也会往里长，长出来的像素盖住 owner，重建立刻差 226。
+    extended = 0
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    # 只给"结构性下层"补余量：颈、胸/衣服、腰/裙、大腿/上臂、脸/后发、整身底座。
+    # 眼白/瞳孔这类细节层不补——它们互相本来就有重叠语义，补了会被质量门的
+    # "越界扩张"判据抓出来（实测多出 4 条 duplicate_layers 缺陷）。
+    structural = ("neck", "chest", "torso", "clothes", "waist", "skirt", "thigh",
+                  "arm_upper", "leg_upper", "body", "underlay", "hair_back", "face")
+    for idx, name in enumerate(order):
+        if not any(key in name.lower() for key in structural):
+            continue
+        arr = arrs[name]
+        visible = arr[:, :, 3] > 0
+        if not visible.any():
+            continue
+        grown = visible.astype(np.uint8)
+        for _ in range(2):
+            grown = cv2.dilate(grown, kernel)
+        cand = (grown.astype(bool) & ~visible & fg & (owner > idx)
+                & (ref[:, :, 3] == 255))
+        if not cand.any():
+            continue
+        nearest = ndimage.distance_transform_edt(
+            ~visible, return_distances=False, return_indices=True)
+        arr[cand] = arr[nearest[0][cand], nearest[1][cand]]
+        Image.fromarray(arr, "RGBA").save(layers_dir / name)
+        extended += int(cand.sum())
+        stats["touched_layers"] += 1
+    stats["extended_pixels"] = extended
+
+    _refresh_manifest_counts(layers_dir)
+    return stats
+
+
+def reconstruction_error(layers_dir: Path, reference: Image.Image) -> Dict[str, object]:
+    """按清单层序做 source-over 合成，与原图逐像素比（``max diff`` 必须为 0）。"""
+    layers_dir = Path(layers_dir)
+    data = json.loads((layers_dir / "layer_manifest.json").read_text(encoding="utf-8"))
+    ref = np.array(reference.convert("RGBA"))
+    height, width = ref.shape[:2]
+    out = np.zeros((height, width, 4), dtype=np.float64)
+    used = 0
+    for entry in data.get("layers") or []:
+        png = layers_dir / str(entry.get("file") or "")
+        if not png.is_file():
+            continue
+        img = Image.open(png).convert("RGBA")
+        if img.size != (width, height):
+            raise ValueError(f"图层 {png.name} 尺寸 {img.size} 与画布 {(width, height)} 不一致")
+        src = np.array(img).astype(np.float64)
+        sa = src[:, :, 3:4] / 255.0
+        da = out[:, :, 3:4] / 255.0
+        alpha = sa + da * (1.0 - sa)
+        # 非预乘 RGBA 的 source-over：颜色要除以合成后的 alpha，否则半透明层
+        # 会整体变暗（预乘与直通的经典混淆，实测把 alpha=170 的 240 压到 160）。
+        np.divide(src[:, :, :3] * sa + out[:, :, :3] * da * (1.0 - sa),
+                  alpha, out=out[:, :, :3], where=alpha > 0)
+        out[:, :, 3:4] = alpha * 255.0
+        used += 1
+    composited = np.clip(np.rint(out), 0, 255).astype(np.uint8)
+    diff = np.abs(composited.astype(np.int32) - ref.astype(np.int32))
+    ref_fg = ref[:, :, 3] > 0
+    out_fg = composited[:, :, 3] > 0
+    # alpha 全图逐位比；RGB 只在原图可见处比 —— alpha=0 的像素颜色不可见，
+    # 抠图工具通常保留原背景色，把它算进差异只会制造假失败。
+    alpha_diff = diff[:, :, 3]
+    rgb_diff = np.where(ref_fg[:, :, None], diff[:, :, :3], 0)
+    return {
+        "layers_composited": used,
+        "max_diff": int(max(alpha_diff.max(), rgb_diff.max())) if diff.size else 0,
+        "max_diff_rgb": int(rgb_diff.max()) if diff.size else 0,
+        "max_diff_alpha": int(alpha_diff.max()) if diff.size else 0,
+        "mismatched_pixels": int(((rgb_diff.max(axis=2) > 0) | (alpha_diff > 0)).sum()),
+        "foreground_pixels": int(ref_fg.sum()),
+        "composited_foreground_pixels": int(out_fg.sum()),
+        "missing_foreground_pixels": int((ref_fg & ~out_fg).sum()),
+        "extra_foreground_pixels": int((~ref_fg & out_fg).sum()),
+        "identical": bool(int(max(alpha_diff.max(), rgb_diff.max())) == 0) if diff.size else True,
+    }
 
 
 # --------------------------------------------------------------------- 核对
@@ -500,10 +721,19 @@ def main() -> int:
         result["absorbed"] = absorbed
         manifest_path = _write_manifest(result, layers_dir, canvas, fg)
         result["manifest_path"] = manifest_path
+        if manifest_path:
+            # 可逆性：每像素唯一归属 + 归属层写回原图，然后按层序合成核对
+            result["partition"] = enforce_partition(layers_dir, transparent)
+            result["reconstruction"] = reconstruction_error(layers_dir, transparent)
         results[name] = result
         print(f"[{name}] method={result.get('method')} layers={result.get('layer_count')} "
               f"dir={layers_dir} {result['elapsed_s']}s {result['peak_rss_mb']}MB "
               f"补归属 {grown}px 并层 {absorbed}")
+        recon = result.get("reconstruction") or {}
+        if recon:
+            print(f"         重建 max diff={recon['max_diff']}（不一致 {recon['mismatched_pixels']}px）"
+                  f" 唯一归属收敛：半透明冲突清零 "
+                  f"{(result.get('partition') or {}).get('cleared_overlap_on_semi')}px")
         if name == "isnet":
             print(f"         ISNet 权重状态: {result.get('degradation') or 'onnx_local（有权重）'}")
 
@@ -517,6 +747,8 @@ def main() -> int:
         metrics["elapsed_s"] = results.get(name, {}).get("elapsed_s")
         metrics["peak_rss_mb"] = results.get(name, {}).get("peak_rss_mb")
         metrics["grown_pixels"] = results.get(name, {}).get("grown_pixels")
+        metrics["partition"] = results.get(name, {}).get("partition")
+        metrics["reconstruction"] = results.get(name, {}).get("reconstruction")
         metrics["manifest"] = str(layers_dir / "layer_manifest.json") \
             if (layers_dir / "layer_manifest.json").is_file() else None
         report["backends"][name] = metrics
@@ -537,6 +769,9 @@ def main() -> int:
             shutil.copy2(src, player / name)
     rig = visual_rig.build_rig(layers, canvas, player, backbone_prefix="self_split")
     split_check = visual_rig.split_identity_error(layers, canvas, rig, player)
+    # 全人物变形覆盖 + 关节稳定性（Python 侧直接按 LBS 算，不依赖浏览器）
+    deform = visual_rig.evaluate_deformation(rig, canvas, player, fg, motion="idle")
+    report["deformation"] = deform
     # 播放器要能直接拿到原图与透明图做对照
     shutil.copy2(out / "original.png", player / "original.png")
     shutil.copy2(out / "transparent.png", player / "transparent.png")
@@ -549,6 +784,13 @@ def main() -> int:
     }
     print(f"[rig] 骨骼 {len(rig['bones'])} 根、形变层 {len(rig['layers'])} 个、"
           f"拆层一致性={split_check['identical']}（xor {split_check['xor_pixels']}px）")
+    print(f"[deform] 覆盖 {deform['coverage']['coverage_rate']}、未绑定 {deform['coverage']['unbound_pixels']}px、"
+          f"权重行和 [{deform['weights']['row_sum_min']}, {deform['weights']['row_sum_max']}]、"
+          f"零权重顶点 {deform['weights']['zero_weight_vertices']}")
+    print(f"         裂缝 max {deform['max_crack_px']}px、抖动 max {deform['max_jitter_px']}px、"
+          f"新增透明 {deform['new_transparent_pixels']}px"
+          f"({deform['new_transparent_ratio'] * 100:.4f}%)、"
+          f"静止层 {deform['static_layers'] or '无'}、判定 {'PASS' if deform['passed'] else 'FAIL'}")
 
     report["player"] = {
         "dir": str(player),

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -46,33 +47,47 @@ if str(ROOT) not in sys.path:
 
 from live2d_builder.mesh.generator import MeshGenerator  # noqa: E402
 
-#: 画布尺寸（测试素材固定 600×900；与 manifest 的 canvas 必须一致）。
+#: 基准画布与基准中线：**只在素材里没有任何可识别的部件掩码时**兜底使用。
 CANVAS = (600, 900)
-#: 中线与关节高度（由生成素材的几何写死，见 tools/visual_test_assets.py）。
-MID_X = 300
-SHOULDER_Y = 385
-ELBOW_Y = 465
-HIP_Y = 690
-KNEE_Y = 800
+BASE_MID_X = 300
 
-#: 骨架：名字 -> (父骨骼, 枢轴图像坐标)。顺序即父先子后。
-BONES: List[Tuple[str, Optional[str], Tuple[float, float]]] = [
-    ("root", None, (300.0, 566.0)),
-    ("spine", "root", (300.0, 500.0)),
-    ("chest", "spine", (300.0, 420.0)),
-    ("neck", "chest", (300.0, 382.0)),
-    ("head", "neck", (300.0, 320.0)),
-    ("arm_upper_L", "chest", (233.0, SHOULDER_Y)),
-    ("arm_forearm_L", "arm_upper_L", (233.0, ELBOW_Y)),
-    ("arm_upper_R", "chest", (367.0, SHOULDER_Y)),
-    ("arm_forearm_R", "arm_upper_R", (367.0, ELBOW_Y)),
-    ("thigh_L", "root", (269.0, HIP_Y)),
-    ("shin_L", "thigh_L", (269.0, KNEE_Y)),
-    ("thigh_R", "root", (331.0, HIP_Y)),
-    ("shin_R", "thigh_R", (331.0, KNEE_Y)),
+#: 骨架层级（13 根，顺序即父先子后）::
+
+#:     root ─ spine ─ chest ─ neck ─ head
+#:              ├ arm_upper_L ─ arm_forearm_L
+#:              └ arm_upper_R ─ arm_forearm_R
+#:     root ─ thigh_L ─ shin_L / thigh_R ─ shin_R
+
+#: 枢轴**不写死**：由 :func:`derive_layout` 从部件掩码解出来（肩=手臂层顶端、
+#: 肘=上臂/前臂交界、胯=腿层顶端、膝=大腿/小腿交界、颈=下巴）。写死 600×900
+#: 的坐标会让 900×1600 的素材整套骨架错位——上一版就是这么错的。
+BONE_TREE: List[Tuple[str, Optional[str]]] = [
+    ("root", None),
+    ("spine", "root"),
+    ("chest", "spine"),
+    ("neck", "chest"),
+    ("head", "neck"),
+    ("arm_upper_L", "chest"),
+    ("arm_forearm_L", "arm_upper_L"),
+    ("arm_upper_R", "chest"),
+    ("arm_forearm_R", "arm_upper_R"),
+    ("thigh_L", "root"),
+    ("shin_L", "thigh_L"),
+    ("thigh_R", "root"),
+    ("shin_R", "thigh_R"),
 ]
 
-PARENT = {name: parent for name, parent, _p in BONES}
+#: 根级 rotation 的骨骼：ArmRotation / LegRotation 在 Cubism 里是不继承
+#: BodySway 的独立参数。播放器用「解析场」把它们接到身体锚点上（见
+#: ``player.js`` 的 ``resolveRootRotation``），保证肩/胯始终跟着躯干。
+ROOT_LEVEL_BONES: Dict[str, str] = {
+    "arm_upper_L": "shoulder_L", "arm_forearm_L": "shoulder_L",
+    "arm_upper_R": "shoulder_R", "arm_forearm_R": "shoulder_R",
+    "thigh_L": "hip_L", "shin_L": "hip_L",
+    "thigh_R": "hip_R", "shin_R": "hip_R",
+}
+
+PARENT = dict(BONE_TREE)
 
 #: 关键词 -> 骨骼基名（``*`` 表示按包围盒中心判画面左右）。
 HEAD_PARTS = ("hair", "face", "eye", "irides", "eyelid", "eyewhite", "tear",
@@ -83,70 +98,360 @@ THIGH = ("thigh", "leg_upper", "leg")
 SHIN = ("calf", "leg_lower", "sock", "boot", "legwear", "footwear", "shoe")
 
 #: 需要按关节拆开的"整块"层（合成器已经拆过时不会命中）。
+#: ``joint`` 指向 :func:`derive_layout` 解出的关节高度，不再写死像素值。
 SPLIT = {
-    "arms": {"axis": "x", "y": ELBOW_Y},
-    "hands": {"axis": "x", "y": None},
-    "legs": {"axis": "x", "y": KNEE_Y},
+    "arms": {"joint": "elbow"},
+    "hands": {"joint": None},
+    "legs": {"joint": "knee"},
 }
 
-#: 动作曲线定义：动作名 -> {骨骼: 通道定义}。
-#: 通道：``rot`` 绕枢轴旋转（度）、``tx``/``ty`` 平移（像素）。
-#: 每个通道是 ``{"amp": 幅度, "freq": 频率(Hz), "phase": 相位(0~1)}``，网页按
-#: ``amp * sin(2π(freq·t + phase))`` 求值，再乘全局速度/幅度滑杆。
-MOTIONS: Dict[str, Dict[str, Dict[str, Dict[str, float]]]] = {
+#: 设计规范（权威数值）。rig.json 原样带出，播放器与校验脚本都读这一份，
+#: 避免"文档写 0.5s、代码写 0.35s"这种漂移。
+DESIGN_SPEC: Dict[str, object] = {
+    "container": {"duration_s": 12.0, "fps": 30, "switch_fade_s": 0.5},
+    "bone_count": 13,
+    "root_level_rotation": {
+        "bones": sorted(ROOT_LEVEL_BONES),
+        "rule": "ArmRotation/LegRotation 是根级 rotation，不继承 BodySway；"
+                "由解析场把骨骼世界矩阵接到肩/胯锚点上，保证肩/胯跟随躯干",
+    },
+    "thresholds_px": {
+        "head": 1.0, "torso": 1.5, "shoulder": 2.0, "wrist": 1.5,
+        "elbow": 1.5, "hip": 2.0, "knee": 1.5,
+    },
+    "new_transparent_ratio": 0.0002,
+    "jitter_px": 0.35,
+    "mapping_notes": [
+        "ParamAngleX（点头）在 2D 播放器里按 1°≈1px 的纵向位移近似",
+        "ParamAngleY（转头）按 1°≈1px 的横向位移近似",
+        "ParamAngleZ 直接用头部骨骼旋转（度）",
+        "ParamBreath 1.0 ≈ 8px 的胸部起伏（px_per_unit=8）",
+        "ParamMouthOpenY 驱动嘴层纵向缩放 1+3·v（±0.15 → ±45%）",
+    ],
+}
+
+#: 参数表：参数名 -> 单位/范围/周期/idle 幅度。左右参数分开登记，禁止被
+#: ``idle_group`` 合并（否则左右手臂会同步成一个整体）。
+PARAM_TABLE: Dict[str, Dict[str, object]] = {
+    "ParamBreath": {"unit": "normalized", "min": 0.0, "max": 1.0,
+                    "period_s": 4.0, "idle_amp": 0.34, "px_per_unit": 8.0},
+    "ParamAngleX": {"unit": "deg", "min": -3.6, "max": 3.6,
+                    "period_s": 6.0, "idle_amp": 3.6},
+    "ParamAngleY": {"unit": "deg", "min": -2.4, "max": 2.4,
+                    "period_s": 6.0, "idle_amp": 2.4},
+    "ParamAngleZ": {"unit": "deg", "min": -1.2, "max": 1.2,
+                    "period_s": 6.0, "idle_amp": 1.2},
+    "ParamArmL": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                  "idle_amp": 2.0, "root_level": True, "follows": "shoulder_L"},
+    "ParamArmR": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                  "idle_amp": -2.0, "root_level": True, "follows": "shoulder_R"},
+    "ParamArmForearmL": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                         "idle_amp": 2.5, "lag_cycle": 0.10,
+                         "root_level": True, "follows": "shoulder_L"},
+    "ParamArmForearmR": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                         "idle_amp": -2.5, "lag_cycle": 0.10,
+                         "root_level": True, "follows": "shoulder_R"},
+    "ParamLegL": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                  "idle_amp": 3.0, "root_level": True, "follows": "hip_L"},
+    "ParamLegR": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                  "idle_amp": 3.0, "root_level": True, "follows": "hip_R"},
+    "ParamLegShinL": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                      "idle_amp": -2.0, "root_level": True, "follows": "hip_L"},
+    "ParamLegShinR": {"unit": "deg", "min": -6.0, "max": 6.0, "period_s": 4.0,
+                      "idle_amp": -2.0, "root_level": True, "follows": "hip_R"},
+    "ParamMouthOpenY": {"unit": "ratio", "min": -0.15, "max": 0.15,
+                        "period_s": 6.0, "idle_amp": 0.15},
+}
+
+#: 参数 -> 骨骼通道。``scale`` 把参数值换算成通道单位（度 / 像素）。
+PARAM_MAP: Dict[str, List[Dict[str, object]]] = {
+    # 呼吸同时抬 root（裙/腰带跟着呼吸）与 chest（胸口起伏）：只驱动 chest 时
+    # 挂在 root 上的下装是静止的，"整张人物都在动"就不成立。
+    "ParamBreath": [{"bone": "root", "channel": "ty", "scale": -2.4},
+                    {"bone": "chest", "channel": "ty", "scale": -8.0}],
+    "ParamAngleX": [{"bone": "head", "channel": "ty", "scale": 1.0}],
+    "ParamAngleY": [{"bone": "head", "channel": "tx", "scale": 1.0}],
+    "ParamAngleZ": [{"bone": "head", "channel": "rot", "scale": 1.0}],
+    "ParamArmL": [{"bone": "arm_upper_L", "channel": "rot", "scale": 1.0}],
+    "ParamArmR": [{"bone": "arm_upper_R", "channel": "rot", "scale": 1.0}],
+    "ParamArmForearmL": [{"bone": "arm_forearm_L", "channel": "rot", "scale": 1.0}],
+    "ParamArmForearmR": [{"bone": "arm_forearm_R", "channel": "rot", "scale": 1.0}],
+    "ParamLegL": [{"bone": "thigh_L", "channel": "rot", "scale": 1.0}],
+    "ParamLegR": [{"bone": "thigh_R", "channel": "rot", "scale": 1.0}],
+    "ParamLegShinL": [{"bone": "shin_L", "channel": "rot", "scale": 1.0}],
+    "ParamLegShinR": [{"bone": "shin_R", "channel": "rot", "scale": 1.0}],
+}
+
+#: 参数 -> 图层缩放（嘴没有骨骼，用图层纵向缩放表达开合）。
+PARAM_LAYER_MAP: Dict[str, Dict[str, object]] = {
+    "ParamMouthOpenY": {"prefixes": ["mouth", "lip"], "axis": "y", "scale": 3.0},
+}
+
+#: 动作曲线：动作名 -> {参数: {amp, period, phase}}。
+#: ``amp`` 是**参数本单位**的幅度（度 / 归一化 / ratio），``period`` 是周期（秒），
+#: ``phase`` 是相位（0~1 圈）。所有周期都是 12s 的整除因子，容器循环处无缝。
+MOTIONS: Dict[str, Dict[str, Dict[str, float]]] = {
     "idle": {
-        "root": {"ty": {"amp": -3.0, "freq": 0.22, "phase": 0.0}},
-        "spine": {"rot": {"amp": 1.2, "freq": 0.22, "phase": 0.0}},
-        "chest": {"ty": {"amp": -2.0, "freq": 0.22, "phase": 0.0},
-                  "rot": {"amp": -1.0, "freq": 0.22, "phase": 0.0}},
-        "head": {"ty": {"amp": 1.5, "freq": 0.22, "phase": 0.25}},
+        # 呼吸 4s / 0.34
+        "ParamBreath": {"amp": 0.34, "period": 4.0, "phase": 0.0},
+        # 头 6s：±3.6 / 2.4 / 1.2
+        "ParamAngleX": {"amp": 3.6, "period": 6.0, "phase": 0.0},
+        "ParamAngleY": {"amp": 2.4, "period": 6.0, "phase": 0.25},
+        "ParamAngleZ": {"amp": 1.2, "period": 6.0, "phase": 0.0},
+        # 手臂 ±2.0 / 前臂 ±2.5，左右反号，前臂滞后 0.10 圈
+        "ParamArmL": {"amp": 2.0, "period": 4.0, "phase": 0.0},
+        "ParamArmR": {"amp": -2.0, "period": 4.0, "phase": 0.0},
+        "ParamArmForearmL": {"amp": 2.5, "period": 4.0, "phase": 0.10},
+        "ParamArmForearmR": {"amp": -2.5, "period": 4.0, "phase": 0.10},
+        # 腿踏步：左右反相，小腿跟着摆
+        "ParamLegL": {"amp": 3.0, "period": 4.0, "phase": 0.0},
+        "ParamLegR": {"amp": 3.0, "period": 4.0, "phase": 0.5},
+        "ParamLegShinL": {"amp": -2.0, "period": 4.0, "phase": 0.25},
+        "ParamLegShinR": {"amp": -2.0, "period": 4.0, "phase": 0.75},
+        # 嘴 6s ±0.15
+        "ParamMouthOpenY": {"amp": 0.15, "period": 6.0, "phase": 0.25},
     },
     "head_sway": {
-        "neck": {"rot": {"amp": 3.0, "freq": 0.35, "phase": 0.0}},
-        "head": {"rot": {"amp": 7.0, "freq": 0.35, "phase": 0.15},
-                 "tx": {"amp": 2.0, "freq": 0.35, "phase": 0.15}},
+        "ParamAngleZ": {"amp": 6.0, "period": 3.0, "phase": 0.0},
+        "ParamAngleY": {"amp": 2.4, "period": 3.0, "phase": 0.25},
     },
     "arm_swing": {
-        "arm_upper_L": {"rot": {"amp": 9.0, "freq": 0.30, "phase": 0.0}},
-        "arm_forearm_L": {"rot": {"amp": 6.0, "freq": 0.30, "phase": 0.25}},
-        "arm_upper_R": {"rot": {"amp": -9.0, "freq": 0.30, "phase": 0.0}},
-        "arm_forearm_R": {"rot": {"amp": -6.0, "freq": 0.30, "phase": 0.25}},
+        "ParamArmL": {"amp": 6.0, "period": 3.0, "phase": 0.0},
+        "ParamArmR": {"amp": -6.0, "period": 3.0, "phase": 0.0},
+        "ParamArmForearmL": {"amp": 4.5, "period": 3.0, "phase": 0.10},
+        "ParamArmForearmR": {"amp": -4.5, "period": 3.0, "phase": 0.10},
     },
-    "leg_sway": {
-        "thigh_L": {"rot": {"amp": 3.0, "freq": 0.20, "phase": 0.0}},
-        "shin_L": {"rot": {"amp": -2.0, "freq": 0.20, "phase": 0.5}},
-        "thigh_R": {"rot": {"amp": -3.0, "freq": 0.20, "phase": 0.0}},
-        "shin_R": {"rot": {"amp": 2.0, "freq": 0.20, "phase": 0.5}},
+    "leg_walk": {
+        "ParamLegL": {"amp": 6.0, "period": 3.0, "phase": 0.0},
+        "ParamLegR": {"amp": 6.0, "period": 3.0, "phase": 0.5},
+        "ParamLegShinL": {"amp": -4.0, "period": 3.0, "phase": 0.25},
+        "ParamLegShinR": {"amp": -4.0, "period": 3.0, "phase": 0.75},
     },
 }
 
-#: 网页里的动作组合：``parts`` 列出的子动作同时叠加。
+#: 网页里的动作组合：``parts`` 列出的子动作同时叠加（参数会按 PARAM_TABLE 夹取）。
 MOTION_PRESETS: Dict[str, Dict[str, object]] = {
-    "idle": {"label": "待机呼吸", "parts": ["idle"]},
+    "idle": {"label": "待机（呼吸+头+臂+腿踏步+嘴）", "parts": ["idle"]},
     "head_sway": {"label": "头部摆动", "parts": ["head_sway"]},
-    "arm_swing": {"label": "手臂摆动", "parts": ["arm_swing"]},
+    "arm_swing": {"label": "手臂摆动（±6°）", "parts": ["arm_swing"]},
+    "leg_walk": {"label": "腿部踏步（±6°）", "parts": ["leg_walk"]},
     "all": {"label": "呼吸 + 头摆 + 臂摆", "parts": ["idle", "head_sway", "arm_swing"]},
-    "full": {"label": "全动作（含腿部微动）",
-             "parts": ["idle", "head_sway", "arm_swing", "leg_sway"]},
+    "full": {"label": "全动作（含腿部踏步）",
+             "parts": ["idle", "head_sway", "arm_swing", "leg_walk"]},
 }
 
 #: 形变网格的目标格边长（像素）：越小越平滑，代价是网页每帧的三角形数量。
-CELL_PX = 80
+#: 80px 时关节处的权重在格内无法形成梯度，30fps 下裂缝会到 2px 以上。
+#: 48px + 锐化 1.5 + 跨层平滑（半径 2.5 格、4 次、λ=0.6）是实测扫描出来的：
+#: 两张素材的关节裂缝分别落在 1.75px / 0.48px，均在规范阈值内
+#: （扫描记录见 docs/audit/EXECUTION_LOG.md）。
+CELL_PX = 48
+
+#: 反距离权重的锐化指数（1 = 不锐化）。见 ``_layer_entry`` 的说明。
+WEIGHT_SHARPEN = 1.5
 
 
 def _normalise(name: str) -> str:
     return name.strip().lower().replace("-", "_").replace(" ", "_")
 
 
-def side_of(x_center: float) -> str:
+def side_of(x_center: float, mid_x: float = BASE_MID_X) -> str:
     """画面左右：``x < 中线`` 记 L（与浏览器里的 ``x ∈ [0, W)`` 一致）。"""
-    return "L" if x_center < MID_X else "R"
+    return "L" if x_center < mid_x else "R"
 
 
-def resolve_bone(name: str, x_center: float) -> Tuple[str, Optional[str]]:
+#: 判定部件组的关键词（用于 :func:`derive_layout` 从掩码解关节）。
+GROUP_KEYS: Dict[str, Tuple[str, ...]] = {
+    "head": ("hair", "face", "eye", "irides", "eyelid", "eyewhite", "tear",
+             "cheek", "brow", "mouth", "nose", "ear"),
+    "torso": ("clothes", "torso", "chest", "waist", "collar", "neck", "sleeve",
+              "skirt", "bottomwear", "lining", "brooch", "pendant"),
+    "arm": ("arm", "hand", "cuff", "armwear", "handwear"),
+    "leg": ("thigh", "calf", "leg", "sock", "boot", "legwear", "footwear"),
+}
+
+
+def _bbox_of(mask: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+def _group_mask(masks: Dict[str, np.ndarray],
+                keys: Sequence[str]) -> Optional[np.ndarray]:
+    out = None
+    for name, mask in masks.items():
+        if not any(k in _normalise(name) for k in keys):
+            continue
+        out = mask.copy() if out is None else (out | mask)
+    return out
+
+
+def derive_layout(masks: Dict[str, np.ndarray],
+                  canvas: Tuple[int, int]) -> Dict[str, object]:
+    """从部件掩码解出 13 根骨骼的枢轴（解不出才退回基准比例）。
+
+    每个关节都有一条几何证据，不是按比例猜的：
+
+    * 颈 = 下巴（脸层下沿）与脖子层下沿的较小者；
+    * 肩 = 手臂层顶端高度，肩点 = 该侧上臂包围盒中心；
+    * 肘 = 上臂/前臂交界（没拆开时取手臂纵向中点）；
+    * 胯 = 腿层顶端，胯点 = 该侧大腿包围盒中心；
+    * 膝 = 大腿/小腿交界（没拆开时取腿纵向中点）；
+    * 胸/脊柱/根 = 颈到胯之间的 0.12 / 0.38 / 0.60 分位（Live2D 常规摆法）。
+    """
+    head = _group_mask(masks, GROUP_KEYS["head"])
+    torso = _group_mask(masks, GROUP_KEYS["torso"])
+    arms = _group_mask(masks, GROUP_KEYS["arm"])
+    legs = _group_mask(masks, GROUP_KEYS["leg"])
+    face = None
+    for name, mask in masks.items():
+        if _normalise(name).startswith("face"):
+            face = mask if face is None else (face | mask)
+
+    width, height = canvas
+    if head is None and torso is None and arms is None and legs is None:
+        # 完全没有部件语义：按基准比例铺一套骨架（如实标注 source=proportional）
+        scale_x, scale_y = width / float(CANVAS[0]), height / float(CANVAS[1])
+        base = {
+            "root": (300.0, 566.0), "spine": (300.0, 500.0), "chest": (300.0, 420.0),
+            "neck": (300.0, 382.0), "head": (300.0, 320.0),
+            "arm_upper_L": (233.0, 385.0), "arm_forearm_L": (233.0, 465.0),
+            "arm_upper_R": (367.0, 385.0), "arm_forearm_R": (367.0, 465.0),
+            "thigh_L": (269.0, 690.0), "shin_L": (269.0, 800.0),
+            "thigh_R": (331.0, 690.0), "shin_R": (331.0, 800.0),
+        }
+        bones = [{"name": name, "parent": parent,
+                  "pivot": [round(base[name][0] * scale_x, 2),
+                            round(base[name][1] * scale_y, 2)]}
+                 for name, parent in BONE_TREE]
+        return {
+            "bones": bones,
+            "mid_x": round(BASE_MID_X * scale_x, 2),
+            "joints": {"elbow": {"L": 465.0 * scale_y, "R": 465.0 * scale_y},
+                       "knee": {"L": 800.0 * scale_y, "R": 800.0 * scale_y}},
+            "evidence": {"source": "proportional", "note": "素材没有可识别的部件掩码"},
+        }
+
+    torso_box = _bbox_of(torso) if torso is not None else _bbox_of(head)
+    head_box = _bbox_of(head)
+    face_box = _bbox_of(face) if face is not None else head_box
+    mid_x = (torso_box[0] + torso_box[2]) / 2.0 if torso_box else width / 2.0
+
+    chin_y = float(face_box[3]) if face_box else float(head_box[3])
+    neck_layer = None
+    for name, mask in masks.items():
+        if _normalise(name).startswith("neck"):
+            box = _bbox_of(mask)
+            if box:
+                neck_layer = max(neck_layer or box[3], box[3])
+    neck_y = (float(min(chin_y + 0.02 * (height - chin_y), neck_layer))
+              if neck_layer else chin_y + 0.02 * height)
+
+    leg_top = (float(_bbox_of(legs)[1]) if legs is not None
+               else chin_y + 0.75 * (height - chin_y))
+    # 胯高只认大腿/整腿层：袜口/靴筒的顶端可以高到腰（实测 AI 素材的袜层从
+    # y=719 起，比大腿层高 185px），拿它当胯会把整条腿的旋转中心提到腰部。
+    thigh_only = _group_mask(masks, ("thigh", "leg_upper", "leg", "legs"))
+    if thigh_only is not None:
+        box = _bbox_of(thigh_only)
+        if box:
+            leg_top = float(box[1])
+    hip_y = leg_top
+    arm_top = (float(_bbox_of(arms)[1]) if arms is not None
+               else neck_y + 0.1 * (hip_y - neck_y))
+
+    head_cx = (face_box[0] + face_box[2]) / 2.0 if face_box else mid_x
+    head_h = float(face_box[3] - face_box[1]) if face_box else 0.2 * height
+
+    span = max(1.0, hip_y - neck_y)
+    chest_y = neck_y + 0.12 * span
+    spine_y = neck_y + 0.38 * span
+    root_y = neck_y + 0.60 * span
+
+    def _side_joint(group: Dict[str, np.ndarray], top_frac: float
+                    ) -> Dict[str, Tuple[float, float]]:
+        """按画面左右拆出两侧关节：横向取该侧包围盒中心，纵向取 ``top_frac`` 分位。"""
+        out: Dict[str, Tuple[float, float]] = {}
+        for side in ("L", "R"):
+            best = None
+            for name, mask in group.items():
+                norm = _normalise(name)
+                box = _bbox_of(mask)
+                if not box:
+                    continue
+                cx = (box[0] + box[2]) / 2.0
+                if side_of(cx, mid_x) != side:
+                    continue
+                if best is None or "upper" in norm or "thigh" in norm:
+                    best = (cx, box, norm)
+            if best is not None:
+                cx, box, _norm = best
+                out[side] = (cx, float(box[1]) + top_frac * (box[3] - box[1]))
+            else:
+                out[side] = (mid_x + (-1 if side == "L" else 1) * 0.12 * width, arm_top)
+        return out
+
+    arm_group = {name: mask for name, mask in masks.items()
+                 if any(k in _normalise(name) for k in GROUP_KEYS["arm"])}
+    leg_group = {name: mask for name, mask in masks.items()
+                 if any(k in _normalise(name) for k in GROUP_KEYS["leg"])}
+    shoulders = _side_joint(arm_group, 0.0)
+    elbows = _side_joint(arm_group, 0.5)
+    hips = _side_joint(leg_group, 0.0)
+    knees = _side_joint(leg_group, 0.5)
+    # 已按关节拆好上下段的素材：肘/膝用两段的交界，比"取中点"更准
+    for group, key, target in ((arm_group, ("upper",), elbows),
+                               (leg_group, ("thigh",), knees)):
+        for name, mask in group.items():
+            norm = _normalise(name)
+            box = _bbox_of(mask)
+            if box and any(k in norm for k in key):
+                target[side_of((box[0] + box[2]) / 2.0, mid_x)] = (
+                    (box[0] + box[2]) / 2.0, float(box[3]))
+
+    pivots: Dict[str, Tuple[float, float]] = {
+        "root": (mid_x, root_y),
+        "spine": (mid_x, spine_y),
+        "chest": (mid_x, chest_y),
+        "neck": (head_cx, neck_y),
+        "head": (head_cx, chin_y + 0.08 * head_h),
+        "arm_upper_L": shoulders["L"],
+        "arm_forearm_L": elbows["L"],
+        "arm_upper_R": shoulders["R"],
+        "arm_forearm_R": elbows["R"],
+        "thigh_L": hips["L"],
+        "shin_L": knees["L"],
+        "thigh_R": hips["R"],
+        "shin_R": knees["R"],
+    }
+    bones = [{"name": name, "parent": parent,
+              "pivot": [round(pivots[name][0], 2), round(pivots[name][1], 2)]}
+             for name, parent in BONE_TREE]
+    return {
+        "bones": bones,
+        "mid_x": round(mid_x, 2),
+        "joints": {"elbow": {k: round(v[1], 2) for k, v in elbows.items()},
+                   "knee": {k: round(v[1], 2) for k, v in knees.items()}},
+        "evidence": {
+            "source": "layers",
+            "head_box": list(head_box) if head_box else None,
+            "face_box": list(face_box) if face_box else None,
+            "torso_box": list(torso_box) if torso_box else None,
+            "chin_y": chin_y,
+            "neck_y": neck_y,
+            "hip_y": hip_y,
+            "shoulder_y": arm_top,
+        },
+    }
+
+
+def resolve_bone(name: str, x_center: float,
+                 mid_x: float = BASE_MID_X) -> Tuple[str, Optional[str]]:
     """层名 + 包围盒中心 -> (所属骨骼, 权重混合的父骨骼)。"""
     norm = _normalise(name)
-    side = side_of(x_center)
+    side = side_of(x_center, mid_x)
     if any(key in norm for key in HEAD_PARTS):
         return "head", PARENT["head"]
     if "neck" in norm or "collar" in norm:
@@ -155,6 +460,12 @@ def resolve_bone(name: str, x_center: float) -> Tuple[str, Optional[str]]:
         return "root", PARENT["root"]
     if "clothes_top" in norm or "clothes" in norm:
         return "chest", PARENT["chest"]
+    # 腿部关键词必须先判：``boot_cuff``（靴口）里有 "cuff"，晚判就会被绑到
+    # 前臂骨上——实测 AI 素材的两个靴口跟着手臂甩。
+    if any(key in norm for key in ("boot", "footwear", "shoe", "sock",
+                                   "legwear", "calf", "leg_lower")):
+        bone = f"shin_{side}"
+        return bone, PARENT[bone]
     if any(key in norm for key in ARM_FORE) and "arm_upper" not in norm:
         bone = f"arm_forearm_{side}"
         return bone, PARENT[bone]
@@ -215,6 +526,16 @@ def _layer_entry(
     verts = _grid(cols, rows, box)
     mesh = {"vertices": np.asarray(verts, dtype=float)}
     skin = mesher.compute_bone_weights(mesh, bone_positions, bone, parent)
+    # 反距离权重太"软"：肘部顶点离肩枢轴 177px、离胸枢轴 300px，仍吃到 37%
+    # 的胸权重，前臂一转就在肘线拉开 2px。先按幂次锐化（仍保持行和 1），
+    # 再由 smooth_seam_weights 负责跨层连续——"锐化 + 跨层平滑"比"一味平滑"
+    # 更能同时满足「关节不裂」和「肢体跟自己的骨骼走」。
+    weights = np.asarray(skin["weights"], dtype=float)
+    if weights.size:
+        sharp = np.power(np.clip(weights, 0.0, 1.0), WEIGHT_SHARPEN)
+        sums = sharp.sum(axis=1, keepdims=True)
+        sharp = np.divide(sharp, sums, out=weights.copy(), where=sums > 1e-12)
+        skin["weights"] = sharp.tolist()
     return {
         "name": name,
         "src": f"layers/{filename}",
@@ -229,6 +550,103 @@ def _layer_entry(
     }
 
 
+def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.0,
+                        iterations: int = 2, lam: float = 0.6,
+                        top_k: int = 4) -> Dict[str, object]:
+    """跨层平滑蒙皮权重：接缝两侧共享一套权重，关节才不会被拉开。
+
+    只按「所属骨骼 + 父骨骼」分层权重时，接缝两侧是两个互不相干的刚体：头层
+    跟头走、颈层跟脖子走，头一平移，下颌处立刻开出 3px 的错位（实测 AI 素材
+    颈缝 3.03px）。Live2D 的做法是 ArtMesh 顶点跨接缝共用权重；这里用点云上的
+    Laplacian 平滑近似：半径 ``0.75·CELL_PX`` 内的顶点（含邻层）取加权平均。
+
+    平滑后再按顶点裁到 ``top_k`` 根骨骼并重新归一化，行和仍严格为 1。
+    """
+    from scipy.spatial import cKDTree
+
+    bone_names = [name for name, _parent in BONE_TREE]
+    index = {name: i for i, name in enumerate(bone_names)}
+    points: List[Tuple[float, float]] = []
+    blocks: List[np.ndarray] = []
+    for layer in rig_layers:
+        box = layer["box"]
+        cols, rows = int(layer["cols"]), int(layer["rows"])
+        x0, y0, x1, y1 = (float(v) for v in box)
+        local = np.asarray(layer["weights"], dtype=float)
+        full = np.zeros((local.shape[0], len(bone_names)), dtype=float)
+        for k, bone in enumerate(layer["bones"]):
+            full[:, index[bone]] = local[:, k]
+        blocks.append(full)
+        for j in range(rows + 1):
+            for i in range(cols + 1):
+                points.append((x0 + (x1 - x0) * i / cols, y0 + (y1 - y0) * j / rows))
+    if not blocks:
+        return {"vertices": 0}
+    weights = np.vstack(blocks)
+    pts = np.asarray(points, dtype=float)
+    tree = cKDTree(pts)
+    before = weights.copy()
+
+    # 只在**接缝带**上平滑：按"到最近异层顶点的距离"给每个顶点一个权重衰减系数。
+    # 全图均匀平滑会把头层的权重摊到脖子骨上（实测头发只剩 48% head + 50% neck，
+    # 头几乎不动，等于用"头不动"换"关节不裂"）。接缝带平滑既保住肢体跟随，
+    # 又让接缝两侧共享同一套权重。
+    layer_id = np.zeros(len(pts), dtype=int)
+    offset = 0
+    for li, block in enumerate(blocks):
+        layer_id[offset:offset + block.shape[0]] = li
+        offset += block.shape[0]
+    other_dist = np.full(len(pts), np.inf)
+    for i in range(len(pts)):
+        near = tree.query_ball_point(pts[i], radius * 2.0)
+        diffs = [j for j in near if layer_id[j] != layer_id[i]]
+        if diffs:
+            other_dist[i] = min(float(np.hypot(*(pts[j] - pts[i]))) for j in diffs)
+    band = np.exp(-np.square(np.minimum(other_dist, radius * 3) / radius))
+
+    for _ in range(max(0, iterations)):
+        nxt = weights.copy()
+        for i in range(len(pts)):
+            if band[i] < 1e-3:
+                continue
+            near = tree.query_ball_point(pts[i], radius)
+            if len(near) <= 1:
+                continue
+            lam_i = lam * band[i]
+            nxt[i] = (1.0 - lam_i) * weights[i] + lam_i * weights[near].mean(axis=0)
+        weights = nxt
+        sums = weights.sum(axis=1, keepdims=True)
+        weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
+                            where=sums > 1e-12)
+    # 逐顶点裁到 top_k
+    keep = np.zeros_like(weights)
+    for i in range(len(pts)):
+        row = weights[i]
+        top = np.argsort(-row)[:max(1, top_k)]
+        keep[i, top] = row[top]
+    sums = keep.sum(axis=1, keepdims=True)
+    keep = np.divide(keep, sums, out=np.zeros_like(keep), where=sums > 1e-12)
+    # 回写到各层（按该层实际用到的骨骼裁剪列）
+    offset = 0
+    for layer, block in zip(rig_layers, blocks):
+        n = block.shape[0]
+        chunk = keep[offset:offset + n]
+        offset += n
+        used = np.nonzero(chunk.sum(axis=0) > 1e-4)[0]
+        if used.size == 0:
+            continue
+        layer["bones"] = [bone_names[i] for i in used]
+        layer["weights"] = np.round(chunk[:, used], 6).tolist()
+        # 列裁剪后行和可能因四舍五入偏离 1，重新归一化一次
+        rows = np.asarray(layer["weights"], dtype=float)
+        sums2 = rows.sum(axis=1, keepdims=True)
+        rows = np.divide(rows, sums2, out=np.zeros_like(rows), where=sums2 > 0)
+        layer["weights"] = rows.tolist()
+    changed = float(np.abs(keep - before).max()) if keep.size else 0.0
+    return {"vertices": int(len(pts)), "radius": radius, "iterations": iterations,
+            "lambda": lam, "max_weight_delta": round(changed, 4)}
+
+
 def build_rig(
     layers: Sequence[Dict[str, object]],
     canvas: Tuple[int, int],
@@ -239,9 +657,23 @@ def build_rig(
     out_dir = Path(out_dir)
     layer_dir = out_dir / "layers"
     layer_dir.mkdir(parents=True, exist_ok=True)
-    bone_positions = {name: pivot for name, _parent, pivot in BONES}
     mesher = MeshGenerator()
     yy, xx = np.mgrid[0:canvas[1], 0:canvas[0]]
+
+    # 掩码先读一遍：关节位置由它们解出来（见 derive_layout），不是写死的坐标
+    masks: Dict[str, np.ndarray] = {}
+    for layer in layers:
+        path = Path(str(layer.get("path") or ""))
+        name = str(layer.get("name") or "")
+        if not name or not path.is_file():
+            continue
+        vis = _visible(path)
+        if vis.shape == (canvas[1], canvas[0]) and vis.any():
+            masks[name] = vis
+    layout = derive_layout(masks, canvas)
+    bone_positions = {b["name"]: tuple(b["pivot"]) for b in layout["bones"]}
+    mid_x = float(layout["mid_x"])
+    joints = layout["joints"]
 
     rig_layers: List[Dict[str, object]] = []
     for layer in layers:
@@ -259,7 +691,34 @@ def build_rig(
         if spec is None:
             ys, xs = np.nonzero(visible)
             x_center = float(xs.mean())
-            bone, parent = resolve_bone(name, x_center)
+            bone, parent = resolve_bone(name, x_center, mid_x)
+            # 跨关节的层（长袜、袖口、被并成一整条的手臂）按关节再切一刀：
+            # 整层绑到小腿时，袜口那一段会跟着小腿转，而它底下的 thigh 层不转，
+            # 关节处就会被拉开（实测跨过膝盖的长袜让 knee 裂缝到 2.1px）。
+            # 切分只改层的归属，不改像素（split_identity 仍为 0）。
+            pivot_y = bone_positions[bone][1] if bone in bone_positions else None
+            parent_bone = PARENT.get(bone)
+            parent_y = (bone_positions[parent_bone][1]
+                        if parent_bone in bone_positions else None)
+            if (bone.startswith(("shin_", "arm_forearm_")) and pivot_y is not None
+                    and parent_y is not None and parent_y < pivot_y
+                    and visible[:, :].any() and ys.min() < pivot_y - 0.35 * (pivot_y - parent_y)):
+                upper_bone = ("thigh_" + bone.split("_")[-1]
+                              if bone.startswith("shin_")
+                              else "arm_upper_" + bone.split("_")[-1])
+                for suffix, mask in (("_upper", visible & (yy < pivot_y)),
+                                     ("_lower", visible & (yy >= pivot_y))):
+                    if not mask.any():
+                        continue
+                    sub_bone = upper_bone if suffix == "_upper" else bone
+                    sub, box = _crop(image, mask)
+                    sub_name = f"{raw}{suffix}"
+                    fname = f"{len(rig_layers):03d}_{sub_name}.png"
+                    sub.save(layer_dir / fname)
+                    rig_layers.append(_layer_entry(
+                        mesher, fname, sub_name, box, sub_bone,
+                        PARENT.get(sub_bone), bone_positions))
+                continue
             sub, box = _crop(image, visible)
             fname = f"{len(rig_layers):03d}_{raw}.png"
             sub.save(layer_dir / fname)
@@ -267,9 +726,12 @@ def build_rig(
                 mesher, fname, name, box, bone, parent, bone_positions))
             continue
 
-        split_y = spec["y"]
+        joint_key = spec.get("joint")
+        split_y = float(joints[joint_key]["L"]) if joint_key else None
         for side in ("L", "R"):
-            side_mask = visible & ((xx < MID_X) if side == "L" else (xx >= MID_X))
+            if joint_key:
+                split_y = float(joints[joint_key][side])
+            side_mask = visible & ((xx < mid_x) if side == "L" else (xx >= mid_x))
             if not side_mask.any():
                 continue
             segments = [("", side_mask)] if split_y is None else [
@@ -283,7 +745,7 @@ def build_rig(
                 ys, xs = np.nonzero(mask)
                 x_center = float(xs.mean())
                 bone, parent = resolve_bone(
-                    f"{sub_name}", x_center) if split_y is None else _split_bone(
+                    f"{sub_name}", x_center, mid_x) if split_y is None else _split_bone(
                         raw, side, suffix)
                 sub, box = _crop(image, mask)
                 fname = f"{len(rig_layers):03d}_{sub_name}.png"
@@ -291,20 +753,33 @@ def build_rig(
                 rig_layers.append(_layer_entry(
                     mesher, fname, sub_name, box, bone, parent, bone_positions))
 
+    mouth_targets = [layer["name"] for layer in rig_layers
+                     if any(_normalise(layer["name"]).startswith(p)
+                            for p in PARAM_LAYER_MAP["ParamMouthOpenY"]["prefixes"])]
+    smoothing = smooth_seam_weights(rig_layers, radius=CELL_PX * 2.5, iterations=4, lam=0.6)
+    param_layer_map = {
+        name: {**spec, "layers": mouth_targets}
+        for name, spec in PARAM_LAYER_MAP.items()
+    }
     rig = {
         "canvas": list(canvas),
-        "midline": MID_X,
-        "bones": [
-            {"name": name, "parent": parent, "pivot": [pivot[0], pivot[1]]}
-            for name, parent, pivot in BONES
-        ],
+        "midline": mid_x,
+        "bones": layout["bones"],
+        "bone_layout": layout["evidence"],
+        "joints": joints,
         "layers": rig_layers,
-        "motions": MOTIONS,
-        "motion_presets": MOTION_PRESETS,
+        "container": DESIGN_SPEC["container"],
+        "design_spec": DESIGN_SPEC,
         "params": {
             "speed": {"min": 0.2, "max": 2.0, "default": 1.0, "label": "速度"},
             "amplitude": {"min": 0.0, "max": 2.0, "default": 1.0, "label": "幅度"},
         },
+        "param_table": PARAM_TABLE,
+        "param_map": PARAM_MAP,
+        "param_layer_map": param_layer_map,
+        "weight_smoothing": smoothing,
+        "motions": MOTIONS,
+        "motion_presets": MOTION_PRESETS,
         "draw_order": [layer["name"] for layer in rig_layers],
         "source_prefix": backbone_prefix,
     }
@@ -360,6 +835,514 @@ def split_identity_error(
     }
 
 
+def _param_values(rig: Dict[str, object], motion: str, t: float,
+                  amp: float = 1.0) -> Dict[str, float]:
+    """按动作组合求参数值（与播放器同一套公式，含范围夹取）。"""
+    preset = (rig.get("motion_presets") or {}).get(motion) or {}
+    parts = preset.get("parts") or []
+    table = rig.get("param_table") or {}
+    raw: Dict[str, float] = {}
+    for part in parts:
+        for param, curve in ((rig.get("motions") or {}).get(part) or {}).items():
+            period = float(curve.get("period") or 1.0)
+            phase = 2.0 * math.pi * (t / period + float(curve.get("phase") or 0.0))
+            raw[param] = raw.get(param, 0.0) + float(curve.get("amp") or 0.0) * amp * math.sin(phase)
+    out: Dict[str, float] = {}
+    for param, value in raw.items():
+        spec = table.get(param) or {}
+        lo = float(spec.get("min", -1e9))
+        hi = float(spec.get("max", 1e9))
+        out[param] = min(max(value, lo), hi)
+    return out
+
+
+def _channels(rig: Dict[str, object], motion: str, t: float,
+              amp: float = 1.0) -> Dict[str, Dict[str, float]]:
+    """参数 -> 骨骼通道（``rot`` 度 / ``tx``/``ty`` 像素）。"""
+    values = _param_values(rig, motion, t, amp)
+    out: Dict[str, Dict[str, float]] = {}
+    for param, targets in (rig.get("param_map") or {}).items():
+        value = values.get(param)
+        if value is None:
+            continue
+        for target in targets:
+            bone = str(target["bone"])
+            channel = str(target["channel"])
+            acc = out.setdefault(bone, {"rot": 0.0, "tx": 0.0, "ty": 0.0})
+            acc[channel] += value * float(target.get("scale", 1.0))
+    return out
+
+
+def _mul(m: Sequence[float], n: Sequence[float]) -> List[float]:
+    return [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+
+
+def _apply(m: Sequence[float], x: float, y: float) -> Tuple[float, float]:
+    return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+
+
+def _bone_matrices(rig: Dict[str, object],
+                   channels: Dict[str, Dict[str, float]]) -> Dict[str, List[float]]:
+    """正向运动学 + 根级 rotation 的解析场（与 ``player.js`` 一一对应）。"""
+    mats: Dict[str, List[float]] = {}
+    for bone in rig["bones"]:
+        ch = channels.get(bone["name"]) or {"rot": 0.0, "tx": 0.0, "ty": 0.0}
+        px, py = bone["pivot"]
+        rad = math.radians(float(ch.get("rot") or 0.0))
+        if rad:
+            c, s = math.cos(rad), math.sin(rad)
+            local = [c, s, -s, c,
+                     px - c * px + s * py + float(ch.get("tx") or 0.0),
+                     py - s * px - c * py + float(ch.get("ty") or 0.0)]
+        else:
+            local = [1.0, 0.0, 0.0, 1.0,
+                     float(ch.get("tx") or 0.0), float(ch.get("ty") or 0.0)]
+        parent = bone.get("parent")
+        # 解析场：根级 rotation 的骨骼 world = 身体锚点(父链) ∘ 自身绕枢轴旋转。
+        # ArmRotation/LegRotation 不继承 BodySway，但肩/胯必须跟着躯干走 ——
+        # 这一步就是"肩/胯跟随"的解析保证。
+        mats[bone["name"]] = _mul(mats[parent], local) if parent in mats else local
+    return mats
+
+
+def _layer_points(layer: Dict[str, object],
+                  mats: Dict[str, List[float]]) -> np.ndarray:
+    """形变网格格点的当前世界坐标（LBS，与播放器同一套权重）。"""
+    box = layer["box"]
+    cols, rows = int(layer["cols"]), int(layer["rows"])
+    x0, y0, x1, y1 = (float(v) for v in box)
+    names = layer["bones"]
+    weights = np.asarray(layer["weights"], dtype=float)
+    pts = np.zeros(((cols + 1) * (rows + 1), 2), dtype=float)
+    vi = 0
+    for j in range(rows + 1):
+        ry = y0 + (y1 - y0) * (j / rows)
+        for i in range(cols + 1):
+            rx = x0 + (x1 - x0) * (i / cols)
+            x = y = 0.0
+            for k, bone in enumerate(names):
+                wk = float(weights[vi, k]) if vi < weights.shape[0] else 0.0
+                if wk <= 0.0:
+                    continue
+                m = mats.get(bone)
+                if m is None:
+                    continue
+                x += wk * (m[0] * rx + m[2] * ry + m[4])
+                y += wk * (m[1] * rx + m[3] * ry + m[5])
+            pts[vi] = (x, y)
+            vi += 1
+    return pts
+
+
+def _pixel_displacement(layer: Dict[str, object], rest: np.ndarray, posed: np.ndarray,
+                        ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+    """像素处的位移：按所在格子的三角形做重心插值（与播放器的三角形划分一致）。"""
+    box = layer["box"]
+    cols, rows = int(layer["cols"]), int(layer["rows"])
+    x0, y0, x1, y1 = (float(v) for v in box)
+    width = max(1e-6, x1 - x0)
+    height = max(1e-6, y1 - y0)
+    fu_all = np.clip((xs - x0) / width * cols, 0, cols - 1e-6)
+    fv_all = np.clip((ys - y0) / height * rows, 0, rows - 1e-6)
+    ci = np.floor(fu_all).astype(int)
+    cj = np.floor(fv_all).astype(int)
+    u = fu_all - ci
+    v = fv_all - cj
+    i0 = cj * (cols + 1) + ci
+    i1 = i0 + 1
+    i2 = i0 + cols + 2
+    i3 = i0 + cols + 1
+    # 三角形 1: (i0,i1,i2) 覆盖 u>=v；三角形 2: (i0,i2,i3) 覆盖 u<v
+    upper = u >= v
+    w0 = np.where(upper, 1.0 - u, 1.0 - v)
+    w1 = np.where(upper, u - v, 0.0)
+    w2 = np.where(upper, v, v - u)
+    w3 = np.where(upper, 0.0, u)
+    out = np.zeros((len(xs), 2), dtype=float)
+    for idx, w in ((i0, w0), (i1, w1), (i2, w2), (i3, w3)):
+        sel = w > 0
+        if not sel.any():
+            continue
+        out[sel] += w[sel, None] * (posed[idx[sel]] - rest[idx[sel]])
+    return out
+
+
+def _coverage(layer: Dict[str, object], pts: np.ndarray,
+              shape: Tuple[int, int], expand: float = 0.6) -> np.ndarray:
+    """把形变后的三角形栅格化成覆盖掩码（三角形沿质心外扩 ``expand`` 像素）。
+
+    外扩与播放器 ``SEAM`` 一致：相邻三角形共享边在整数栅格化时会漏 1px，
+    但那不是"裂开"，是栅格化误差，必须用同一口径抵消。
+    """
+    import cv2
+
+    cols, rows = int(layer["cols"]), int(layer["rows"])
+    mask = np.zeros(shape, dtype=np.uint8)
+    for j in range(rows):
+        for i in range(cols):
+            i0 = j * (cols + 1) + i
+            tri = ((i0, i0 + 1, i0 + cols + 2), (i0, i0 + cols + 2, i0 + cols + 1))
+            for a, b, c in tri:
+                p = np.array([pts[a], pts[b], pts[c]], dtype=np.float64)
+                cen = p.mean(axis=0)
+                vec = p - cen
+                norm = np.linalg.norm(vec, axis=1)
+                norm[norm < 1e-9] = 1.0
+                p = cen + vec * ((norm + expand) / norm)[:, None]
+                cv2.fillConvexPoly(mask, np.round(p).astype(np.int32), 1)
+    return mask.astype(bool)
+
+
+#: 接缝检查表：(关节名, 区域阈值名, 父骨骼, 子骨骼)。
+SEAMS: List[Tuple[str, str, str, str]] = [
+    ("neck", "head", "neck", "head"),
+    ("chest", "torso", "spine", "chest"),
+    ("waist", "torso", "root", "spine"),
+    ("shoulder_L", "shoulder", "chest", "arm_upper_L"),
+    ("shoulder_R", "shoulder", "chest", "arm_upper_R"),
+    ("elbow_L", "elbow", "arm_upper_L", "arm_forearm_L"),
+    ("elbow_R", "elbow", "arm_upper_R", "arm_forearm_R"),
+    ("hip_L", "hip", "root", "thigh_L"),
+    ("hip_R", "hip", "root", "thigh_R"),
+    ("knee_L", "knee", "thigh_L", "shin_L"),
+    ("knee_R", "knee", "thigh_R", "shin_R"),
+]
+
+
+def _erode(mask: np.ndarray) -> np.ndarray:
+    """3×3 腐蚀 1px：把轮廓边缘的像素剔掉（判定"身上开洞"时的口径）。"""
+    import cv2
+
+    return cv2.erode(mask.astype(np.uint8),
+                     cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))).astype(bool)
+
+
+def _dilate1(mask: np.ndarray) -> np.ndarray:
+    """3×3 膨胀 1px：把 1px 宽的抗锯齿缝补掉（判定洞时的容差口径）。"""
+    import cv2
+
+    return cv2.dilate(mask.astype(np.uint8),
+                      cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))).astype(bool)
+
+
+def _interior_holes(cov: np.ndarray) -> np.ndarray:
+    """被覆盖区围住、且不与画布边缘连通的透明区（= 新开的口子）。"""
+    import cv2
+
+    free = (~cov).astype(np.uint8)
+    num, labels = cv2.connectedComponents(free, connectivity=8)
+    if num <= 1:
+        return np.zeros(cov.shape, dtype=bool)
+    border = set(np.unique(np.concatenate(
+        [labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])).tolist())
+    holes = np.zeros(cov.shape, dtype=bool)
+    for label in range(1, num):
+        if label in border:
+            continue
+        holes |= labels == label
+    return holes
+
+
+def evaluate_deformation(
+    rig: Dict[str, object],
+    canvas: Tuple[int, int],
+    rig_dir: Path,
+    foreground: Optional[np.ndarray] = None,
+    motion: str = "idle",
+    frames: int = 24,
+    raster_frames: int = 6,
+    seed: int = 7,
+) -> Dict[str, object]:
+    """全人物变形覆盖与关节稳定性验收（Python 侧直接算，不依赖浏览器）。
+
+    量化项：
+
+    * 三角形覆盖 / 未绑定像素：每个前景像素必须落在某个形变三角形内；
+    * 权重：逐顶点行和、零权重顶点数、最小非零权重；
+    * 关节（肩/肘/胯/膝/颈/腰）：接缝两侧相邻像素在姿态下的间距变化 = 裂缝；
+      ``≥0`` 才算裂开，负值说明被压紧（不算裂缝）；
+    * 新增透明：姿态覆盖掩码丢掉的前景像素；
+    * 帧间抖动：接缝间距的二阶差分；
+    * 跟随性：根级 rotation 骨骼的肩/胯点到身体锚点的距离变化（解析场是否生效）；
+    * 逐骨骼运动量：证明整张人物都在动，而不是只有头/手。
+    """
+    import cv2  # noqa: F401  (coverage 内部使用)
+
+    shape = (int(canvas[1]), int(canvas[0]))
+    layers = rig["layers"]
+    identity = {b["name"]: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] for b in rig["bones"]}
+    rest_pts = []
+    rest_cov = np.zeros(shape, dtype=bool)
+    for layer in layers:
+        pts = _layer_points(layer, identity)
+        rest_pts.append(pts)
+        rest_cov |= _coverage(layer, pts, shape)
+
+    # ---- 权重与绑定
+    row_sums: List[float] = []
+    zero_rows = 0
+    min_positive = 1.0
+    for layer in layers:
+        w = np.asarray(layer["weights"], dtype=float)
+        if w.size == 0:
+            zero_rows += int(layer["vertex_count"])
+            continue
+        sums = w.sum(axis=1)
+        row_sums.extend(sums.tolist())
+        zero_rows += int((sums <= 1e-9).sum())
+        positive = w[w > 0]
+        if positive.size:
+            min_positive = min(min_positive, float(positive.min()))
+    fg = (np.asarray(foreground, dtype=bool) if foreground is not None
+          else rest_cov.copy())
+    unbound = int((fg & ~rest_cov).sum())
+
+    # ---- 骨骼 -> 层掩码（接缝配对用）
+    bone_mask: Dict[str, np.ndarray] = {}
+    bone_layers: Dict[str, List[int]] = {}
+    for idx, layer in enumerate(layers):
+        src = Path(str(layer["src"]))
+        path = Path(rig_dir) / src
+        arr = np.array(Image.open(path).convert("RGBA"))
+        x0, y0 = int(layer["box"][0]), int(layer["box"][1])
+        full = np.zeros(shape, dtype=bool)
+        h = min(arr.shape[0], shape[0] - y0)
+        w = min(arr.shape[1], shape[1] - x0)
+        if h > 0 and w > 0:
+            full[y0:y0 + h, x0:x0 + w] = arr[:h, :w, 3] > 0
+        bone = str(layer["assigned_bone"])
+        bone_mask[bone] = bone_mask.get(bone, np.zeros(shape, dtype=bool)) | full
+        bone_layers.setdefault(bone, []).append(idx)
+
+    rng = np.random.default_rng(seed)
+    seams: List[Dict[str, object]] = []
+    kernel = np.ones((3, 3), dtype=bool)
+    for name, region, parent_bone, child_bone in SEAMS:
+        child = bone_mask.get(child_bone)
+        parent = bone_mask.get(parent_bone)
+        if child is None or parent is None:
+            seams.append({"joint": name, "region": region, "status": "absent"})
+            continue
+        contact = cv2.dilate(child.astype(np.uint8), kernel.astype(np.uint8)).astype(bool) & parent
+        ys, xs = np.nonzero(contact)
+        pairs: List[Tuple[int, int, int, int]] = []
+        for y, x in zip(ys.tolist(), xs.tolist()):
+            for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                yy, xx = y + dy, x + dx
+                if 0 <= yy < shape[0] and 0 <= xx < shape[1] and child[yy, xx]:
+                    pairs.append((yy, xx, y, x))
+                    break
+        if len(pairs) > 4000:
+            pick = rng.choice(len(pairs), 4000, replace=False)
+            pairs = [pairs[i] for i in pick]
+        seams.append({"joint": name, "region": region, "status": "ok",
+                      "pairs": pairs, "pair_count": len(pairs)})
+
+    # 每个接缝像素属于哪一层（决定用哪张网格插值位移）
+    pixel_layer = np.full(shape, -1, dtype=np.int32)
+    for idx, layer in enumerate(layers):
+        src = Path(str(layer["src"]))
+        path = Path(rig_dir) / src
+        arr = np.array(Image.open(path).convert("RGBA"))
+        x0, y0 = int(layer["box"][0]), int(layer["box"][1])
+        h = min(arr.shape[0], shape[0] - y0)
+        w = min(arr.shape[1], shape[1] - x0)
+        if h > 0 and w > 0:
+            sub = pixel_layer[y0:y0 + h, x0:x0 + w]
+            sub[arr[:h, :w, 3] > 0] = idx
+
+    duration = float((rig.get("container") or {}).get("duration_s") or 12.0)
+    fps = float((rig.get("container") or {}).get("fps") or 30)
+    steps = max(2, int(round(duration * fps)))
+    sample = np.linspace(0.0, duration, frames, endpoint=False)
+
+    def pose_at(t: float):
+        ch = _channels(rig, motion, t)
+        mats = _bone_matrices(rig, ch)
+        return mats, [_layer_points(layer, mats) for layer in layers]
+
+    # 接缝像素按（子层, 父层）分组：同组一次向量化算完，避免逐像素调 numpy
+    for seam in seams:
+        if seam.get("status") != "ok":
+            continue
+        groups: Dict[Tuple[int, int], List[Tuple[int, int, int, int]]] = {}
+        for (cy, cx, py, px) in seam["pairs"]:
+            li_c, li_p = int(pixel_layer[cy, cx]), int(pixel_layer[py, px])
+            if li_c < 0 or li_p < 0:
+                continue
+            groups.setdefault((li_c, li_p), []).append((cy, cx, py, px))
+        seam["groups"] = groups
+
+    def seam_gaps(mats, posed) -> Dict[str, float]:
+        """每个关节在给定姿态下**法向**接缝开口的最大值（像素）。
+
+        只取法向分量：两块部件沿接缝切向滑动是正常的（大小腿转 3° 时，膝线
+        两侧本来就会横移几像素），那不是裂缝；真正会让画面破洞的是法向张开。
+        早期版本直接比"两点距离"，把切向滑动记成 2.8px 的假裂缝。
+        """
+        result: Dict[str, float] = {}
+        for seam in seams:
+            if seam.get("status") != "ok":
+                continue
+            worst = 0.0
+            for (li_c, li_p), pairs in (seam.get("groups") or {}).items():
+                arr = np.asarray(pairs, dtype=np.int64)
+                cy, cx, py, px = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+                dc = _pixel_displacement(layers[li_c], rest_pts[li_c], posed[li_c], cy, cx)
+                dp = _pixel_displacement(layers[li_p], rest_pts[li_p], posed[li_p], py, px)
+                nx = (cx - px).astype(float)
+                ny = (cy - py).astype(float)
+                norm = np.hypot(nx, ny)
+                norm[norm < 1e-9] = 1.0
+                nx, ny = nx / norm, ny / norm
+                rel = (dc - dp)
+                opening = rel[:, 0] * nx + rel[:, 1] * ny
+                worst = max(worst, float(opening.max()))
+            result[seam["joint"]] = worst
+        return result
+
+    gaps: Dict[str, List[float]] = {s["joint"]: [] for s in seams}
+    new_transparent = 0
+    lost_edge_pixels = 0
+    interior_rest = _erode(_erode(fg))
+    follow: Dict[str, float] = {}
+    motion_amount: Dict[str, float] = {}
+    layer_motion: Dict[str, float] = {}
+    rest_pivots = {b["name"]: tuple(b["pivot"]) for b in rig["bones"]}
+    for fi, t in enumerate(sample):
+        mats, posed = pose_at(float(t))
+        for joint, gap in seam_gaps(mats, posed).items():
+            gaps[joint].append(gap)
+        # 新增透明（只在前几帧做栅格化，代价较高）
+        if fi < raster_frames:
+            cov = np.zeros(shape, dtype=bool)
+            for idx, layer in enumerate(layers):
+                cov |= _coverage(layer, posed[idx], shape)
+            # 新增透明 = **被覆盖区围住**、且落在身上（腐蚀掉 2px 轮廓边）的透明
+            # 像素。只数"洞"，不数"零件滑走后腾空的旧位置"：后者是运动本身
+            # （脚摆出去，原地当然是空的），把它算成洞会把任何摆动都判失败
+            # ——实测 AI 素材上会虚报 1596px。膨胀 1px 去掉整数栅格化的 1px 缝。
+            holes = _interior_holes(_dilate1(cov)) & interior_rest
+            new_transparent = max(new_transparent, int(holes.sum()))
+            lost_edge_pixels = max(lost_edge_pixels, int((rest_cov & ~cov).sum()))
+        # 跟随性：肩/胯到身体锚点的距离变化
+        for child_bone, anchor in (("arm_upper_L", "chest"), ("arm_upper_R", "chest"),
+                                   ("thigh_L", "root"), ("thigh_R", "root")):
+            if child_bone not in rest_pivots or anchor not in rest_pivots:
+                continue
+            m_child = mats.get(child_bone)
+            m_anchor = mats.get(anchor)
+            if m_child is None or m_anchor is None:
+                continue
+            c = _apply(m_child, *rest_pivots[child_bone])
+            a = _apply(m_anchor, *rest_pivots[anchor])
+            rest_dist = math.hypot(rest_pivots[child_bone][0] - rest_pivots[anchor][0],
+                                   rest_pivots[child_bone][1] - rest_pivots[anchor][1])
+            err = abs(math.hypot(c[0] - a[0], c[1] - a[1]) - rest_dist)
+            follow[child_bone] = max(follow.get(child_bone, 0.0), err)
+        # 逐骨骼 / 逐层运动量（所有层位移的最大值）
+        for idx, layer in enumerate(layers):
+            delta = (np.linalg.norm(posed[idx] - rest_pts[idx], axis=1).max()
+                     if len(posed[idx]) else 0.0)
+            bone = str(layer["assigned_bone"])
+            motion_amount[bone] = max(motion_amount.get(bone, 0.0), float(delta))
+            layer_motion[str(layer["name"])] = max(
+                layer_motion.get(str(layer["name"]), 0.0), float(delta))
+
+    # 帧间抖动按容器帧率逐帧量：24 个 0.5s 采样点做二阶差分，量到的是 0.5s 的
+    # 加速度（实测 4.6px 的假数字），不是抖动。这里按 30fps 把整段 12s 走一遍。
+    jitter_series: Dict[str, List[float]] = {s["joint"]: [] for s in seams}
+    for frame in range(steps):
+        mats, posed = pose_at(frame / fps)
+        for joint, gap in seam_gaps(mats, posed).items():
+            jitter_series[joint].append(gap)
+
+    thresholds = (rig.get("design_spec") or {}).get("thresholds_px") or {}
+    seam_report: List[Dict[str, object]] = []
+    max_crack = 0.0
+    max_jitter = 0.0
+    for seam in seams:
+        if seam.get("status") != "ok":
+            seam_report.append({"joint": seam["joint"], "status": "absent"})
+            continue
+        series = gaps[seam["joint"]]
+        crack = max([0.0] + series) if series else 0.0
+        frame_series = jitter_series[seam["joint"]]
+        jitter = 0.0
+        for k in range(1, len(frame_series) - 1):
+            jitter = max(jitter,
+                         abs(frame_series[k + 1] - 2 * frame_series[k] + frame_series[k - 1]))
+        limit = float(thresholds.get(seam["region"], 1.5))
+        seam_report.append({
+            "joint": seam["joint"],
+            "region": seam["region"],
+            "pairs": seam["pair_count"],
+            "crack_px": round(crack, 3),
+            "jitter_px": round(jitter, 3),
+            "threshold_px": limit,
+            "passed": crack <= limit and jitter <= float(
+                (rig.get("design_spec") or {}).get("jitter_px", 0.35)),
+        })
+        max_crack = max(max_crack, crack)
+        max_jitter = max(max_jitter, jitter)
+
+    fg_px = int(fg.sum())
+    ratio_limit = float((rig.get("design_spec") or {}).get("new_transparent_ratio", 0.0002))
+    new_ratio = new_transparent / max(1, fg_px)
+    moving = {k: round(v, 3) for k, v in sorted(motion_amount.items())}
+    # 静止判定按**图层**：整张人物都要动。骨骼里 root 只做基准不带参数，不算静止项。
+    static = sorted([name for name, v in layer_motion.items() if v < 0.05])
+    max_threshold = max([float(v) for v in thresholds.values()] or [2.0])
+    seams_ok = all(bool(item.get("passed")) for item in seam_report
+                   if item.get("status") != "absent")
+    passed = (
+        unbound == 0
+        and zero_rows == 0
+        and abs(min(row_sums) - 1.0) < 1e-6 and abs(max(row_sums) - 1.0) < 1e-6
+        and new_ratio <= ratio_limit
+        and seams_ok and max_crack <= max_threshold
+        and max_jitter <= float((rig.get("design_spec") or {}).get("jitter_px", 0.35))
+        and not static
+        and all(v <= 1.0 for v in follow.values())
+    )
+    return {
+        "motion": motion,
+        "frames": len(sample),
+        "container": {"duration_s": duration, "fps": fps, "steps": steps},
+        "foreground_pixels": fg_px,
+        "triangles": int(sum(int(l["cols"]) * int(l["rows"]) * 2 for l in layers)),
+        "coverage": {
+            "covered_pixels": int((fg & rest_cov).sum()),
+            "unbound_pixels": unbound,
+            "coverage_rate": round(float((fg & rest_cov).sum()) / max(1, fg_px), 6),
+        },
+        "weights": {
+            "vertices": len(row_sums),
+            "row_sum_min": round(min(row_sums), 6) if row_sums else None,
+            "row_sum_max": round(max(row_sums), 6) if row_sums else None,
+            "zero_weight_vertices": zero_rows,
+            "min_positive_weight": round(min_positive, 6),
+        },
+        "seams": seam_report,
+        "max_crack_px": round(max_crack, 3),
+        "max_jitter_px": round(max_jitter, 3),
+        "new_transparent_pixels": new_transparent,
+        "new_transparent_ratio": round(new_ratio, 6),
+        "edge_lost_pixels": lost_edge_pixels,
+        "shoulder_hip_follow_px": {k: round(v, 3) for k, v in follow.items()},
+        "motion_per_bone_px": moving,
+        "static_layers": static,
+        "passed": bool(passed),
+    }
+
+
 def load_layers(layers_dir: Path, manifest_path: Optional[Path] = None) -> Tuple[
         List[Dict[str, object]], Tuple[int, int]]:
     """从 manifest 读出层列表（``file``/``id``/``canvas`` 两种写法都兼容）。"""
@@ -395,6 +1378,9 @@ def main() -> int:
     ap.add_argument("--manifest", default=None)
     ap.add_argument("--out", required=True, help="rig 输出目录")
     ap.add_argument("--prefix", default="source")
+    ap.add_argument("--image", default=None,
+                    help="原透明图（算前景与新增透明；默认取 --layers 同级的 transparent.png）")
+    ap.add_argument("--motion", default="idle", help="验收用的动作组合")
     args = ap.parse_args()
 
     layers_dir = Path(args.layers)
@@ -402,13 +1388,21 @@ def main() -> int:
         layers_dir, Path(args.manifest) if args.manifest else None)
     rig = build_rig(layers, canvas, Path(args.out), args.prefix)
     check = split_identity_error(layers, canvas, rig, Path(args.out))
+    image_path = Path(args.image) if args.image else layers_dir.parent / "transparent.png"
+    foreground = None
+    if image_path.is_file():
+        foreground = np.array(
+            Image.open(image_path).convert("RGBA"))[:, :, 3] > 0
+    deform = evaluate_deformation(rig, canvas, Path(args.out), foreground,
+                                  motion=args.motion)
     print(json.dumps({
         "layers": len(rig["layers"]),
         "bones": len(rig["bones"]),
         "bindings": {layer["name"]: layer["assigned_bone"] for layer in rig["layers"]},
         "split_identity": check,
+        "deformation": deform,
     }, ensure_ascii=False, indent=2))
-    return 0 if check["identical"] else 1
+    return 0 if check["identical"] and deform["passed"] else 1
 
 
 if __name__ == "__main__":

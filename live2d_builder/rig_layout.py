@@ -30,8 +30,52 @@ from live2d_builder.mesh.pixel_grid import (
     measure_coverage,
 )
 
-#: 图层 alpha 高于此值算作部件像素（与 MeshGenerator 的默认阈值一致）。
+#: 图层 alpha 的**上限**阈值：自适应阈值不会比它更严。
+#:
+#: 以前这里直接拿 128 当判据，半透明发丝（实测 AI 立绘上有 6290 个
+#: ``0 < alpha < 128`` 的像素，典型值 alpha=54）不算任何部件像素：它们留在
+#: 图层 PNG 里，却不进 mask、不进网格、不进覆盖率统计——既"消失"又"报 100%"。
+#: 现在由 :func:`alpha_cutoff` 按 alpha 质量分布自适应取值，128 只作上限。
 ALPHA_THRESHOLD = 128
+
+#: 自适应阈值允许丢弃的 alpha 质量（alpha 加权像素量）比例。
+#: 取 5e-4：AI 立绘上阈值落到 42（保留 99.95% 的可见墨水），纯平涂素材上
+#: 阈值取到上限 128（与旧行为一致的保守侧）。
+ALPHA_MASS_EPSILON = 5e-4
+
+#: 自适应阈值的下限，避免把 alpha=1..7 的压缩噪声当成部件像素。
+ALPHA_FLOOR = 8
+
+
+def alpha_cutoff(alpha: np.ndarray) -> int:
+    """按 alpha 质量分布取阈值：保留 ``1 - ALPHA_MASS_EPSILON`` 的可见墨水。
+
+    判据是「丢掉多少可见量」而不是「某个固定 alpha 值」：半透明发丝单像素
+    贡献小但总量可观，固定 128 会把它们整段判掉；而纯平涂素材的 alpha 只有
+    0/255，按质量分布取到的阈值自然落在上限 128，不会平白多出噪点。
+
+    Args:
+        alpha: uint8/整数 alpha 通道（任意形状）。
+
+    Returns:
+        阈值 ``t``：``alpha >= t`` 记为部件像素，``t ∈ [ALPHA_FLOOR, ALPHA_THRESHOLD]``。
+    """
+    values = np.asarray(alpha)
+    if values.size == 0:
+        return ALPHA_THRESHOLD
+    hist = np.bincount(values.astype(np.uint8, copy=False).ravel(), minlength=256)
+    mass = hist[:256].astype(np.float64) * np.arange(256, dtype=np.float64)
+    total = float(mass.sum())
+    if total <= 0:
+        return ALPHA_THRESHOLD
+    # cum[t] = 阈值取 t 时保留的质量（alpha >= t）
+    cum = np.cumsum(mass[::-1])[::-1] / total
+    keep = 1.0 - ALPHA_MASS_EPSILON
+    candidates = np.nonzero(cum >= keep)[0]
+    if candidates.size == 0:
+        return ALPHA_THRESHOLD
+    return int(np.clip(int(candidates.max()), ALPHA_FLOOR, ALPHA_THRESHOLD))
+
 
 #: 预览图里各部件的网格描边颜色，按名称哈希取色，保证同一部件颜色稳定。
 _PREVIEW_COLORS = [
@@ -42,7 +86,7 @@ _PREVIEW_COLORS = [
 
 def _mask_of(layer: Image.Image, shape: Tuple[int, int]) -> np.ndarray:
     arr = np.array(layer.convert("RGBA"))
-    mask = arr[:, :, 3] >= ALPHA_THRESHOLD
+    mask = arr[:, :, 3] >= alpha_cutoff(arr[:, :, 3])
     if mask.shape != shape:
         raise ValueError(f"图层尺寸 {mask.shape} 与画布 {shape} 不一致")
     return mask
