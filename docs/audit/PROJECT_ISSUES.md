@@ -298,3 +298,19 @@
 - 标定（156 样本，可复现脚本 `tools/calibrate_content_score.py`）：阈值 0.45→**0.65**。0.65 时可用 92 个误报 0（0%）、错误 59 个漏报 12（20.3%）；同集 0.45 漏报 46/59（78%），0.72 起出现误报（2/92）。残留漏报是「洞内真值本身有渐变/阴影而补画给平滑过渡」——所有局部证据都自洽，属指标真实边界。
 - 回归：`core/segment_engine/test_self_split.py`（5 项）、`test_amodal_evidence.py`（8 项，含纹理抹平与邻域外推两项新用例）通过；主回归 88 passed + 4 subtests。
 - 状态 A（限上述样例与合成用例）；Windows/Cubism 宿主、真实角色整模与 4K 画布未验。证据等级 S、T。
+
+## AUD-021 · P1 · 自有拆分缺五官 / 前景归属率偏低 / 评分漏检 / 大图内存（已修复，残留见状态）
+
+- 文件与函数：`core/segment_engine/self_split.py` 的 `_carve_face_features`、`_drop_background_islands`、`_components`/`_merge_specks`/`_collect_parts`（内存）、`_resolve_foreground`；`core/segment_engine/amodal.py` 的 `content_evidence`（`gradient_score`）；`tools/calibrate_content_score.py`。
+- 起因（上一轮残留）：① self_split 无权重时缺眼缺嘴，有 ISNet 前景时有眼无嘴；② 无学习式前景时可见像素归属率 73.53%，26% 的"前景"是背景文字/浮标（整块落在 Canny 描线带里，既没被认领又拉低归属率）；③ 内容评分对「洞内渐变/阴影 + 平滑补画」漏报 12/59；④ 4K 画布未做压力测试。
+- 修复：
+  - 五官补切：以脸核心肤色为参照，在锚点椭圆/矩形内按「色差 > 38 或明度低于肤色 22」取证据，从 `face`/`nose` 扣除后归到 `eyes_left/eyes_right/eyebrows/mouth`；优先级「嘴 > 眉 > 眼」去重；证据不足（24/10/6px）不生成。
+  - 前景自估：连通域孤岛过滤（≥最大连通域 25%，或 ≥3% 且离主体 ≤ 对角线 2%，否则丢弃），`foreground_note` 记录背景色与保留/丢弃数量。
+  - 内容评分：新增 `gradient_score`（洞外近邻环高频为参照、6→14 线性门控），并作为必要条件给总分封顶；`shadow_trend_*` 只记录不评分（见边界）。
+  - 内存：连通域不再各持一张整幅掩码，改标签图 + bbox 切片 + `bincount` 统计，碎点合并走标签 LUT。
+- 验收（600×900 `docs/assets/demo_input.png`，同一台 CPU 机器）：
+  - 五官与归属率：无权重 12→15 部件（+眼 ×2/眉/嘴）、归属率 73.53%→99.33%、导出层 20→33、3.57s→3.71s、565MB→470MB；带 ISNet 前景 13→15 部件（+眉/嘴）、98.63%→99.69%、33 层。与 ISNet 前景对照 precision 0.738→0.951、IoU 0.594→0.720。
+  - 内容评分（156 样本，`tools/calibrate_content_score.py`）：阈值 0.65 时误报 0/92 不变、漏报 12→8（20.3%→13.6%）；0.55 时 23→19；`detail_flattened` 13 条全为错误样本，可用样本 `gradient_score` 最低 0.81。
+  - 4K（3840×2160）：KMeans 12 层 11.54s/851MB、isnet 25 层 43.56s/2982MB、self_split 25 层 46.29s/2170MB；4 层网格 11024 三角形 / 0.94s / 908MB。修复前该输入 **OOM kill（exit 137）**。
+- 指标边界（不可消除的部分，附数据）：层 10 洞 18 中洞外亮度趋势 7.26、洞内真值 0.05、错误补画 0.73~1.43，任何"延续洞外趋势"的判据都会反向判错，故阴影趋势不参与评分；层 3 最近邻填充 `hf_ratio` 0.85 与可用样本 0.03 区间重叠。合计 8 条漏报保留。
+- 状态：B（A 范围：上述样例与合成用例的五官补切、归属率、评分标定、4K 压测与内存；未验：Windows/Cubism 宿主、包内 YuNet 权重下的锚点精度、真实 4K 立绘、4K 部件语义退化——4K 下 neck 352392px vs legs 436px）。证据等级 S、T。

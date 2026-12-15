@@ -175,6 +175,54 @@ def test_extrapolated_fill_is_flagged_when_hole_surrounded_by_other_layer():
     assert evidence["boundary_score"] is None or evidence["boundary_score"] > 0.5
 
 
+def _linework_input(flat_fill: bool):
+    """洞外是线稿/文字级高频细节，洞内补画是否保留细节。
+
+    ``flat_fill=True`` 模拟"平滑补画"：洞内抹成可见区均值，低频统计（调色板、
+    边界、支撑）全都正常，只有高频细节没了——这正是梯度维度要抓的漏检。
+    """
+    h = w = 120
+    rgb = np.full((h, w, 3), (30, 30, 40), dtype=np.uint8)
+    rgb[::6] = (235, 235, 240)          # 横向描线，间隔 6px
+    vis = np.ones((h, w), dtype=bool)
+    occ = np.zeros((h, w), dtype=bool)
+    vis[45:75, 45:75] = False
+    occ[45:75, 45:75] = True
+    if flat_fill:
+        rgb = rgb.copy()
+        rgb[occ] = rgb[vis].mean(axis=0).astype(np.uint8)
+    return rgb, vis, occ
+
+
+def test_detail_flattened_fill_is_flagged_by_gradient_axis():
+    """线稿环境里被抹平的补画：细节保留度低，且总分被它封顶。"""
+    truth, vis, occ = _linework_input(flat_fill=False)
+    flat, _, _ = _linework_input(flat_fill=True)
+
+    good = AmodalCompleter.content_evidence(truth, vis, occ)
+    bad = AmodalCompleter.content_evidence(flat, vis, occ)
+
+    assert good["gradient_score"] >= 0.8, good
+    assert bad["gradient_score"] < 0.3, bad
+    # 细节保留是必要条件：总分不得超过它（加权平均会把 0.06 的细节分投成 0.78）。
+    assert bad["content_score"] <= bad["gradient_score"] + 1e-6, bad
+    assert "detail_flattened" in bad["semantic_flags"], bad
+    # 原始量可回读，便于审计为什么掉分。
+    assert bad["detail_hf_ring"] > bad["detail_hf_fill"], bad
+    assert bad["shadow_trend_ring"] is not None
+
+
+def test_gradient_axis_stays_neutral_on_flat_regions():
+    """平涂区域没有细节要求，梯度维度不能因此误伤可用补画。"""
+    _, vis, occ = _linework_input(flat_fill=True)
+    flat_rgb = np.full((120, 120, 3), (200, 120, 60), dtype=np.uint8)
+    evidence = AmodalCompleter.content_evidence(flat_rgb, vis, occ)
+
+    assert evidence["gradient_score"] == 1.0, evidence
+    assert evidence["content_score"] >= 0.8, evidence
+    assert "detail_flattened" not in evidence["semantic_flags"], evidence
+
+
 def test_content_score_threshold_is_calibrated():
     """评分阈值必须把"没补/乱补"判低分，同时放过真值补画。
 

@@ -15,7 +15,9 @@
 3. **几何先验**：YuNet/肤色定位的脸框与双眼/嘴角锚点，推出头部、眼带、下巴、
    腰线、身体中轴；
 4. **颜色**：肤色/发色/浅色（眼白、长袜）/墨线四类统计量，给每个连通域定语义；
-5. **语义掩码**：ISNet（或 alpha）前景剪影当画布，杜绝背景色被算成部件。
+5. **语义掩码**：ISNet（或 alpha）前景剪影当画布，杜绝背景色被算成部件；
+6. **五官补切**：脸部没被描线断开时（眼/嘴与皮肤同连通域），按锚点椭圆/矩形
+   区域 + 脸核心肤色的色差把眼/眉/嘴切出来，并从脸里扣掉。
 
 输出与 :class:`core.segment_engine.semantic.SemanticSegmenter.segment` 相同
 （部件名 -> 布尔掩码），并附一份 ``report``：每个部件的像素数/连通域数/判定
@@ -25,7 +27,13 @@
 已知边界
 --------
 * 它不做学习式语义推理：分不清「背心 vs 衬衫」这类同色同类 garment；
-* 边缘极弱（平涂无描线）时退化为颜色连通域，效果与颜色启发式相同；
+* 边缘极弱（平涂无描线）时退化为颜色连通域；五官这时靠
+  :func:`_carve_face_features` 按锚点区域 + 肤色色差补切，证据不足就不切；
+* 无学习式前景时按边框色自估剪影，并过滤与角色不连通的背景孤岛（标注文字、
+  浮标、格子）；与 ISNet 前景对照 precision 0.951 / recall 0.748，差异主要在
+  ISNet 的软边与发丝；
+* 几何先验全部按图幅比例推导，4K 大画布上部件归属会退化（实测 legs 只剩
+  436px、neck 涨到 352392px），大图建议仍用 ISNet 前景或显式传 alpha；
 * 输出仍是**可见像素**掩码，遮挡区由 :class:`core.segment_engine.composer.LayerComposer`
   的补全路径处理。
 """
@@ -70,6 +78,26 @@ EDGE_DILATE = 1
 MOUTH_BAND_RATIO = 0.16
 BROW_BAND_RATIO = 0.22
 
+#: 无学习式前景时，与边框背景色的 RGB 欧氏距离阈值。
+FG_BORDER_TOLERANCE = 48.0
+#: 孤岛过滤：面积 ≥ 最大连通域的该比例，且离主体足够近 → 视为角色的一部分。
+FG_KEEP_RATIO = 0.03
+#: 孤岛过滤：面积 ≥ 最大连通域的该比例 → 无论远近都保留（角色被切成两半）。
+FG_BIG_RATIO = 0.25
+#: 孤岛过滤：「离主体足够近」的判定半径（画面对角线的比例）。
+FG_NEAR_RATIO = 0.02
+
+#: 五官补切：与脸核心肤色的 RGB 距离超过它，视为「不是皮肤」（眼线/眼白/眉）。
+FACE_FEATURE_DIST = 38.0
+#: 五官补切：比肤色暗这么多灰度也算证据（没有色差的淡嘴线只有明度差）。
+FACE_FEATURE_DROP = 22.0
+#: 眼/眉/嘴的最小像素数：低于它宁可不切，避免把噪点当器官。
+EYE_MIN_PX = 24
+BROW_MIN_PX = 10
+MOUTH_MIN_PX = 6
+#: 允许被五官补切"借用"像素的宿主部件（脸内小连通域常被并进 nose）。
+FACE_CARVE_HOSTS = ("face", "nose")
+
 
 def _peak_rss_mb() -> float:
     """当前进程峰值 RSS（MB）。
@@ -86,10 +114,14 @@ def _peak_rss_mb() -> float:
 
 @dataclass
 class _Comp:
-    """一个连通域及其统计特征。"""
+    """一个连通域及其统计特征。
+
+    不持有整幅掩码：4K 画布上每个连通域的布尔掩码就是 8.3MB，几百个连通域
+    直接吃光内存（实测 3840×2160 分层被 OOM kill）。掩码按需从标签图的
+    bbox 切片生成（见 :func:`_collect_parts`），统计量由 ``bincount`` 一次算出。
+    """
 
     label: int
-    mask: np.ndarray
     area: int
     bbox: Tuple[int, int, int, int]
     mean_rgb: np.ndarray
@@ -165,13 +197,15 @@ class SelfSplitSegmenter:
         if not HAS_CV2:
             raise RuntimeError("自有的边缘/连通域拆分需要 OpenCV（cv2）")
 
-        fg_mask, fg_source = _resolve_foreground(image, rgb, fg)
+        fg_mask, fg_source, fg_note = _resolve_foreground(image, rgb, fg)
         if not fg_mask.any():
             self.last_report = {"method": METHOD_SELF_SPLIT, "parts": {}, "foreground_source": fg_source}
             return {}, self.last_report
 
         anchors = face_detect.detect_face(rgb, fg_mask)
-        face_source = "yunet"
+        # 如实标注定位来源：YuNet 未命中时 detect_face 会退到肤色启发式，
+        # 那时光有 anchors 也不代表做过人脸检测。
+        face_source = str(getattr(anchors, "source", "none")) if anchors is not None else "none"
         if anchors is None:
             anchors = face_detect.estimate_anchors_from_box(
                 (int(w * 0.38), int(h * 0.18), int(w * 0.62), int(h * 0.42))
@@ -181,8 +215,8 @@ class SelfSplitSegmenter:
         barrier = _edge_barrier(rgb, self.edge_dilate)
         labels, comps = _components(fg_mask & ~barrier, rgb)
         geometry = _Geometry(anchors, fg_mask)
-        merged = _merge_specks(
-            labels, comps, rgb, fg_mask,
+        merged, labels = _merge_specks(
+            labels, comps,
             min_px=max(MIN_COMPONENT_PX, int(fg_mask.sum() * self.min_component_ratio)),
             face_box=geometry.box,
         )
@@ -190,13 +224,16 @@ class SelfSplitSegmenter:
         for comp in merged:
             _assign_part(comp, geometry, fg_mask)
 
-        parts = _collect_parts(merged, fg_mask.shape)
+        parts = _collect_parts(merged, fg_mask.shape, labels)
         # 边缘带上的像素不属于任何连通域，但它们确实属于前景：按最近邻归属
         # 补回，否则「可见像素归属率」会停在 ~40%，导出的层在描线处镂空。
         parts = _grow_to_fg(parts, fg_mask)
+        # 五官补切：脸是一整块、没有被描线断开时，连通域法拿不到眼/嘴/眉，
+        # 这里按锚点区域 + 局部色差把五官从脸里再切出来（见函数说明）。
+        parts = _carve_face_features(parts, rgb, geometry, fg_mask)
         report = self._build_report(
             parts, merged, fg_mask, geometry, fg_source, face_source,
-            elapsed=time.time() - t0,
+            elapsed=time.time() - t0, fg_note=fg_note,
         )
         self.last_report = report
         return parts, report
@@ -212,6 +249,7 @@ class SelfSplitSegmenter:
         fg_source: str,
         face_source: str,
         elapsed: float,
+        fg_note: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
         total_fg = int(fg.sum())
         attributed = int((np.any(list(parts.values()), axis=0) & fg).sum()) if parts else 0
@@ -246,6 +284,8 @@ class SelfSplitSegmenter:
             "midline": round(float(geometry.mid_x), 1),
             "waist_y": int(geometry.waist_y),
             "foreground_source": fg_source,
+            # 自估前景时的可核对证据（背景色、孤岛过滤保留/丢弃数量）。
+            "foreground_note": dict(fg_note or {}),
             "elapsed_s": round(elapsed, 3),
             # 进程峰值 RSS（含 numpy/onnxruntime 等已加载依赖的基线），
             # 用于和旧 SAM2 路径的峰值内存对比，不是本模块独占内存。
@@ -261,8 +301,13 @@ def _resolve_foreground(
     image: Image.Image,
     rgb: np.ndarray,
     fg: Optional[np.ndarray],
-) -> Tuple[np.ndarray, str]:
-    """确定前景画布：显式掩码 > alpha > 边框色自估。"""
+) -> Tuple[np.ndarray, str, Dict[str, object]]:
+    """确定前景画布：显式掩码 > alpha > 边框色自估（+ 孤岛过滤）。
+
+    Returns:
+        ``(mask, source, note)``。``note`` 是自估路径的可核对证据（背景色、
+        保留/丢弃的连通域数量与像素数），写进报告供审计。
+    """
     h, w = rgb.shape[:2]
     if fg is not None:
         arr = np.asarray(fg, dtype=bool)
@@ -270,18 +315,82 @@ def _resolve_foreground(
             arr = np.array(
                 Image.fromarray(arr.astype(np.uint8) * 255, "L").resize((w, h), Image.NEAREST)
             ) > 0
-        return arr, "provided"
+        return arr, "provided", {}
     if image.mode == "RGBA":
         alpha = np.array(image.convert("RGBA"))[:, :, 3]
         if alpha.any() and not alpha.all():
-            return alpha > 10, "alpha"
+            return alpha > 10, "alpha", {}
     # 边框色自估：把四周边框的高频中位色当背景。
     border = np.concatenate([
         rgb[0, :, :], rgb[-1, :, :], rgb[:, 0, :], rgb[:, -1, :],
     ]).astype(np.int32)
     bg = np.median(border, axis=0)
     dist = np.sqrt(((rgb.astype(np.int32) - bg) ** 2).sum(axis=2))
-    return dist > 48.0, "border_color"
+    candidate = dist > FG_BORDER_TOLERANCE
+    mask, note = _drop_background_islands(candidate)
+    note["bg_rgb"] = [int(v) for v in bg]
+    note["candidate_pixels"] = int(candidate.sum())
+    note["kept_pixels"] = int(mask.sum())
+    return mask, "border_color", note
+
+
+def _drop_background_islands(candidate: np.ndarray) -> Tuple[np.ndarray, Dict[str, object]]:
+    """只保留角色本体（最大连通域）与和它同量级的碎片，去掉文字/格子/浮标。
+
+    为什么需要：没有学习式前景时只能按"和边框色差多少"判前景。立绘边上常有
+    水印文字、文字标注、背景网格——它们和背景色差很大但**与角色不连通**，
+    留着会被自有拆分当成部件（实测 demo 图上 26% 的"前景"是标注文字，它们
+    还整块落在 Canny 描线带里，最终既没被任何部件认领、又拉低了归属率）。
+
+    判定规则（按连通域）：
+    * 面积 ≥ 最大连通域的 ``FG_BIG_RATIO``（25%）→ 保留（角色被切成两大块）；
+    * 否则若面积 ≥ 3% 且与主体相距不超过画面对角线的 2% → 保留（断开的手/发）；
+    * 其余丢弃。
+    只看面积比会误留紧凑的文字块（实测 320×420 合成图上 738px 的文字占主体
+    3.4%，面积规则留得住），所以面积条件必须再叠一个"离主体够近"。过滤后小于
+    候选前景一半时放弃过滤（例如线稿图里角色本身就是很多碎片），避免把角色
+    删掉——宁可退回旧行为，也不制造"空画布"。
+    """
+    if not HAS_CV2 or not candidate.any():
+        return candidate, {"island_filter": "skipped"}
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(
+        candidate.astype(np.uint8), connectivity=8)
+    if num <= 2:
+        return candidate, {"island_filter": "single_component"}
+    areas = stats[1:, cv2.CC_STAT_AREA].astype(np.int64)
+    core_label = 1 + int(np.argmax(areas))
+    core_area = int(areas[core_label - 1])
+    margin = max(3, int(round(np.hypot(*candidate.shape) * FG_NEAR_RATIO)))
+    near = cv2.dilate(
+        (labels == core_label).astype(np.uint8),
+        np.ones((2 * margin + 1, 2 * margin + 1), np.uint8),
+    ).astype(bool)
+
+    keep = np.zeros(num, dtype=bool)
+    keep[core_label] = True
+    dropped = kept_small = 0
+    for label in range(1, num):
+        if label == core_label:
+            continue
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if area >= core_area * FG_BIG_RATIO:
+            keep[label] = True
+            kept_small += 1
+        elif area >= core_area * FG_KEEP_RATIO and near[labels == label].any():
+            keep[label] = True
+            kept_small += 1
+        else:
+            dropped += 1
+    mask = keep[labels]
+    if int(mask.sum()) < int(candidate.sum()) * 0.5:
+        return candidate, {"island_filter": "aborted", "components": int(num - 1)}
+    return mask, {
+        "island_filter": "applied",
+        "components": int(num - 1),
+        "kept_fragments": kept_small,
+        "dropped_islands": dropped,
+        "core_area": core_area,
+    }
 
 
 # --------------------------------------------------------------------- edges
@@ -308,30 +417,41 @@ def _edge_barrier(rgb: np.ndarray, dilate: int) -> np.ndarray:
 
 
 def _components(free: np.ndarray, rgb: np.ndarray) -> Tuple[np.ndarray, List[_Comp]]:
-    """在 ``free`` 上做 8 邻域连通域，返回标签图与统计。"""
-    num, labels = cv2.connectedComponents(free.astype(np.uint8), connectivity=8)
+    """在 ``free`` 上做 8 邻域连通域，返回标签图与统计（不物化每个连通域的掩码）。
+
+    面积/包围盒用 ``connectedComponentsWithStats``，颜色均值用 ``bincount``
+    一次算完：4K 画布上逐个 ``labels == label`` 会产生几百张 8.3MB 的布尔图，
+    旧的实现就是这样被 OOM kill 的。
+    """
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(
+        free.astype(np.uint8), connectivity=8)
+    if num <= 1:
+        return labels.astype(np.int32), []
+    flat = labels.ravel()
+    counts = np.bincount(flat, minlength=num).astype(np.float64)
+    rgb_flat = rgb.reshape(-1, 3).astype(np.float64)
+    sums = np.stack([
+        np.bincount(flat, weights=rgb_flat[:, ch], minlength=num) for ch in range(3)
+    ], axis=1)
     comps: List[_Comp] = []
-    h, w = free.shape
     for label in range(1, num):
-        mask = labels == label
-        area = int(mask.sum())
+        area = int(stats[label, cv2.CC_STAT_AREA])
         if area <= 0:
             continue
-        ys, xs = np.nonzero(mask)
-        bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-        mean_rgb = rgb[mask].mean(axis=0)
-        comps.append(_Comp(label=label, mask=mask, area=area, bbox=bbox, mean_rgb=mean_rgb))
-    return labels, comps
+        x, y, bw, bh = (int(v) for v in stats[label, :4])
+        mean_rgb = sums[label] / max(1.0, counts[label])
+        comps.append(_Comp(label=label, area=area,
+                           bbox=(x, y, x + bw - 1, y + bh - 1),
+                           mean_rgb=mean_rgb))
+    return labels.astype(np.int32), comps
 
 
 def _merge_specks(
     labels: np.ndarray,
     comps: List[_Comp],
-    rgb: np.ndarray,
-    fg: np.ndarray,
     min_px: int,
     face_box: Optional[Tuple[int, int, int, int]] = None,
-) -> List[_Comp]:
+) -> Tuple[List[_Comp], np.ndarray]:
     """把碎点连通域并进相邻的、颜色最近的连通域。
 
     碎点来自描线/高光在边缘带里被切出来的小岛。留着它们会让 ``eyes_left`` 之类
@@ -339,35 +459,54 @@ def _merge_specks(
 
     例外：**脸框内**的碎点不并。眼白、瞳孔、嘴线本来就只有几十像素，按碎点
     并掉会让眼睛和嘴整体消失（实测合并后 eyes/mouth 两个部件为空）。
+
+    合并通过标签 LUT 完成（``remap[label] = 目标标签``），最后一次性套到标签图
+    上；这样不需要为每个连通域保留整幅掩码，4K 画布也不会炸内存。
+
+    Returns:
+        ``(合并后的连通域列表, 重映射后的标签图)``。
     """
     if not comps:
-        return []
+        return [], labels
     big = [c for c in comps if c.area >= min_px]
     small = [c for c in comps if c.area < min_px]
     if not small:
-        return big
+        return big, labels
+
+    remap = np.arange(int(labels.max()) + 1, dtype=np.int32)
     if not big:
         # 全是碎点：合成一块，避免返回空结果。
-        merged_mask = np.zeros_like(fg)
+        base = max(comps, key=lambda c: c.area)
         for c in comps:
-            merged_mask |= c.mask
-        ys, xs = np.nonzero(merged_mask)
-        return [_Comp(label=0, mask=merged_mask, area=int(merged_mask.sum()),
-                      bbox=(int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
-                      mean_rgb=rgb[merged_mask].mean(axis=0))]
+            if c.label == base.label:
+                continue
+            weight = c.area / float(base.area + c.area)
+            base.mean_rgb = base.mean_rgb * (1.0 - weight) + c.mean_rgb * weight
+            base.area += c.area
+            base.bbox = (min(base.bbox[0], c.bbox[0]), min(base.bbox[1], c.bbox[1]),
+                         max(base.bbox[2], c.bbox[2]), max(base.bbox[3], c.bbox[3]))
+            remap[c.label] = base.label
+        return [base], remap[labels]
 
     kernel = np.ones((3, 3), np.uint8)
+    h, w = labels.shape
     for speck in small:
         if face_box is not None and _inside_box(speck, face_box):
             big.append(speck)
             continue
-        # 找与碎点相邻的「大」连通域标签（膨胀后取交集）。
-        grown = cv2.dilate(speck.mask.astype(np.uint8), kernel).astype(bool) & fg
-        neighbour_labels = np.unique(labels[grown & (labels > 0)])
+        # 只在碎点的 bbox（外扩 1px）里做膨胀，找相邻的「大」连通域标签。
+        y0 = max(0, speck.bbox[1] - 1)
+        y1 = min(h, speck.bbox[3] + 2)
+        x0 = max(0, speck.bbox[0] - 1)
+        x1 = min(w, speck.bbox[2] + 2)
+        crop = labels[y0:y1, x0:x1]
+        own = crop == speck.label
+        grown = cv2.dilate(own.astype(np.uint8), kernel).astype(bool)
+        neighbour_labels = np.unique(crop[grown & ~own])
         best: Optional[_Comp] = None
         best_cost = float("inf")
         for lab in neighbour_labels.tolist():
-            if lab == speck.label:
+            if lab <= 0 or lab == speck.label:
                 continue
             cand = next((c for c in big if c.label == lab), None)
             if cand is None:
@@ -379,12 +518,13 @@ def _merge_specks(
             # 完全孤立（例如前景里单独一根发丝）：保留为独立域，交给几何规则。
             big.append(speck)
             continue
-        best.mask = best.mask | speck.mask
-        best.area = int(best.mask.sum())
-        ys, xs = np.nonzero(best.mask)
-        best.bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-        best.mean_rgb = rgb[best.mask].mean(axis=0)
-    return big
+        weight = speck.area / float(best.area + speck.area)
+        best.mean_rgb = best.mean_rgb * (1.0 - weight) + speck.mean_rgb * weight
+        best.area += speck.area
+        best.bbox = (min(best.bbox[0], speck.bbox[0]), min(best.bbox[1], speck.bbox[1]),
+                     max(best.bbox[2], speck.bbox[2]), max(best.bbox[3], speck.bbox[3]))
+        remap[speck.label] = best.label
+    return big, remap[labels]
 
 
 def _inside_box(comp: _Comp, box: Tuple[int, int, int, int]) -> bool:
@@ -400,13 +540,14 @@ def _inside_box(comp: _Comp, box: Tuple[int, int, int, int]) -> bool:
 def _grow_to_fg(
     parts: Dict[str, np.ndarray],
     fg: np.ndarray,
-    max_iters: int = 8,
+    max_iters: int = 64,
 ) -> Dict[str, np.ndarray]:
     """把边缘带里未归属的前景像素按最近邻补回某个部件。
 
     原理：给每个部件一个整数编号，在编号图上反复做 3×3 最大值膨胀——未归属
-    像素取邻域里已归属的编号，直到填满或达到迭代上限。边缘带宽只有 1~2px，
-    实际 1~2 轮就收敛；上限只是防止异常输入下的无界循环。
+    像素取邻域里已归属的编号，直到填满或达到迭代上限。描线带宽只有 1~2px，
+    实际 1~2 轮就收敛；上限只是为了兜住"整块落在线稿/文字笔画里、没有连通的
+    已归属邻居"的前景（这类像素在旧实现里会一直停在未归属，拖低归属率）。
     """
     if not parts:
         return parts
@@ -453,6 +594,9 @@ class _Geometry:
         self.face_w = max(1, fx1 - fx0)
         self.eye_y = float(anchors.eye_mid[1])
         self.eye_gap = max(1.0, float(anchors.eye_distance))
+        # 图像左右（不是角色左右）：``_assign_part`` 也是按 ``cx < mid_x`` 分左右。
+        self.eye_x_left = float(min(anchors.right_eye[0], anchors.left_eye[0]))
+        self.eye_x_right = float(max(anchors.right_eye[0], anchors.left_eye[0]))
         self.mouth_y = float(anchors.mouth_mid[1])
         self.chin_y = fy1 + int(self.face_h * 0.18)
         self.mid_x = (fx0 + fx1) / 2.0
@@ -583,15 +727,213 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
     comp.part, comp.reason = "clothes_bottom", "腰线以下中轴非肤色"
 
 
-def _collect_parts(comps: List[_Comp], shape: Tuple[int, int]) -> Dict[str, np.ndarray]:
-    """把连通域按部件名合并成掩码表（只保留非空部件）。"""
+def _collect_parts(
+    comps: List[_Comp],
+    shape: Tuple[int, int],
+    labels: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """把连通域按部件名合并成掩码表（只保留非空部件）。
+
+    掩码按连通域的 bbox 从标签图切片生成：只为需要导出的部件申请整幅画布，
+    4K 下也只有部件数量级的内存，而不是「连通域数量 × 整幅」。
+    """
     parts: Dict[str, np.ndarray] = {}
+    h, w = shape
     for comp in comps:
         name = comp.part or "accessories"
-        if name not in parts:
-            parts[name] = np.zeros(shape, dtype=bool)
-        parts[name] |= comp.mask
+        x0, y0, x1, y1 = comp.bbox
+        y0, x0 = max(0, int(y0)), max(0, int(x0))
+        y1, x1 = min(h - 1, int(y1)), min(w - 1, int(x1))
+        if y1 < y0 or x1 < x0:
+            continue
+        crop = labels[y0:y1 + 1, x0:x1 + 1] == comp.label
+        if not crop.any():
+            continue
+        canvas = parts.get(name)
+        if canvas is None:
+            canvas = np.zeros(shape, dtype=bool)
+            parts[name] = canvas
+        canvas[y0:y1 + 1, x0:x1 + 1] |= crop
     return {name: mask for name, mask in parts.items() if mask.any()}
+
+
+# ------------------------------------------------------------ face features
+
+
+def _carve_face_features(
+    parts: Dict[str, np.ndarray],
+    rgb: np.ndarray,
+    geo: "_Geometry",
+    fg: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """按锚点区域从脸上补切五官（双眼 / 眉毛 / 嘴）。
+
+    为什么需要：连通域法要求「部件被描线切开」。平涂脸上的描线很淡，眼白与
+    肤色也常常直接相连，于是眼/嘴和脸落在同一个连通域里，整块被标成
+    ``face``——导出后没有眼睛和嘴的层，表情绑定无从下手（实测 demo 图上
+    ``self_split`` 有眼无嘴，去掉学习式前景后连眼也没有）。
+
+    做法：以脸核心肤色为参照，在锚点推出的椭圆/矩形区域里挑出「明显不是
+    肤色」的像素（色差超阈值，或明度比肤色低一截——淡嘴线只有明度差），
+    按左右/器官归位后从 ``face`` 里扣掉，保证部件互不重叠。
+    阈值和最小像素数都是保守值：宁可判不出，也不把皮肤切进眼睛——那样导出
+    层的脸会出现洞，比缺一层更糟。
+
+    Returns:
+        新的 ``parts``（不修改入参）；没有可切证据时原样返回。
+    """
+    face = parts.get("face")
+    if face is None or int(face.sum()) < 200 or not HAS_CV2:
+        return parts
+
+    skin_rgb, skin_lum = _skin_reference(rgb, face)
+    if skin_rgb is None:
+        return parts
+    dist = np.sqrt(((rgb.astype(np.int32) - skin_rgb.astype(np.int32)) ** 2).sum(axis=2))
+    lum = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    evidence = (dist > FACE_FEATURE_DIST) | (lum < skin_lum - FACE_FEATURE_DROP)
+
+    # 已经被别的部件认领的像素（头发/描线带里已归属的）不再参与切分；但脸内
+    # 已归属的 "face"/"nose" 例外——小连通域常被并进 nose，眉毛/眼白就在其中，
+    # 一刀切排除会让五官永远切不出来。
+    host_names = [n for n in FACE_CARVE_HOSTS if n in parts and parts[n] is not None]
+    claimed_other = np.zeros(face.shape, dtype=bool)
+    for name, mask in parts.items():
+        if name not in host_names:
+            claimed_other |= mask
+    host = np.zeros(face.shape, dtype=bool)
+    for name in host_names:
+        host |= parts[name]
+    base = host & ~claimed_other
+
+    h, w = face.shape
+    mid_x = geo.mid_x
+    gap = geo.eye_gap
+    carved: Dict[str, np.ndarray] = {}
+
+    def _grab(region: np.ndarray, min_px: int, keep_largest: bool,
+              elongation: float = 0.0) -> Optional[np.ndarray]:
+        cand = region & evidence & base
+        if int(cand.sum()) < min_px:
+            return None
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cand.astype(np.uint8), connectivity=8)
+        picked = np.zeros_like(cand)
+        best_area = 0
+        for label in range(1, num):
+            x, y, bw, bh, area = (int(v) for v in stats[label])
+            if area < min_px:
+                continue
+            if elongation > 0 and bw < elongation * max(1, bh):
+                continue
+            if keep_largest and area < best_area:
+                continue
+            if keep_largest:
+                picked = labels == label
+                best_area = area
+            else:
+                picked |= labels == label
+        return picked if picked.any() else None
+
+    def _ellipse(cx: float, cy: float, rx: float, ry: float,
+                 left: bool = False, right: bool = False) -> np.ndarray:
+        region = np.zeros((h, w), dtype=np.uint8)
+        cv2.ellipse(region, (int(round(cx)), int(round(cy))),
+                    (max(2, int(round(rx))), max(2, int(round(ry)))), 0, 0, 360, 1, -1)
+        out = region.astype(bool)
+        if left:
+            out &= _column_band(w, 0, mid_x)
+        if right:
+            out &= _column_band(w, mid_x, w)
+        return out
+
+    for side, (ax, dir_left, dir_right) in (
+        ("left", (geo.eye_x_left, True, False)),
+        ("right", (geo.eye_x_right, False, True)),
+    ):
+        name = f"eyes_{side}"
+        region = _ellipse(ax, geo.eye_y, gap * 0.55, gap * 0.38, dir_left, dir_right)
+        picked = _grab(region, EYE_MIN_PX, keep_largest=True)
+        if picked is not None:
+            carved[name] = (parts[name] | picked) if name in parts else picked
+
+        brow = np.zeros((h, w), dtype=bool)
+        y0 = int(round(geo.eye_y - gap * 0.72))
+        y1 = int(round(geo.eye_y - gap * 0.24))
+        x0 = int(round(ax - gap * 0.52))
+        x1 = int(round(ax + gap * 0.52))
+        if y1 > y0 and x1 > x0:
+            brow[max(0, y0):min(h, y1), max(0, x0):min(w, x1)] = True
+            if dir_left:
+                brow &= _column_band(w, 0, mid_x)
+            if dir_right:
+                brow &= _column_band(w, mid_x, w)
+            picked = _grab(brow, BROW_MIN_PX, keep_largest=True, elongation=1.2)
+            if picked is not None:
+                carved["eyebrows"] = (parts["eyebrows"] | picked) if "eyebrows" in parts else picked
+
+    mouth_region = _ellipse(geo.mid_x, geo.mouth_y, gap * 0.45, gap * 0.22)
+    # 嘴线多是低频的明度差，色差证据常常不够：单独用明度下限再判一次。
+    mouth_evidence = mouth_region & (lum < skin_lum - FACE_FEATURE_DROP * 0.6) & base
+    mouth = None
+    if int(mouth_evidence.sum()) >= MOUTH_MIN_PX:
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            mouth_evidence.astype(np.uint8), connectivity=8)
+        best, best_area = -1, 0
+        for label in range(1, num):
+            area = int(stats[label, cv2.CC_STAT_AREA])
+            if area >= MOUTH_MIN_PX and area > best_area:
+                best, best_area = label, area
+        if best > 0:
+            mouth = labels == best
+    if mouth is not None:
+        carved["mouth"] = (parts["mouth"] | mouth) if "mouth" in parts else mouth
+
+    if not carved:
+        return parts
+
+    out = dict(parts)
+    out.update(carved)
+    # 五官之间按「嘴 > 眉 > 眼」去重：眉带与眼椭圆在眼角处本来就会重叠几个
+    # 像素，重叠会让导出层重复叠色。
+    assigned = np.zeros_like(face)
+    for name in ("mouth", "eyebrows", "eyes_left", "eyes_right"):
+        if name in out:
+            kept = out[name] & ~assigned
+            if kept.any():
+                out[name] = kept
+                assigned |= kept
+            else:
+                out.pop(name)
+    # 切出去的像素必须从宿主部件里扣掉，否则同一像素同时属于脸和眼（重叠率上升）。
+    for name in host_names:
+        remaining = out[name] & ~assigned
+        if remaining.any():
+            out[name] = remaining
+        else:
+            out.pop(name, None)
+    return out
+
+
+def _column_band(width: int, x0: float, x1: float) -> np.ndarray:
+    """构造 ``[x0, x1)`` 的列掩码，用于把左右眼/眉按中线分开。"""
+    band = np.zeros((1, width), dtype=bool)
+    band[0, max(0, int(round(x0))):min(width, int(round(x1)))] = True
+    return band
+
+
+def _skin_reference(rgb: np.ndarray, face: np.ndarray) -> Tuple[Optional[np.ndarray], float]:
+    """取脸核心的肤色中位数与灰度中位数（腐蚀掉边缘抗锯齿/描线）。"""
+    if not HAS_CV2:
+        return None, 0.0
+    eroded = cv2.erode(face.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    region = eroded if int(eroded.sum()) > 50 else face
+    px = rgb[region].reshape(-1, 3)
+    if px.size == 0:
+        return None, 0.0
+    skin = np.median(px, axis=0)
+    lum = cv2.cvtColor(np.uint8([[skin]]), cv2.COLOR_RGB2GRAY)[0, 0]
+    return skin, float(lum)
 
 
 # -------------------------------------------------------------------- colours

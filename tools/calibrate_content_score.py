@@ -182,6 +182,11 @@ def _sample(rgb: np.ndarray, mask: np.ndarray, hole: int,
             "support_score": evidence["support_score"],
             "texture_score": evidence["texture_score"],
             "edge_score": evidence["edge_score"],
+            "gradient_score": evidence["gradient_score"],
+            "detail_hf_ring": evidence["detail_hf_ring"],
+            "detail_hf_fill": evidence["detail_hf_fill"],
+            "shadow_trend_ring": evidence["shadow_trend_ring"],
+            "shadow_trend_fill": evidence["shadow_trend_fill"],
             "flags": evidence["semantic_flags"],
         })
     return rows
@@ -281,6 +286,19 @@ def main() -> int:
     print("\n按补画方式的实际质量分布（MAE 口径）:")
     for key, stat in sorted(by_method.items()):
         print(f"  {key:<12} 可用 {stat['usable']:>3}  模糊 {stat['ambiguous']:>3}  错误 {stat['wrong']:>3}")
+
+    # 梯度/细节维度的可分离性：正确样本应接近 1，平滑补画掉线稿/文字时接近 0。
+    print("\n梯度/细节维度 gradient_score 分布（label: n / min / p10 / 中位）:")
+    for label in ("usable", "wrong"):
+        vals = sorted(r["gradient_score"] for r in rows
+                      if r["label"] == label and r["gradient_score"] is not None)
+        if vals:
+            p10 = vals[max(0, int(len(vals) * 0.1) - 1)]
+            print(f"  {label:<7} n={len(vals):>3}  min={vals[0]:.2f}  p10={p10:.2f}  中位={vals[len(vals) // 2]:.2f}")
+    flagged = [r for r in rows if "detail_flattened" in r["flags"]]
+    print(f"  被 detail_flattened 标记 {len(flagged)} 条，其中错误 "
+          f"{sum(1 for r in flagged if r['label'] == 'wrong')} 条、可用 "
+          f"{sum(1 for r in flagged if r['label'] == 'usable')} 条")
 
     if args.json:
         Path(args.json).write_text(json.dumps(

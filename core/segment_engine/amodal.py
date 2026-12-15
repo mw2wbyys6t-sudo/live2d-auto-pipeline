@@ -10,13 +10,19 @@ nearest-neighbour fill. There is deliberately **no** learned / pix2gestalt
 backend: the product decision is that occlusion completion stays on the
 diffusion/Telea + content-scoring route.
 
-``content_evidence`` scores each completion on five independent axes
+``content_evidence`` scores each completion on six independent axes
 (boundary continuity, palette conformance, neighbour support, texture
-preservation, structure continuation). The last three exist specifically for
-the blind spot of purely local scores — a fill can be *locally* continuous yet
-semantically wrong (nearest-neighbour smearing turns a textured region into a
-flat plateau, cuts off line work at the hole edge, or extrapolates a layer's
-colour across another part).
+preservation, structure continuation, gradient/detail consistency). The last
+four exist specifically for the blind spot of purely local scores — a fill can
+be *locally* continuous yet semantically wrong (nearest-neighbour smearing
+turns a textured region into a flat plateau, cuts off line work at the hole
+edge, extrapolates a layer's colour across another part, or smooths away the
+line work / text that sits right next to the hole).
+
+The gradient axis is deliberately *not* just another weighted term: a weighted
+mean lets four healthy axes outvote one collapsed axis (measured: a fill with
+detail 0.06 still scored 0.78), so detail retention is applied as a necessary
+condition — the final score is capped by it.
 """
 
 from __future__ import annotations
@@ -42,6 +48,22 @@ try:
     HAS_TORCH = True
 except ImportError:  # pragma: no cover
     HAS_TORCH = False
+
+
+def _plane_rate(lum: np.ndarray, mask: np.ndarray) -> float:
+    """区域内亮度对坐标做最小二乘平面拟合，返回斜率模长（灰度/像素）。
+
+    用来描述「阴影/渐变有多陡」：0 表示平涂，几以上表示强方向性明暗变化。
+    只作为诊断量记录，不参与评分（原因见 ``content_evidence`` 的说明）。
+    """
+    ys, xs = np.nonzero(mask)
+    if xs.size < 8:  # 少于 8 个像素的平面拟合没有意义
+        return 0.0
+    design = np.stack([
+        xs.astype(np.float64), ys.astype(np.float64), np.ones_like(xs, dtype=np.float64),
+    ], axis=1)
+    coef, *_ = np.linalg.lstsq(design, lum[mask].astype(np.float64), rcond=None)
+    return float(np.hypot(coef[0], coef[1]))
 
 
 class AmodalCompleter:
@@ -84,6 +106,21 @@ class AmodalCompleter:
     TEXTURE_RATIO_TOLERANCE = 3.0
     #: 可见区标准差低于这个值时视为平涂，不做纹理判定（避免除零误伤）。
     TEXTURE_FLAT_STD = 3.0
+
+    #: 梯度/细节一致性：洞外一圈灰度高频（``|L - σ2 高斯|``）的中位数区间。
+    #: 低于 ``FLOOR`` 视为平涂/软阴影，不要求补画带细节；达到 ``FULL`` 说明
+    #: 紧邻区域是线稿、文字、描边级结构，补画必须保留同量级细节，否则按比例
+    #: 扣分（中间线性过渡，避免阈值悬崖）。这两个值由
+    #: ``tools/calibrate_content_score.py`` 的实测分布定：demo 图上文字区域的
+    #: 环高频中位数 14~16，而可用样本里最高的线稿环境只有 7.9。
+    DETAIL_HF_FLOOR = 6.0
+    DETAIL_HF_FULL = 14.0
+    #: 补画区高频能量相对洞外环的期望比例（1.0 = 与周围同量级）。
+    DETAIL_TARGET_RATIO = 1.0
+    #: 近邻环宽度 = 洞跨度 × 该比例（下限 4px）。
+    DETAIL_RING_FRAC = 0.25
+    #: 细节保留度低于这个值时给出 ``detail_flattened`` 标签。
+    DETAIL_FLAG_BELOW = 0.5
 
     def __init__(self, device: str = "auto") -> None:
         """Initialize the completer.
@@ -227,7 +264,7 @@ class AmodalCompleter:
 
         为什么需要：``COMPLETION_CONFIDENCE`` 只按方法名给固定分（扩散 0.4、
         Telea 0.6……），同一方法在平涂小洞和复杂遮挡上得分完全一样，既不能
-        用于交付判断，也无法暴露补画失败。这里只看补画结果本身，四个轴：
+        用于交付判断，也无法暴露补画失败。这里只看补画结果本身，六个轴：
 
         * ``boundary_score``：洞内侧一圈每个像素与它紧邻可见像素的**平均色差**
           （不是两圈均值之差——渐变、两色交界处均值天生差很多，真值补画也会
@@ -240,12 +277,21 @@ class AmodalCompleter:
           全是皮肤色）。
         * ``texture_score``：补画区与可见区的颜色标准差之比。最近邻/扩散把
           纹理区抹成一块平板时该比值趋近 0，是这类语义错误的第二个来源。
+        * ``gradient_score``：梯度/细节一致性。取洞外**近邻一圈**的灰度高频
+          （``|L - σ2 高斯|``）中位数当参照：周围是线稿/文字级细节而补画区
+          几乎无高频时按比例扣分（``detail_hf_*`` 记录原始量）。这一项同时
+          作为**必要条件**给总分封顶——六个轴做加权平均时，一个塌到 0.06 的
+          细节分会被其余健康轴投成 0.78，封顶才能把它暴露出来。
+          ``shadow_trend_*`` 只记录洞外/洞内的线性亮度趋势（阴影方向），不参与
+          打分：标定时「洞内真值平涂、洞外强亮度趋势」的样本里，真值补画的
+          趋势比 0.05、错误补画是 0.73~1.43，任何"延续洞外趋势"的判据都会把
+          真值判错、把错误判对（数据见 ``docs/audit/EXECUTION_LOG.md``）。
 
         ``semantic_flags`` 把上述失分点写成机器可读的标签，供清单/审计直接
         引用，而不是让使用者去猜分数含义。
 
         分数仍不等于「语义一定正确」——那需要带标注的真值评估；但它能把
-        「方法先验」和「本块内容证据」分开，并覆盖纯局部指标看不到的两类
+        「方法先验」和「本块内容证据」分开，并覆盖纯局部指标看不到的三类
         语义错误。
         """
         vis = np.asarray(visible_mask, dtype=bool)
@@ -259,6 +305,12 @@ class AmodalCompleter:
             "support_score": None,
             "texture_score": None,
             "edge_score": None,
+            "gradient_score": None,
+            "detail_hf_ring": None,
+            "detail_hf_fill": None,
+            "detail_gate": None,
+            "shadow_trend_ring": None,
+            "shadow_trend_fill": None,
             "content_score": None,
             "semantic_flags": [],
         }
@@ -312,6 +364,32 @@ class AmodalCompleter:
                 evidence["edge_score"] = round(
                     float(continued.sum()) / float(edge_ring.sum()), 4)
 
+            # 梯度/细节一致性：洞外**近邻一圈**的高频细节 vs 洞内补画的高频。
+            # 文字、描边、发丝级结构在洞里被平滑补画抹掉时，低频统计（调色板、
+            # 边界、支撑）全都正常，只有高频能量掉一个量级。环宽度取洞跨度的
+            # 1/4（下限 4px）：太窄会只框到描边的一侧，太宽会把无关结构算进来。
+            ys, xs = np.nonzero(occ)
+            span = int(max(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1))
+            wdt = max(4, int(span * cls.DETAIL_RING_FRAC))
+            ring_wide = cv2.dilate(
+                occ.astype(np.uint8), np.ones((2 * wdt + 1, 2 * wdt + 1), np.uint8)
+            ).astype(bool) & vis
+            if ring_wide.any():
+                lum = gray.astype(np.float32)
+                hf = np.abs(lum - cv2.GaussianBlur(lum, (0, 0), 2.0))
+                hf_ring = float(np.median(hf[ring_wide]))
+                hf_fill = float(np.median(hf[occ]))
+                ratio = min(1.0, hf_fill / max(1e-3, hf_ring * cls.DETAIL_TARGET_RATIO))
+                gate = min(1.0, max(0.0, (hf_ring - cls.DETAIL_HF_FLOOR)
+                                   / (cls.DETAIL_HF_FULL - cls.DETAIL_HF_FLOOR)))
+                evidence["detail_hf_ring"] = round(hf_ring, 2)
+                evidence["detail_hf_fill"] = round(hf_fill, 2)
+                evidence["detail_gate"] = round(gate, 3)
+                evidence["gradient_score"] = round(1.0 - gate * (1.0 - ratio), 4)
+                # 亮度趋势（阴影方向）只记录不评分，原因见 docstring。
+                evidence["shadow_trend_ring"] = round(_plane_rate(lum, ring_wide), 3)
+                evidence["shadow_trend_fill"] = round(_plane_rate(lum, occ), 3)
+
         low = known.min(axis=0)
         high = known.max(axis=0)
         margin = np.maximum(cls.PALETTE_MARGIN, (high - low) * 0.15)
@@ -340,6 +418,7 @@ class AmodalCompleter:
         support = evidence["support_score"]
         texture = evidence["texture_score"]
         edge = evidence["edge_score"]
+        gradient = evidence["gradient_score"]
         parts = [
             (0.35, boundary), (0.25, palette), (0.15, support),
             (0.10, texture), (0.15, edge),
@@ -347,8 +426,13 @@ class AmodalCompleter:
         available = [(wgt, val) for wgt, val in parts if val is not None]
         if available:
             total_w = sum(wgt for wgt, _ in available)
-            evidence["content_score"] = round(
-                sum(wgt * val for wgt, val in available) / total_w, 4)
+            score = sum(wgt * val for wgt, val in available) / total_w
+            # 细节保留是"必要条件"而不是可加权项：实测一个高频保留度 0.06 的
+            # 平滑补画在其余五轴上拿到 0.78（调色板 1.0、边界 0.69、支撑 0.82、
+            # 结构延续 1.0），加权平均根本压不下去。封顶后它直接反映在总分上。
+            if gradient is not None:
+                score = min(score, gradient)
+            evidence["content_score"] = round(score, 4)
 
         flags = []
         if boundary is not None and boundary < 0.5:
@@ -361,6 +445,8 @@ class AmodalCompleter:
             flags.append("texture_flattened")
         if edge is not None and edge < 0.5:
             flags.append("structure_not_continued")
+        if gradient is not None and gradient < cls.DETAIL_FLAG_BELOW:
+            flags.append("detail_flattened")
         evidence["semantic_flags"] = flags
         return evidence
 

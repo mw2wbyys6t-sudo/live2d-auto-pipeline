@@ -435,6 +435,25 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 保留归属 | runner.py 的 git 状态仅为行尾差异，semantic.py 既有未提交 diff（orphan_assign/underlay 透传）未触碰；api/ Go 桥与缺权重/推理失败回退策略未改动 |
 | 待验证 | 真实权重端到端（本机无权重）、宿主 workflow 失败传播表现 |
 
+## 2026-12-15 · 自有方案收尾（五官补切 / 前景归属率 / 评分梯度维度 / 4K 压测）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5，`/tmp/venv-l2d`；numpy 2.5.3、opencv-python-headless 4.13.0、scikit-learn、pytest、onnxruntime 1.26.0、psd-tools 1.28.0；Go 1.26.0、Node 22；CPU-only，无 Windows/Cubism 宿主。前景权重用本机 `/tmp/l2d_models/rembg/isnet-anime.onnx`（不在仓库内）；本机 **没有** YuNet 权重，人脸定位实际走 `skin_heuristic`，报告里如实标注 |
+| 基线（改动前，600×900 `docs/assets/demo_input.png`） | 无权重 self_split：12 部件 / 20 层 / 3.57s / 565MB / 归属率 73.53% / 无眼无嘴；self_split+ISNet 前景：13 部件 / 31 层 / 5.56s / 1350MB / 98.63% / 有眼无嘴；isnet 默认：16 部件 / 36 层 / 2.17s / 1299MB |
+| 改动 1：五官补切 | `self_split._carve_face_features`：以脸核心肤色为参照，在锚点推出的椭圆/矩形区域里挑「色差 > 38 或明度低于肤色 22」的像素，按左右/器官归位后从 `face`/`nose` 扣掉（两宿主均可让位，因为脸内小连通域常被并进 nose）。优先级「嘴 > 眉 > 眼」去重，避免眼角重叠；证据不足（低于 24/10/6 px）宁可不切，不把皮肤切进眼睛 |
+| 改动 1 实测 | 无权重：12→15 部件（新增 `eyes_left`/`eyes_right`/`eyebrows`/`mouth`）、归属率 73.53%→**99.33%**、导出层 20→33、3.57s→3.71s、565MB→470MB；带 ISNet 前景：13→15 部件（新增 `eyebrows`/`mouth`）、归属率 98.63%→**99.69%**、33 层、5.04s、1346MB。逐部件像素：眼 204/229、眉 239、嘴 18（无权重）/ 眼 309/356、眉 424、嘴 18（含前景）；对照 isnet 的 眼 381/321、眉 43、嘴 16。重叠 0px |
+| 改动 2：无学习式前景归属率 | `_drop_background_islands`：按连通域只保留角色本体与同量级碎片（≥最大连通域 25%，或 ≥3% 且离主体 ≤ 对角线 2%），其余（标注文字、浮标、背景格子）丢弃；过滤后不足候选一半时放弃过滤，避免线稿图被清空。`foreground_note` 记录背景色、候选/保留像素、丢弃孤岛数 |
+| 改动 2 实测 | demo 图：候选前景 122288px → 94310px（丢弃 448 个孤岛，保留 0 个碎片），归属率 73.53%→**99.33%**；与 ISNet 前景对照 precision 0.738→**0.951**、IoU 0.594→0.720、recall 0.748（ISNet 的软边/发丝本来就比硬阈值宽）。背景格子/文字不再被任何部件认领 |
+| 改动 3：内容评分梯度/阴影维度 | `amodal.content_evidence` 新增 `gradient_score`：以洞外近邻环（洞跨度 1/4，≥4px）的灰度高频中位数为参照，环高频 6→14 线性门控、补画高频/环高频 < 1.0 按比例扣分；并作为**必要条件**给总分封顶（六轴加权平均会把 0.06 的细节分投成 0.78）。`detail_hf_ring/detail_hf_fill/detail_gate`、`shadow_trend_ring/shadow_trend_fill` 写入证据；低于 0.5 打 `detail_flattened` 标签 |
+| 改动 3 标定（`tools/calibrate_content_score.py`，156 样本，阈值 0.65） | 误报 0/92（保持 0，未提高）；漏报 12→**8**（20.3%→**13.6%**）。同集 0.55：23→19，0.60：18→16。可用样本 `gradient_score` 最低 0.81、中位 1.00；错误样本最低 0.03；`detail_flattened` 共 13 条，全部是错误样本 |
+| 改动 3 指标边界（数据） | ① 层 10 洞 18：洞外亮度线性趋势 7.26，洞内**真值**趋势 0.05、错误补画 0.73~1.43 —— 任何「延续洞外趋势」的判据都会把真值判错、把错误判对，因此 `shadow_trend_*` 只记录不评分；② 层 3 最近邻填充 `hf_ratio` 0.85（它把笔画碎片一起复制了），与可用样本最低 0.03 区间重叠，属局部指标的真实边界。这两类共 8 条漏报无法在不提高误报的前提下消除 |
+| 改动 4：4K 压测（3840×2160，demo 放大） | KMeans k=12：12 层 / 11.54s / 851MB；isnet：25 层 / 43.56s / 2982MB；self_split：25 层 / 46.29s / 2170MB / `degradation=model_unavailable`；4 层网格（face/arms/legs/hair_front）：2854/2075/7/6088 三角形、0.94s、908MB |
+| 改动 4 发现并修复 | 旧实现在 4K 上被 **OOM kill（exit 137）**：`_Comp` 每个连通域持有一张整幅布尔掩码（8.3MB × 449 ≈ 3.7GB）。改为「标签图 + bbox 切片 + bincount 统计」，碎点合并走标签 LUT（`remap`），`_collect_parts` 按 bbox 从标签图取块。600×900 上结果逐项一致（部件像素、归属率、重叠率全同），拆分 1.05s→**0.19s**、峰值 514MB→470MB；4K 从 OOM 变为 46.29s/2170MB 通过 |
+| 附带修正 | `self_split` 的 `face_source` 原来无条件写 `"yunet"`，即使 YuNet 未命中、退到肤色启发式也这么报；现在按 `anchors.source` 如实输出（本机 demo 显示 `skin_heuristic`） |
+| 测试 | `core/segment_engine/test_self_split.py` 5→9 项（背景文字孤岛不入前景、无描线时补切五官、无证据不凭空生成五官、1500×2200 大画布）；`test_amodal_evidence.py` 8→10 项（线稿环境被抹平由梯度维度拦下、平涂区不误伤）。主回归 `pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → 99 passed + 4 subtests，退出码 0；`api && go test -count=1 ./...` 全 ok；`web && npx tsc --noEmit` 退出码 0 |
+| 未验证 / 残留 | ① Windows/Cubism 宿主未跑；② 本机无 YuNet 权重，补切用的锚点是肤色启发式估计（约 10px 误差），包内带 YuNet 时的精度未测；③ 4K 输入是 demo 图放大，真实 4K 立绘未测，且 4K 下部件语义明显退化（neck 352392px vs legs 436px），几何先验按图幅比例推导在大画布上不稳；④ 内容评分仍有 8 条漏报属指标边界（如上） |
+
 ## 2026-12-15 · 分层与网格绑定模块增量（分层后端 / 网格三角化 / 蒙皮权重）
 
 | 项目 | 结果 |
