@@ -250,6 +250,9 @@ CELL_PX = 48
 #: 反距离权重的锐化指数（1 = 不锐化）。见 ``_layer_entry`` 的说明。
 WEIGHT_SHARPEN = 1.5
 
+#: glue 的配对半径（px）：接缝两侧顶点在这个距离内就强制共用平均权重。
+GLUE_PX = 14.0
+
 #: 每个顶点给"自己那根骨骼"保留的最小权重份额。跨层平滑会把手脚零件的权重抹给
 #: 邻居（合成素材靴子层 45% 跑到 root，脚就不跟腿动了）；下限保证每层主导骨骼
 #: 必是自己的骨骼，同时接缝仍有 60% 权重可以共享。
@@ -748,10 +751,26 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
     # 半径放回 2.5 格又会把衣服和腿的权重搅在一起（单骨骼旋转拽动 27px）。
     # 折中：宽半径只允许同链，跨链只允许 0.5 格内的像素级接触。
     contact = CELL_PX * 1.2
+
+    def same_side(i: int, j: int) -> bool:
+        """左右侧不能互相借权重（对侧串扰就是这么来的：中线两侧的靴子/袜子
+        挨着，接触带平滑把对侧骨骼权重抹过来，单骨骼一转对侧零件就被拽 6.6px）。"""
+        def side_of(bone: str) -> Optional[str]:
+            if bone.endswith("_L"):
+                return "L"
+            if bone.endswith("_R"):
+                return "R"
+            return None
+
+        a = side_of(assigned_names[layer_id[i]])
+        b = side_of(assigned_names[layer_id[j]])
+        return not (a and b and a != b)
+
     for _ in range(2):
         nxt = weights.copy()
         for i in range(len(pts)):
-            near = tree.query_ball_point(pts[i], contact)
+            near = [j for j in tree.query_ball_point(pts[i], contact)
+                    if layer_id[j] == layer_id[i] or same_side(i, j)]
             if len(near) <= 1:
                 continue
             nxt[i] = 0.6 * weights[i] + 0.4 * weights[near].mean(axis=0)
@@ -759,6 +778,36 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
         sums = weights.sum(axis=1, keepdims=True)
         weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
                             where=sums > 1e-12)
+
+    # ---- glue：接缝两侧顶点强制共用同一行平均权重（HANDOFF 的 glue 方案）----
+    # 之前所有手段都是"各自平滑、希望趋同"，但两张网格在接缝处从来没有**相等的
+    # 权重行**，只要两侧差 5%，20° 的旋转在 60px 力臂上就是 2px 的缝。glue 直接
+    # 把跨层相邻顶点对（距离 <= GLUE_PX、同链、不跨左右）的权重行取平均写回两边，
+    # 接缝处两行完全相同 → 该接缝理论上不会开缝。
+    glued = 0
+    partner = np.full(len(pts), -1, dtype=int)
+    best = np.full(len(pts), np.inf)
+    for i in range(len(pts)):
+        for j in tree.query_ball_point(pts[i], GLUE_PX):
+            if layer_id[j] == layer_id[i] or not same_side(i, j):
+                continue
+            if not same_chain(i, j):
+                continue
+            d = float(np.hypot(*(pts[j] - pts[i])))
+            if d < best[i]:
+                best[i], partner[i] = d, j
+    for i in np.nonzero(partner >= 0)[0]:
+        j = int(partner[i])
+        if i > j and partner[j] == i:      # 互为最近伙伴：只处理一次
+            continue
+        avg = (weights[i] + weights[j]) / 2.0
+        if np.abs(avg - weights[i]).max() > 1e-6 or np.abs(avg - weights[j]).max() > 1e-6:
+            weights[i] = avg
+            weights[j] = avg
+            glued += 1
+    sums = weights.sum(axis=1, keepdims=True)
+    weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
+                        where=sums > 1e-12)
 
     # 归一化后给"自己的骨骼"压一个下限：跨层平滑的目的是让接缝连成一片，不是
     # 让零件改籍。实测不设限时，合成素材的靴子层 45% 权重跑到 root（靴子贴着裙
@@ -805,6 +854,45 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
             continue
         weights[i] = rest * ((1.0 - MIN_OWN_SHARE) / rest_sum)
         weights[i, col] = MIN_OWN_SHARE
+    # ---- 同侧约束：带侧别的零件只能吃同侧骨骼权重 ----
+    # 对侧权重是"经躯干层中转"传进来的：裙摆层(root，跨中线)在宽半径平滑里同时
+    # 拿到 shin_L 与 shin_R，再经接触带/glue 把 shin_R 抹给 boot_L。实测 boot_L
+    # 带 0.112 的 shin_R、单骨骼转 15° 拽动对侧靴子 6.04px。
+    # 规则：own_bone 带侧别时，把另一侧的所有列清零并重新归一化。中性层
+    # (root/head/neck/chest) 不动——裙摆本来就该同时跟两侧大腿走。
+    cleared = 0
+    for layer, block in zip(rig_layers, blocks):
+        own = str(layer.get("assigned_bone") or "")
+        own_side = own[-2:] if own.endswith(("_L", "_R")) else ""
+        if not own_side:
+            continue
+        other = "_R" if own_side == "_L" else "_L"
+        start = int(layer.get("_row", 0))
+    row_side = [""] * len(pts)
+    cursor = 0
+    for layer, block in zip(rig_layers, blocks):
+        own = str(layer.get("assigned_bone") or "")
+        side = own[-2:] if own.endswith(("_L", "_R")) else ""
+        for _ in range(block.shape[0]):
+            row_side[cursor] = side
+            cursor += 1
+    for i in range(len(pts)):
+        side = row_side[i]
+        if not side:
+            continue
+        other = "_R" if side == "_L" else "_L"
+        cols = [k for k, bn in enumerate(bone_names) if bn.endswith(other)]
+        if not cols:
+            continue
+        if weights[i, cols].sum() <= 1e-9:
+            continue
+        weights[i, cols] = 0.0
+        total = weights[i].sum()
+        if total > 1e-12:
+            weights[i] /= total
+            cleared += 1
+    side_cleared = cleared
+
     # 逐顶点裁到 top_k
     keep = np.zeros_like(weights)
     for i in range(len(pts)):
@@ -831,7 +919,9 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
         layer["weights"] = rows.tolist()
     changed = float(np.abs(keep - before).max()) if keep.size else 0.0
     return {"vertices": int(len(pts)), "radius": radius, "iterations": iterations,
-            "lambda": lam, "max_weight_delta": round(changed, 4)}
+            "lambda": lam, "max_weight_delta": round(changed, 4),
+            "glue_px": GLUE_PX, "glued_pairs": int(glued),
+            "side_cleared_vertices": int(side_cleared)}
 
 
 def build_rig(
