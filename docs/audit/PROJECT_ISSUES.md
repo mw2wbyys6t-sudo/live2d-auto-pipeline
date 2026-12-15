@@ -299,6 +299,20 @@
 - 回归：`core/segment_engine/test_self_split.py`（5 项）、`test_amodal_evidence.py`（8 项，含纹理抹平与邻域外推两项新用例）通过；主回归 88 passed + 4 subtests。
 - 状态 A（限上述样例与合成用例）；Windows/Cubism 宿主、真实角色整模与 4K 画布未验。证据等级 S、T。
 
+## AUD-022 · P1 · 五官补切的锚点来源与 4K 语义退化（已定位并修复，眉毛为已知缺口）
+
+- 文件与函数：`scripts/download_models.py`（新增 `--model face`）、`core/segment_engine/face_detect.py`（`_plausible_against_fg`、搜索目录）、`core/segment_engine/self_split.py`（`_detect_anchors_scaled`、`geometry` 上报、眉毛合理性约束）。
+- 起因：① YuNet 权重本机缺失，五官补切只能吃肤色启发式锚点；② 上一轮 4K 实测 "neck 352392px / legs 436px" 被记为"大图内存/语义退化"，未做归因。
+- 处理：
+  - 按仓库既有登记（Apache-2.0）用 OpenCV Zoo 权重，哈希与 `scripts/windows/hashes.json` 的 `yunet-onnx` 一致；`--model face` 下载并校验，权重落 `assets/models/face`（已忽略、不入库），`default_search_dirs` 同步加入该目录。
+  - 4K 归因：退化来自**非等比拉伸的测试画布**（600×900 → 16:9，横向 6.4×、纵向 2.4×）叠加"无 YuNet 时肤色把头发脸连成一片"，不是 4K 本身。等比 4K 画布实测正常（16 部件 / 归属率 0.9913）。
+  - 尺度归一化定位（最长边 ≤1536 定位后还原）+ YuNet 假框校验（脸高 < 角色 6% 或框内前景 < 50% 则退回肤色）+ `geometry.degraded` 上报（脸高 > 角色 28% 时置真，提示改用 ISNet 前景或传 alpha）。
+  - 眉毛：眉带连通块大于同侧眼掩码 1.2 倍即判为刘海丢弃。
+- 验收数据（600×900 demo，isnet 掩码为同一对照口径）：YuNet 眼 180/227px、覆盖 0.373/0.370、精度 0.689/0.599、质心误差 5.3/5.9px；肤色 204/203px、覆盖 0.425/0.391、精度 0.691/0.709、误差 4.2/5.0px；嘴两者相同（18px、覆盖 1.0、误差 0.1px）；归属率均 0.9933。4K 等比：16 部件 / 0.9913 / 2.8s / 890MB；4K 拉伸 + 肤色：neck 352416 / legs 436 / `degraded=True`（已可被上层识别）。
+- 结论：YuNet 的关键点在这张动漫图上**不优于**肤色启发式（真人脸先验把眼间距估成 35.6，画面实际约 57），收益在鲁棒性与 4K 稳定性；默认顺序不变（YuNet 优先、肤色兜底）。
+- 残留：眉毛提取仍不可靠（isnet 眉仅 36px，两套锚点给出的眉片与它质心差 4~24px，YuNet 下因超尺寸上限直接不输出）；仅一张立绘、两种 4K 合成画布可对照；真人照片与真实 4K 立绘未测。
+- 状态：B（尺度归一化、假框校验、几何退化上报、下载与哈希校验已验证；眉毛与真实 4K 立绘为 C/D 缺口）。证据等级 S、T。
+
 ## AUD-021 · P1 · 自有拆分缺五官 / 前景归属率偏低 / 评分漏检 / 大图内存（已修复，残留见状态）
 
 - 文件与函数：`core/segment_engine/self_split.py` 的 `_carve_face_features`、`_drop_background_islands`、`_components`/`_merge_specks`/`_collect_parts`（内存）、`_resolve_foreground`；`core/segment_engine/amodal.py` 的 `content_evidence`（`gradient_score`）；`tools/calibrate_content_score.py`。

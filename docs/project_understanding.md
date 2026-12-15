@@ -58,7 +58,7 @@
 | 离线占位图（水印明示） | 已实现 | local_image_generator.py:41-91；metadata `local_placeholder=True` |
 | HSV 颜色分层（无模型） | 已实现 | semantic.py:807+，纯 numpy 可跑；cv2 可选 |
 | KMeans 兜底分层 | 已实现（sklearn 可选） | kmeans.py:26-37，缺 sklearn 退化为颜色量化 |
-| `self_split` 自有部件拆分 | 已实现（显式可选，默认不启用） | 边缘+连通域+YuNet 几何+颜色+前景；**不做学习式推理**；脸上无描线时按锚点区域与肤色色差补切眼/眉/嘴；600×900 实测 15 部件（含眼/眉/嘴）、归属率 99.33%（无权重）/ 99.69%（ISNet 前景）、3.7s / 470MB |
+| `self_split` 自有部件拆分 | 已实现（显式可选，默认不启用） | 边缘+连通域+YuNet 几何+颜色+前景；**不做学习式推理**；脸上无描线时按锚点区域与肤色色差补切眼/眉/嘴；600×900 实测 15 部件（含眼/眉/嘴）、归属率 99.33%（无权重）/ 99.69%（ISNet 前景）、3.7s / 470MB；等比 4K 16 部件 / 0.9913；非等比大图报 `geometry.degraded` 提示改用 ISNet 前景 |
 | 语义分层（ISNet + 颜色启发式） | 已实现（默认 `auto`） | `semantic_fg_gated_color`；缺权重降级 `semantic_hsv_fallback`；同机实测 36 场次 / 5.6s / 1.33GB |
 | 学习式分割（SAM/SAM2+GroundingDINO） | 已按产品决定移除 | 后端、工具与能力组均已删除；旧名字抛 `ValueError("已移除")` |
 | 自研 moc3 编译（warp） | 已实现 | moc3_pipeline.py；warp 过官方内核+像素验收（LIMITATIONS §3） |

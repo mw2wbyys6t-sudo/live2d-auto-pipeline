@@ -295,7 +295,22 @@ BASE_FPS=30、气动阻尼 5.0、移动阈值 0.001、半径约束、`|x|<阈值
 背景文字/格子不再被算进前景，见 `report["foreground_note"]`）。五官按锚点区域 + 脸核心
 肤色的色差补切，脸连通域没被描线断开时也能分 `eyes_left/eyes_right/eyebrows/mouth`
 （证据不足时不生成，宁可缺层也不把皮肤切进眼睛）。默认仍走 `isnet`：它的部件细分
-（`legs`/`arms`/`neck`/`hands` 的边界）比颜色+几何先验更稳，4K 下差距更明显。
+（`legs`/`arms`/`neck`/`hands` 的边界）比颜色+几何先验更稳。
+
+人脸锚点：`self_split` 先找 YuNet（开源 OpenCV Zoo 权重，Apache-2.0，哈希由
+`scripts/windows/hashes.json` 固定），找不到才退到肤色启发式。在 600×900 的动漫立绘上
+两者补切结果接近（眼掩码覆盖 isnet 眼 0.373~0.425、质心误差 4~6px，嘴完全一致），
+YuNet 的收益在**定位鲁棒性**而不是这张图的像素精度——真人脸先验会把动漫眼的间距估小
+（35.6 vs 画面实际约 57）。安装权重：
+
+```bash
+python scripts/download_models.py --model face     # 下到 assets/models/face（已被 .gitignore）
+```
+
+4K/超大画布：定位统一在最长边 ≤1536 的尺度上做再还原坐标，部件的几何先验按图幅比例
+推导。**等比放置**的 3840×2160 画布实测 16 部件、归属率 0.9913、约 2.8s / 0.9GB；
+把 600×900 非等比拉伸到 16:9 的压力用例里，肤色块会把头身连成一片，此时报告写
+`geometry.degraded=true`（脸高占角色高度 >28%），应改用 `isnet` 前景或显式传 alpha。
 
 
 #### 分层质量用什么度量：defects 而不是 mean coverage

@@ -174,3 +174,55 @@ def test_large_canvas_split_stays_bounded():
     assert elapsed < 60, elapsed
     # 报告的峰值 RSS 是进程级数字，这里只要求它被如实记录。
     assert report["peak_rss_mb"] > 0
+
+
+def test_geometry_degraded_flag_when_face_fills_body(monkeypatch):
+    """脸框占满角色高度时必须报 geometry.degraded，而不是悄悄输出错层。
+
+    4K 非等比放大 + 无 YuNet 时实测脸高占角色 31%，颈 352416px、腿 436px；
+    上层据此提示改用 ISNet 前景或传 alpha。
+    """
+    from core.segment_engine import face_detect
+    from core.segment_engine import self_split as ss
+
+    huge = face_detect.FaceAnchors(
+        box=(40, 10, 120, 200), right_eye=(70.0, 60.0), left_eye=(90.0, 60.0),
+        nose=(80.0, 80.0), right_mouth=(72.0, 95.0), left_mouth=(88.0, 95.0),
+        source="test",
+    )
+    monkeypatch.setattr(ss, "_detect_anchors_scaled", lambda *a, **k: huge)
+    _, report = ss.SelfSplitSegmenter().segment_detailed(_character())
+
+    geom = report["geometry"]
+    assert geom["face_height_ratio"] > 0.28, geom
+    assert geom["degraded"] is True, geom
+
+
+def test_normal_character_geometry_is_not_flagged_degraded():
+    _, report = SelfSplitSegmenter().segment_detailed(_character())
+    geom = report["geometry"]
+    assert geom["degraded"] is False, geom
+    assert 0.0 < geom["face_height_ratio"] < 0.60, geom
+
+
+def test_anchor_detection_is_scale_normalized(monkeypatch):
+    """大画布先在归一化尺度上定位，关键点/脸框再按比例还原到原画布。"""
+    from core.segment_engine import face_detect
+    from core.segment_engine import self_split as ss
+
+    anchors = face_detect.FaceAnchors(
+        box=(10, 20, 30, 50), right_eye=(15.0, 25.0), left_eye=(25.0, 25.0),
+        nose=(20.0, 32.0), right_mouth=(17.0, 40.0), left_mouth=(23.0, 40.0),
+        source="test",
+    )
+    monkeypatch.setattr(ss.face_detect, "detect_face", lambda rgb, fg=None, **kw: anchors)
+
+    big = np.zeros((800, 1200, 3), dtype=np.uint8)
+    fg = np.ones((800, 1200), dtype=bool)
+    out = ss._detect_anchors_scaled(big, fg, max_side=400)  # scale = 1200/400 = 3
+
+    assert out is not None
+    assert out.box == (30, 60, 90, 150), out.box
+    assert out.right_eye == pytest.approx((45.0, 75.0), abs=0.5)
+    assert out.left_mouth == pytest.approx((69.0, 120.0), abs=0.5)
+    assert out.source.endswith("_scaled")

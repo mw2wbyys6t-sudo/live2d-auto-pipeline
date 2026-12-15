@@ -435,6 +435,24 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 保留归属 | runner.py 的 git 状态仅为行尾差异，semantic.py 既有未提交 diff（orphan_assign/underlay 透传）未触碰；api/ Go 桥与缺权重/推理失败回退策略未改动 |
 | 待验证 | 真实权重端到端（本机无权重）、宿主 workflow 失败传播表现 |
 
+## 2026-12-15 · YuNet 真实关键点接入对比 + 4K 部件语义退化归因与修复
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | 同上一条（Linux、Python 3.13.5、`/tmp/venv-l2d`、CPU-only，无 Windows/Cubism 宿主）。新增 YuNet 权重：`scripts/download_models.py --model face` 下载到 `assets/models/face/`（`*.onnx` + `assets/models/` 已在 `.gitignore`，不入库） |
+| YuNet 许可与来源 | OpenCV Zoo `face_detection_yunet_2023mar.onnx`（仓库既有登记 `docs/project_understanding.md` 记为 Apache-2.0，桌面打包 `scripts/build_desktop_bundle.py` 本来就下载并校验它）。下载后 sha256 = `8f2383e4dd3c…52fa4`，与 `scripts/windows/hashes.json` 的 `yunet-onnx` **固定值一致**；未改动许可清单 |
+| 改动：下载入口 | `scripts/download_models.py` 新增 `--model face`：从 OpenCV Zoo 取权重、按 `hashes.json` 校验、哈希不符直接删文件；`face_detect.default_search_dirs` 增加 `assets/models`、`assets/models/face`，否则用仓库脚本下完权重仍然走肤色兜底 |
+| YuNet vs 肤色启发式（600×900 demo，部件完整性以 isnet 掩码为同一口径） | YuNet 脸框 (263,95,341,201)、眼带 y=136.8、间距 35.6；肤色启发式 (257,109,342,194)、y=142.2、间距 36.5。眼：YuNet 180/227px、覆盖 isnet 0.373/0.370、精度 0.689/0.599、质心误差 5.3/5.9px；肤色 204/203px、覆盖 0.425/0.391、精度 0.691/0.709、误差 4.2/5.0px。嘴：两者完全相同（18px、覆盖 1.0、精度 0.889、误差 0.1px）。归属率两者都 0.9933、15 部件（肤色）/14 部件（YuNet） |
+| 结论（YuNet） | 在这张动漫立绘上 YuNet 的真实 5 点关键点**没有**带来更好的五官补切：眼覆盖低 5~6 个百分点、质心误差高 1px 左右，原因是 YuNet 是真人脸模型，会把眼间距估小（35.6 vs 画面实际约 57）。YuNet 的价值在**定位鲁棒性**（肤色检测失败时仍能给出框）与 4K 下的稳定性，而不是这张图上的像素级精度。默认顺序（YuNet 优先、肤色兜底）保持不变 |
+| 改动：眉部合理性约束 | 眉带抓到的连通块若大于同侧眼掩码的 1.2 倍，判为刘海/发丝并丢弃（YuNet 锚点下抓到 433px 刘海，isnet 眉毛只有 36px）。结果：YuNet 下不再输出眉毛层（14 部件），肤色下保留 239px 眉片（与 isnet 眉质心差 4.4px、像素重叠 0） |
+| 4K 归因（关键更正） | 上一轮记录的「4K 退化：neck 352392px / legs 436px」**不是 4K 本身导致的**：那次输入是把 600×900 直接拉伸到 3840×2160（横向 6.4×、纵向 2.4×，画幅比例从 2:3 变 16:9），角色被人为压扁拉宽，肤色块把头发与脸连成一片，脸框涨到角色高度的 31%，按脸高推的颈/腰线全部错位。等比放置的 4K 画布（角色 1440×2160 居中）实测正常：16 部件、归属率 0.9913、legs 142925 / face 26613 / neck 不存在异常放大 |
+| 改动：尺度归一化定位 | `_detect_anchors_scaled`：最长边 > `GEOMETRY_MAX_SIDE`(1536) 时，把图与前景缩到该尺度做 YuNet/肤色定位，再把框与 5 点按比例还原（report 的 `face_source` 标 `*_scaled`）。4K 等比画布与 600×900 行为一致，检测成本也从全画幅降到 1/6.25 |
+| 改动：YuNet 假框校验 | `face_detect._plausible_against_fg`：脸高 < 角色高度 6%，或框内前景覆盖 < 0.5，就认为把背景纹理/发饰当成了脸，退回肤色启发式（4K 拉伸画布上 YuNet 会给出 155×189 的假框） |
+| 改动：几何健康度上报 | report 新增 `geometry = {body_height, face_height_ratio, degraded}`；`face_height_ratio > 0.28` 时 `degraded=True`，提示上层改用 ISNet 前景或传 alpha，而不是静默输出错层 |
+| 4K 实测（分段计时，进程峰值 RSS） | 3840×2160 等比画布：YuNet 锚点 16 部件 / 归属率 0.9913 / legs 142925 / face 26613 / 2.83s / 890MB；肤色锚点 16 部件 / 0.9913 / 2.64s / 1074MB。3840×2160 拉伸（压力用例）：YuNet 17 部件 / legs 407819 / neck 8063 / face 12752 / 2.65s / 1147MB；肤色 16 部件 / neck 352416 / legs 436 / `degraded=True` / 2.66s / 1180MB |
+| 测试 | `test_self_split.py` 9→12 项（几何退化标记、正常角色不误标、锚点尺度还原与关键点坐标）；`pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_*` 全绿；`go test -count=1 ./...` 全 ok；`web && npx tsc --noEmit` 退出 0 |
+| 未验证 / 残留 | ① 眉毛提取在本样例上仍不可靠（isnet 的眉只有 36px，两套锚点给出的眉片质心差 4~24px）；② 只有一张动漫立绘可对照，"YuNet 不优于肤色启发式"只在 600×900 的这张图上成立，真人照片/其他画风未测；③ 4K 只测了等比与拉伸两种合成画布，无真实 4K 立绘；④ Windows/Cubism 宿主仍未跑 |
+
 ## 2026-12-15 · 自有方案收尾（五官补切 / 前景归属率 / 评分梯度维度 / 4K 压测）
 
 | 项目 | 结果 |

@@ -97,6 +97,23 @@ BROW_MIN_PX = 10
 MOUTH_MIN_PX = 6
 #: 允许被五官补切"借用"像素的宿主部件（脸内小连通域常被并进 nose）。
 FACE_CARVE_HOSTS = ("face", "nose")
+#: 几何定位（YuNet/肤色启发式）的归一化尺度上限（最长边像素）。超过就在
+#: 缩放后的图上定位，再把坐标还原，保证 4K 与 600×900 的行为一致。
+GEOMETRY_MAX_SIDE = 1536
+#: 脸高 / 角色高度超过这个比例就认为几何先验失效：正常立绘 10~15%，半身像
+#: 会到 30% 以上，而腰线/身体中轴是按全身比例推的。超过就写
+#: ``geometry.degraded=True``，提示上层改用 ISNet 前景或显式传 alpha。
+GEOMETRY_MAX_FACE_RATIO = 0.28
+#: 眼/眉补切椭圆与矩形相对双眼间距的尺寸系数（rx/ry 与眉带上下界）。
+EYE_RX_RATIO = 0.55
+EYE_RY_RATIO = 0.38
+BROW_X_RATIO = 0.52
+BROW_TOP_RATIO = 0.72
+BROW_BOTTOM_RATIO = 0.24
+#: 眉毛必须是横向细线：宽 ≥ 该倍数 × 高（把发丝团挡在外面）。
+BROW_ELONGATION = 1.2
+#: 眉毛面积上限（相对同侧眼掩码）：超过说明抓到的是刘海/发丝，不是眉毛。
+BROW_MAX_EYE_RATIO = 1.2
 
 
 def _peak_rss_mb() -> float:
@@ -202,9 +219,9 @@ class SelfSplitSegmenter:
             self.last_report = {"method": METHOD_SELF_SPLIT, "parts": {}, "foreground_source": fg_source}
             return {}, self.last_report
 
-        anchors = face_detect.detect_face(rgb, fg_mask)
-        # 如实标注定位来源：YuNet 未命中时 detect_face 会退到肤色启发式，
-        # 那时光有 anchors 也不代表做过人脸检测。
+        anchors = _detect_anchors_scaled(rgb, fg_mask)
+        # 如实标注定位来源：YuNet 未命中或框不可信时 detect_face 会退到肤色
+        # 启发式，那时光有 anchors 也不代表做过人脸检测。
         face_source = str(getattr(anchors, "source", "none")) if anchors is not None else "none"
         if anchors is None:
             anchors = face_detect.estimate_anchors_from_box(
@@ -254,6 +271,15 @@ class SelfSplitSegmenter:
         total_fg = int(fg.sum())
         attributed = int((np.any(list(parts.values()), axis=0) & fg).sum()) if parts else 0
         overlap = int(sum(m.sum() for m in parts.values()) - attributed) if parts else 0
+        # 几何健康度：脸高相对角色高度。正常立绘 10~15%；接近 1 说明定位把整个
+        # 头/身当成了脸，按脸高推出来的颈/腰线必然错位（大图或非等比放大的输入
+        # 上出现过颈 35 万 px、腿 436px 的退化）。这里如实报出来，让上层能提示
+        # "改用 ISNet 前景 / 传 alpha"，而不是悄悄输出错层。
+        fg_rows = np.nonzero(fg.any(axis=1))[0]
+        body_h = int(fg_rows.max() - fg_rows.min() + 1) if fg_rows.size else 0
+        face_h = int(geometry.box[3] - geometry.box[1] + 1)
+        face_ratio = float(face_h) / max(1, body_h)
+        geometry_ok = face_ratio <= GEOMETRY_MAX_FACE_RATIO
         per_part = {}
         for name, mask in sorted(parts.items(), key=lambda kv: -int(kv[1].sum())):
             own = [c for c in comps if c.part == name]
@@ -281,6 +307,11 @@ class SelfSplitSegmenter:
             "overlap_rate": round(overlap / max(1, total_fg), 4),
             "face_source": face_source,
             "face_box": [int(v) for v in geometry.box],
+            "geometry": {
+                "body_height": body_h,
+                "face_height_ratio": round(face_ratio, 4),
+                "degraded": not geometry_ok,
+            },
             "midline": round(float(geometry.mid_x), 1),
             "waist_y": int(geometry.waist_y),
             "foreground_source": fg_source,
@@ -295,6 +326,43 @@ class SelfSplitSegmenter:
 
 
 # ---------------------------------------------------------------- foreground
+
+
+def _detect_anchors_scaled(
+    rgb: np.ndarray,
+    fg: np.ndarray,
+    max_side: Optional[int] = None,
+) -> Optional["face_detect.FaceAnchors"]:
+    """在归一化尺度上定位五官锚点，再把坐标还原到原画布。
+
+    为什么要降采样：几何先验（脸框、眼带、腰线）全是按比例推的，但肤色连通域
+    在 4K 上会把头发/皮肤连成一片，得到的"脸"比真实脸大一圈，于是颈和腰线整体
+    下移（实测 4K 立绘颈 352392px、腿 436px）。把检测和启发式都放到最长边
+    ≤ ``GEOMETRY_MAX_SIDE`` 的尺度上跑，行为与 600×900 一致，坐标再乘回去。
+    """
+    h, w = rgb.shape[:2]
+    max_side = GEOMETRY_MAX_SIDE if max_side is None else int(max_side)
+    longest = max(h, w)
+    if longest <= max_side:
+        return face_detect.detect_face(rgb, fg)
+    scale = max_side / float(longest)
+    sw, sh = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
+    small_rgb = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+    small_fg = cv2.resize(fg.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST).astype(bool)
+    anchors = face_detect.detect_face(small_rgb, small_fg)
+    if anchors is None:
+        return None
+    kx, ky = w / float(sw), h / float(sh)
+    return face_detect.FaceAnchors(
+        box=(int(round(anchors.box[0] * kx)), int(round(anchors.box[1] * ky)),
+             int(round(anchors.box[2] * kx)), int(round(anchors.box[3] * ky))),
+        right_eye=(anchors.right_eye[0] * kx, anchors.right_eye[1] * ky),
+        left_eye=(anchors.left_eye[0] * kx, anchors.left_eye[1] * ky),
+        nose=(anchors.nose[0] * kx, anchors.nose[1] * ky),
+        right_mouth=(anchors.right_mouth[0] * kx, anchors.right_mouth[1] * ky),
+        left_mouth=(anchors.left_mouth[0] * kx, anchors.left_mouth[1] * ky),
+        source=anchors.source + "_scaled" if anchors.source else "scaled",
+    )
 
 
 def _resolve_foreground(
@@ -852,23 +920,31 @@ def _carve_face_features(
         ("right", (geo.eye_x_right, False, True)),
     ):
         name = f"eyes_{side}"
-        region = _ellipse(ax, geo.eye_y, gap * 0.55, gap * 0.38, dir_left, dir_right)
+        region = _ellipse(ax, geo.eye_y, gap * EYE_RX_RATIO, gap * EYE_RY_RATIO, dir_left, dir_right)
         picked = _grab(region, EYE_MIN_PX, keep_largest=True)
+        eye_area = 0
         if picked is not None:
             carved[name] = (parts[name] | picked) if name in parts else picked
+            # 眼掩码只含本侧：用于下面眉毛的尺寸上限
+            eye_area = int((carved[name] & _side_mask(w, mid_x, dir_left)).sum())
 
         brow = np.zeros((h, w), dtype=bool)
-        y0 = int(round(geo.eye_y - gap * 0.72))
-        y1 = int(round(geo.eye_y - gap * 0.24))
-        x0 = int(round(ax - gap * 0.52))
-        x1 = int(round(ax + gap * 0.52))
+        y0 = int(round(geo.eye_y - gap * BROW_TOP_RATIO))
+        y1 = int(round(geo.eye_y - gap * BROW_BOTTOM_RATIO))
+        x0 = int(round(ax - gap * BROW_X_RATIO))
+        x1 = int(round(ax + gap * BROW_X_RATIO))
         if y1 > y0 and x1 > x0:
             brow[max(0, y0):min(h, y1), max(0, x0):min(w, x1)] = True
             if dir_left:
                 brow &= _column_band(w, 0, mid_x)
             if dir_right:
                 brow &= _column_band(w, mid_x, w)
-            picked = _grab(brow, BROW_MIN_PX, keep_largest=True, elongation=1.2)
+            picked = _grab(brow, BROW_MIN_PX, keep_largest=True, elongation=BROW_ELONGATION)
+            # 眉毛一定比眼睛细：眉带抓到的块比同侧眼掩码还大时，那是刘海/发丝，
+            # 不是眉毛（实测 YuNet 锚点下抓到 433px 的刘海，isnet 的眉毛只有 36px）。
+            if picked is not None and eye_area > 0 and \
+                    int(picked.sum()) > BROW_MAX_EYE_RATIO * eye_area:
+                picked = None
             if picked is not None:
                 carved["eyebrows"] = (parts["eyebrows"] | picked) if "eyebrows" in parts else picked
 
@@ -919,6 +995,16 @@ def _column_band(width: int, x0: float, x1: float) -> np.ndarray:
     """构造 ``[x0, x1)`` 的列掩码，用于把左右眼/眉按中线分开。"""
     band = np.zeros((1, width), dtype=bool)
     band[0, max(0, int(round(x0))):min(width, int(round(x1)))] = True
+    return band
+
+
+def _side_mask(width: int, mid_x: float, left: bool) -> np.ndarray:
+    """整幅高度的半区掩码（左/右），用于按侧统计像素数。"""
+    band = np.zeros((1, width), dtype=bool)
+    if left:
+        band[0, :max(0, int(round(mid_x)))] = True
+    else:
+        band[0, max(0, int(round(mid_x))):] = True
     return band
 
 
