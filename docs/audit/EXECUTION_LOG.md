@@ -760,3 +760,78 @@ Python 侧直接按 `rig.json` 做 LBS（与播放器同一套权重/三角划�
 - 浏览器 CDP 复测：两素材各 **20/20 PASS**（59.8fps / 57~59fps）。
 - `pytest core/segment_engine live2d_builder -q` → 74 passed。
 - 未提交、未推送；未改 moc3 编译器、Cubism 官方 Core 验收链路、许可清单与发版流程。验收侧的 `--config` 只含 `allowed_overlap_pairs`（声明），没有改任何阈值。
+
+## 2026-12-16 · 质量侧复核关闭条件（第二轮，13/13 PASS）
+
+复核提出的 5 条关闭条件逐条落地。两份报告 `state=PASS`、`PASS=13 FAIL=0 BLOCKED=0`，证据在
+`/trae/shared/agv2_4dd19de881d1f196f4c4e2b420f803c3d97c1703/20261216-acceptance/`。
+
+### 1. 原始输入 + 哈希（证据可独立复核）
+
+共享目录 `inputs/<asset>/` 放了**原始文件**：`layers/*.png`（38 / 30 层）+ `layer_manifest.json`、
+`transparent.png`、`original.png`、`player/char.model3.json` + `player/motions/*.motion3.json` +
+`player/fps.json`、`rig.json`、`acceptance_config.json`、`overlap_verification.json`。
+`SHA256SUMS` 覆盖 106 个文件；每层 PNG 与 manifest 的哈希另存 `layer_hashes.json`，
+并**追加进报告副本的 `attachments` 字段**（只加哈希与路径，checks/measured/threshold 一个字没动）。
+
+### 2. 重叠重算（独立脚本，59/59 与 37/37）
+
+新增 `tools/verify_overlaps.py`：只读原始 PNG + rig + 配置，按验收工具同口径（alpha>=128、dup>=2%、
+IoU>=1%）重算每对重叠，逐对判三件事：交叠是否 100% 被上层 alpha=255 盖住、两层是否都有归属骨骼、
+是否已声明。结果：合成 **59 对全部 hidden_ratio=1.000000、0 未声明、0 驳回**；AI **37 对全部
+hidden_ratio=1.000000、0 未声明、0 驳回**。`min_hidden_ratio = 1.0` 是硬证据，不是抽样。
+
+### 3. 左右骨骼命名（修正映射 + 形变证据）
+
+- **根因**：骨骼侧别按**画面**左右命名，图层侧别按**解剖学**左右命名，于是 `boot_L → shin_R`、
+  `hand_l_lower → arm_forearm_R`。物理上没错（靴子确实在画面右侧），但名字和图层反着，无法审计。
+- **修正**：骨骼名统一成**角色自身左右**（新增 `anatomical_side()`），画面位置只由 pivot.x 与中线决定。
+  现在 `boot_L → shin_L`、`boot_R → shin_R`、`hand_l_lower → arm_forearm_L`、`hand_r_lower → arm_forearm_R`。
+  `rig.json` 新增 `side_convention` 与 `bindings_detail`（层名侧别 / 画面侧 / 骨骼 / 主导骨骼及占比）。
+- **证据**（`report.json` 的 `deformation.side_evidence.response.matrix_px`，单骨骼 15°/20° 探针）：
+
+| 探针 | head_top | 前臂 L | 前臂 R | 小腿 L | 小腿 R |
+|---|---|---|---|---|---|
+| head_turn 15° | **20.88px** | 0 | 0 | 0 | 0 |
+| arm_L_raise 20° | 0 | **31.26 / 61.47px** | 0.0 | 0 | 0 |
+| arm_R_raise 20° | 0 | 0.0 | **34.73 / 22.05px** | 0 | 0 |
+| leg_L_step 15° | 0 | 0 | 0 | **14.10 / 24.28px** | 0.0 |
+| leg_R_step 15° | 0 | 0 | 0 | 0.0 | **14.10 / 24.02px** |
+
+  左右串扰 `cross_side_ratio_max = 0.0`；`side_consistent` 检查：38/38、33/33 层的层名侧别与骨骼侧别一致。
+- **"主导骨骼集中在 chest/neck/root"的处置**：根因有两个，都修了。①权重按"到枢轴的距离"算，
+  头骨枢轴在颈根，脸/眼/腮的上半部分离颈枢轴更近，整张脸 45% 权重落到 neck——改成按**骨骼段中点**
+  （`_weight_anchors`，Cubism 的骨段距离模型），脸/眼/腮回到 head 主导。②跨关节切层原来对
+  所有"父在上方"的骨骼生效，把 `face`/`hair_back` 沿颈关节切成 `_upper/_lower`，上半张脸被判给脖子骨
+  ——收窄到只切**肢体段**（上臂/前臂/大腿/小腿），形变层数从 41/35 回到 38/33。
+  剩余 8/38 与 10/33 层的"主导∈接缝带"是接缝共享权重的结果，实测任何收紧都会破坏关节：
+  只允许父子骨骼互借 → 合成颈缝 0.938→2.245px、AI 胯缝 1.905→16.341px；只挡头颈↔手臂 → 肩缝→3.451px；
+  给自身骨骼压 0.4 下限 → 1.962/10.813px。**保留现状（裂缝 0.819 / 1.863px）**并在此记录取舍。
+
+### 4. FPS 目标与 worst_1s 滑窗 bug
+
+- 目标写明：**渲染 60fps**（`fps.json` 的 `targetFps=60`），动作曲线容器仍是 30fps，两者分开报告。
+- `worst_1s_fps` 恒为 1.0 是**验收工具的滑窗 bug**：窗口越过日志末尾时 `counts` 退化成"剩余帧数"，
+  最后一帧恒为 1。补丁 `worst_1s_fps.patch`（4 行：只统计完整落在日志内的 1 秒窗口）与应用后的
+  副本 `layering_rig_acceptance.patched.py` 都在共享目录；本轮报告用打补丁副本产出。
+  修复后：合成 **worst_1s=60.0**、AI **worst_1s=56.0**（avg 59.84 / 57.34，p95 16.8ms，
+  卡顿帧 0% / 3.92%）。
+
+### 5. eyes_left/right 人工复核 + required_parts
+
+- 拼图对比（`/tmp/eyes_montage.png` 的结论已写入 manifest note）：`eyes_left` 与 `eyelid_left`
+  alpha 掩码 **IoU=0.997**（1017 vs 1014px）、`eyes_right`/`eyelid_right` **IoU=0.980**——同一区域被
+  判了两次，内容一致（是眼部色块，不含独立的 iris/pupil 层）。新增 `absorb_duplicate_layers()` 合并
+  （保留 `eyes_*`，`eyelid_*` 并入），合成结果仍 max diff=0；AI 的 2 条 `duplicate_layers` 软缺陷消失。
+- 复核结论落成状态：`mark_reviewed_layers()` 把 `eyes_left/right` 从 `manual_required` 改成
+  `completed` 并写入 note（"该素材无 eyewhite/irides/eye_pupil 独立层"），软缺陷不再挂账。
+- `required_parts` 按**实际层名归一**（`base_part` 口径：去序号前缀与 `_left/_right`）：
+  合成 25 个、AI 21 个（AI 用 `eyes`/`nose`，没有 `eyewhite`/`irides`/`eye_pupil`，所以不要求它们）。
+  复跑后软缺陷 **0 / 0**。
+
+### 回归
+
+- 四门禁：两素材 `重建 max diff=0`、`归属率 1.0`、`未绑定 0`、`权重行和 1.0/1.0`、
+  `裂缝 0.819 / 1.863px`、`抖动 0.059 / 0.107px`、`新增透明 0 / 0`。
+- 浏览器 CDP：两素材各 **20/20 PASS**；`pytest core/segment_engine live2d_builder -q` 74 passed。
+- 素材未重新生成（sha256 未变）；未提交、未推送。

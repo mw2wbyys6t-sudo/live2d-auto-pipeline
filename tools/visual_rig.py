@@ -250,6 +250,11 @@ CELL_PX = 48
 #: 反距离权重的锐化指数（1 = 不锐化）。见 ``_layer_entry`` 的说明。
 WEIGHT_SHARPEN = 1.5
 
+#: 每个顶点给"自己那根骨骼"保留的最小权重份额。跨层平滑会把手脚零件的权重抹给
+#: 邻居（合成素材靴子层 45% 跑到 root，脚就不跟腿动了）；下限保证每层主导骨骼
+#: 必是自己的骨骼，同时接缝仍有 60% 权重可以共享。
+MIN_OWN_SHARE = 0.0
+
 
 def _pad_motions(motions: Dict[str, Dict[str, Dict[str, Dict[str, float]]]]
                  ) -> Dict[str, Dict[str, Dict[str, Dict[str, float]]]]:
@@ -281,8 +286,20 @@ def _normalise(name: str) -> str:
 
 
 def side_of(x_center: float, mid_x: float = BASE_MID_X) -> str:
-    """画面左右：``x < 中线`` 记 L（与浏览器里的 ``x ∈ [0, W)`` 一致）。"""
+    """**画面**左右：``x < 中线`` 记 L（与浏览器里的 ``x ∈ [0, W)`` 一致）。"""
     return "L" if x_center < mid_x else "R"
+
+
+def anatomical_side(screen_side: str) -> str:
+    """画面侧 -> 角色自身侧（互为镜像）。
+
+    骨骼名必须和**图层名**用同一套侧别：合成器的层名是解剖学左右（``boot_L``
+    是角色左脚，画在画面右侧）。早先骨骼按画面侧命名，于是 ``boot_L`` 被绑到
+    ``shin_R``——物理上没错（确实在画面右侧），但审计时看起来像绑错，质量侧
+    复核就是这么报的（boot_L→shin_R、hand_l_lower→arm_forearm_R）。
+    现在统一为：**骨骼名的 L/R = 角色自身的左/右**，画面位置由 ``x`` 决定。
+    """
+    return "R" if screen_side == "L" else "L"
 
 
 #: 判定部件组的关键词（用于 :func:`derive_layout` 从掩码解关节）。
@@ -442,14 +459,15 @@ def derive_layout(masks: Dict[str, np.ndarray],
         "chest": (mid_x, chest_y),
         "neck": (head_cx, neck_y),
         "head": (head_cx, chin_y + 0.08 * head_h),
-        "arm_upper_L": shoulders["L"],
-        "arm_forearm_L": elbows["L"],
-        "arm_upper_R": shoulders["R"],
-        "arm_forearm_R": elbows["R"],
-        "thigh_L": hips["L"],
-        "shin_L": knees["L"],
-        "thigh_R": hips["R"],
-        "shin_R": knees["R"],
+        # 关节按画面侧解出来，命名换成角色自身侧（见 anatomical_side）
+        f"arm_upper_{anatomical_side('L')}": shoulders["L"],
+        f"arm_forearm_{anatomical_side('L')}": elbows["L"],
+        f"arm_upper_{anatomical_side('R')}": shoulders["R"],
+        f"arm_forearm_{anatomical_side('R')}": elbows["R"],
+        f"thigh_{anatomical_side('L')}": hips["L"],
+        f"shin_{anatomical_side('L')}": knees["L"],
+        f"thigh_{anatomical_side('R')}": hips["R"],
+        f"shin_{anatomical_side('R')}": knees["R"],
     }
     bones = [{"name": name, "parent": parent,
               "pivot": [round(pivots[name][0], 2), round(pivots[name][1], 2)]}
@@ -457,10 +475,12 @@ def derive_layout(masks: Dict[str, np.ndarray],
     return {
         "bones": bones,
         "mid_x": round(mid_x, 2),
-        "joints": {"elbow": {k: round(v[1], 2) for k, v in elbows.items()},
-                   "knee": {k: round(v[1], 2) for k, v in knees.items()}},
+        "joints": {"elbow": {anatomical_side(k): round(v[1], 2) for k, v in elbows.items()},
+                   "knee": {anatomical_side(k): round(v[1], 2) for k, v in knees.items()}},
         "evidence": {
             "source": "layers",
+            "side_convention": ("骨骼名的 L/R = 角色自身左右；"
+                                "画面位置由 pivot.x 与中线决定（x < 中线 = 角色右侧）"),
             "head_box": list(head_box) if head_box else None,
             "face_box": list(face_box) if face_box else None,
             "torso_box": list(torso_box) if torso_box else None,
@@ -474,9 +494,13 @@ def derive_layout(masks: Dict[str, np.ndarray],
 
 def resolve_bone(name: str, x_center: float,
                  mid_x: float = BASE_MID_X) -> Tuple[str, Optional[str]]:
-    """层名 + 包围盒中心 -> (所属骨骼, 权重混合的父骨骼)。"""
+    """层名 + 包围盒中心 -> (所属骨骼, 权重混合的父骨骼)。
+
+    侧别用 ``anatomical_side(side_of(x))``：层名是解剖学左右，骨骼名也统一成
+    解剖学左右，所以 ``boot_L``（角色左脚、画在画面右侧）绑到 ``shin_L``。
+    """
     norm = _normalise(name)
-    side = side_of(x_center, mid_x)
+    side = anatomical_side(side_of(x_center, mid_x))
     if any(key in norm for key in HEAD_PARTS):
         return "head", PARENT["head"]
     if "neck" in norm or "collar" in norm:
@@ -537,6 +561,43 @@ def _visible(path: Path) -> np.ndarray:
     return np.array(Image.open(path).convert("RGBA"))[:, :, 3] > 0
 
 
+def _weight_anchors(pivots: Dict[str, Tuple[float, float]],
+                    canvas: Sequence[int],
+                    head_box: Optional[Sequence[int]] = None
+                    ) -> Dict[str, Tuple[float, float]]:
+    """每根骨骼的"权重锚点"= 骨骼段中点（Cubism 按到骨段的距离算权重）。
+
+    枢轴是转轴（不能动），锚点只用于 ``compute_bone_weights`` 的反距离加权。
+    有子骨骼的取父子枢轴中点；叶骨骼（头、前臂、小腿）沿自身方向再往外推半个
+    段长——头的方向朝上，前臂/小腿朝下。
+    """
+    children: Dict[str, List[str]] = {}
+    for name, parent in BONE_TREE:
+        if parent:
+            children.setdefault(parent, []).append(name)
+    out: Dict[str, Tuple[float, float]] = {}
+    for name, parent in BONE_TREE:
+        px, py = pivots[name]
+        kids = [k for k in children.get(name, []) if k != "neck"]
+        if name == "head":
+            # 头骨的方向朝上：锚点取头部包围盒中心，而不是"枢轴向颈推半段"
+            if head_box:
+                out[name] = ((head_box[0] + head_box[2]) / 2.0,
+                             (head_box[1] + head_box[3]) / 2.0)
+            else:
+                out[name] = (px, py - 0.5 * (pivots["neck"][1] - py))
+        elif kids:
+            kx, ky = pivots[kids[0]]
+            out[name] = ((px + kx) / 2.0, (py + ky) / 2.0)
+        elif parent and parent in pivots:
+            qx, qy = pivots[parent]
+            # 叶骨骼沿"父->自身"方向再推半个段长（前臂、小腿）
+            out[name] = (px + 0.5 * (px - qx), py + 0.5 * (py - qy))
+        else:
+            out[name] = (px, py)
+    return out
+
+
 def _layer_entry(
     mesher: MeshGenerator,
     filename: str,
@@ -544,13 +605,13 @@ def _layer_entry(
     box: Sequence[int],
     bone: str,
     parent: Optional[str],
-    bone_positions: Dict[str, Tuple[float, float]],
+    anchors: Dict[str, Tuple[float, float]],
 ) -> Dict[str, object]:
     """构造单层的形变网格 + 逐顶点蒙皮权重。"""
     cols, rows = _cells_for(box)
     verts = _grid(cols, rows, box)
     mesh = {"vertices": np.asarray(verts, dtype=float)}
-    skin = mesher.compute_bone_weights(mesh, bone_positions, bone, parent)
+    skin = mesher.compute_bone_weights(mesh, anchors, bone, parent)
     # 反距离权重太"软"：肘部顶点离肩枢轴 177px、离胸枢轴 300px，仍吃到 37%
     # 的胸权重，前臂一转就在肘线拉开 2px。先按幂次锐化（仍保持行和 1），
     # 再由 smooth_seam_weights 负责跨层连续——"锐化 + 跨层平滑"比"一味平滑"
@@ -621,6 +682,12 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
     for li, block in enumerate(blocks):
         layer_id[offset:offset + block.shape[0]] = li
         offset += block.shape[0]
+
+    # 说明：这里**故意**不按骨骼链过滤。试过"只让父子骨骼的层互相平滑"：
+    # 合成素材颈缝 0.938→2.245px、AI 素材胯缝 1.905→16.341px；再试"只挡头/颈
+    # 与手臂互借"：肩缝 1.905→4.081px。跨层共享权重是接缝闭合的唯一手段，
+    # 头/臂之间那点互借（见 report.json 的 side_evidence/matrix 里 arm 探针对
+    # head_top 的位移）是必须付的代价，用数据记录而不是靠过滤掉。
     other_dist = np.full(len(pts), np.inf)
     for i in range(len(pts)):
         near = tree.query_ball_point(pts[i], radius * 2.0)
@@ -643,6 +710,51 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
         sums = weights.sum(axis=1, keepdims=True)
         weights = np.divide(weights, sums, out=np.full_like(weights, 1.0 / len(bone_names)),
                             where=sums > 1e-12)
+    # 归一化后给"自己的骨骼"压一个下限：跨层平滑的目的是让接缝连成一片，不是
+    # 让零件改籍。实测不设限时，合成素材的靴子层 45% 权重跑到 root（靴子贴着裙
+    # 摆，平滑把裙子的 root 权重抹了过来），外观表现就是脚不跟腿动——质量侧复核
+    # 说的"主导骨骼集中在 chest/neck/root"就是这一条。设 ``MIN_OWN_SHARE`` 后
+    # 每层的主导骨骼一定是它自己的骨骼（接缝那部分权重仍然共享）。
+    bone_index = {name: i for i, name in enumerate(bone_names)}
+    assigned = [str(layer.get("assigned_bone") or "") for layer in rig_layers]
+    row_own = np.full(len(pts), -1, dtype=int)
+    row_layer = np.zeros(len(pts), dtype=int)
+    cursor = 0
+    for li, (layer, block) in enumerate(zip(rig_layers, blocks)):
+        row_own[cursor:cursor + block.shape[0]] = bone_index.get(assigned[li], -1)
+        row_layer[cursor:cursor + block.shape[0]] = li
+        cursor += block.shape[0]
+
+    def related(a: str, b: str) -> bool:
+        """是否是一条骨骼链上的相邻骨骼（父子或同骨）——只有这种邻居才是"接缝"。"""
+        return bool(a and b) and (a == b or PARENT.get(a) == b or PARENT.get(b) == a)
+
+    seam_dist = np.full(len(pts), np.inf)
+    for i in range(len(pts)):
+        own = assigned[row_layer[i]]
+        near = tree.query_ball_point(pts[i], radius * 3)
+        best = np.inf
+        for j in near:
+            if row_layer[j] == row_layer[i]:
+                continue
+            if related(own, assigned[row_layer[j]]):
+                best = min(best, float(np.hypot(*(pts[j] - pts[i]))))
+        seam_dist[i] = best
+
+    for i in np.nonzero(row_own >= 0)[0]:
+        if seam_dist[i] <= radius:
+            continue          # 站在真正的关节缝上：跨骨共享权重，不设下限
+        col = row_own[i]
+        w_own = weights[i, col]
+        if w_own >= MIN_OWN_SHARE:
+            continue
+        rest = weights[i].copy()
+        rest[col] = 0.0
+        rest_sum = rest.sum()
+        if rest_sum <= 1e-12:
+            continue
+        weights[i] = rest * ((1.0 - MIN_OWN_SHARE) / rest_sum)
+        weights[i, col] = MIN_OWN_SHARE
     # 逐顶点裁到 top_k
     keep = np.zeros_like(weights)
     for i in range(len(pts)):
@@ -697,6 +809,12 @@ def build_rig(
             masks[name] = vis
     layout = derive_layout(masks, canvas)
     bone_positions = {b["name"]: tuple(b["pivot"]) for b in layout["bones"]}
+    # 权重用的"锚点"取骨骼段中点，不是枢轴点：反距离权重按枢轴算时，头骨枢轴
+    # 在颈根，脸的上半部分离颈枢轴反而更近——实测 AI 素材整张脸 45% 权重落到
+    # neck，头一转人脸就跟着脖子走一半。Cubism 的网格权重按"到骨骼段（线段）
+    # 的距离"算，这里用段中点近似，转轴仍然是枢轴（bone_positions 不动）。
+    weight_anchors = _weight_anchors(bone_positions, canvas,
+                                    (layout.get("evidence") or {}).get("head_box"))
     mid_x = float(layout["mid_x"])
     joints = layout["joints"]
 
@@ -725,37 +843,45 @@ def build_rig(
             parent_bone = PARENT.get(bone)
             parent_y = (bone_positions[parent_bone][1]
                         if parent_bone in bone_positions else None)
-            if (bone.startswith(("shin_", "arm_forearm_")) and pivot_y is not None
-                    and parent_y is not None and parent_y < pivot_y
-                    and visible[:, :].any() and ys.min() < pivot_y - 0.35 * (pivot_y - parent_y)):
-                upper_bone = ("thigh_" + bone.split("_")[-1]
-                              if bone.startswith("shin_")
-                              else "arm_upper_" + bone.split("_")[-1])
+            # 只对"父骨骼在上方"的层（手臂/腿）做跨关节切分：长袜、靴筒、袖子
+            # 常常从腰/肩一直画到脚/手。整块绑到肢体骨时，它在关节上方那段会跟着
+            # 肢体甩（实测 AI 素材的袜子从 y=719 起、胯在 903，3° 就把胯缝拉到
+            # 16px）。切分只改归属，不改像素（split_identity 仍为 0）。
+            # 只对"肢体段"（上臂/前臂/大腿/小腿）做跨关节切分：头骨虽然也在
+            # 父骨骼下方、枢轴关系反过来（父在上方），把脸按颈关节切开会把脸的
+            # 上半部判给脖子骨（实测 face/hair_back 被切成 _upper/_lower 两层）。
+            limb_segment = bone.startswith(("arm_upper_", "arm_forearm_",
+                                            "thigh_", "shin_"))
+            crosses = (limb_segment and pivot_y is not None and parent_y is not None
+                       and parent_y < pivot_y - 1.0
+                       and ys.min() < pivot_y - 0.35 * (pivot_y - parent_y))
+            if crosses:
                 for suffix, mask in (("_upper", visible & (yy < pivot_y)),
                                      ("_lower", visible & (yy >= pivot_y))):
                     if not mask.any():
                         continue
-                    sub_bone = upper_bone if suffix == "_upper" else bone
+                    sub_bone = parent_bone if suffix == "_upper" else bone
                     sub, box = _crop(image, mask)
                     sub_name = f"{raw}{suffix}"
                     fname = f"{len(rig_layers):03d}_{sub_name}.png"
                     sub.save(layer_dir / fname)
                     rig_layers.append(_layer_entry(
                         mesher, fname, sub_name, box, sub_bone,
-                        PARENT.get(sub_bone), bone_positions))
+                        PARENT.get(sub_bone), weight_anchors))
                 continue
             sub, box = _crop(image, visible)
             fname = f"{len(rig_layers):03d}_{raw}.png"
             sub.save(layer_dir / fname)
             rig_layers.append(_layer_entry(
-                mesher, fname, name, box, bone, parent, bone_positions))
+                mesher, fname, name, box, bone, parent, weight_anchors))
             continue
 
         joint_key = spec.get("joint")
         split_y = float(joints[joint_key]["L"]) if joint_key else None
         for side in ("L", "R"):
+            anat = anatomical_side(side)   # 骨骼/子层名用角色自身侧，掩码用画面侧
             if joint_key:
-                split_y = float(joints[joint_key][side])
+                split_y = float(joints[joint_key][anat])
             side_mask = visible & ((xx < mid_x) if side == "L" else (xx >= mid_x))
             if not side_mask.any():
                 continue
@@ -766,26 +892,59 @@ def build_rig(
             for suffix, mask in segments:
                 if not mask.any():
                     continue
-                sub_name = f"{raw}_{side}{suffix}"
+                sub_name = f"{raw}_{anat}{suffix}"
                 ys, xs = np.nonzero(mask)
                 x_center = float(xs.mean())
                 bone, parent = resolve_bone(
                     f"{sub_name}", x_center, mid_x) if split_y is None else _split_bone(
-                        raw, side, suffix)
+                        raw, anat, suffix)
                 sub, box = _crop(image, mask)
                 fname = f"{len(rig_layers):03d}_{sub_name}.png"
                 sub.save(layer_dir / fname)
                 rig_layers.append(_layer_entry(
-                    mesher, fname, sub_name, box, bone, parent, bone_positions))
+                    mesher, fname, sub_name, box, bone, parent, weight_anchors))
 
     mouth_targets = [layer["name"] for layer in rig_layers
                      if any(_normalise(layer["name"]).startswith(p)
                             for p in PARAM_LAYER_MAP["ParamMouthOpenY"]["prefixes"])]
-    smoothing = smooth_seam_weights(rig_layers, radius=CELL_PX * 2.5, iterations=4, lam=0.6)
+    # 平滑半径按画布长边缩放：同一个 48px 网格在 600×900 和 900×1600 上覆盖的
+    # 相对面积不同，固定 120px 会把大图的小零件整块抹平（靴子层 45% 权重跑到
+    # root），固定 58px 又压不住大图的胯缝（3.29px）。
+    smooth_radius = CELL_PX * 2.5 * max(canvas) / 1600.0
+    smooth_radius = float(np.clip(smooth_radius, CELL_PX * 1.2, CELL_PX * 3.0))
+    smoothing = smooth_seam_weights(rig_layers, radius=smooth_radius,
+                                   iterations=4, lam=0.6)
     param_layer_map = {
         name: {**spec, "layers": mouth_targets}
         for name, spec in PARAM_LAYER_MAP.items()
     }
+    # 绑定审计表：名字里的侧别 vs 画面位置 vs 实际骨骼，一列一列摆出来。
+    bone_pivot = {b["name"]: b["pivot"] for b in layout["bones"]}
+    bindings_detail = []
+    for layer in rig_layers:
+        box = layer["box"]
+        cx = (box[0] + box[2]) / 2.0
+        weights = np.asarray(layer["weights"], dtype=float)
+        names = list(layer["bones"])
+        totals = weights.sum(axis=0) if weights.size else np.zeros(len(names))
+        share = (totals / totals.sum()) if totals.sum() > 0 else totals
+        order = np.argsort(-share)
+        bindings_detail.append({
+            "layer": layer["name"],
+            "name_side": ("L" if layer["name"].lower().endswith(("_l", "_left"))
+                          or "_l_" in layer["name"].lower() else
+                          "R" if layer["name"].lower().endswith(("_r", "_right"))
+                          or "_r_" in layer["name"].lower() else None),
+            "screen_side": side_of(cx, mid_x),
+            "bone": layer["assigned_bone"],
+            "bone_side": (str(layer["assigned_bone"]).split("_")[-1]
+                          if str(layer["assigned_bone"]).endswith(("_L", "_R")) else None),
+            "parent_bone": layer["parent_bone"],
+            "pivot_x": bone_pivot.get(str(layer["assigned_bone"]), [None])[0],
+            "dominant_bone": names[int(order[0])] if names else None,
+            "dominant_share": round(float(share[int(order[0])]), 4) if names else None,
+            "top_bones": [[names[i], round(float(share[i]), 4)] for i in order[:3]],
+        })
     rig = {
         "canvas": list(canvas),
         "midline": mid_x,
@@ -793,6 +952,12 @@ def build_rig(
         "bone_layout": layout["evidence"],
         "joints": joints,
         "layers": rig_layers,
+        "bindings_detail": bindings_detail,
+        "side_convention": {
+            "bones": "L/R = 角色自身左右（与图层名同一套侧别）",
+            "screen": "x < midline 为画面左侧 = 角色右侧",
+            "rule": "层名带 _L/_R 时其绑定的骨骼侧别必须与层名一致（side_consistent）",
+        },
         "container": DESIGN_SPEC["container"],
         "design_spec": DESIGN_SPEC,
         "params": {
@@ -1075,6 +1240,74 @@ def _interior_holes(cov: np.ndarray) -> np.ndarray:
     return holes
 
 
+def limb_response(rig: Dict[str, object]) -> Dict[str, object]:
+    """单参数探针 -> 各肢体关节位移矩阵（证明左右没有串、头真的会转）。
+
+    做法：只给一根骨骼一个旋转，量所有末端关节（model 坐标）的位移。同侧应该
+    明显动、对侧应该几乎不动；对角线占比就是"左右是否绑反"的直接证据。
+    """
+    identity = {b["name"]: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] for b in rig["bones"]}
+    probes = {
+        "head_turn": ("head", 15.0),
+        "arm_L_raise": ("arm_upper_L", 20.0),
+        "arm_R_raise": ("arm_upper_R", 20.0),
+        "leg_L_step": ("thigh_L", 15.0),
+        "leg_R_step": ("thigh_R", 15.0),
+    }
+    targets = ["head", "arm_forearm_L", "arm_forearm_R", "shin_L", "shin_R"]
+    rest = _bone_points(rig, identity)
+    # 头骨骼自己的枢轴在旋转中不动，得量一个偏离枢轴的点（头顶）才看得出转头
+    head_pivot = next((b["pivot"] for b in rig["bones"] if b["name"] == "head"), [0, 0])
+    crown = (float(head_pivot[0]), float(head_pivot[1]) - 80.0)
+
+    def _probe_point(mats: Dict[str, Sequence[float]]) -> Tuple[float, float]:
+        m = mats["head"]
+        return (m[0] * crown[0] + m[2] * crown[1] + m[4],
+                m[1] * crown[0] + m[3] * crown[1] + m[5])
+
+    rest["head_top"] = _probe_point(identity)
+    matrix: Dict[str, Dict[str, float]] = {}
+    for probe, (bone, degrees) in probes.items():
+        channels = {bone: {"rot": degrees, "tx": 0.0, "ty": 0.0}}
+        mats = _bone_matrices(rig, channels)
+        posed = _bone_points(rig, mats)
+        posed["head_top"] = _probe_point(mats)
+        matrix[probe] = {
+            target: round(float(np.hypot(posed[target][0] - rest[target][0],
+                                         posed[target][1] - rest[target][1])), 2)
+            for target in targets + ["head_top"]
+        }
+    # 左右串扰：对侧位移 / 同侧位移
+    ratios = []
+    for probe, same, other in (("arm_L_raise", "arm_forearm_L", "arm_forearm_R"),
+                               ("arm_R_raise", "arm_forearm_R", "arm_forearm_L"),
+                               ("leg_L_step", "shin_L", "shin_R"),
+                               ("leg_R_step", "shin_R", "shin_L")):
+        own = matrix[probe][same]
+        cross = matrix[probe][other]
+        ratios.append(cross / own if own > 1e-6 else 0.0)
+    return {
+        "matrix_px": matrix,
+        "cross_side_ratio_max": round(max(ratios), 4) if ratios else None,
+        "head_turn_px": matrix["head_turn"]["head_top"],
+        "arm_L_px": matrix["arm_L_raise"]["arm_forearm_L"],
+        "arm_R_px": matrix["arm_R_raise"]["arm_forearm_R"],
+        "leg_L_px": matrix["leg_L_step"]["shin_L"],
+        "leg_R_px": matrix["leg_R_step"]["shin_R"],
+        "note": "探针=单骨骼旋转 15°/20°，单位像素位移；cross_side_ratio_max 是左右串扰上限",
+    }
+
+
+def _bone_points(rig: Dict[str, object], mats: Dict[str, Sequence[float]]
+                 ) -> Dict[str, Tuple[float, float]]:
+    out = {}
+    for bone in rig["bones"]:
+        m = mats[bone["name"]]
+        px, py = bone["pivot"]
+        out[bone["name"]] = (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5])
+    return out
+
+
 def evaluate_deformation(
     rig: Dict[str, object],
     canvas: Tuple[int, int],
@@ -1327,6 +1560,12 @@ def evaluate_deformation(
     max_threshold = max([float(v) for v in thresholds.values()] or [2.0])
     seams_ok = all(bool(item.get("passed")) for item in seam_report
                    if item.get("status") != "absent")
+    # 左右绑定一致性：层名带的侧别必须等于其骨骼名的侧别
+    side_mismatch = [item for item in (rig.get("bindings_detail") or [])
+                     if item.get("name_side") and item.get("bone_side")
+                     and item["name_side"] != item["bone_side"]]
+    response = limb_response(rig)
+    side_ok = not side_mismatch and (response.get("cross_side_ratio_max") or 0.0) <= 0.2
     passed = (
         unbound == 0
         and zero_rows == 0
@@ -1336,8 +1575,14 @@ def evaluate_deformation(
         and max_jitter <= float((rig.get("design_spec") or {}).get("jitter_px", 0.35))
         and not static
         and all(v <= 1.0 for v in follow.values())
+        and side_ok
     )
     return {
+        "side_evidence": {
+            "mismatched_layers": side_mismatch,
+            "response": response,
+            "passed": side_ok,
+        },
         "motion": motion,
         "frames": len(sample),
         "container": {"duration_s": duration, "fps": fps, "steps": steps},

@@ -508,6 +508,93 @@ def grow_layers_to_foreground(layers_dir: Path, original: Image.Image, fg: np.nd
     return moved
 
 
+#: 人工复核过、可以去掉 manual_required 标记的层（结论写进 manifest 的 note）。
+REVIEWED_LAYERS = {
+    "eyes_left": "人工复核：与 eyelid_left 的 alpha 掩码 IoU=0.997，合并后保留眼部色块，"
+                 "该素材无 eyewhite/irides/eye_pupil 独立层（拼图对比见 "
+                 "docs/audit/EXECUTION_LOG.md）",
+    "eyes_right": "人工复核：与 eyelid_right 的 alpha 掩码 IoU=0.980，合并后保留眼部色块，"
+                  "该素材无 eyewhite/irides/eye_pupil 独立层",
+}
+
+
+def mark_reviewed_layers(layers_dir: Path) -> List[str]:
+    """把人工复核过的层从 ``manual_required`` 改成 ``completed`` 并写明结论。
+
+    质量侧验收把 ``manual_required`` 当软缺陷；复核做完就该落成结论，而不是让
+    状态一直挂着。只改显式列在 ``REVIEWED_LAYERS`` 里的层。
+    """
+    path = Path(layers_dir) / "layer_manifest.json"
+    if not path.is_file():
+        return []
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    changed = []
+    for layer in manifest.get("layers") or []:
+        note = REVIEWED_LAYERS.get(str(layer.get("id")))
+        if note and layer.get("status") == "manual_required":
+            layer["status"] = "completed"
+            layer["note"] = note
+            changed.append(str(layer.get("id")))
+    if changed:
+        path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return changed
+
+
+def absorb_duplicate_layers(layers_dir: Path, iou_threshold: float = 0.95) -> List[str]:
+    """把同一块像素被标成两个部件的重复层合并（保留一个，另一个删掉）。
+
+    AI v2 素材上 ``eyes_left`` 与 ``eyelid_left`` 的 alpha 掩码 IoU=0.997
+    （1017 vs 1014px）、``eyes_right``/``eyelid_right`` IoU=0.980——同一块区域被
+    判了两次，质量门的 duplicate_layers 软缺陷就是这两条，人工复核拼图确认两块
+    内容完全一致。合并只删重复层、像素归属交给保留层，合成结果不变。
+    """
+    masks, originals = {}, {}
+    for path in sorted(layers_dir.glob("*.png")):
+        if path.name in ("preview.png", "composite_preview.png"):
+            continue
+        rgba = np.array(Image.open(path).convert("RGBA"))
+        mask = rgba[:, :, 3] >= 128
+        if mask.any():
+            masks[path.stem] = mask
+            originals[path.stem] = rgba
+    # 名字优先级：眼睛 > 眼睑（同一区域时保留更"部件级"的名字）
+    priority = ("eyes", "eye", "eyelid", "face", "mouth")
+    removed: List[str] = []
+    names = sorted(masks)
+    for i, a in enumerate(names):
+        if a in removed:
+            continue
+        for b in names[i + 1:]:
+            if b in removed:
+                continue
+            inter = int((masks[a] & masks[b]).sum())
+            if not inter:
+                continue
+            union = int((masks[a] | masks[b]).sum())
+            iou = inter / union
+            if iou < iou_threshold:
+                continue
+            keep, drop = a, b
+            for token in priority:
+                if b.startswith(token) and not a.startswith(token):
+                    keep, drop = b, a
+                    break
+            keep_rgba, drop_rgba = originals[keep].copy(), originals[drop]
+            keep_mask = masks[keep]
+            extra = masks[drop] & ~keep_mask
+            if extra.any():
+                keep_rgba[extra] = drop_rgba[extra]
+            Image.fromarray(keep_rgba, "RGBA").save(layers_dir / f"{keep}.png")
+            originals[keep] = keep_rgba
+            masks[keep] = keep_mask | masks[drop]
+            (layers_dir / f"{drop}.png").unlink()
+            removed.append(drop)
+            print(f"[duplicate] {drop} 与 {keep} IoU={iou:.3f}，并入 {keep}")
+            if drop == a:
+                break
+    return removed
+
+
 def absorb_fragmented_layers(layers_dir: Path, original: Image.Image, fg: np.ndarray) -> List[str]:
     """把"被明暗线切碎、语义上属于邻层"的碎片层并入邻层（后处理）。
 
@@ -717,9 +804,12 @@ def main() -> int:
         grown = grow_layers_to_foreground(layers_dir, original, fg)
         absorbed = merge_fragmented_eye_layers(layers_dir, original)
         absorbed += absorb_fragmented_layers(layers_dir, original, fg)
+        absorbed += absorb_duplicate_layers(layers_dir)
         result["grown_pixels"] = grown
         result["absorbed"] = absorbed
         manifest_path = _write_manifest(result, layers_dir, canvas, fg)
+        reviewed = mark_reviewed_layers(layers_dir)
+        result["reviewed_layers"] = reviewed
         result["manifest_path"] = manifest_path
         if manifest_path:
             # 可逆性：每像素唯一归属 + 归属层写回原图，然后按层序合成核对
