@@ -48,14 +48,41 @@ PLAYER_DIR = ROOT / "tools" / "visual_player"
 # --------------------------------------------------------------------- 素材
 
 
-def ensure_assets(out: Path, force: bool = True) -> Tuple[Image.Image, Image.Image, Dict[str, np.ndarray]]:
+def ensure_assets(out: Path, force: bool = True, image_path: Optional[Path] = None,
+                  max_side: int = 1600) -> Tuple[Image.Image, Image.Image, Dict[str, np.ndarray]]:
     """生成（或复用）测试素材，返回 (原图, 透明图, 真值掩码)。
 
     默认**每次都重画**：素材是确定性代码生成的，重画没有额外成本，却能避免
     "改了 tools/visual_test_assets.py 但流水线还在用旧图"这种自欺。
+
+    ``image_path`` 给了就用外部立绘（例如图像生成技能产出的图）：此时**没有**
+    逐部件真值掩码，``truth`` 返回空字典，核对会退化成"只看归属/重叠/泄漏/缺陷"。
+    较长边超过 ``max_side`` 时先等比缩小——网页播放器用 Canvas2D 逐三角形贴图，
+    1440×2560 的原图会让每帧要画的三角形数翻几倍。
     """
-    need = force or not (out / "transparent.png").is_file() or not (out / "original.png").is_file()
     out.mkdir(parents=True, exist_ok=True)
+    if image_path is not None:
+        from core.utils.image_utils import cutout_by_silhouette
+
+        src = Image.open(image_path).convert("RGBA")
+        if max(src.size) > max_side:
+            k = max_side / max(src.size)
+            src = src.resize((max(1, round(src.width * k)), max(1, round(src.height * k))),
+                             Image.LANCZOS)
+            print(f"素材: 外部图缩放到 {src.width}×{src.height}（长边 ≤ {max_side}）")
+        src.save(out / "original.png")
+        cutout_by_silhouette(src).save(out / "transparent.png")
+        meta = {
+            "source": str(image_path),
+            "canvas": list(src.size),
+            "note": "外部生成立绘：无逐部件真值掩码，核对只含归属/重叠/泄漏/质量门缺陷",
+        }
+        (out / "assets_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return (Image.open(out / "original.png").convert("RGB"),
+                Image.open(out / "transparent.png").convert("RGBA"), {})
+
+    need = force or not (out / "transparent.png").is_file() or not (out / "original.png").is_file()
     if need:
         sheet = visual_test_assets.build()
         sheet.image.save(out / "original.png")
@@ -231,11 +258,14 @@ def main() -> int:
     ap.add_argument("--out", default="output/visual_test_20261215")
     ap.add_argument("--serve", type=int, default=None, help="启动本地 HTTP 服务的端口")
     ap.add_argument("--skip-layers", action="store_true", help="复用已有分层结果，只重建 rig/播放器")
+    ap.add_argument("--image", default=None, help="用外部立绘替换自生成素材（无逐部件真值）")
+    ap.add_argument("--max-side", type=int, default=1600, help="外部立绘的长边上限")
     args = ap.parse_args()
 
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    original, transparent, truth = ensure_assets(out)
+    original, transparent, truth = ensure_assets(
+        out, image_path=Path(args.image) if args.image else None, max_side=args.max_side)
     canvas = original.size
     fg = np.array(transparent)[:, :, 3] > 0
     print(f"素材: {canvas[0]}×{canvas[1]}，角色可见像素 {int(fg.sum())}，部件真值 {len(truth)} 个")

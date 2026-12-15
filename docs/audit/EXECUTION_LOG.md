@@ -577,3 +577,17 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 回归 | `pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → **107 passed + 4 subtests**（`test_self_split.py` 17→20 项：脸层补洞、细长肤色→arms、暖色嘴→mouth、非暖色小块不判嘴）；`cd api && go test -count=1 ./...` 全 ok；`cd web && npx tsc --noEmit` 退出 0 |
 | 未提交 | 只保留本地工作区改动；未触碰 moc3 编译器、Cubism 官方 Core 验收链路、许可清单、自动更新与发版流程 |
 | 残留 | ① 眉毛 recall 仅 0.5（12px 细条被描线障碍带从上下各吃掉 2~3px）；② `isnet` 列全部是 HSV 兜底掩码，真实权重路径未验；③ per-part recall 对"被合成器拆开的部件"天然偏低（arms 拆成上/前臂、裙拆成 skirt_inner/skirt_hem），只有 precision 与缺陷数可横向比；④ KMeans 无部件语义，仅作覆盖对照；⑤ 网页渲染是 Canvas2D（每格两三角形），4K 或更细网格未做性能验证；⑥ 未做骨骼权重的人工美术签核 |
+
+## 2026-12-15 · 图像生成素材替换合成素材 + 浏览器实跑（未提交）
+
+- **素材来源（技能与参数）**：平台内置 `GenerateImage`（`image_size=portrait_16_9` → 1440×2560，工具无 seed 参数，故无种子可记；落盘 jpg）。三轮提示词与淘汰原因见 `output/visual_test_gen_20261215/asset_source.json`；采用 `character_v2.jpg`（酒红裙/浅灰袜/白 T/藏蓝发，各部件不同色，A-pose 手臂离躯干），缩到 900×1600 再分层。原图 `output/visual_test_gen_20261215/original.png`，透明图 `transparent.png`（`cutout_by_silhouette` 去背，右下角 "AI生成" 水印在角色外，孤岛过滤后不计前景）。
+- **分层（`self_split`）**：35 部件 / 归属率 0.976 / 真实重叠 25828px / 轮廓外泄漏 0px / 质量门缺陷 **8**（全部是 fragmentation：AI 图的眼内高光与袖口明暗把连通域切碎）。`isnet` 路径（HSV 兜底）37 部件 / 0.9683 / 缺陷 2；`kmeans` 10 层 / 0.9995 / 无部件语义。
+- **为生成素材修的两处分层缺陷**：
+  1. **腰线只按比例推**（下巴 + 0.42×下半身）在生成素材上落到 56% 身位，而裙腰在 44.6%，整条裙子被判进 `clothes_top`、`clothes_bottom` 缺失。新增 `_waist_from_clothing`：在中轴窄带里找"上衣→下装"的持续换色行，只接受比比例公式更靠上的结果；拿不到就退回比例。三套素材实测：生成素材 713（换色行）/ 合成素材 560（比例，未动）/ demo 348（换色行）。
+  2. **脸层没包住五官**：分割脸掩码只是"可见皮肤"，眼层 amodal 之后比脸还高（眼 378 起、脸 392 起）→ 质量门报 `eyes/nose 0.00 在 face 内`。合成器现在把五官区并回 `FACE_PARTS` 掩码（配合上一轮的 `_fill_holes`），缺陷 11→8。
+- **骨架与运动**：13 骨（root/spine/chest/neck/head/上臂/前臂×2/大腿/小腿×2）不变，35 个形变层，拆层合成 xor 0px；网格 `CELL_PX` 60→80（三角形数降下来，900×1600 从 ~40fps 提到 ~45fps）。
+- **播放器修复（浏览器里跑出来的）**：① 动作下拉被塞进不存在的预设时，状态行读 `label` 抛异常 → rAF 静默死掉（时间冻在 2.45s、滑杆全失灵）；现在 `frame` 包 try/catch 并把错误显示在状态行，label 也做了兜底。② **速度滑杆原来直接乘在相位上**，改速度会让姿态瞬移；改成乘 `dt`（播放倍率），实测 2× 时时间推进 2.01x、0.2× 时 0.21x。③ 切换动作无过渡 → 加 0.35s 交叉淡入（按墙钟，暂停时也生效），关节位移实测 20ms 内 0.39px（切换前 12.5% 像素跳变）。④ "棋盘格"背景原来只是 `clearRect`（等于透明），现在真的画格。⑤ 补 `favicon` 消除 404。
+- **浏览器实测（CDP 驱动真实 Chrome，22 项断言）**：生成素材 `http://127.0.0.1:8778/` **22/22 PASS**；合成素材 `http://127.0.0.1:8777/` **22/22 PASS**（60fps）。覆盖：控制台无报错、图层顺序、无透底、播放/暂停、五个动作画面各不相同、切换无跳变（0.39px）、速度/幅度滑杆、逐层显隐（全隐后角色像素 0）、骨架叠加、网格叠加、四种背景、FPS 稳定（生成素材 41~46fps，合成素材 60fps）、头/臂/腿关节确有位移（head 4.1px、前臂 8.7px/7.6px）。
+- **截图**：`output/visual_test_gen_20261215/screenshots/`（01_initial、02_paused、03_motion_*、05_hidden_features、06_grid、07_bg_*、result.json）、`output/visual_test_20261215/screenshots/`。
+- **回归**：`pytest core/segment_engine -q` 63 passed；合成素材分层仍为 37 部件 / 0.9877 / 缺陷 0（腰线改动未影响）。
+- **残留**：生成素材的质量门缺陷 8 条全是 fragmentation（眼内高光、袖口明暗），归属率 0.976 低于合成素材的 0.9877；`isnet` 仍是 HSV 兜底；KMeans 无部件语义；播放器 45fps 左右（Canvas2D 逐三角形）；水印未去除（在角色外）。未提交、未推送。

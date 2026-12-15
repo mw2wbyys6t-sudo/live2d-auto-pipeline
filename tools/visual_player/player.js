@@ -28,6 +28,7 @@
     showGrid: false,
     bg: 'checker',
     visible: new Map(),
+    blend: null,      // {from, start}：动作切换的交叉淡入
     fps: 0,
   };
 
@@ -58,9 +59,9 @@
 
   // ------------------------------------------------------------ 动作求值
 
-  /** 把当前动作组合求值成 {bone: {rot, tx, ty}}（rot 为度）。 */
-  function channelsAt(rig, t) {
-    const preset = rig.motion_presets[state.motion];
+  /** 把某个动作组合求值成 {bone: {rot, tx, ty}}（rot 为度）。 */
+  function channelsFor(rig, key, t) {
+    const preset = rig.motion_presets[key];
     const parts = (preset && preset.parts) || [];
     const out = Object.create(null);
     for (const part of parts) {
@@ -69,10 +70,31 @@
         const acc = out[bone] || (out[bone] = { rot: 0, tx: 0, ty: 0 });
         for (const ch of Object.keys(def[bone])) {
           const cfg = def[bone][ch];
-          const phase = 2 * Math.PI * (cfg.freq * state.speed * t + (cfg.phase || 0));
+          const phase = 2 * Math.PI * (cfg.freq * t + (cfg.phase || 0));
           acc[ch] += (cfg.amp || 0) * state.amp * Math.sin(phase);
         }
       }
+    }
+    return out;
+  }
+
+  /** 切换动作时在 ``BLEND_SEC`` 内把旧姿态淡出、新姿态淡入，避免瞬间跳变。 */
+  function channelsAt(rig, t) {
+    const cur = channelsFor(rig, state.motion, t);
+    if (!state.blend) return cur;
+    const w = Math.min(1, (performance.now() - state.blend.start) / (BLEND_SEC * 1000));
+    if (w >= 1) {
+      state.blend = null;
+      return cur;
+    }
+    const prev = channelsFor(rig, state.blend.from, t);
+    const out = Object.create(null);
+    const bones = new Set([...Object.keys(prev), ...Object.keys(cur)]);
+    const mix = (a, b) => a * (1 - w) + b * w;
+    for (const bone of bones) {
+      const a = prev[bone] || { rot: 0, tx: 0, ty: 0 };
+      const b = cur[bone] || { rot: 0, tx: 0, ty: 0 };
+      out[bone] = { rot: mix(a.rot, b.rot), tx: mix(a.tx, b.tx), ty: mix(a.ty, b.ty) };
     }
     return out;
   }
@@ -138,6 +160,7 @@
   // ------------------------------------------------------------ 绘制
 
   const SEAM = 0.6;   // 三角形外扩像素：抵消 clip 的抗锯齿缝
+  const BLEND_SEC = 0.35;  // 动作切换的交叉淡入时长（秒）
 
   /** 把源图上的三角形 (s0,s1,s2) 贴到目标三角形 (d0,d1,d2)。 */
   function drawTriangle(img, s0, s1, s2, d0, d1, d2) {
@@ -287,9 +310,23 @@
   function frame(now) {
     const rig = state.rig;
     if (!rig) return;
+    try {
+      frameOnce(rig, now);
+    } catch (err) {
+      // 一帧画挂掉不能让整个循环静默死掉：之前动作下拉被塞进一个不存在的预设时，
+      // 状态行读 label 抛异常，rAF 从此不再排队，画面定格、时间不走、速度/幅度
+      // 滑杆全"失灵"（实测：切到 leg_sway 后 time 冻在 2.45，画布再也不更新）。
+      state.pausedByError = String(err && err.message ? err.message : err);
+      statusEl.textContent = `渲染出错：${state.pausedByError}`;
+      return;
+    }
+    requestAnimationFrame(frame);
+  }
+
+  function frameOnce(rig, now) {
     const dt = frame.last ? Math.min(0.05, (now - frame.last) / 1000) : 0;
     frame.last = now;
-    if (state.playing) state.time += dt;
+    if (state.playing) state.time += dt * state.speed;
 
     const channels = channelsAt(rig, state.time);
     const mats = boneMatrices(rig, channels);
@@ -303,11 +340,11 @@
 
     const fps = dt > 0 ? 1 / dt : 0;
     state.fps = state.fps ? state.fps * 0.9 + fps * 0.1 : fps;
+    const preset = rig.motion_presets[state.motion];
     statusEl.textContent =
       `${state.playing ? '播放中' : '已暂停'}  ${state.fps.toFixed(0)} fps\n` +
-      `动作 ${rig.motion_presets[state.motion].label} · 时间 ${state.time.toFixed(2)}s\n` +
+      `动作 ${preset ? preset.label : state.motion} · 时间 ${state.time.toFixed(2)}s\n` +
       `层 ${rig.layers.length} · 骨 ${rig.bones.length}`;
-    requestAnimationFrame(frame);
   }
 
   // ------------------------------------------------------------ UI
@@ -367,7 +404,10 @@
     }
     state.motion = rig.motion_presets[state.motion] ? state.motion : Object.keys(rig.motion_presets)[0];
     motionSel.value = state.motion;
-    motionSel.addEventListener('change', () => { state.motion = motionSel.value; });
+    motionSel.addEventListener('change', () => {
+      state.blend = { from: state.motion, start: performance.now() };
+      state.motion = motionSel.value;
+    });
 
     document.getElementById('play').addEventListener('click', togglePlay);
     document.getElementById('skeleton').addEventListener('change', (e) => {
@@ -408,6 +448,7 @@
       speedOut.textContent = '1.00×';
       ampOut.textContent = '1.00×';
       state.motion = 'all';
+      state.blend = null;
       motionSel.value = 'all';
       state.showSkeleton = true;
       state.showGrid = false;

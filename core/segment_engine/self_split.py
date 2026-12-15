@@ -270,7 +270,7 @@ class SelfSplitSegmenter:
 
         barrier = _edge_barrier(rgb, self.edge_dilate)
         labels, comps = _components(fg_mask & ~barrier, rgb)
-        geometry = _Geometry(anchors, fg_mask)
+        geometry = _Geometry(anchors, fg_mask, rgb)
         merged, labels = _merge_specks(
             labels, comps,
             min_px=max(MIN_COMPONENT_PX, int(fg_mask.sum() * self.min_component_ratio)),
@@ -819,10 +819,47 @@ def _grow_to_fg(
 # ------------------------------------------------------------------ geometry
 
 
+def _waist_from_clothing(rgb: np.ndarray, fg: np.ndarray, chin_y: int,
+                         fg_bottom: int, mid_x: float) -> Optional[int]:
+    """身体中轴的服装换色行（上衣→下装）当作腰线；拿不到返回 ``None``。
+
+    只在中轴一条窄带里看颜色，避免被外伸的手臂/裙摆影响；要求换色后**持续**
+    保持新颜色（≥60% 的行），否则（印花、口袋、阴影）不算腰线。
+    """
+    span = max(1, int(fg_bottom) - int(chin_y))
+    lo = int(chin_y) + int(span * 0.12)
+    hi = int(chin_y) + int(span * 0.62)
+    if hi <= lo + 8:
+        return None
+    half = max(6, int(rgb.shape[1] * 0.04))
+    x0 = max(0, int(mid_x) - half)
+    x1 = min(rgb.shape[1], int(mid_x) + half)
+    colors: List[Optional[np.ndarray]] = []
+    for y in range(lo, hi + 1):
+        band = rgb[y, x0:x1].astype(np.float32)
+        mask = fg[y, x0:x1]
+        colors.append(band[mask].mean(axis=0) if int(mask.sum()) >= 3 else None)
+    torso = [c for c in colors[:8] if c is not None]
+    if len(torso) < 4:
+        return None
+    base = np.median(np.asarray(torso), axis=0)
+    differs = [c is not None and float(np.linalg.norm(c - base)) > 45.0 for c in colors]
+    run = 0
+    for i, hit in enumerate(differs):
+        run = run + 1 if hit else 0
+        if run >= 4:
+            cut = lo + i - 3
+            tail = differs[i - 3:]
+            if sum(tail) < 0.6 * len(tail):
+                return None
+            return cut
+    return None
+
+
 class _Geometry:
     """从脸框/眼/嘴锚点与前景范围推出的几何先验（全部相对图幅）。"""
-
-    def __init__(self, anchors: "face_detect.FaceAnchors", fg: np.ndarray) -> None:
+    def __init__(self, anchors: "face_detect.FaceAnchors", fg: np.ndarray,
+                 rgb: Optional[np.ndarray] = None) -> None:
         h, w = fg.shape
         self.width = w
         self.height = h
@@ -844,8 +881,22 @@ class _Geometry:
         self.fg_bottom = int(rows.max()) if rows.size else h - 1
         self.body_h = max(1, self.fg_bottom - self.fg_top)
 
-        # 腰线：下巴以下到全身 65% 之间，取身体中轴非肤色像素的换色最大跳变。
+        # 腰线：优先取"身体中轴的服装换色行"（上衣→下装），拿不到才退回比例公式。
+        # 纯比例（下巴 + 0.42×下半身）只在 Q 版自生成素材上对得上（=50.7% 身位）；
+        # 图像生成素材的裙腰在 44.6% 身位，公式算出 56%，整条裙子因此被判成"腰线以上"，
+        # 归到 clothes_top，clothes_bottom 直接缺失（实测 defects 10）。
         self.waist_y = self.chin_y + int((self.fg_bottom - self.chin_y) * 0.42)
+        if rgb is not None:
+            found = _waist_from_clothing(rgb, fg, self.chin_y, self.fg_bottom, self.mid_x)
+            # 只接受"比比例公式更靠上"的换色行：公式偏低时（下装被算成上衣）换色行
+            # 会明显在上面；而把腰线往下挪一截没有任何证据支撑，宁可不改。
+            if found is not None and int(found) < self.waist_y - int(0.03 * self.body_h):
+                self.waist_y = int(found)
+                self.waist_source = "clothing_boundary"
+            else:
+                self.waist_source = "proportion"
+        else:
+            self.waist_source = "proportion"
 
     def head_region(self, comp: _Comp) -> bool:
         _, y0, _, y1 = comp.bbox

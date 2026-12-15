@@ -131,7 +131,7 @@ MOTION_PRESETS: Dict[str, Dict[str, object]] = {
 }
 
 #: 形变网格的目标格边长（像素）：越小越平滑，代价是网页每帧的三角形数量。
-CELL_PX = 60
+CELL_PX = 80
 
 
 def _normalise(name: str) -> str:

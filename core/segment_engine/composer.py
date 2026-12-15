@@ -498,6 +498,15 @@ class LayerComposer:
                 face_features |= np.asarray(m, dtype=bool)
         if face_features.any() and self.FEATURE_ERASE_MARGIN > 0:
             face_features = self._dilate(face_features, self.FEATURE_ERASE_MARGIN)
+        # 脸层必须**包住**五官：分割给出的脸掩码只是"可见皮肤"，描线/箔发压住的那几行
+        # 不在里面，于是五官层（amodal 之后还会往被遮方向长）跑到了脸外面
+        # （实测图像生成素材：眼层 bbox 从 378 起、脸从 392 起 → 质量门报
+        # eyes 0.00 落在 face 内）。把五官区并回脸掩码，配合下面的 _fill_holes 一起
+        # 兑现"脸层是完整皮肤底"的约定。
+        if face_features.any():
+            for _name in self.FACE_PARTS:
+                if _name in part_masks:
+                    part_masks[_name] = np.asarray(part_masks[_name], dtype=bool) | face_features
 
         layers: Dict[str, Dict] = {}
         for part, mask in part_masks.items():
