@@ -258,7 +258,19 @@
     const h = canvas.height;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    if (state.bg === 'white') {
+    if (state.bg === 'checker') {
+      // 棋盘格必须真的画出来：只 clearRect 时画布是透明的，"棋盘"和"透明"看起来
+      // 一样，也就分不清"角色没画上去"和"背景是透明的"。
+      const s = 16;
+      ctx.fillStyle = '#3a4150';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#2b303a';
+      for (let y = 0; y < h; y += s) {
+        for (let x = ((y / s) % 2) * s; x < w; x += s * 2) {
+          ctx.fillRect(x, y, s, s);
+        }
+      }
+    } else if (state.bg === 'white') {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, w, h);
     } else if (state.bg === 'dark') {
@@ -444,6 +456,15 @@
       `形变层 ${rig.layers.length} 个；权重由 compute_bone_weights 生成，` +
       `每顶点最多两根骨骼混合。来源后端：${rig.source_prefix}。`;
     document.getElementById('play').textContent = state.playing ? '暂停' : '播放';
+    // 自动化测试探针：让 CDP 能直接读到时间/骨骼关节点，而不是只靠"看截图"。
+    state.jointProbe = () => {
+      const ch = channelsAt(rig, state.time);
+      const mats = boneMatrices(rig, ch);
+      const out = {};
+      for (const b of rig.bones) out[b.name] = apply(mats[b.name], b.pivot[0], b.pivot[1]);
+      return out;
+    };
+    window.__player = state;
     requestAnimationFrame(frame);
   }
 
