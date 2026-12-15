@@ -1,0 +1,451 @@
+/* 分层 + 骨架 + 运动 测试页
+ *
+ * 数据全部来自同目录的 rig.json（由 tools/visual_rig.py 导出）：
+ *   bones:  [{name, parent, pivot}]            —— root/脊柱/头/上臂/前臂/大腿/小腿
+ *   layers: [{src, box, cols, rows, bones, weights}] —— 形变网格 + 逐顶点蒙皮权重
+ *   motions / motion_presets                    —— 动作曲线与组合
+ *
+ * 每帧做的事：
+ *   1. 按动作曲线求各骨骼通道值（旋转/平移），用父先子后的顺序做正向运动学；
+ *   2. 每个图层把「网格格点」用线性混合蒙皮（LBS）变换到当前姿态；
+ *   3. 每个格子拆成两个三角形，用 canvas 的 clip + setTransform 做纹理映射。
+ *
+ * 权重不自造：Python 侧直接调 live2d_builder.mesh.generator.compute_bone_weights，
+ * 与 moc3 参数键形用的是同一套「所属骨骼 + 父骨骼、按枢轴距离倒数加权」。
+ */
+(() => {
+  'use strict';
+
+  const state = {
+    rig: null,
+    images: new Map(),
+    playing: true,
+    time: 0,
+    speed: 1,
+    amp: 1,
+    motion: 'all',
+    showSkeleton: true,
+    showGrid: false,
+    bg: 'checker',
+    visible: new Map(),
+    fps: 0,
+  };
+
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+  const statusEl = document.getElementById('status');
+  const layerList = document.getElementById('layers');
+  const boneList = document.getElementById('bones');
+  const noteEl = document.getElementById('note');
+
+  // ------------------------------------------------------------ 矩阵工具
+
+  /** 2×3 仿射矩阵 [a,b,c,d,e,f]：x' = a·x + c·y + e，y' = b·x + d·y + f。 */
+  function mul(m, n) {
+    return [
+      m[0] * n[0] + m[2] * n[1],
+      m[1] * n[0] + m[3] * n[1],
+      m[0] * n[2] + m[2] * n[3],
+      m[1] * n[2] + m[3] * n[3],
+      m[0] * n[4] + m[2] * n[5] + m[4],
+      m[1] * n[4] + m[3] * n[5] + m[5],
+    ];
+  }
+
+  function apply(m, x, y) {
+    return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  }
+
+  // ------------------------------------------------------------ 动作求值
+
+  /** 把当前动作组合求值成 {bone: {rot, tx, ty}}（rot 为度）。 */
+  function channelsAt(rig, t) {
+    const preset = rig.motion_presets[state.motion];
+    const parts = (preset && preset.parts) || [];
+    const out = Object.create(null);
+    for (const part of parts) {
+      const def = rig.motions[part] || {};
+      for (const bone of Object.keys(def)) {
+        const acc = out[bone] || (out[bone] = { rot: 0, tx: 0, ty: 0 });
+        for (const ch of Object.keys(def[bone])) {
+          const cfg = def[bone][ch];
+          const phase = 2 * Math.PI * (cfg.freq * state.speed * t + (cfg.phase || 0));
+          acc[ch] += (cfg.amp || 0) * state.amp * Math.sin(phase);
+        }
+      }
+    }
+    return out;
+  }
+
+  /** 正向运动学：父先子后，得到每根骨骼的 world 矩阵。 */
+  function boneMatrices(rig, channels) {
+    const mats = Object.create(null);
+    for (const bone of rig.bones) {
+      const ch = channels[bone.name] || { rot: 0, tx: 0, ty: 0 };
+      const [px, py] = bone.pivot;
+      const rad = (ch.rot || 0) * Math.PI / 180;
+      let local;
+      if (rad) {
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        // 绕自身枢轴旋转，再叠加平移（平移是骨骼局部的位移，用于呼吸起伏）
+        local = [c, s, -s, c, px - c * px + s * py + (ch.tx || 0), py - s * px - c * py + (ch.ty || 0)];
+      } else {
+        local = [1, 0, 0, 1, ch.tx || 0, ch.ty || 0];
+      }
+      mats[bone.name] = bone.parent ? mul(mats[bone.parent], local) : local;
+    }
+    return mats;
+  }
+
+  // ------------------------------------------------------------ 蒙皮
+
+  /** 线性混合蒙皮：把一层网格的格点按权重摊到所属/父骨骼上。 */
+  function deformLayer(layer, mats) {
+    const box = layer.box;
+    const x0 = box[0];
+    const y0 = box[1];
+    const x1 = box[2];
+    const y1 = box[3];
+    const cols = layer.cols;
+    const rows = layer.rows;
+    const names = layer.bones;
+    const weights = layer.weights;
+    const pts = new Array((cols + 1) * (rows + 1));
+    let vi = 0;
+    for (let j = 0; j <= rows; j++) {
+      const ry = y0 + (y1 - y0) * (j / rows);
+      for (let i = 0; i <= cols; i++) {
+        const rx = x0 + (x1 - x0) * (i / cols);
+        const w = weights[vi] || [1];
+        let x = 0;
+        let y = 0;
+        for (let k = 0; k < names.length; k++) {
+          const wk = w[k] || 0;
+          if (!wk) continue;
+          const m = mats[names[k]];
+          if (!m) continue;
+          x += wk * (m[0] * rx + m[2] * ry + m[4]);
+          y += wk * (m[1] * rx + m[3] * ry + m[5]);
+        }
+        pts[vi] = [x, y];
+        vi++;
+      }
+    }
+    return pts;
+  }
+
+  // ------------------------------------------------------------ 绘制
+
+  const SEAM = 0.6;   // 三角形外扩像素：抵消 clip 的抗锯齿缝
+
+  /** 把源图上的三角形 (s0,s1,s2) 贴到目标三角形 (d0,d1,d2)。 */
+  function drawTriangle(img, s0, s1, s2, d0, d1, d2) {
+    const den = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
+    if (Math.abs(den) < 1e-9) return;
+    const a = ((d1[0] - d0[0]) * (s2[1] - s0[1]) - (d2[0] - d0[0]) * (s1[1] - s0[1])) / den;
+    const b = ((d1[1] - d0[1]) * (s2[1] - s0[1]) - (d2[1] - d0[1]) * (s1[1] - s0[1])) / den;
+    const c = ((d2[0] - d0[0]) * (s1[0] - s0[0]) - (d1[0] - d0[0]) * (s2[0] - s0[0])) / den;
+    const d = ((d2[1] - d0[1]) * (s1[0] - s0[0]) - (d1[1] - d0[1]) * (s2[0] - s0[0])) / den;
+    const e = d0[0] - a * s0[0] - c * s0[1];
+    const f = d0[1] - b * s0[0] - d * s0[1];
+
+    // 目标三角形沿质心外扩，避免三角形之间出现 1px 透明缝
+    const cx = (d0[0] + d1[0] + d2[0]) / 3;
+    const cy = (d0[1] + d1[1] + d2[1]) / 3;
+    const grow = (p) => {
+      const vx = p[0] - cx;
+      const vy = p[1] - cy;
+      const len = Math.hypot(vx, vy) || 1;
+      const k = (len + SEAM) / len;
+      return [cx + vx * k, cy + vy * k];
+    };
+    const q0 = grow(d0);
+    const q1 = grow(d1);
+    const q2 = grow(d2);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(q0[0], q0[1]);
+    ctx.lineTo(q1[0], q1[1]);
+    ctx.lineTo(q2[0], q2[1]);
+    ctx.closePath();
+    ctx.clip();
+    ctx.setTransform(a, b, c, d, e, f);
+    ctx.drawImage(img, 0, 0);
+    ctx.restore();
+  }
+
+  function drawLayer(layer, mats) {
+    const img = state.images.get(layer.src);
+    if (!img || !img.complete) return;
+    const pts = deformLayer(layer, mats);
+    const cols = layer.cols;
+    const rows = layer.rows;
+    const bx = layer.box[0];
+    const by = layer.box[1];
+    const bw = layer.box[2] - layer.box[0];
+    const bh = layer.box[3] - layer.box[1];
+    const sx = (i) => bx + (bw * i) / cols - bx;   // 源图坐标（图层 PNG 已裁到 box）
+    const sy = (j) => by + (bh * j) / rows - by;
+
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < cols; i++) {
+        const i0 = j * (cols + 1) + i;
+        const i1 = i0 + 1;
+        const i2 = i0 + cols + 2;
+        const i3 = i0 + cols + 1;
+        const p0 = pts[i0];
+        const p1 = pts[i1];
+        const p2 = pts[i2];
+        const p3 = pts[i3];
+        const u0 = sx(i);
+        const u1 = sx(i + 1);
+        const v0 = sy(j);
+        const v1 = sy(j + 1);
+        drawTriangle(img, [u0, v0], [u1, v0], [u1, v1], p0, p1, p2);
+        drawTriangle(img, [u0, v0], [u1, v1], [u0, v1], p0, p2, p3);
+
+        if (state.showGrid) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(110,168,255,.35)';
+          ctx.lineWidth = 0.6;
+          ctx.beginPath();
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.lineTo(p1[0], p1[1]);
+          ctx.lineTo(p2[0], p2[1]);
+          ctx.lineTo(p3[0], p3[1]);
+          ctx.closePath();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+  }
+
+  function drawSkeleton(rig, mats) {
+    ctx.save();
+    ctx.lineWidth = 2;
+    for (const bone of rig.bones) {
+      const m = mats[bone.name];
+      if (!m) continue;
+      const self = apply(m, bone.pivot[0], bone.pivot[1]);
+      if (bone.parent) {
+        const pm = mats[bone.parent];
+        const parentBone = rig.bones.find((b) => b.name === bone.parent);
+        if (pm && parentBone) {
+          const from = apply(pm, parentBone.pivot[0], parentBone.pivot[1]);
+          ctx.strokeStyle = 'rgba(110,168,255,.85)';
+          ctx.beginPath();
+          ctx.moveTo(from[0], from[1]);
+          ctx.lineTo(self[0], self[1]);
+          ctx.stroke();
+        }
+      }
+      ctx.fillStyle = bone.parent ? '#ffd166' : '#ff6b6b';
+      ctx.beginPath();
+      ctx.arc(self[0], self[1], bone.parent ? 4 : 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(232,235,242,.9)';
+      ctx.font = '11px system-ui, sans-serif';
+      ctx.fillText(bone.name, self[0] + 6, self[1] - 5);
+    }
+    ctx.restore();
+  }
+
+  function paintBackground() {
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (state.bg === 'white') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+    } else if (state.bg === 'dark') {
+      ctx.fillStyle = '#141821';
+      ctx.fillRect(0, 0, w, h);
+    } else if (state.bg === 'original') {
+      const img = state.images.get('original.png');
+      if (img && img.complete) ctx.drawImage(img, 0, 0);
+    }
+  }
+
+  // ------------------------------------------------------------ 主循环
+
+  function frame(now) {
+    const rig = state.rig;
+    if (!rig) return;
+    const dt = frame.last ? Math.min(0.05, (now - frame.last) / 1000) : 0;
+    frame.last = now;
+    if (state.playing) state.time += dt;
+
+    const channels = channelsAt(rig, state.time);
+    const mats = boneMatrices(rig, channels);
+
+    paintBackground();
+    for (const layer of rig.layers) {
+      if (state.visible.get(layer.name) === false) continue;
+      drawLayer(layer, mats);
+    }
+    if (state.showSkeleton) drawSkeleton(rig, mats);
+
+    const fps = dt > 0 ? 1 / dt : 0;
+    state.fps = state.fps ? state.fps * 0.9 + fps * 0.1 : fps;
+    statusEl.textContent =
+      `${state.playing ? '播放中' : '已暂停'}  ${state.fps.toFixed(0)} fps\n` +
+      `动作 ${rig.motion_presets[state.motion].label} · 时间 ${state.time.toFixed(2)}s\n` +
+      `层 ${rig.layers.length} · 骨 ${rig.bones.length}`;
+    requestAnimationFrame(frame);
+  }
+
+  // ------------------------------------------------------------ UI
+
+  function togglePlay() {
+    state.playing = !state.playing;
+    document.getElementById('play').textContent = state.playing ? '暂停' : '播放';
+  }
+
+  function buildLayerList(rig) {
+    layerList.innerHTML = '';
+    for (const layer of rig.layers) {
+      const li = document.createElement('li');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = true;
+      cb.addEventListener('change', () => state.visible.set(layer.name, cb.checked));
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = layer.name;
+      const bone = document.createElement('span');
+      bone.className = 'bone';
+      bone.textContent = layer.bones.join('+');
+      li.append(cb, name, bone);
+      layerList.appendChild(li);
+      state.visible.set(layer.name, true);
+    }
+    document.getElementById('layer-count').textContent = rig.layers.length;
+
+    document.querySelectorAll('[data-layers]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const show = btn.dataset.layers === 'all';
+        layerList.querySelectorAll('input[type="checkbox"]').forEach((cb, i) => {
+          cb.checked = show;
+          state.visible.set(rig.layers[i].name, show);
+        });
+      });
+    });
+  }
+
+  function buildBoneList(rig) {
+    boneList.innerHTML = '';
+    for (const bone of rig.bones) {
+      const li = document.createElement('li');
+      li.innerHTML = `<b>${bone.name}</b> · 父 ${bone.parent || '—'} · 枢轴 ${bone.pivot[0].toFixed(0)},${bone.pivot[1].toFixed(0)}`;
+      boneList.appendChild(li);
+    }
+  }
+
+  function bindControls(rig) {
+    const motionSel = document.getElementById('motion');
+    for (const [key, preset] of Object.entries(rig.motion_presets)) {
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = preset.label;
+      motionSel.appendChild(opt);
+    }
+    state.motion = rig.motion_presets[state.motion] ? state.motion : Object.keys(rig.motion_presets)[0];
+    motionSel.value = state.motion;
+    motionSel.addEventListener('change', () => { state.motion = motionSel.value; });
+
+    document.getElementById('play').addEventListener('click', togglePlay);
+    document.getElementById('skeleton').addEventListener('change', (e) => {
+      state.showSkeleton = e.target.checked;
+    });
+    document.getElementById('grid').addEventListener('change', (e) => {
+      state.showGrid = e.target.checked;
+    });
+    const speed = document.getElementById('speed');
+    const speedOut = document.getElementById('speed-out');
+    speed.value = String(rig.params.speed.default);
+    state.speed = rig.params.speed.default;
+    speedOut.textContent = `${state.speed.toFixed(2)}×`;
+    speed.addEventListener('input', () => {
+      state.speed = parseFloat(speed.value);
+      speedOut.textContent = `${state.speed.toFixed(2)}×`;
+    });
+
+    const amp = document.getElementById('amp');
+    const ampOut = document.getElementById('amp-out');
+    amp.value = String(rig.params.amplitude.default);
+    state.amp = rig.params.amplitude.default;
+    ampOut.textContent = `${state.amp.toFixed(2)}×`;
+    amp.addEventListener('input', () => {
+      state.amp = parseFloat(amp.value);
+      ampOut.textContent = `${state.amp.toFixed(2)}×`;
+    });
+
+    document.getElementById('bg').addEventListener('change', (e) => {
+      state.bg = e.target.value;
+    });
+    document.getElementById('reset').addEventListener('click', () => {
+      speed.value = '1';
+      amp.value = '1';
+      state.speed = 1;
+      state.amp = 1;
+      state.time = 0;
+      speedOut.textContent = '1.00×';
+      ampOut.textContent = '1.00×';
+      state.motion = 'all';
+      motionSel.value = 'all';
+      state.showSkeleton = true;
+      state.showGrid = false;
+      document.getElementById('skeleton').checked = true;
+      document.getElementById('grid').checked = false;
+      state.playing = true;
+      document.getElementById('play').textContent = '暂停';
+      layerList.querySelectorAll('input[type="checkbox"]').forEach((cb) => { cb.checked = true; });
+      rig.layers.forEach((l) => state.visible.set(l.name, true));
+    });
+  }
+
+  function loadImage(src) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  async function boot() {
+    let rig;
+    try {
+      rig = await fetch('rig.json', { cache: 'no-store' }).then((r) => r.json());
+    } catch (err) {
+      statusEl.textContent = `rig.json 加载失败：${err}`;
+      return;
+    }
+    state.rig = rig;
+    canvas.width = rig.canvas[0];
+    canvas.height = rig.canvas[1];
+
+    const srcs = new Set(rig.layers.map((l) => l.src));
+    srcs.add('original.png');
+    await Promise.all([...srcs].map(async (src) => {
+      const img = await loadImage(src);
+      if (img) state.images.set(src, img);
+    }));
+
+    buildLayerList(rig);
+    buildBoneList(rig);
+    bindControls(rig);
+    noteEl.textContent =
+      `骨骼 ${rig.bones.length} 根（root/spine/head/上臂/前臂/大腿/小腿）、` +
+      `形变层 ${rig.layers.length} 个；权重由 compute_bone_weights 生成，` +
+      `每顶点最多两根骨骼混合。来源后端：${rig.source_prefix}。`;
+    document.getElementById('play').textContent = state.playing ? '暂停' : '播放';
+    requestAnimationFrame(frame);
+  }
+
+  boot();
+})();

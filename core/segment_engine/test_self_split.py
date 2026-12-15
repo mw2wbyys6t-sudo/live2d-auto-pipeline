@@ -363,3 +363,68 @@ def test_anchor_detection_is_scale_normalized(monkeypatch):
     assert out.right_eye == pytest.approx((45.0, 75.0), abs=0.5)
     assert out.left_mouth == pytest.approx((69.0, 120.0), abs=0.5)
     assert out.source.endswith("_scaled")
+
+
+def test_face_layer_fills_carved_feature_holes(tmp_path):
+    """脸层不许有洞：五官被从 face 掩码里扣掉后，合成器要补回来。
+
+    不补的话，播放器里关掉眼睛层会直接透出背景（实测自生成素材：眼睛区域
+    face alpha 只有 0.28、眼∩脸 = 0px）。文档里"脸层 alpha 不挖洞"的约定
+    必须由合成器兑现。
+    """
+    from core.segment_engine.composer import LayerComposer
+
+    image = _character()
+    face = np.zeros((240, 160), dtype=bool)
+    face[60:100, 40:120] = True
+    eyes = np.zeros((240, 160), dtype=bool)
+    eyes[70:80, 60:80] = True
+    masks = {"face": face & ~eyes, "eyes_left": eyes}
+    LayerComposer().compose(masks, image, str(tmp_path))
+
+    alpha = np.array(Image.open(tmp_path / "face.png").convert("RGBA"))[:, :, 3]
+    assert alpha[70:80, 60:80].min() == 255, "脸层在眼睛位置仍有洞"
+    assert alpha[60:100, 40:120].mean() > 0.99
+
+
+def _geometry_for(width: int = 160, height: int = 240):
+    """构造 ``_Geometry``：脸框 (40,54)-(120,104)，前景 y 20~233。"""
+    from core.segment_engine import self_split as ss
+
+    fg = np.zeros((height, width), dtype=bool)
+    fg[20:234, 40:120] = True
+    anchors = ss.face_detect.estimate_anchors_from_box((40, 54, 120, 104))
+    return ss, ss._Geometry(anchors, fg), fg
+
+
+def test_slim_skin_block_is_arms_not_hands():
+    """细长肤色块是手臂，紧凑小块才是手。
+
+    判据原来只看"面积小 + 偏离中线"，于是一条 38×80 的上臂（3040px）只要小于
+    角色高度平方的 1% 就被判成手——实测自生成素材：整条手臂被并进 hands，
+    ``arms`` 层只剩 725px，绑定后手臂根本驱不动。
+    """
+    ss, geo, fg = _geometry_for()
+    slim = ss._Comp(label=1, area=36 * 12, bbox=(130, 120, 141, 155),
+                    mean_rgb=np.array([240.0, 200.0, 170.0]))
+    ss._assign_part(slim, geo, fg)
+    assert slim.part == "arms", (slim.part, slim.reason)
+
+    compact = ss._Comp(label=2, area=18 * 18, bbox=(130, 135, 147, 152),
+                       mean_rgb=np.array([240.0, 200.0, 170.0]))
+    ss._assign_part(compact, geo, fg)
+    assert compact.part == "hands", (compact.part, compact.reason)
+
+
+def test_colored_mouth_in_mouth_band_is_mouth():
+    """彩色的嘴（非墨线）也要判成 mouth；但只放宽到"暖色小块"，别吃下巴阴影。"""
+    ss, geo, fg = _geometry_for()
+    warm = ss._Comp(label=3, area=12 * 6, bbox=(70, 88, 81, 93),
+                    mean_rgb=np.array([168.0, 84.0, 88.0]))
+    ss._assign_part(warm, geo, fg)
+    assert warm.part == "mouth", (warm.part, warm.reason)
+
+    grey = ss._Comp(label=4, area=12 * 6, bbox=(70, 88, 81, 93),
+                    mean_rgb=np.array([150.0, 150.0, 150.0]))
+    ss._assign_part(grey, geo, fg)
+    assert grey.part != "mouth", (grey.part, grey.reason)

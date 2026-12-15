@@ -505,6 +505,9 @@ class LayerComposer:
             if mask.shape != (h, w):
                 log.warning(f"Skipping part '{part}': mask shape {mask.shape} != image {(h, w)}")
                 continue
+            if part in self.FACE_PARTS:
+                # 脸层不许有洞：五官补切扣掉的像素在导出前补回来（见 _fill_holes）。
+                mask = self._fill_holes(mask)
             if not mask.any():
                 log.debug(f"Skipping empty part '{part}'")
                 continue
@@ -1535,6 +1538,28 @@ class LayerComposer:
             )
             rgba[..., 3:4] = combined_alpha * 255
         return np.clip(np.rint(rgba), 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _fill_holes(mask: np.ndarray) -> np.ndarray:
+        """填掉掩码内部的洞（保留外轮廓的凹陷）。
+
+        脸层必须**整块覆盖**五官位置：``self_split`` 的五官补切会把眼/眉/嘴从
+        face 掩码里扣出去，于是导出后的 ``face.png`` 在这些位置是透明的——
+        在播放器里关掉眼睛层就直接透出背景（实测自生成素材：眼睛区域 face
+        alpha 只有 0.28、眼∩脸 = 0px）。文档里"脸层不挖洞"的约定必须在这里
+        兑现，而不是靠调用方记得不要扣像素。
+        """
+        try:
+            import cv2  # type: ignore
+        except ImportError:  # pragma: no cover
+            return mask
+        binary = mask.astype(np.uint8)
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return mask
+        filled = np.zeros_like(binary)
+        cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
+        return filled.astype(bool)
 
     @staticmethod
     def _dilate(mask: np.ndarray, radius: int) -> np.ndarray:

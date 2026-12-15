@@ -553,3 +553,27 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 全量回归 | `python -m pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → **107 passed + 4 subtests**，退出码 0；`cd api && go test -count=1 ./...` → 5 包全 ok（`live2d-api` 0.116s、`handlers` 1.928s、`services` 8.699s），退出码 0；`cd web && npx tsc --noEmit` → 退出码 0 |
 | 未提交 | 工作树只改 `core/segment_engine/self_split.py`、`core/segment_engine/test_self_split.py`，按用户要求**未提交、未推送**；`.gitignore` 已忽略的 `assets/models/face` 权重与 `web/node_modules` 不入库 |
 | 未验证 / 残留 | ① 拉伸画布的 `mouth` 5972px 比 oracle 的 299px 大一个量级（拉伸后嘴带把下巴阴影一并纳入），属未处理的语义残留；② ISNet 真实权重仍不可得，`isnet` 列全部是 HSV 兜底掩码；③ 只有一张动漫立绘（`docs/assets/demo_input.png`）可对照，合成图为唯一真值口径；④ 无真实 4K 立绘（4K 均为 600×900 放大），Windows/Cubism 宿主未跑；⑤ 头部 ROI 回退只在"框内肤色 < 0.30"时触发，重度刘海遮脸的真实画稿未测 |
+
+## 2026-12-15 · 可视化测试：自生成素材 → 分层 → 2D 骨架绑定 → 运动播放器（本地未提交）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5 `/tmp/venv-l2d`（numpy / opencv-python-headless 4.13 / scikit-learn / pillow / pytest / fastapi 0.141 / psd-tools 1.18）；Go 全量测试通过；`web && npm ci && npx tsc --noEmit` 退出码 0。**ISNet 权重仍不可得**（`semantic_hsv_fallback`），未使用 SAM（旧后端名照旧抛 `ValueError`） |
+| 新增文件 | `tools/visual_test_assets.py`（确定性生成可分层立绘 + 逐部件真值掩码）、`tools/visual_rig.py`（骨架/权重/`rig.json`）、`tools/visual_test_pipeline.py`（分层→核对→绑定→播放器，`--serve` 起本地 HTTP）、`tools/visual_player/{index.html,player.js,player.css}`（独立测试页，无构建步骤） |
+| 素材 | 600×900，前景 108550px，15 个部件真值（后发/刘海/脸/眼白×2/眉/嘴/脖子/上衣/裙/手臂/手/腿/袜/鞋），3px 描线分隔；背景色与每个部件色差 > 48（否则白衬衫会被边框色自估当背景抠掉，实测归属率会掉到 0.82）。产出 `original.png` / `transparent.png` / `truth/*.png` |
+| 分层（`self_split`，alpha 前景） | **37 层 / 归属率 0.9877 / 真实重叠 14699px / 轮廓外泄漏 23px / 质量门缺陷 0**；关键层：face_base 11194px(P1.0,R0.88)、hair_bangs 21282、eyebrow_L/R 589/643px(P0.86/0.79)、mouth 213px(P1.0,R1.0)、neck 2923px(P0.88,R0.84)、arm_upper/arm_lower/hand/thigh/calf/boot 均在(P0.75~1.0) |
+| 分层（`self_split`，边框色自估前景） | 37 层 / 归属率 0.9871 / 泄漏 43px / 缺陷 0（与 alpha 前景差 0.0006，说明背景纯色自估可用） |
+| 分层（`isnet` 路径） | 该方法实际退化为 `semantic_hsv_fallback`（无权重）：41 层 / 归属率 0.997 / **泄漏 4622px** / 缺陷 5（hand 碎块、neck 与 clothes_top 纵向顺序反、clothes_top 0.17 越出轮廓）。如实标注为降级路径，不作为可用结论 |
+| 分层（`kmeans`） | 9 层 / 归属率 0.9939 / 重叠 0 / 泄漏 0，但**无部件语义**（层名 `layer_000`），缺陷 10（必需部件全部缺失）——只验证了"覆盖住"，不构成可用分层 |
+| 修复 1：脸层不许有洞 | `composer.LayerComposer._fill_holes` + 导出 `FACE_PARTS` 前调用：五官补切把像素从 face 掩码扣掉后，导出层在眼睛位置透明（实测眼睛区域 face alpha 0.28、眼∩脸 0px），播放器里关掉眼睛层会透出背景。补洞后 `features_in_face` 缺陷消失（质量门 6→0） |
+| 修复 2：细长肤色块是手臂 | `_assign_part` 的手判定原来是"面积 < 角色高²×1% 且偏离中线"，38×80 的上臂（3040px）因此被判成手（实测 hands 11852px / arms 725px，绑定后手臂驱不动）。补一条"纵向细长则不算手"。demo 立绘上 arms/hands 从 17748/9164 变为 26245/667，部件数与归属率不变（14 / 0.9933） |
+| 修复 3：彩色的嘴也是嘴 | 嘴判定原来只认墨线，深红的嘴会掉到"脸内细小非肤色块"被命名 nose（实测 mouth 层缺失、嘴 213px 变 nose）。放宽为"嘴带内 + 面积 < 脸框 2% + 暖色（r ≥ g+18 且 r ≥ b+18）"；只用"嘴带内小块"会把 demo 的 783px 下巴阴影吃进嘴层（已回退到暖色判据，demo 嘴仍 18px） |
+| 修复 4：眉毛先于眼带判 | 眼带是"眼线 ±0.75 眼间距"，眉毛正好落在同一条带里，原顺序（先眼带后眉）把整条眉并进 eyes_left/right，眉毛层只剩眼线一行（实测 27px、precision 0）。改为先判眉带（眼线上方 0.2~0.75 眼间距 + 横向细长 + 面积 < 脸框 4%），再退回眼带；另加"发色块不当 nose"（刘海横带曾被命名 nose，且在 face 之外 → features_in_face 缺陷） |
+| 修复 5：素材侧的可分离性 | 眉毛加厚到 12px、刘海与眉之间留 ≥4px 间隙（描线障碍带会把 1~2px 间距的两块并成一个连通域，bbox 撑高后眉毛跌出眉带，实测只有右侧能出眉）；袜色改浅到与背景色差 66（原 150,190,220 不满足"浅色"判据，腿袜被并进裙）。这些是**素材**约束，写进了生成脚本的注释 |
+| 骨架与权重 | 13 根骨骼：root / spine / chest / neck / head / arm_upper_L,R / arm_forearm_L,R / thigh_L,R / shin_L,R；权重直接复用 `MeshGenerator.compute_bone_weights`（所属骨骼 + 父骨骼按枢轴距离倒数加权，每顶点和=1），每层按 ≤60px 边长取形变网格（37 个形变层）。骨骼 `L/R` 指**画面左右**，合成器层名的 `L/R` 是解剖左右，因此按层包围盒中心判侧绑定（`arm_upper_L`→`arm_upper_R` 这类交叉是预期的）。拆层一致性：源合成 107234px / rig 合成 107234px / **xor 0px** |
+| 运动 | 动作曲线是数据（`rig.json.motions`）：`idle`（root/chest 起伏 + 脊柱微转）、`head_sway`（neck+head 旋转/平移）、`arm_swing`（上臂 ±9°、前臂 ±6°，左右反相）、`leg_sway`；网页按 `amp·sin(2π(freq·speed·t+phase))` 求值，速度/幅度滑杆实时可调，预设 idle / head_sway / arm_swing / all / full |
+| 播放器 | `tools/visual_player/index.html`（无构建、纯静态）：播放/暂停、动作下拉、速度/幅度滑杆、逐层显隐（含全部显示/隐藏）、骨架叠加、形变网格叠加、背景切换（棋盘/白/深/原图）、FPS 与时间戳；渲染用 Canvas2D 线性混合蒙皮（每格拆两个三角形，clip + setTransform 贴图） |
+| 浏览器实测 | 本地 `python3 -m http.server 8777 --directory output/visual_test_20261215/player`；浏览器代理实测：画布出现完整角色、状态"播放中 60 fps"、骨架连线与关节点可见、切到"头部摆动"后头部姿态明显变化（截图 `step1_play.jpg`、`step3_head_sway.jpg`） |
+| 回归 | `pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → **107 passed + 4 subtests**（`test_self_split.py` 17→20 项：脸层补洞、细长肤色→arms、暖色嘴→mouth、非暖色小块不判嘴）；`cd api && go test -count=1 ./...` 全 ok；`cd web && npx tsc --noEmit` 退出 0 |
+| 未提交 | 只保留本地工作区改动；未触碰 moc3 编译器、Cubism 官方 Core 验收链路、许可清单、自动更新与发版流程 |
+| 残留 | ① 眉毛 recall 仅 0.5（12px 细条被描线障碍带从上下各吃掉 2~3px）；② `isnet` 列全部是 HSV 兜底掩码，真实权重路径未验；③ per-part recall 对"被合成器拆开的部件"天然偏低（arms 拆成上/前臂、裙拆成 skirt_inner/skirt_hem），只有 precision 与缺陷数可横向比；④ KMeans 无部件语义，仅作覆盖对照；⑤ 网页渲染是 Canvas2D（每格两三角形），4K 或更细网格未做性能验证；⑥ 未做骨骼权重的人工美术签核 |

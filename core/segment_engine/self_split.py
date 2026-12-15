@@ -868,6 +868,17 @@ class _Geometry:
         _, _, _, y1 = comp.bbox
         return y1 < self.eye_y - self.eye_gap * 0.45
 
+    def in_brow_band(self, comp: _Comp) -> bool:
+        """眉带：眼线上方 0.2~0.9 个眼间距之间（不要整个额头）。
+
+        上界 0.9 而不是 ``above_eye_band`` 的 0.45：眉毛贴近眼睛是常态（真实
+        立绘上眉底距眼线常只有 0.3 个眼间距），0.45 会把它判成眼睛；下界 0.2
+        则挡掉贴着眼线的那一行眼框描线。
+        """
+        _, y0, _, y1 = comp.bbox
+        return (y0 >= self.eye_y - self.eye_gap * 0.75
+                and y1 <= self.eye_y - self.eye_gap * 0.2)
+
     def in_mouth_band(self, comp: _Comp) -> bool:
         _, y0, _, y1 = comp.bbox
         return y1 >= self.mouth_y - self.face_h * MOUTH_BAND_RATIO and y0 <= self.chin_y
@@ -901,6 +912,18 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
 
     # ---- 五官先判：眼白/瞳孔比整块头发小得多，且必须在脸框内 ----
     if on_face:
+        # 眉毛必须先于眼睛判：``in_eye_band`` 的眼带是「眼线 ±0.75 眼间距」，
+        # 而眉毛正常就长在眼线上方 0.3~0.6 个眼间距处，落在同一条带里。按原来的
+        # 顺序（先眼带、后眉）整条眉毛会被并进 eyes_left/right，眉毛层只剩眼线那一行
+        # （实测自生成素材：眉 27px、位置在 y=202 的眼线，与真值 precision 0）。
+        # 判据要**横向**细长（``elongated`` 是纵向的，别拿反）：刘海碎片同样又暗又宽，
+        # 但它落在眉毛上方那条额头带里，由 ``in_brow_band`` 的上界挡掉。
+        bw = comp.bbox[2] - comp.bbox[0] + 1
+        bh = comp.bbox[3] - comp.bbox[1] + 1
+        if (comp.ink and geo.in_brow_band(comp) and comp.area < face_area * 0.04
+                and bw >= 1.6 * bh):
+            comp.part, comp.reason = "eyebrows", "眉带内横向细长暗块"
+            return
         if comp.light and geo.in_eye_band(comp):
             comp.part = "eyes_left" if cx < geo.mid_x else "eyes_right"
             comp.reason = "眼带内浅色连通域（眼白）"
@@ -909,13 +932,22 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
             comp.part = "eyes_left" if cx < geo.mid_x else "eyes_right"
             comp.reason = "眼带内墨线（睫毛/瞳孔）"
             return
-        if comp.ink and geo.above_eye_band(comp) and comp.area < face_area * 0.04:
-            comp.part, comp.reason = "eyebrows", "眼带上方细墨线"
-            return
         if comp.ink and geo.in_mouth_band(comp) and comp.area < face_area * 0.02:
             comp.part, comp.reason = "mouth", "嘴带内小连通域"
             return
-        if comp.area < face_area * 0.02:
+        # 有色的嘴（深红/深粉）不是"墨线"，但同样只能落在嘴带里。原来这条
+        # 只认墨线，彩色的嘴会一路掉到"脸内细小非肤色块"被标成 nose（实测生成
+        # 素材：嘴 213px 变成 nose，mouth 层直接缺失）。判据要带**暖色**这一条：
+        # 只放宽成"嘴带内的小块"会把 demo 立绘上 783px 的下巴阴影吃进嘴层。
+        r, g, b = (float(v) for v in comp.mean_rgb[:3])
+        if (geo.in_mouth_band(comp) and comp.area < face_area * 0.02
+                and r >= g + 18 and r >= b + 18):
+            comp.part, comp.reason = "mouth", "嘴带内暖色小块（非墨线）"
+            return
+        # 发色块不能当鼻子：刘海被描线切成一条横带时，它落在脸框内、面积又小，
+        # 原来会一路掉到这里被命名 nose（实测自生成素材：1221px 的额头刘海带
+        # 变成 nose，且它在 face 掩码之外，质量门直接报 features_in_face 缺陷）。
+        if comp.area < face_area * 0.02 and not comp.hair:
             comp.part, comp.reason = "nose", "脸内细小非肤色块"
             return
 
@@ -936,7 +968,8 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
             return
         if cy < geo.waist_y:
             if (comp.area < (geo.fg_bottom - geo.fg_top) ** 2 * 0.01
-                    and abs(cx - geo.mid_x) > geo.face_w * 0.5):
+                    and abs(cx - geo.mid_x) > geo.face_w * 0.5
+                    and not geo.elongated(comp, 1.8)):
                 comp.part, comp.reason = "hands", "腰线上方外侧小块肤色（手）"
                 return
             comp.part, comp.reason = "arms", "腰线上方肤色"

@@ -299,6 +299,19 @@
 - 回归：`core/segment_engine/test_self_split.py`（5 项）、`test_amodal_evidence.py`（8 项，含纹理抹平与邻域外推两项新用例）通过；主回归 88 passed + 4 subtests。
 - 状态 A（限上述样例与合成用例）；Windows/Cubism 宿主、真实角色整模与 4K 画布未验。证据等级 S、T。
 
+## AUD-024 · P1 · 分层在"自生成干净素材"上的四处判定错误 + 脸层挖洞（已修复，残留见状态）
+
+- 文件与函数：`core/segment_engine/self_split.py`（`_assign_part` 手臂/嘴/眉/鼻四处判据、`_Geometry.in_brow_band`）、`core/segment_engine/composer.py`（`_fill_holes`，`FACE_PARTS` 导出前调用）；新增 `tools/visual_test_assets.py`、`tools/visual_rig.py`、`tools/visual_test_pipeline.py`、`tools/visual_player/*`。
+- 发现方式：为"分层 + 骨骼绑定 + 运动"可视化测试自生成一张可分层立绘（15 个部件真值），用 `self_split` / `isnet`(HSV 兜底) / `kmeans` 跑通并逐层核对。
+- 四处判定错误（都在这套真值已知的素材上复现）：
+  1. **细长肤色块被判成手**（判据只有"面积小 + 偏离中线"）→ 38×80 的上臂被并进 `hands`（hands 11852px / arms 725px），绑定后手臂驱不动。补"纵向细长不算手"。
+  2. **彩色的嘴被判成鼻子**（嘴判据只认墨线）→ `mouth` 层缺失、嘴 213px 变 `nose`。放宽为"嘴带内 + 面积 < 脸框 2% + 暖色"。
+  3. **眉毛被并进眼睛**（眼带 ±0.75 眼间距 覆盖了眉带，且眉判据排在眼带之后）→ 眉毛层只剩眼线一行（27px、precision 0）。改为眉带（0.2~0.75 眼间距 + 横向细长）先判、眼带后退。
+  4. **发色块被判成鼻子** → 额头刘海横带被命名 `nose` 且在 face 之外，质量门直接报 `features_in_face`。补"发色块不判 nose"。
+- 脸层挖洞：五官补切把像素从 `face` 掩码扣掉，合成器导出后脸层在眼睛位置透明（实测眼区 face alpha 0.28、眼∩脸 0px），播放器关掉眼睛层会透出背景。合成器导出 `FACE_PARTS` 前补洞（`cv2` 外轮廓填充），兑现文档里"脸层 alpha 不挖洞"的约定。
+- 验收：自生成素材上 `self_split` **37 层 / 归属率 0.9877 / 泄漏 23px / 质量门缺陷 0**（alpha 前景与边框色自估两种输入都是 0 缺陷）；`x` 骨架 13 根、37 个形变层、拆层合成 **xor 0px**；播放器实测 60fps、骨架叠加与动作切换均生效。demo 立绘无回归（14 部件 / 归属率 0.9933 / 嘴 18px），arms/hands 分布由 17748/9164 变为 26245/667。
+- 状态：A（上述判据与补洞在本轮素材、demo 与 20 项单测上验证）；残留：眉毛 recall 仅 0.5（细条被描边障碍带削薄）、`isnet` 为 HSV 兜底掩码、KMeans 无部件语义、播放器未做 4K/细网格性能与美术签核。证据等级 S、T、H（H = 浏览器实测）。
+
 ## AUD-023 · P1 · 眉毛提取缺证据链 + 4K 非等比画布锚点失效（已修复，残留见状态）
 
 - 文件与函数：`core/segment_engine/self_split.py` 的 `_carve_face_features`（眼白定眼顶、眉带重写）、新增 `_brow_candidate`（多证据判定）、`_box_skin_coverage` / `_head_band_anchors` / `_validate_anchors`（锚点复检与头部 ROI 回退）、`report["anchors"]`。
