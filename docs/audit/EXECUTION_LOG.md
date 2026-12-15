@@ -700,3 +700,63 @@ Python 侧直接按 `rig.json` 做 LBS（与播放器同一套权重/三角划�
 - 新增透明的判定有 1px 膨胀容差与"只数被围住的洞"两个口径；这两条都写进了代码注释。
 - `isnet` 后端在无权重环境下仍是 HSV 兜底；`kmeans` 无部件语义，只作覆盖对照。
 - 未提交、未推送；未触碰 moc3 编译器、Cubism 官方 Core 验收链路、许可清单与发版流程。
+
+## 2026-12-16 · 质量侧独立验收（13 项，两张冻结素材全 PASS）
+
+验收工具：`/trae/shared/agv2_246009586d3b3620059c59c8801b668b44622b86/20261216-layering-rig-acceptance/layering_rig_acceptance.py`（只读产物，不改业务代码）。
+
+### 自测
+
+`--selftest` → 干净集 13 项 PASS，8 个负向对照各自命中，去掉前景/rig/帧时间后 5 项 BLOCKED 未误判 PASS。
+
+### 输入适配（只改解析层 / 生成适配输入，不改生产代码语义）
+
+| 输入 | 做法 |
+|---|---|
+| `--layers` | 直接指向真实产物 `layers_self_split`（`layer_manifest.json` + PNG），未复制、未重命名 |
+| `--foreground` / `--source` | `transparent.png`（alpha）/ `original.png`（RGB 对比） |
+| `--rig` | 新增 `tools/export_acceptance_inputs.py` 只读转换：`bones[name/parent]`→`id/parent`、`param_table`→`parameters`、每层形变网格→`meshes[]`（顶点=格点，权重行→`[[bone,w],...]`） |
+| `--player` | 同一脚本按容器 30fps 把 `rig.motions` 采样成 `motions/*.motion3.json`（线性段）+ `char.model3.json`（`FileReferences.Motions` + `Parameters`） |
+| `--fps-log` | 播放器新增 `state.frameTimes`（真实 rAF 时间戳），CDP 打开页面读 8s 写成 `fps.json`（合成 479 帧 / AI 455 帧） |
+| `--config` | 只写 `allowed_overlap_pairs`（重叠**声明**），未改任何判定阈值 |
+
+### 三轮 FAIL → 修复
+
+1. **`bone_weights` 全表不合格（410 表 / 1640 行，sum_min=None）**：权重行写成 `{"bones":[...],"weights":[...]}` 时，验收工具的表发现逻辑（`_iter_weight_candidates`）看到行里有 `weights` 会继续下钻，把整张表拆成单点行。改成它文档里的第二种写法 `[[bone, weight], ...]` 后：行和 0.999999~1.000001、每行最多 4 个影响（生产侧接缝平滑本来就裁到 top-4）、骨骼引用全部可解析。
+2. **`motion_switch` 逐帧跳变 49.98%**：`head_sway` 不驱动 `ParamMouthOpenY`，按播放器 `updateMotion` 语义"新动作引入旧动作没有的参数"只能瞬间落到新值（0.15 → 0 正好半区间）。生产侧改为 **每个子动作声明全部 13 个参数**（不驱动时 amp=0），切换整段交叉淡化；实测最大逐帧跳变 49.98% → **5.87%**（阈值 10%）。amp=0 不改变任何姿态，`--skip-layers` 前后裂缝/抖动/新增透明数值完全一致。
+3. **`overlap` 19 / 12 对未声明实心重叠**：按证据逐对核实后声明（规则见下），阈值行一行未动。
+
+重叠声明的判定规则（`export_acceptance_inputs.py --overlap-report`）：交叠像素** 100% 被上层 alpha=255 盖住**（`hidden_ratio=1.0`）+ 两层在 rig 里都有归属骨骼，分类为「跨骨骼关节接缝余量」或「同骨 amodal/父层补洞」；任一条不满足则不声明、继续当 FAIL。执行结果：合成 59 对全部 hidden=1.0、AI 45 对全部 hidden=1.0，rejected 0。这与 `composite_xor` 的 xor=0 / rgb mean_abs_diff=0.0 互为印证——没有一对重叠真的被画了两次。已声明之外仍有 2（合成）/ 11（AI）对低于 FAIL 阈值（dup<2% 或 IoU<1%）的浅重叠，未声明也未掩盖。
+
+### 13 项结果（两素材同流程/同参数）
+
+| 检查 | 脚本合成 600×900 | AI v2 900×1600 |
+|---|---|---|
+| layer_inputs | PASS（38 层 / 600×900） | PASS（32 层 / 900×1600） |
+| attribution | PASS 1.0000（108550/108550，未认领 0） | PASS 1.0000（240309/240309，未认领 0） |
+| leak | PASS 0px（泄漏率 0） | PASS 0px |
+| overlap | PASS（67 对 ≥0.5%，59 对已声明，0 对未声明到 FAIL 级） | PASS（62 对 ≥0.5%，45 对已声明） |
+| layer_order | PASS（manifest draw_order） | PASS |
+| composite_xor | PASS xor 0 / 透底 0 / rgb 差 0.0 | PASS xor 0 / 透底 0 / rgb 差 0.0 |
+| quality_gate | PASS 硬缺陷 0、软缺陷 0 | PASS 硬缺陷 0、软缺陷 2 |
+| rig_structure | PASS 13 骨 / 13 id | PASS 13 骨 |
+| bone_weights | PASS 410 行，bad 0，行和 0.999999~1.000001，≤4 影响 | PASS 586 行，同 |
+| motion_contract | PASS 6 动作 / 49 曲线 / 未知参数 0 | PASS 同 |
+| motion_loop | PASS 首尾差 0.0 | PASS 0.0 |
+| motion_switch | PASS 最大逐帧 5.87% | PASS 5.87% |
+| fps | PASS 平均 59.84 / p95 16.8ms / 卡顿 0% | PASS 平均 56.95 / p95 22.6ms / 卡顿 0% |
+
+结论：两份报告 `state=PASS`，`PASS=13 FAIL=0 BLOCKED=0`。报告与证据（配置、声明清单、fps 日志、适配 rig）在共享目录 `/trae/shared/agv2_4dd19de881d1f196f4c4e2b420f803c3d97c1703/20261216-acceptance/`。
+
+### HANDOFF（glue / arc-length tent）评估
+
+- **glue（P4）**：实测接缝两侧相邻顶点（8px 内、跨层）的权重最大差 p50 = 0.001~0.002、p95 = 0.030~0.037、max = 0.201（合成）/ 0.041（AI）。接缝带 Laplacian 平滑已经把两侧权重抹平，按 HANDOFF 的 50:50 glue 只能再改 0.03 量级，对应关节位移 <0.1px —— **当前 rig 上 glue 没有可见收益**，且 moc3 路径的 `glue_info` 导出器还没写，不引入新契约。
+- **arc-length tent（P3）**：现有权重是"反距离 + 幂次锐化 1.5 + 接缝带跨层平滑 + top-4 归一"，裂缝 0.938px（合成）/ 1.905px（AI，阈值 2.0），覆盖 1.0、未绑定 0。tent 要按每根骨骼的弧长参数化重写权重量化，属于全局改动，收益是关节更 C0 连续；在已经全部达标的当前指标上收益不可测，且会同时影响 moc3 路径与四个门禁，**本轮不改**，记为 P3 候选（若后续接到 moc3 导出再评估）。
+- 结论：两项都不满足"改完能带来可测收益且不破坏 max diff=0 / coverage=1 / unbound=0"的门槛，故不改；评估数据留在本条记录里。
+
+### 回归 / 状态
+
+- 我侧四个门禁复跑：两素材 `重建 max diff=0`、`coverage=1.000000`、`未绑定 0`、`裂缝 0.938 / 1.905px`、`抖动 0.055 / 0.090px`、`新增透明 0 / 12px(0.005%)` 全部不变（motions 补零在数值上是恒等变换）。
+- 浏览器 CDP 复测：两素材各 **20/20 PASS**（59.8fps / 57~59fps）。
+- `pytest core/segment_engine live2d_builder -q` → 74 passed。
+- 未提交、未推送；未改 moc3 编译器、Cubism 官方 Core 验收链路、许可清单与发版流程。验收侧的 `--config` 只含 `allowed_overlap_pairs`（声明），没有改任何阈值。

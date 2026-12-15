@@ -251,6 +251,31 @@ CELL_PX = 48
 WEIGHT_SHARPEN = 1.5
 
 
+def _pad_motions(motions: Dict[str, Dict[str, Dict[str, Dict[str, float]]]]
+                 ) -> Dict[str, Dict[str, Dict[str, Dict[str, float]]]]:
+    """把每个子动作补齐到**全部参数**（缺的写成 amp 0）。
+
+    动机：动作切换时，"新动作引入旧动作没有的参数"在播放器里只能瞬间跳到新值
+    ——切到 head_sway 时 ParamMouthOpenY 从 0.15 直接落 0，一帧跳 50% 参数区间
+    （质量侧验收工具按 updateMotion 语义算出来的就是这个数）。把每个动作都显式
+    声明全部参数（不驱动时 amp=0），切换才能整段交叉淡化；数值上 amp=0 不改变
+    任何姿态。
+    """
+    names = sorted({name for curves in motions.values() for name in curves})
+    out: Dict[str, Dict[str, Dict[str, Dict[str, float]]]] = {}
+    for part, curves in motions.items():
+        padded = {name: dict(curves[name]) for name in curves}
+        for name in names:
+            if name not in padded:
+                padded[name] = {"amp": 0.0, "period": float(
+                    (PARAM_TABLE.get(name) or {}).get("period_s") or 4.0), "phase": 0.0}
+        out[part] = padded
+    return out
+
+
+MOTIONS = _pad_motions(MOTIONS)
+
+
 def _normalise(name: str) -> str:
     return name.strip().lower().replace("-", "_").replace(" ", "_")
 

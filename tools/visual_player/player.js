@@ -30,6 +30,7 @@
     visible: new Map(),
     blend: null,      // {from, start}：动作切换的交叉淡入
     checker: null,    // 离屏棋盘格缓存
+    frameTimes: [],   // 真实 rAF 时间戳（毫秒），供验收工具算 p95/卡顿
     fps: 0,
   };
 
@@ -389,6 +390,9 @@
   function frameOnce(rig, now) {
     const dt = frame.last ? Math.min(0.05, (now - frame.last) / 1000) : 0;
     frame.last = now;
+    // 帧时间日志：验收工具按 p95 帧时间/卡顿帧比例判 FPS，靠外部估算是猜的，
+    // 这里直接记真实的 rAF 时间戳（毫秒，上限 2000 帧，够 30s@60fps）。
+    if (state.frameTimes.length < 2000) state.frameTimes.push(Math.round(now * 100) / 100);
     if (state.playing) state.time += dt * state.speed;
 
     // 容器：12s / 30fps。循环按容器时长回绕，动作时间按 1/fps 量化——30fps 的
