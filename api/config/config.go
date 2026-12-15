@@ -258,7 +258,7 @@ func DefaultConfig() *Config {
 			MaxHeaderBytes:     1 * 1024 * 1024,
 			ReadTimeout:        30 * time.Second,
 			// 生成接口是同步的（handler 里直接 await Python 工作流），所以这个值
-			// 必须大于最长的一次生成耗时。实测 sam2_gd 后端（文本提示 + SAM 掩码）
+			// 必须大于最长的一次生成耗时。实测旧学习式分层后端（文本提示 + 掩码）
 			// 单张 1024×1536 需要 266~321 秒、4K 需要约 257 秒 —— 原先的 180 秒会在
 			// Python 还没写出产物时就把连接掐掉，前端只看到一次网络失败。
 			WriteTimeout:      900 * time.Second,

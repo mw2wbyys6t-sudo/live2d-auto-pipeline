@@ -2,8 +2,9 @@
 """
 Download AI models for Pygmalion Studio.
 Usage:
-    python scripts/download_models.py --model sam       # SAM for segmentation
     python scripts/download_models.py --model rembg      # rembg background removal
+    python scripts/download_models.py --model isnet      # ISNet foreground segmentation
+    python scripts/download_models.py --model clip       # CLIP character embeddings
     python scripts/download_models.py --model all        # All models
 """
 
@@ -27,30 +28,6 @@ def download_rembg():
     except Exception as e:
         print(f"⚠ rembg download failed: {e}")
         print("  Will use fallback background removal")
-
-
-def download_sam():
-    """Download SAM model for segmentation."""
-    print("📦 Downloading SAM ViT-H model (2.4 GB)...")
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    sam_path = MODELS_DIR / "sam_vit_h_4b8939.pth"
-
-    if sam_path.exists():
-        print(f"✓ SAM model already exists at {sam_path}")
-        return
-
-    try:
-        import urllib.request
-        url = "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth"
-        print(f"  Downloading from {url}...")
-        urllib.request.urlretrieve(url, str(sam_path))
-        print(f"✓ SAM model saved to {sam_path}")
-    except Exception as e:
-        print(f"⚠ SAM download failed: {e}")
-        print("  SAM-based segmentation will fall back to K-means")
-        print("  You can manually download from:")
-        print(f"  {url}")
-        print(f"  Save to: {sam_path}")
 
 
 def download_isnet():
@@ -89,16 +66,13 @@ def download_clip():
 
 def main():
     parser = argparse.ArgumentParser(description="Download AI models")
-    parser.add_argument("--model", choices=["sam", "rembg", "isnet", "clip", "all"],
+    parser.add_argument("--model", choices=["rembg", "isnet", "clip", "all"],
                        default="all", help="Which model to download")
     args = parser.parse_args()
 
     print(f"🎭 Pygmalion Studio - Model Downloader\n")
     print(f"Models directory: {MODELS_DIR}\n")
 
-    if args.model in ("sam", "all"):
-        download_sam()
-        print()
     if args.model in ("rembg", "all"):
         download_rembg()
         print()

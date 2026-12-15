@@ -15,7 +15,7 @@ func TestCapabilityManager_RejectsUnknownGroup(t *testing.T) {
 		"torch; rm -rf /",
 		"",
 		"shell_injection",
-		"sam2_gd --upgrade-all",
+		"rembg --upgrade-all",
 		"../evil",
 	}
 	for _, g := range cases {

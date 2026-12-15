@@ -108,8 +108,8 @@ LIVE2D_52_LAYERS: List[Dict] = [
     {"id": 51, "name_cn": "头发_高光_前", "name_en": "Hair_Highlight_Front", "group": "hair_front", "draw_order": 114, "required": False},
 ]
 
-#: See-through 官方部位解析模型 ``l2d_sam_iter2`` 输出的 19 个语义部位。
-#: 顺序与模型 logits 通道严格一致，不可调整。
+#: 19 类语义部位名。最早来自 See-through 部位解析模型（该后端已按产品决定移除），
+#: 现仅作为历史命名兼容层使用：顺序与原模型 logits 通道一致，不可调整。
 VALID_BODY_PARTS_V2: Tuple[str, ...] = (
     "hair", "headwear", "face", "eyes", "eyewear", "ears", "earwear",
     "nose", "mouth", "neck", "neckwear", "topwear", "handwear",

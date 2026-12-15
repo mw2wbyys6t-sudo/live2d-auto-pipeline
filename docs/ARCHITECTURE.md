@@ -15,13 +15,13 @@
 │        WorkflowEngine (状态机)            │
 ├──────────┬──────────┬────────────────────┤
 │ Generate │ Segment  │ Build + Export     │
-│ (AI图生) │ (语义分层)│ (Live2D绑定)       │
+│ (AI图生) │ (语义拆分)│ (Live2D绑定)       │
 └────┬─────┴────┬─────┴────────┬───────────┘
      │          │              │
      ▼          ▼              ▼
  core/image_gen  core/segment   live2d_builder/
  (3 Provider)    _engine        (mesh/bones/
-                (SAM/ISNet)     physics/blendshapes)
+                 (ISNet/自有拆分) physics/blendshapes)
      │          │              │
      ▼          ▼              ▼
 ┌──────────────────────────────────────────┐
@@ -81,7 +81,7 @@
 | 模块 | 技术 | 原因 |
 |------|------|------|
 | 图像生成 | Pollinations/Seedream/SenseNova | 免费+高质量双保险 |
-| 语义分割 | ISNet / SAM / **SAM2 + GroundingDINO**（`segmentation_backend="sam2_gd"`）/ CV2 inpaint | 二次元专用 + 通用 + **开放词汇按部位名分层**；SAM2 后端不降级成颜色启发式，缺权重直接抛 `ModelUnavailable` |
+| 语义分割 | ISNet（`isnet`，默认）/ 仓库自有 `self_split` / rembg / `custom[:name]`；遮挡补全走 Laplace 扩散 + Telea + 最近邻 | 二次元专用前景模型 + 自有颜色/语义/边缘拆分；**不再有 SAM/SAM2+GroundingDINO 与 pix2gestalt**：旧后端名（`sam2_gd` / `sam` / `l2d_sam` / `l2d_sam_iter2`）会抛 `ValueError("已移除")`，不会被静默换算法；缺权重时同一条 ISNet 路径降级为颜色启发式 `semantic_hsv_fallback` |
 | 网格生成 | OpenCV 轮廓 + SciPy Delaunay | 自动化三角剖分 |
 | 骨骼/变形器 | 程序化标准层级 | 无需手动绑定 |
 | 面部捕捉 | MediaPipe Face Mesh | 轻量、跨平台、468点 |

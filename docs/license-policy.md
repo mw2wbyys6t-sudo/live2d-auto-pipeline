@@ -326,13 +326,15 @@ python scripts/fossa_license_carrier_check.py \
 scipy 的 Kokkos mdspan（`Apache-2.0 WITH LLVM-exception`）只存在于 scipy ≤1.17，
 而 scipy ≥1.18 要求 Python ≥3.12，会牺牲仓库声明的 Python 3.11 支持 —— 保持现状并在此记录取舍。
 
-### 3.3 一个待确认项
+### 3.3 已结项：不再有「未声明许可」依赖
 
 `segment-anything` 的 PyPI 元数据缺 `license` 字段（FOSSA 会记成"未声明许可"）。
 它此前是依赖树里唯一的"未声明许可"项；**随 torch 组移出基础依赖树后已归零**
-（见 `requirements.desktop.txt`）。若用户之后在应用内启用 SAM2 能力组，
-它会重新出现在依赖树里 —— 届时上游 GitHub 为 Apache-2.0，可用 FOSSA 的
-**依赖级规则**（按 dependency name 匹配 `segment-anything`）单独 Approve。
+（见 `requirements.desktop.txt`）。2026-12-15 起它连同一个已删除的分层后端一起
+彻底退出仓库：`requirements*.txt` 不含 `segment-anything`，应用内也没有对应
+能力组或下载项（能力页现只列 `rembg` / `mediapipe` / `asr` / `tts` / `diffusion`）。
+若将来重新引入同类依赖，仍需按 dependency-level 规则单独核对上游许可
+（当年上游 GitHub 为 Apache-2.0），不能用「条目已删除」代替许可审阅。
 
 ### 3.4 专有组件：Live2D Cubism Core（不是 MIT，必须随 NOTICE 披露）
 

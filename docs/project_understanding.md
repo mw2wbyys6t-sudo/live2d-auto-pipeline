@@ -43,7 +43,7 @@
 |---|---|---|---|---|---|---|
 | 1 | 输入一句话 | `/generate` generateStream | `POST /api/generate/character` (handlers.go:206) | `core/workflow.py --json --live2d-export`（image_generator.go:94-254）；ProviderRouter 优先级 seedream→sensenova→openai→pollinations→local_placeholder（router.py:57） | **已实现+多级降级**；无 Key 联网走 pollinations（pollinations.py:37 免费无 Key）；断网落 local_placeholder 确定性剪影+LOCAL-PLACEHOLDER 水印（local_image_generator.py:85-90；local_placeholder.py:84） | 已实现 |
 | 2 | 立绘出现在页面 | getLatestGeneration | `GET /api/generations/latest` | latest_generation.json（latest_generation.go:20） | 已实现 | 已实现 |
-| 3 | 一键分层 | `/layers` segmentImage | `POST /api/segment` (handlers.go:459) | SemanticSegmenter：ISNet/rembg 学不到 → **HSV 颜色启发式**（semantic.py:193,807-846，纯 numpy 可无 cv2 回落 `_rgb_to_hsv`）；sam2_gd 显式指定时缺 torch 直接 ModelUnavailable 不偷换（semantic.py:163-169） | **诚实降级可用**（颜色分层）；学习式分割按需下载 | 降级可用 |
+| 3 | 一键分层 | `/layers` segmentImage | `POST /api/segment` (handlers.go:459) | SemanticSegmenter：后端为 `auto`(→`isnet`) / `isnet` / `self_split` / `rembg` / `custom[:name]`；ISNet 权重缺失 → **HSV 颜色启发式**（`semantic_hsv_fallback`，纯 numpy 可无 cv2 回落 `_rgb_to_hsv`）；旧的 `sam2_gd` / `sam` / `l2d_sam` / `l2d_sam_iter2` 名字传入即抛 `ValueError("已移除")` | **诚实降级可用**（颜色分层）；`self_split` 显式可选、默认不启用 | 降级可用 |
 | 4 | 一键导出 moc3+model3.json+图集 | `/export` exportModelZip | `POST /api/export/live2d` download=true（handlers.go:940-975） | `live2d_builder.pipeline.Live2DBuilder.build()`（pipeline.py:93-248）→ compile_export_moc3 自编译 moc3 → live2d-py 子进程一致性/motion/physics 探针（moc3_pipeline.py:929-957） | **已实现**；moc3 自研编译，warp 变形器过内核；rotation 静态姿态；网格键形全局关闭（moc3_pipeline.py:280 MESH_KEYFORMS_ENABLED=False） | 已实现（带诚实标注） |
 | 5 | 预览拖滑块形变 | `/preview` | `GET /api/generations/models` | **Web 侧自研 pixi v7 平面网格假人**：不加载 moc3，不使用 Cubism SDK；读 model3.json 的 PreviewLayers/Textures/Parameters，手写顶点位移（live2d-player.ts:161-234,489-595）；眨眼/张嘴/转头/呼吸为顶点近似 | **已实现（近似渲染，非官方内核画面）**；官方内核像素验收在服务端 verify.py | 已实现（近似，如实标注） |
 | 6 | 官方内核验收 | 部署闸门 | `drivers/live2d_runtime/verify.py`（desktop_verification.go:50-65） | live2d.v3 + pygame GL + glReadPixels 逐像素（verify.py:42-66） | **代码就绪，依赖未随包**；见 §4 关键纠正 | 代码就绪 |
@@ -58,7 +58,9 @@
 | 离线占位图（水印明示） | 已实现 | local_image_generator.py:41-91；metadata `local_placeholder=True` |
 | HSV 颜色分层（无模型） | 已实现 | semantic.py:807+，纯 numpy 可跑；cv2 可选 |
 | KMeans 兜底分层 | 已实现（sklearn 可选） | kmeans.py:26-37，缺 sklearn 退化为颜色量化 |
-| sam2_gd 学习式分割 | 按需下载（不进基础包） | 缺 torch/权重抛 ModelUnavailable，不降级（sam2_gd.py:292-399） |
+| `self_split` 自有部件拆分 | 已实现（显式可选，默认不启用） | 边缘+连通域+YuNet 几何+颜色+前景；**不做学习式推理**，缺嘴，600×900 实测 13 部件 / 5.56s / 1.35GB |
+| 语义分层（ISNet + 颜色启发式） | 已实现（默认 `auto`） | `semantic_fg_gated_color`；缺权重降级 `semantic_hsv_fallback`；同机实测 36 场次 / 5.6s / 1.33GB |
+| 学习式分割（SAM/SAM2+GroundingDINO） | 已按产品决定移除 | 后端、工具与能力组均已删除；旧名字抛 `ValueError("已移除")` |
 | 自研 moc3 编译（warp） | 已实现 | moc3_pipeline.py；warp 过官方内核+像素验收（LIMITATIONS §3） |
 | rotation 变形器 | 静态姿态 | 结构过内核，无参数绑定，记入 deformers_static |
 | 网格键形 | 全局关闭 | ≥2 真实网格概率性触发内核段错误（moc3_pipeline.py:272-280） |
@@ -146,7 +148,7 @@ tauri-build.yml 仅 bundle `desktop/bin/*`（live2d-api.exe + face_tracker.exe�
 
 | # | 文档声称 | 代码事实 | 处置 |
 |---|---|---|---|
-| D1 | DEPLOY.md:14-19 安装包含便携 Python/SAM 权重/OpenCV/FFmpeg | tauri-build.yml 只打两个 exe | P0 重写 DEPLOY |
+| D1 | DEPLOY.md:14-19 安装包含便携 Python/SAM 权重/OpenCV/FFmpeg | tauri-build.yml 只打两个 exe；SAM 系后端与权重已于 2026-12-15 从产品移除，该句同时失真 | P0 重写 DEPLOY（去掉 SAM 权重一说） |
 | D2 | DESKTOP.md:21 路线图选 Wails、零新依赖 | 仓库已落地 Tauri 壳（desktop/） | P3 对齐文档 |
 | D3 | api/README.md:145-148 的 LIVE2D_API_PORT/LIVE2D_SD_WEBUI_URL/LIVE2D_PYTHON_PATH/LIVE2D_OUTPUT_DIR | Go 代码零读取（仅 LIVE2D_API_HOST/GO_API_HOST/LIVE2D_ALLOWED_HOSTS） | 修文档或补实现（补 LIVE2D_DATA_DIR/PORT） |
 | D4 | requirements.txt:78 注释「live2d-py 无预编译 wheel，需 cmake」 | PyPI 0.8.1/1.0.0 均有 abi3 win wheel | 更新注释，钉 0.8.1 |
@@ -162,7 +164,7 @@ tauri-build.yml 仅 bundle `desktop/bin/*`（live2d-api.exe + face_tracker.exe�
 - **Go**：直接依赖仅 gin v1.12.0 + gzip v1.2.6；indirect 残留 mongo-driver v2.5.0、quic-go v0.59.0 零引用 → `go mod tidy` 缩供应链面。无已知高危版本。
 - **Python**：requirements 全部 `>=` 无上界（可被新版 break）；CVE 下限已注释（requests/urllib3/aiohttp/cryptography/python-multipart）。本次桌面清单改**精确钉版本 + hash**。
 - **npm**：仅 4 运行时依赖（next 16.4.0 / react 18.3.1 / pixi 7.4.3 / lucide-react），无 postinstall 脚本；pixi v8 被 dependabot 忽略（API 不兼容）。
-- **许可证**：项目 AGPL-3.0 + 商业授权双轨（ADR-001 Rev.5，2026-10-29）；安装包随附 `LICENSE` + `NOTICE`、导出 model3.zip 内嵌 `LICENSE` + `NOTICE`（FF-15 闸门已落地）。第三方许可分三类：① 宽松（onnxruntime / nokhwa / psd-tools / py-moc3 = MIT，YuNet = Apache-2.0，scipy / scikit-learn / soundfile = BSD，Pillow = MIT-CMU）；② 弱 copyleft（pygame / pygame-ce / edge-tts = LGPL，以 import 方式使用）；③ 带例外的 GNU 运行时（scipy 随附 libgfortran = GPL-3.0-or-later WITH GCC-exception-3.1、libquadmath = LGPL-2.1-or-later）。以上均可与 AGPL-3.0 组合（衍生整体按 AGPL 发布）。**特别项**：`live2d-py` 的 Python 包装层是 MIT，但其内置的 **Live2D Cubism Core 二进制为 Live2D Inc. 专有软件**，随安装包分发须遵守 Live2D Cubism SDK Release License（见根目录 `NOTICE` 第一节）。SAM2 权重（按需下载）遵循 Apache-2.0 模型许可。
+- **许可证**：项目 AGPL-3.0 + 商业授权双轨（ADR-001 Rev.5，2026-10-29）；安装包随附 `LICENSE` + `NOTICE`、导出 model3.zip 内嵌 `LICENSE` + `NOTICE`（FF-15 闸门已落地）。第三方许可分三类：① 宽松（onnxruntime / nokhwa / psd-tools / py-moc3 = MIT，YuNet = Apache-2.0，scipy / scikit-learn / soundfile = BSD，Pillow = MIT-CMU）；② 弱 copyleft（pygame / pygame-ce / edge-tts = LGPL，以 import 方式使用）；③ 带例外的 GNU 运行时（scipy 随附 libgfortran = GPL-3.0-or-later WITH GCC-exception-3.1、libquadmath = LGPL-2.1-or-later）。以上均可与 AGPL-3.0 组合（衍生整体按 AGPL 发布）。**特别项**：`live2d-py` 的 Python 包装层是 MIT，但其内置的 **Live2D Cubism Core 二进制为 Live2D Inc. 专有软件**，随安装包分发须遵守 Live2D Cubism SDK Release License（见根目录 `NOTICE` 第一节）。**SAM2 / See-through 部位解析权重与 pix2gestalt 已不再随仓库分发、也不再被调用**：相关后端与适配在 2026-12-15 按产品决定移除，因此不产生对应的模型分发义务；分包只带 ISNet 前景权重（来源与条款见 `docs/license-policy.md`）。
 - **89 安全项**：以现有 p1-p4 测试契约为基线，本次不回退任何加固；新增面（打包后）：WebView2 缺失引导、杀软拦截中文提示、中文/空格/长路径/非 ASCII 用户名。
 
 ## 8. 风险登记表（交付视角）
@@ -176,7 +178,7 @@ tauri-build.yml 仅 bundle `desktop/bin/*`（live2d-api.exe + face_tracker.exe�
 | R5 | 输出目录写安装目录（非 ASCII/长路径/卸载残留） | 高 | LIVE2D_DATA_DIR 拆分 %APPDATA% 与 Documents |
 | R6 | WebView2 在 Win10 缺失 → 白屏 | 中 | tauri.conf webviewInstallMode=bootstrapper + 离线中文指引 + 自检页 |
 | R7 | pollinations 免费服务不稳定/限流 | 中 | 3 次重试 + 占位图兜底，UI 明示来源 |
-| R8 | HSV 分层质量粗（非干净 AI 分割） | 中 | UI 明示「颜色分层（实验性）」，SAM2 按需下载器作为升级路径 |
+| R8 | HSV 分层质量粗（非干净 AI 分割） | 中 | UI 明示「颜色分层（实验性）」，并如实标出降级原因；升级路径是补齐 ISNet 权重或显式改用自有 `self_split`（不做学习式推理）。原「SAM2 按需下载器」这条缓解已随后端删除，不再存在 |
 | R9 | 离线装配 hash 损坏文件 | 中 | 全部下载物锁版本+SHA256，失败中文兜底，不静默使用 |
 | R10 | 端口 8080 被占 | 中 | 现有中文提示（main.go:179-190）；P2 自检页探测 |
 | R11 | Tauri resources 路径解析（resource_dir vs exe 同级） | 中 | lib.rs find_go_binary 扩展资源搜索；ADR 对比 sidecar |

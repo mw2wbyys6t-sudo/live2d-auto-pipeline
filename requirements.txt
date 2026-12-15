@@ -109,12 +109,9 @@ py-moc3>=0.1.0
 # live2d-py==0.8.1
 
 # ====== Optional: AI Models (large, install separately with install_models.py) ======
-# sam2_gd 后端（core/segment_engine/sam2_gd.py）需要下面三件，缺任一改抛 ModelUnavailable：
-# 实测 Sam2ImageProcessor 在没有 torchvision 时报 "requires the Torchvision library"。
-# segment-anything>=1.0
-# torch>=2.14.1
-# torchvision>=0.15.0
-# transformers>=5.17.0
+# 重型学习式分层后端已移除：分层只走 ISNet（onnxruntime 已在基础包）+ 自有颜色/语义
+# 启发式，因此这里不再列 torch/torchvision/transformers/segment-anything。
+# 需要 CLIP 嵌入或本地扩散生成时按 install_models.py --clip / --generation 安装。
 # diffusers>=0.20.0
 # accelerate>=0.20.0
 # open-clip-torch>=2.20.0

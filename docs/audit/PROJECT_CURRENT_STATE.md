@@ -1,20 +1,30 @@
 # Pygmalion Studio 项目真实状态档案
 
+## 2026-12-15 分层架构收敛：SAM 系后端与学习式补全移除（优先于同日及此前条目）
+
+- 产品决定：分层不再使用 SAM/SAM2+GroundingDINO，也不接 pix2gestalt；只保留 KMeans + ISNet 前景 + 自有颜色/语义/边缘拆分，遮挡补全只走扩散/Telea/最近邻 + 内容评分。
+- 代码 A（限本机静态核对与 import）：删除 `core/segment_engine/sam2_gd.py`、`l2d_sam.py`、`tools/verify_sam2_gd.py`、`tools/tune_sam2_gd.py`；新增 `core/segment_engine/self_split.py`、`core/segment_engine/errors.py`（`ModelUnavailable` 迁入）、`tools/calibrate_content_score.py`。`SemanticSegmenter` 现存后端 `auto`(→`isnet`) / `isnet` / `self_split` / `rembg` / `custom[:name]`；传 `sam2_gd` / `sam2_groundingdino` / `sam` / `l2d_sam` / `l2d_sam_iter2` 抛 `ValueError("已移除")`。
+- 入口清理 A（限仓库内检索）：`scripts/download_models.py --model sam` 移除；Go `capabilityPlans` 与 `optionalRegistry` 的 SAM 项删除（`optionalRegistry` 现为空，下载器机制保留）；`core/capabilities.py` 的 `sam2_gd` 能力组删除（现有 `rembg`/`mediapipe`/`asr`/`tts`/`diffusion`）；`LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` / `LIVE2D_AMODAL_LEARNED` 删除。
+- 遮挡补全 A（限方法存在与评分字段）：只剩 Laplace 扩散、Telea、最近邻三条；`content_evidence` 在 boundary/palette/support/texture 之外新增 `edge_score`（结构延续）与 `structure_not_continued` 标签。
+- 实测对比 B（同一台机器，`docs/assets/demo_input.png` 600×900，CPU，Python 3.13，未做宿主/画质签核）：旧 SAM2 hiera-small + GroundingDINO tiny 42 部件/42 场次/194s/2600MB、无嘴；`isnet`（默认）36 场次/5.6s/1327MB、有眼嘴手；`self_split`（显式，ISNet 当前景）13 部件/31 场次/5.56s/1350MB、无嘴；`self_split` 无权重 12 部件/20 场次/3.57s/565MB、无眼无嘴；KMeans k=12 12 场次/2.57s/372MB。`self_split` 可见像素归属率 98.63%。
+- 默认路径不变：`auto` 仍解析为 `isnet` —— 无权重时 `self_split` 只有 20 个导出层且缺眼缺嘴，少于 `semantic_hsv_fallback` 的 35 层（含眼/嘴），默认不往更差的方向切。
+- 未验证：Windows/Cubism 宿主与 4K 画布未跑；`self_split` 在「脸部有描线/无描线」两类素材上的稳定性只有合成用例与单图统计；本节数字为单图，不代表多角色分布。已跑通的是本机全量回归（Python 93 passed + 4 subtests、Go `go test ./...`、`tsc --noEmit`、`next build`）与一次端到端工作流冒烟（默认 `auto`→`isnet`，`semantic_fg_gated_color` 34 层，PSD 与 52 层配置产出，分层仍因 eyebrow:L 缺件判为未 rig_ready——与本次改动无关的既有问题）。
+
 ## 2026-12-15 分层与网格绑定增量（六项未完成项推进）
 
 - 网格 A-（限 12 层真实样例与合成用例）：AUD-018 KMeans 碎点与极端细长三角形已处理。同一输入同一脚本：三角形 106838→37163（-65.2%）、顶点 304741→50719（-83.4%）、最大长宽比 374.2→29.93、长宽比 >30 的三角形 21→0、可见像素未覆盖 0→0、透明区误覆盖 307489→304850px、分层合成图逐位不变。碎点归还开销约 0.05~0.2s/600×900（预热对照），耗时波动见日志。真实角色整模、Cubism 宿主变形仍未验。
 - 网格 B（限合成与示例图层）：AUD-015 多连通域跨空隙桥接已修复，示例图层透明区误覆盖最多从 214409px 降到 3809px，最大长宽比 1190→6.96，可见像素未覆盖保持 0。
 - 绑定 A（限权重函数）：AUD-016 非有限顶点全 0 权重已修复，向量化结果与旧实现等价；真实导出后的逐参数变形验收另计。
 - 分层 B：AUD-017 后端 OOM 不再静默降级；K-means 大图峰值内存 -46%；AUD-019 内容评分边界分改为局部紧邻色差中位数并按 298 个有真值样本把告警阈值标定到 0.45（未补/噪声 110/110 拦下，可用样本误报 4.2%，明显错误漏报 25.3%，最近邻填充属已知盲区）。
-- 真实权重 A（限本机实测）：ISNet anime ONNX（176MB，sha256 f15622d8…）真实推理 1.2s/1.1GB，端到端 `semantic_fg_gated_color` 36 层 6.6s；SAM2 hiera-small + GroundingDINO tiny（HF 镜像 835MB）CPU 单图 194s/2.6GB、42 部件、未检测部件如实告警。缺权重与权重损坏两条降级路径均实测，损坏时原因已改为"加载失败"而不是"未找到"。
-- 遮挡重建 C：AUD-004 已提供适配器注入 / `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_AMODAL_LEARNED=off` 开关与逐次降级原因；pix2gestalt 官方权重为 CC-BY-NC-4.0（禁止商用，不在许可清单），未下载、未接入真实学习式推理。
+- 真实权重 A（限本机实测）：ISNet anime ONNX（176MB，sha256 f15622d8…）真实推理 1.2s/1.1GB，端到端 `semantic_fg_gated_color` 36 层 6.6s；当时的 SAM2 hiera-small + GroundingDINO tiny（HF 镜像 835MB）CPU 单图 194s/2.6GB、42 部件、未检测部件如实告警（**该后端与权重已在同日按产品决定移除，删除后无法复现此读数**）。缺权重与权重损坏两条降级路径均实测，损坏时原因已改为"加载失败"而不是"未找到"。
+- 遮挡重建 D（2026-12-15 收敛后重记）：pix2gestalt 适配接口与 `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` / `LIVE2D_AMODAL_LEARNED` 已删除，不再有学习式补全后端；现存扩散/Telea/最近邻三条 + 内容评分（boundary/palette/support/texture/edge 五项，含 `semantic_flags`）。原设计留作历史：pix2gestalt 官方权重为 CC-BY-NC-4.0（禁止商用），从未下载或接入。
 - 宿主 A（限本机可跑范围）：Go `go test ./...` 全过（0.1~8.9s）；Web `tsc --noEmit` 通过、`next build` 与静态导出通过、security:audit 报 npm audit 无法确认 + 构建期 picomatch CVE；`check_desktop_web.py prepare` 通过；本机无 Rust/Windows/NSIS，Tauri 打包与 Windows 冒烟未跑，待验清单见 EXECUTION_LOG。
 - 本次验证环境：Linux/Python 3.13.5 临时 venv，85 项 Python 测试通过；psd-tools 1.28.0 已从官方源装上，PSD 用例通过（`composite(force=True)` 口径修复）。详见 EXECUTION_LOG 同日条目。
 
 
 ## 2026-12-13 桌面宿主第一批改造
 
-- P0 静态审计 B。desktop-urls.csv 为 57c0790 基线，599 文件，1530 处词法命中。调用方与必需性含推断，非逐项动态验证。
+- P0 静态审计 B。desktop-urls.csv 为 57c0790 基线，599 文件，1530 处词法命中（2026-12-15 删除 4 行已删文件的命中：`core/segment_engine/l2d_sam.py`、`core/segment_engine/sam2_gd.py` ×2、`tools/verify_sam2_gd.py`，现 1526 行）。调用方与必需性含推断，非逐项动态验证。
 - P1 A 限隔离构建和 Windows 调试宿主进入工作台。原有 Go embed 静态资源继续随核心分发。Rust 启动页改为 IPC 导航，去除固定 8080 入口。主工作台仍依赖内置 Go 回环服务，不需要 Next 服务。保留同源以兼容图像、动态路由和 WS，未来若要求 Go 故障时完整 UI 仍可用，需要迁移静态资源与 API 传输。
 - P2 Go 托管认证和退出 A 限实测。Rust 仅启动自己的进程，首次随机端口保存于应用目录，后续复用以保留 WebView 存储来源。每次新会话，验证身份、协议、版本和 PID。Windows 作业管理、异常处置 B。Python 子任务等独立监管 C。
 - P3–P4 B 部分功能。主窗口恢复、托盘保留桌宠、邮件编辑与复制。语音播放 A 限浏览器，原创电子音自然度 C。P5 构建检查 A 限静态导出、嵌入目录与脚本测试。P6 干净 Windows 安装未验。
@@ -153,7 +163,7 @@ F:\前沿虚拟偶像
 ├── core/                        Python 图像到角色工作流
 │   ├── workflow.py
 │   ├── image_gen/               provider 路由及图像引擎
-│   ├── segment_engine/          semantic、sam2_gd、l2d_sam、amodal、composer
+│   ├── segment_engine/          semantic、self_split、amodal、composer、errors
 │   │                            layer_manifest、layer_quality、underlay、orphan_pixels 等
 │   ├── {psd,qa,character,custom_model,utils}/
 │   └── app_paths、capabilities、gpu_probe、native_kernel、settings、安全及日志模块
@@ -180,7 +190,7 @@ F:\前沿虚拟偶像
 ├── tools/                       模型构建和像素/形变取证工具
 │   ├── archive/
 │   └── rig_acceptance.py、rig_visual_gate.py、score_layering.py
-│       verify_sam2_gd.py、verify_deformer_export_pixels.py、verify_keyform_evidence.py
+│       calibrate_content_score.py、verify_deformer_export_pixels.py、verify_keyform_evidence.py
 │       deform_stress_gate.py、moc3_probe_kit.py、probe_*.py 等
 ├── deploy/installer/desktop.iss  Inno Setup 安装定义
 ├── .github/
@@ -208,7 +218,7 @@ F:\前沿虚拟偶像
 | Go API | go.mod 要求 Go 1.26.0，Gin v1.12.0、gzip v1.2.6 | F:\前沿虚拟偶像\api\go.mod，第 1–8 行 | 基线实测 Go 1.27.1。已退出 0，main/config/handlers/services 通过 |
 | Python 图像处理 | Pillow、NumPy、OpenCV、SciPy、scikit-learn、psd-tools | F:\前沿虚拟偶像\requirements.txt，第 36–46、61–72 行 | requirements 表示依赖约束，不能直接作为本机全部版本证据 |
 | 可选 Python HTTP 服务 | FastAPI、Uvicorn | F:\前沿虚拟偶像\requirements.txt，第 49–52 行 | api_server.py 是并行实现，Go 生成主链直接启动工作流子进程 |
-| 深度学习 | torch/torchvision、transformers、diffusers 等按需安装，SAM2/GD 和 SemanticSam 适配 | F:\前沿虚拟偶像\requirements.txt，第 108–120 行；core\segment_engine\l2d_sam.py，第 168–215 行 | 依赖和权重可用性按后端独立判断 |
+| 深度学习 | torch/torchvision、transformers、diffusers 等按需安装；**分层不再有学习式后端**（SAM2/GD、SemanticSam 适配已于 2026-12-15 删除） | F:\前沿虚拟偶像\requirements.txt，第 108–120 行（现为注释块）；core\segment_engine\semantic.py 的 `RETIRED_BACKENDS` | 基础清单不含 torch 组；旧后端名抛 `ValueError("已移除")` |
 | ONNX | Windows 基础依赖采用 onnxruntime-directml，其他平台采用 onnxruntime | F:\前沿虚拟偶像\requirements.txt，第 64–72 行 | 训练导出 CPU 回读另有异常处理问题 |
 | 模型验证 | 自研 moc3 写出，py-moc3 参考交叉校验，live2d-py==0.8.1 用于官方 Core 隔离验收 | F:\前沿虚拟偶像\requirements.txt，第 98–106 行 | Core 一致性、回放和像素验证各有独立入口 |
 | 桌面壳 | Rust 2021、Tauri 2、tauri-plugin-updater 2、serde | F:\前沿虚拟偶像\desktop\Cargo.toml，第 1–25 行 | 本轮只读核对实现与资源布局 |
@@ -233,7 +243,7 @@ flowchart TB
     WF --> Providers["core.image_gen / 图像 provider"]
     WF --> QA["core.qa / 图像优化"]
     WF --> Seg
-    Seg --> SAM["SAM2-GD / SemanticSam / 其他分层后端"]
+    Seg --> Split["isnet / self_split / rembg / custom（无可下载学习式分层后端）"]
     Seg --> Amodal["amodal / Laplace、Telea、simple_fill"]
     WF --> Builder
     Builder --> Rig["mesh / bones / motion / physics"]
@@ -308,10 +318,10 @@ sequenceDiagram
 |---|---|---|---|---|
 | 图像生成及 provider 路由 | B | F:\前沿虚拟偶像\core\image_gen\router.py，第 38 行起；api\services\image_generator.go，第 50–94、228–338 行 | 接入和错误路径存在，local_placeholder 需显式选择。所查完整产物主要由已有图片进入 | 固定 provider、模型、输入和种子，留真实生成响应及图片 |
 | 生成任务恢复 | B，契约测试已通过 | F:\前沿虚拟偶像\api\handlers\handlers.go，第 245–309 行；web\lib\api-client-generation.test.ts，第 44–75 行 | 任务落盘、重放、前端查询契约有实现。前端 24 项测试结果不能覆盖 Python 全流程 | 完成 Go 隔离缓存复测与进程重启恢复实测 |
-| SAM2/GroundingDINO 语义分层 | A，历史样例限定 | F:\前沿虚拟偶像\实测产物\20261211-全链路复跑\链路运行日志.log，第 123 行及此前模型加载段；core\segment_engine\sam2_gd.py | 历史 CPU 加载记录及 39 层输出存在，同时记录 11 条分层缺陷 | 固定多角色样本检查部位准确率、碎片及泄漏 |
-| See-through 的 SemanticSam | B | F:\前沿虚拟偶像\core\segment_engine\l2d_sam.py，第 168–215 行 | 调用 SemanticSam、init_model_from_pretrained 和 inference。本地源码与 checkpoint 存在，缺明确归属该后端的完整实跑报告 | 留加载标识、模型哈希、输入输出与逐层评分 |
-| See-through 完整生成与深度管线 | C | C:\Users\Administrator\.cache\live2d\see-through\see-through-main\README.md，第 122 行起；F:\前沿虚拟偶像\core\segment_engine\l2d_sam.py，第 168–215 行 | 上游完整管线涉及 LayerDiff/Marigold，当前适配只接部位解析 | 明确完整推理入口、依赖和显存约束后分别接入验证 |
-| pix2gestalt 学习式补全 | C（接入点与降级已实现，真实权重未接） | core/segment_engine/amodal.py 的 `set_learned_backend`/`_ensure_learned_backend`；docs/audit/EXECUTION_LOG.md 2026-12-15 条目 | 支持注入适配器或 `LIVE2D_AMODAL_ADAPTER` 工厂 + `LIVE2D_PIX2GESTALT_CKPT`，`LIVE2D_AMODAL_LEARNED=off` 可关；不可用/失败/返回 None 均降级并写 `last_evidence.learned_backend.reason`，4 项回归通过。官方权重 `cvlab/pix2gestalt-weights` 为 CC-BY-NC-4.0，未下载 | 许可决策后在允许范围内接真实权重并保存遮挡区补全证据 |
+| SAM2/GroundingDINO 语义分层 | D（2026-12-15 按产品决定移除） | 原 `core\segment_engine\sam2_gd.py` 与 `tools\verify_sam2_gd.py` 均已删除；历史 CPU 加载记录与 39 层输出留在 `实测产物\20261211-全链路复跑\链路运行日志.log` | 代码与权重都不再随仓库；旧后端名抛 `ValueError("已移除")` | 若重启该方向需重新引入并重新取证，不作默认路径 |
+| See-through 的 SemanticSam | D（原后端 `l2d_sam.py` 已删除） | 原 `core\segment_engine\l2d_sam.py` 第 168–215 行（文件已删除，行号仅供历史定位） | 曾调用 SemanticSam、init_model_from_pretrained 和 inference，始终缺归属该后端的完整实跑报告 | 仅保留「按部位名解析图层」的设计参考，不恢复为后端 |
+| See-through 完整生成与深度管线 | C（未接入，且不再作为分层方案） | C:\Users\Administrator\.cache\live2d\see-through\see-through-main\README.md，第 122 行起 | 上游完整管线涉及 LayerDiff/Marigold；原适配只接部位解析，该适配已删除 | 若作为独立研究项，需重新明确入口、依赖、显存与许可 |
+| pix2gestalt 学习式补全 | D（产品决定不接，适配已删除） | 原 `core/segment_engine/amodal.py` 的 `set_learned_backend`；docs/audit/EXECUTION_LOG.md 2026-12-15 条目 | 适配接口与 `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` / `LIVE2D_AMODAL_LEARNED` 已删除，现存只有扩散/Telea/最近邻 + 内容评分。官方权重 `cvlab/pix2gestalt-weights` 为 CC-BY-NC-4.0，从未下载 | 作为独立研究项时另立许可与证据要求，不进默认链路 |
 | Laplace 算法执行及补全降级实现 | A 限 Laplace 记录，其他分支 B | F:\前沿虚拟偶像\core\segment_engine\amodal.py，第 144–239 行；C:\Users\Administrator\AppData\Local\Temp\seam_fringe2\verify\u\new_u\layers_1797052015\layer_manifest.json，第 169 行 | manifest 记录 diffusion，代码实际为 Laplace 调和填充，方法置信度是固定基线 | 保存洞区掩码、方法、面积和前后对照 |
 | 补全视觉质量 | C | F:\前沿虚拟偶像\core\segment_engine\amodal.py，第 56–63、190–239 行；实测产物\20261211-全链路复跑\运行时验收证据\ParamAngleX-max.png，PNG 无行号 | 固定方法置信度未度量内容正确性。现存 PNG 可见头颈与发丝缺口、边缘低细节块和腿部异色区域，成因仍需逐层归因 | 对照原图、分层 PNG 和极端姿态定位补全与绑定贡献 |
 | Qwen 对话 | B | F:\前沿虚拟偶像\llm_bridge\providers\router.py，第 84 行起 | 本地 Ollama 默认 qwen2.5:3b，缺对应实测对话产物 | 固定模型版本并记录多轮流式对话 |
@@ -377,7 +387,7 @@ python -B -c "from training.train import split_indices; from torch.utils.data im
 | 前端 | web\lib\api-client-generation.test.ts、generation-task-recovery.test.ts、live2d-motion.test.ts；web\scripts\security-audit.test.mjs | 已记录 24 契约加 4 安全通过。web\package.json 第 7–13 行缺统一 test 脚本 |
 | 类型检查 | `node node_modules/typescript/bin/tsc --noEmit --incremental false` | 原测试记录退出 0 |
 | 分层算法 | `python -B tools/score_layering.py --selftest` | 在 F:\前沿虚拟偶像 执行，轻量自测 |
-| 真实 SAM2/GD | `python -B tools/verify_sam2_gd.py --image <图片> --out <目录>` | 加载真实模型并写产物，本轮未执行 |
+| 真实分层（ISNet / self_split） | `python -B tools/score_layering.py --selftest`；`SemanticSegmenter(model_type="self_split")` | 前者是评分器负对照；后者需在真实立绘上跑并保留 report（逐部件像素/连通域/前景归属率） |
 | rig 取证 | `python -B tools/rig_acceptance.py --manifest <model3.json> --out <报告路径>` | 生成渲染与验收证据，本轮未执行 |
 | 变形导出像素 | `python -B tools/verify_deformer_export_pixels.py realistic` | 会重建测试输出目录，本轮未执行 |
 | 训练轻量自测 | `python -B -m training.train --self-test --device cpu --size 64 --base 8` | 主线程再次执行通过，CPU logits `(2,9,64,64)` 前向/反向通过，覆盖训练机制 |
@@ -391,8 +401,8 @@ python -B -c "from training.train import split_indices; from torch.utils.data im
 |---|---|---|
 | 项目源码 | F:\前沿虚拟偶像\NOTICE，第 4 行起；desktop\Cargo.toml，第 9 行；native\face_tracker\Cargo.toml，第 8 行 | 项目声明 AGPL-3.0，各第三方组件仍按其原许可核对 |
 | See-through 源码 | C:\Users\Administrator\.cache\live2d\see-through\see-through-main\LICENSE，第 1 行起 | Apache-2.0 许可文本存在 |
-| SemanticSam checkpoint | C:\Users\Administrator\.cache\live2d\models\l2d_sam_iter2\checkpoint-18000.pt；F:\前沿虚拟偶像\core\segment_engine\l2d_sam.py，第 157–179 行 | 权重与加载来源存在，官方模型卡已核验 Apache-2.0，见 TECHNICAL_EVOLUTION_PLAN.md 官方来源。本地缓存未见随附许可载体，分发前需绑定具体 revision 保存对应条款 |
-| SAM2/GD | 本地模型缓存与 core\segment_engine\sam2_gd.py | 缓存存在且有历史运行证据，所查模型目录未找到随附 LICENSE，需补模型卡与权重标识 |
+| SemanticSam checkpoint（已不随仓库使用） | C:\Users\Administrator\.cache\live2d\models\l2d_sam_iter2\checkpoint-18000.pt（原 `core/segment_engine/l2d_sam.py` 已删除） | 权重曾在本地缓存，官方模型卡为 Apache-2.0（见 TECHNICAL_EVOLUTION_PLAN.md 官方来源）。后端已于 2026-12-15 移除，仓库不再分发或调用该权重 |
+| SAM2/GD（已移除） | 本地模型缓存（原 `core\segment_engine\sam2_gd.py` 已删除） | 曾有历史运行证据；后端与权重均已退出仓库，分发前无需再核该权重条款，恢复使用时须重新取证 |
 | Qwen | F:\前沿虚拟偶像\llm_bridge\providers\router.py，第 84 行起 | 只有默认模型名 qwen2.5:3b 接入事实，未核验本机模型实物及对应模型卡 |
 | 面捕模型 | F:\前沿虚拟偶像\models\face | YuNet 和 478 点 ONNX 文件存在，未见该目录随附许可载体 |
 | Cubism Core | F:\前沿虚拟偶像\NOTICE；requirements.txt，第 98–106 行 | Core 为 Live2D 专有组件，live2d-py 包装层许可与 Core 原始条款分别适用 |

@@ -1,5 +1,7 @@
 # 实施计划：Rig-ready 分层（M1）
 
+> 归档说明（2026-12-15）：本文中涉及 SAM/SAM2+GroundingDINO、l2d_sam_iter2、pix2gestalt 的方案已按产品决定废弃，分层与遮挡补全改走 KMeans + ISNet/自有颜色与边缘拆分、扩散/Telea 补画；本文保留为当时决策记录。
+
 spec: docs/staging/specs/2026-11-17-rig-ready-layering.md
 milestone: M1（见 docs/ROADMAP.md）
 

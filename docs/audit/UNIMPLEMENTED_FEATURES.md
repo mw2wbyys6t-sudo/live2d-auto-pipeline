@@ -25,17 +25,17 @@
 | 字段 | 内容 |
 |---|---|
 | 能力目标 | 保留可见像素并重建遮挡部件 |
-| 当前实现 | 可插拔学习式后端：`AmodalCompleter.set_learned_backend` 注入，或 `LIVE2D_AMODAL_ADAPTER=pkg.module:factory` + `LIVE2D_PIX2GESTALT_CKPT`；`LIVE2D_AMODAL_LEARNED=off` 关闭。默认仍是扩散、Telea、最近邻填充 |
-| 缺失内容 | 真实学习式权重与推理（pix2gestalt 官方权重为 CC-BY-NC-4.0，未下载、不在许可清单）、遮挡区语义质量标注评估 |
-| 用户影响 | 大片隐藏区域仍缺乏语义纹理证据；学习式后端不可用时逐次记录原因（`last_evidence.learned_backend.reason`）而不是静默降级 |
+| 当前实现 | 只有非学习式路径：大片洞 Laplace 调和扩散（`diffusion`）、小洞 OpenCV Telea、兜底最近邻；`content_evidence` 按 boundary / palette / support / texture / edge（结构延续）五项打分并写 `semantic_flags`。适配器注入与 `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` / `LIVE2D_AMODAL_LEARNED` 已按产品决定删除 |
+| 缺失内容 | 遮挡区语义质量：现有分数只标出补画本身的可疑点（边界不接、调色板越界、邻域支撑不足、纹理被抹平、结构未延续），没有带标注的真值评估，也没有「补得对」的判据。学习式重建明确不做（pix2gestalt 官方权重为 CC-BY-NC-4.0，从未下载） |
+| 用户影响 | 大片隐藏区域仍缺乏语义纹理证据；补画的可疑点会逐条写进 `semantic_flags` 而不是静默通过；没有任何学习式后端可开关，因此不存在「以为开了模型」的误导 |
 | 源码证据 | core/segment_engine/amodal.py、composer.py，AUD-004；EXECUTION_LOG 2026-12-15 |
 | 实施入口 | AmodalCompleter、composer、模型能力配置 |
 | 前置依赖 | 授权评测样本、权重许可（禁止商用需法务决策）、固定几何基线 |
 | 验收方法 | 可见像素保持，隐藏区逐层评估，方法与失败可追踪；降级原因断言（4 项回归） |
-| 状态与优先级 | 接入点/开关/降级已完成（C），真实学习式重建未接（D），P1 |
+| 状态与优先级 | 非学习式补全 A（限方法存在与评分字段，`tools/calibrate_content_score.py` 可标定）；语义质量评估 D，P2 |
 | 推荐算法 | 传统填充作基线，See-through 重建候选作单变量对照 |
 | 推荐技术 | 演进方案中的可插拔重建契约、独立推理进程、固定 revision |
-| 硬件要求 | RTX 2060 6GB 未验证，8GB 仅为 See-through 官方特定 offload 配置参考，本机适配待测。pix2gestalt 许可含非商业限制 |
+| 硬件要求 | 现有方法纯 CPU（Laplace 迭代与 Telea 均为 numpy/cv2）；6GB/8GB 显存与本能力无关。学习式重建不在产品范围，pix2gestalt 的非商业许可也不适用于商用链路 |
 | 开发难度 | 高，涉及隐藏区域质量、许可及资源兼容 |
 
 ## CAP-003 · 几何与视觉质量交付门禁

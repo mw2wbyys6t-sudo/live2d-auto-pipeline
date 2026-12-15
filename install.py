@@ -60,7 +60,6 @@ def _env_timeout(name, default):
 # 但默认值要足够宽松（大体积包/慢网络），并允许通过环境变量覆盖。
 STEP_TIMEOUT = _env_timeout("LIVE2D_STEP_TIMEOUT", 1800)              # 通用步骤 30 分钟
 PIP_TIMEOUT = _env_timeout("LIVE2D_PIP_TIMEOUT", 1800)                # pip 安装 30 分钟
-MODEL_DOWNLOAD_TIMEOUT = _env_timeout("LIVE2D_MODEL_DOWNLOAD_TIMEOUT", 3600)  # 模型下载 1 小时
 
 
 # ============================================================
@@ -436,48 +435,24 @@ def install_ai_models(state=None):
     print(f"{C.YELLOW}⚠ This downloads PyTorch and other large packages (2-5 GB){C.RESET}")
 
     pkgs = [
-        # 下限必须与 requirements.txt 对齐。原值是 torch>=2.0.0 /
+        # 下限必须与 requirements.txt 对齐（版本号唯一真源）。原值是 torch>=2.0.0 /
         # transformers>=4.30.0 —— 前者命中 28 条 CVE（含 torch.load 任意代码
-        # 执行，2.13.0 起修复），后者命中 50 条，且 core/segment_engine/sam2_gd.py
-        # 是按 transformers 5.17.0 验证的（Sam2Model / GroundingDino 走
-        # getattr(transformers, cls_name)，4.x 里根本没有这些类）—— 旧下限
-        # 声明的是一个**代码跑不起来**的版本。
+        # 执行，2.13.0 起修复），后者命中 50 条 —— 旧下限声明的是一个
+        # **带已知 CVE** 的版本，与 requirements.txt 的结论不一致。
+        # 这一组供 CLIP 嵌入 / 本地扩散生成等可选能力使用，不是主链路依赖。
         "torch>=2.14.1",
         "torchvision>=0.15.0",
         "transformers>=5.17.0",
-        "segment-anything>=1.0",
         "huggingface-hub>=0.17.0",
     ]
 
-    pip_ok = run_pip(pkgs, "Installing PyTorch, transformers, SAM...", state)
+    pip_ok = run_pip(pkgs, "Installing PyTorch, transformers, huggingface-hub...", state)
     if pip_ok:
         if not state.dry_run:
             print(f"{C.GREEN}✓ AI model dependencies installed{C.RESET}")
         state.mark_success(step_name)
     else:
         state.mark_failed(step_name)
-
-    if state.dry_run:
-        print(f"\n{C.CYAN}🤖 [dry-run] 下载 SAM 模型...{C.RESET}")
-        print(f"{C.CYAN}[dry-run] $ {PYTHON} scripts/download_models.py --model sam{C.RESET}")
-    else:
-        print(f"\n{C.CYAN}🤖 Downloading SAM model (if not cached)...{C.RESET}")
-        try:
-            sam_script = PROJECT_ROOT / "scripts" / "download_models.py"
-            if sam_script.exists():
-                subprocess.run(
-                    [PYTHON, str(sam_script), "--model", "sam"],
-                    check=False,
-                    timeout=MODEL_DOWNLOAD_TIMEOUT,
-                )
-        except subprocess.TimeoutExpired:
-            print(
-                f"{C.YELLOW}⚠ SAM 模型下载超时（>{MODEL_DOWNLOAD_TIMEOUT}s），"
-                f"可稍后运行 python scripts/download_models.py --model sam 重试，"
-                f"或用 LIVE2D_MODEL_DOWNLOAD_TIMEOUT 调大上限{C.RESET}"
-            )
-        except Exception as e:
-            print(f"{C.YELLOW}⚠ Model download skipped: {e}{C.RESET}")
 
     return pip_ok
 

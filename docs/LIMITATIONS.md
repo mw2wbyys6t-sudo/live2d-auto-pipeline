@@ -35,11 +35,24 @@
   `demo_input.png` 900px=9 / 1000px=10 / 2000px=11 条缺陷，`character_1790515599`
   512px=15 → 2000px=**23** 条），并把 `from/to/method/note` 写进 `steps.upscale` ——
   不静默改用户素材。需要放大 >4 倍的极小图**拒绝插值**，让 E001 继续可见。
-  根因有配置证据：SAM2 图像处理器写死 `size={1024,1024}, do_resize=True`
-  （GroundingDINO 为 shortest 800 / longest 1333），**模型侧永远只看 ≤1024 长边**，
+  根因有配置证据：ISNet 的输入尺寸固定为 **1024×1024**（`core/segment_engine/isnet_onnx.py`
+  的 `input_size`，缺省 1024×1024，有形状时读自 ONNX 输入），**模型侧永远只看 1024×1024**，
   放大过 1024 不会带来任何分割精度，只是把同一份掩码摊到更大画布。
+  （已按产品决定移除的 SAM2 后端当年同理：图像处理器写死 `size={1024,1024}`，
+  GroundingDINO 为 shortest 800 / longest 1333。）
   复核：`tests/unit/test_workflow_upscale_remediation.py`。
-- 默认分层在模型缺失时会**降级为颜色启发式**（`semantic_hsv_fallback`），复杂服装/配饰容易分错。
+- **分层后端只剩四条路**：`auto`（固定解析为 `isnet`）、`isnet`、`self_split`、`rembg`、
+  `custom[:name]`。向 `sam2_gd` / `sam2_groundingdino` / `sam` / `l2d_sam` / `l2d_sam_iter2`
+  传值会抛 `ValueError("…已移除…")` —— 旧配置必须得到明确报错，而不是被静默当成颜色启发式。
+  SAM2 + GroundingDINO 后端曾是可选项，2026-12-15 按产品决定连同 `core/segment_engine/sam2_gd.py`、
+  `l2d_sam.py` 一起删除。
+- **`self_split` 是显式可选、默认不启用**：仓库自有的边缘（灰度+饱和度双通道 Canny）+ 连通域 +
+  YuNet/肤色几何先验 + 颜色 + 前景掩码拆分。600×900 立绘实测 13 个部件（含脚/袜）、
+  可见像素归属率 98.63%、5.56s / 进程峰值 1.35GB；但**缺嘴**，且脸部连通域没被描线断开时
+  不再分五官。同机对照：`isnet` 36 个导出场次、5.6s / 1.33GB、有眼有嘴有手；
+  无权重时 `self_split` 只有 20 个导出场次且缺眼缺嘴。所以 `auto` 不切到它。
+- 默认 `isnet` 路径缺权重时降级为颜色启发式（`semantic_hsv_fallback`，实测 35 层，含眼/嘴），
+  复杂服装/配饰容易分错。
 - **无模型时不再"整幅图都算前景"**：`estimate_foreground_silhouette()`（`core/utils/image_utils.py`）
   取四边窄环颜色当背景调色板，把「与背景同色**且与画布边框连通**」的像素判为背景，再闭运算补网格线、
   开运算削掉标注文字、保留最大连通块并填洞。优化图（`_optimize_image` → `cutout_by_silhouette`）与
@@ -62,24 +75,24 @@
   立刻暴露出眼睛被盖成碎片的画面。真实层名（`face`/`eyewhite_*`/`irides_*`/`arms`/`legs`/
   `clothes_bottom` 等）也已补进顺序表——未列出的名字会按字母序被追加到最后，等于画到最前面。
   复核：`tests/unit/test_segment_engine.py::TestLayerComposer::test_face_is_drawn_before_every_facial_feature`。
-- `segmentation_backend="sam2_gd"`（GroundingDINO + SAM2）**刻意不降级**：缺权重直接抛 `ModelUnavailable`，
-  workflow 以 `error` 收尾。这是有意的诚实设计，但意味着该后端需要额外模型与依赖（torch/transformers）。
-- `sam2_gd` 的分层质量由 `core/segment_engine/layer_quality.py` 逐图打分并写进
+- 分层质量由 `core/segment_engine/layer_quality.py` 逐图打分并写进
   `steps.layering.quality`（`ok / reasons / defect_count / explained_fraction`）。门槛 `MAX_DEFECTS=4`
   来自实测分布：`demo_input.png` 的去背图上 **9** 条、放大到 667×1000 后 **10** 条、`output/` 里四张
   生成图 **7/9/13/15** 条 —— **目前观测到的每一张都不过门槛**，角色面积只被解释 0.53~0.55。
   不达标只记录 + 告警，不中断导出：模型照样产出，但结果不会被读成"干净成功"。
-- 该后端的**参数层已实测穷尽**：两轮共 22 个 config（box/text 阈值、面积上下限、NMS、top-N、
-  face 门控、mouth/face/arms/hair 提示词改写）中现网默认即最优；`nms_iou`、`face_gate_margin`、
-  `max_boxes_per_query` 在 0.26 阈值下**从不咬合**（全图总共 23 框）。降阈值能"找回" mouth
-  但掩码只有 0.14~0.39 落在脸上，按本仓库原则比缺失更糟）。再往上只能换机制，不是继续调参。
-  **已落地的第一个机制改动**：脸部裁剪二次检测（`_maybe_face_crop_pass`），把 mouth 从
-  "检不出来"变成 `mouth_in_face=1.00`、`missing_parts` 清零、defects 12→11 —— 详见
-  `docs/native-runtime.md`。仍未解决的：`eyebrows∩face` 只到 0.67，补回的嘴仅 130 px。
-  复核：`tools/tune_sam2_gd.py`、`tools/score_layering.py --selftest`（8 条负对照）、
-  `tests/unit/test_face_crop_redetect.py`。
-- 被遮挡区域的 Amodal 补全在缺少学习式模型时回退到 OpenCV 修补；`pix2gestalt` 路径目前是**桩**。
-  极端色偏可能在 QA 阶段被打标（见风险 R-07）。
+  （这批分布取自当时还在的 SAM2 后端；门禁口径与 `MAX_DEFECTS=4` 未变，默认 ISNet 路径
+  同机实测 36 个导出场次、5.6s / 峰值 1.33GB。）
+- 曾经用来「补回缺失部件」的两招都随 SAM2 后端一起退场：22 个参数组合的穷尽扫描
+  （box/text 阈值、面积上下限、NMS、top-N、face 门控、提示词改写）与脸部裁剪二次检测
+  （`_maybe_face_crop_pass`）。结论留作历史：参数层已穷尽，再往上只能换机制 ——
+  这也正是后来改用「自有颜色/语义/边缘拆分」的原因。当前对应的自测入口是
+  `tools/score_layering.py --selftest`（8 条负对照）与 `tools/calibrate_content_score.py`（内容评分标定）。
+- 被遮挡区域的 Amodal 补全**只有非学习式路径**：大片洞走 Laplace 扩散（`diffusion`）、
+  小洞走 OpenCV Telea、兜底最近邻；pix2gestalt 适配接口与
+  `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` / `LIVE2D_AMODAL_LEARNED` 已按产品决定删除，
+  没有学习式后端。补全结果由 `content_evidence` 按 boundary / palette / support / texture /
+  edge（结构延续）五轴打分并写 `semantic_flags`；分数只说明补画本身的可疑点，不等于语义正确
+  （那需要带标注的真值评估，当前没有）。极端色偏可能在 QA 阶段被打标（见风险 R-07）。
 
 ## 3. Live2D 绑定与 moc3 导出
 
@@ -438,9 +451,10 @@
 - **`requirements.txt` 在 py3.10/3.11 上本来装不上**：`numpy>=2.5.4` 要求 py>=3.12、
   `scikit-learn>=1.9.1` 要求 py>=3.11。README 宣称的「Python 3.10+」名不副实 →
   已放弃 3.10（2026-10-01 结束官方安全支持），下限改为无条件形式。
-- **`transformers` 下限声明的是代码跑不起来的版本**：清单写 `>=4.30.0`，而
-  `core/segment_engine/sam2_gd.py` 按 **5.17.0** 验证（`Sam2Model` / `GroundingDino`
-  走 `getattr(transformers, cls_name)`，4.x 里没有这些类）。下限已抬到 `>=5.17.0`。
+- **`transformers` 已不在基础清单里**：它当年只为 SAM2 后端而存在（历史下限 `>=5.17.0`
+  的依据是 `Sam2Model` / `GroundingDino` 这些类在 4.x 不存在）。学习式分层后端移除后，
+  `requirements*.txt` 不含 torch / torchvision / transformers / segment-anything；
+  需要 CLIP 嵌入或本地扩散时按 `install_models.py --clip / --generation` 单独安装。
 - **声明的下限此前从不被任何 CI 验证**：三处 `pip install` 全是不带约束的 `latest`。
   现在 CI 按声明的下限安装，下限是否仍可满足第一次被真正证明。
 - **`install.py` 的兜底列表与清单冲突**（`Pillow>=10.0.0` / `numpy>=1.24.0` /

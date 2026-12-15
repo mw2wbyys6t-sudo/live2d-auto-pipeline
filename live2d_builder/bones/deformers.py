@@ -1154,7 +1154,7 @@ class DeformerHierarchy:
         {"name": "HeadRig",  "parent": "Head", "under": "HeadRotationZ",
          "rows": 4, "cols": 3, "type": "warp", "profile": "head_xy",
          "parameters": ["ParamAngleX", "ParamAngleY"],
-         # ear_L / ear_R 是 19 类部位后端（l2d_sam_iter2）的层名写法；
+         # ear_L / ear_R 是 19 类部位命名（历史兼容）的层名写法；
          # 不点名的话人类耳朵不随头转（ear_left/right 是旧管线写法）。
          # accessories 已交给 AccessorySwing（它 under 本变形器，照样跟随头部），
          # 一块网格只能挂一个变形器，这里不能再点名，否则两条互相覆盖。
@@ -1167,7 +1167,7 @@ class DeformerHierarchy:
          "rows": 3, "cols": 3,
          "type": "warp", "profile": "hair_sway",
          "parameters": ["ParamHairSwing"],
-         # 19 类部位解析后端（l2d_sam_iter2）只给一整块 ``hair``，没有前后之分。
+         # 19 类部位命名（历史兼容）只给一整块 ``hair``，没有前后之分。
          # 不点名它就一个变形器都挂不上、ParamHairSwing 照算但没人消费 ——
          # 预览里头发纹丝不动。整块只有一条摆链，挂前发这条（快摆）。
          "targets": ["hair_front", "hair_bangs", "hair_mid", "hair_side", "hair"],

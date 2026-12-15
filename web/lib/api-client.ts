@@ -804,7 +804,7 @@ export class APIClient {
     }
   }
 
-  /** 可选重模型清单（SAM2 等）+ 下载/就绪状态。 */
+  /** 可选重模型清单 + 下载/就绪状态（当前清单为空，后端不再提供额外重模型）。 */
   async listOptionalModels(): Promise<OptionalModel[] | null> {
     try {
       const res = await this.request<unknown>('/api/models/optional', undefined, 15_000);
@@ -1023,8 +1023,8 @@ export class APIClient {
     method: 'semantic' | 'kmeans' = 'semantic',
     projectId?: string,
   ): Promise<SegmentResult> {
-    // Segmentation runs a real model (SAM on CPU ≈ 25s+, K-means is fast),
-    // hence the generous timeout.
+    // Segmentation runs a real model (ISNet foreground on CPU ≈ 1~2s plus the
+    // colour/edge split; K-means is faster), hence the generous timeout.
     const res = await this.request<unknown>(
       '/api/segment',
       { method: 'POST', body: JSON.stringify({ image_path: imagePath, method, ...(projectId ? { project_id: projectId } : {}) }) },

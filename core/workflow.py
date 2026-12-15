@@ -218,8 +218,8 @@ class WorkflowEngine:
         # 「通用垫底层」开关：在所有部件之下加一层整身底图，默认关闭。
         self.underlay = bool(underlay)
         self.use_semantic_segmentation = use_semantic_segmentation
-        #: 传给 SemanticLayerer 的 model_type；"sam2_gd" = GroundingDINO + SAM2。
-        #: 该后端不降级成颜色启发式：缺模型/权重就抛 ModelUnavailable，
+        #: 传给 SemanticLayerer 的 model_type（"auto" / "isnet" / "self_split"
+        #: / "rembg" / "custom"）。点名自定义模型时缺权重会抛 ModelUnavailable，
         #: workflow 以 error 收尾，而不是悄悄换算法。
         self.segmentation_backend = segmentation_backend or "auto"
         self.export_live2d = export_live2d
@@ -381,8 +381,8 @@ class WorkflowEngine:
     #: rather than reaching into a private helper.
     MIN_CANVAS_HEIGHT = 1000
     #: Deliberately NOT ``OPTIMAL``: measured, growing the canvas *degrades*
-    #: segmentation, because SAM2 resizes to 1024 and GroundingDINO to
-    #: shortest_edge 800 regardless. Same images, layering defects:
+    #: segmentation, because ISNet runs at its own 1024 input and the colour/
+    #: edge split gains nothing from extra pixels. Same images, layering defects:
     #: demo_input 900px=9, 1000px=10, 2000px=11; character_1790515599
     #: 512px=15, 2000px=23. So we clear the E001 error and stop there, and let
     #: W001 (not in the 2000-4000 "optimal" band) stay reported.
@@ -474,7 +474,7 @@ class WorkflowEngine:
         HSV 颜色回落，它仍带部位名），就保留它用于 PSD —— 换成 K-means 的
         layer_000..NNN 会让 PSD 在 PS/GIMP 里失去可编辑语义。
 
-        点名要的后端（如 ``sam2_gd``）没产出部件时，降级会写进
+        点名要的后端（如 ``custom``）没产出部件时，降级会写进
         ``result['steps']['layering']``：调用方不能把 K-means 的结果读成自己
         选的那条链路。这是本仓库「禁止虚假成功」的一部分。
         """
@@ -487,7 +487,7 @@ class WorkflowEngine:
             self._postprocess_layer_pngs(layer_result, layers_output)
             return (layer_result.get("output_dir", layers_output), layer_result)
 
-        self._set_state("layering", "Semantic segmentation (SAM / ISNet)", 60)
+        self._set_state("layering", "Semantic segmentation (ISNet / 自有拆分)", 60)
         layers_output = str(self.output_dir / f"layers_{timestamp}")
         layer_result = self.semantic_layerer.layer(
             optimized_img, output_dir=layers_output,
@@ -1291,9 +1291,10 @@ def run_workflow(
         provider: Image provider name.
         character_id: Character ID for consistency (loads or creates).
         use_semantic: Use semantic segmentation (True) or K-means (False).
-        segmentation_backend: Semantic backend, e.g. ``"sam2_gd"`` (GroundingDINO
-            + SAM2). Missing weights raise ``ModelUnavailable`` — the run fails
-            instead of quietly switching algorithm.
+        segmentation_backend: Semantic backend (``"auto"`` / ``"isnet"`` /
+            ``"self_split"`` / ``"rembg"`` / ``"custom[:name]"``). Missing custom
+            weights raise ``ModelUnavailable`` — the run fails instead of quietly
+            switching algorithm.
         export_live2d: Export Live2D model3 scaffold.
         **kwargs: Additional arguments passed to WorkflowEngine.run().
 
@@ -1363,13 +1364,12 @@ if __name__ == "__main__":
     parser.add_argument("--canvas-height", type=int, default=0, dest="canvas_height",
                         help="Upscale the normalized canvas to this pixel height (0 = off, "
                              "e.g. 4096 for a 4K portrait)")
-    # 分割后端：默认（sam/isnet/颜色启发式）按可用权重自动选；点名 sam2_gd 时
-    # 走"文本提示 → 框 → SAM 掩码"的定向部件识别。权重缺失会直接报错，不会
-    # 悄悄换回颜色启发式（那会让"定向识别"变成一句空话）。
+    # 分割后端：默认 auto（ISNet 权重在就用 ISNet + 颜色启发式，不在就用自有的
+    # self_split）。点名 custom 模型时权重缺失会直接报错，不会悄悄换回颜色
+    # 启发式（那会让"我装了模型"变成一句空话）。
     parser.add_argument("--segmentation-backend", default=None,
                         dest="segmentation_backend",
-                        help="Semantic backend, e.g. sam2_gd (GroundingDINO + SAM2). "
-                             "Requires the model weights.")
+                        help="Semantic backend: auto/isnet/self_split/rembg/custom[:name].")
     args = parser.parse_args()
 
     if not args.prompt and not args.input:

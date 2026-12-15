@@ -285,3 +285,16 @@
 - 标定数据：12 张真实图层（最大连通块挖 28/64px 方洞）× 6 种补画 + 3 类合成图 × 2 种洞大小 × 6 种补画；洞内 MAE ≤ 24 记可用、> 48 记错。0.45 时未补 54/54 与噪声 56/56 全部判低分；可用 118 个误报 5 个（4.2%）；错误 150 个漏报 38 个（25.3%），其中 25 个是最近邻填充（局部连续但语义错，纯局部指标识别不了，属已知边界）。剔除最近邻：错误 125 漏报 13（10.4%）、可用 96 误报 5（5.2%）。旧阈值 0.35 同集漏报 73/150。
 - 只写警告，不改 `quality_ready` 口径。回归 `test_content_score_threshold_is_calibrated`。
 - 状态 A（限标定集）；真实遮挡补全的语义正确性仍无标注样本，需人工评估。证据等级 S、T。
+
+## AUD-020 · P1 · 分层依赖 SAM2+GroundingDINO 与学习式遮挡补全（已按产品决定移除，自有方案接管）
+
+- 决策：分层不再使用 SAM/SAM2+GroundingDINO，也不接 pix2gestalt；默认只保留 KMeans + ISNet/自有颜色与语义分层，遮挡补全保留自有扩散/Telea + 内容评分。
+- 移除范围（代码入口，全部已删）：`core/segment_engine/sam2_gd.py`、`core/segment_engine/l2d_sam.py`；`SemanticSegmenter` 的 `sam2_gd`/`l2d_sam`/`l2d_sam_iter2`/`sam` 分支与 `_load_sam`/`_segment_sam`/`_find_sam_checkpoint`/`_sam2_gd_available`；`amodal.py` 的 pix2gestalt 适配（`set_learned_backend`/`LIVE2D_AMODAL_ADAPTER`/`LIVE2D_PIX2GESTALT_CKPT`/`LIVE2D_AMODAL_LEARNED`）；Go `capabilityPlans` 与 `optionalRegistry` 的 SAM 项（后者现为空清单，下载器机制保留）；`core/capabilities.py` 的 `sam2_gd` 能力组；`install_models.py`/`install.py`/`requirements*.txt` 的 torch/transformers/segment-anything 安装项（CLIP/扩散仍在用的行保留）；`scripts/build_portable.py` 的 HF 权重打包；`scripts/download_models.py --model sam`；`tools/tune_sam2_gd.py`、`tools/verify_sam2_gd.py`。
+- 误用防护：`ModelUnavailable` 迁到 `core/segment_engine/errors.py`；传入已退役后端名抛 `ValueError("…已移除…")`，不再静默跑颜色启发式。旧方法名（`sam2_groundingdino`/`l2d_sam*`）不再登记进 manifest 来源映射，按「纯颜色兜底」保守处理。API 边界（`_validate_engine_request`）对退役后端直接返回 400 并列出可用后端，避免落到工作流里变成 500。
+- 自有替代：新增 `core/segment_engine/self_split.py`（Canny 灰度+饱和度双通道边缘 → 前景内连通域 → YuNet 眼/嘴锚点的几何先验 → 肤色/发色/浅色/墨线四类颜色判据 → ISNet/alpha 前景画布；边缘带像素按最近邻归属补回）。后端名 `self_split`，方法名按前景来源分 `self_split_fg_gated` / `self_split_color`。
+- 对比实测（`docs/assets/demo_input.png` 600×900，CPU，Python 3.13，同一台机器）：旧 SAM2 hiera-small + GroundingDINO tiny = 42 部件 / 194.3s / 峰值 RSS 2589MB / 未检出嘴；isnet（默认，前景+颜色）= 36 层 / 5.6s / 1327MB / 有嘴有眼；self_split（ISNet 当前景）= 13 原始部件 → 31 层 / 5.56s / 1350MB / 归属率 98.63% / 有眼无嘴；self_split（无权重）= 12 部件 → 20 层 / 3.57s / 565MB；KMeans k=12 = 12 层 / 2.57s / 372MB。
+- 结论与取舍：`self_split` 比旧 SAM2 路径快 35 倍、峰值内存降 48%，但部件数少、缺嘴，且在无权重场景下不如既有 `semantic_hsv_fallback`（35 层、含眼嘴）完整，因此 `auto` 仍固定走 ISNet 路径，`self_split` 只作显式可选后端；这条取舍写进代码注释与运行说明。
+- 遮挡补全：`content_evidence` 由两轴扩到五轴（边界 / 调色板 / 邻域支撑 / 纹理保持 / 结构延续），并输出 `semantic_flags`（`extrapolated_support`、`texture_flattened`、`structure_not_continued`、`palette_drift`、`boundary_discontinuity`）；清单新增 `completion_support_score`/`completion_texture_score`/`completion_semantic_flags`，对语义风险单独写警告。
+- 标定（156 样本，可复现脚本 `tools/calibrate_content_score.py`）：阈值 0.45→**0.65**。0.65 时可用 92 个误报 0（0%）、错误 59 个漏报 12（20.3%）；同集 0.45 漏报 46/59（78%），0.72 起出现误报（2/92）。残留漏报是「洞内真值本身有渐变/阴影而补画给平滑过渡」——所有局部证据都自洽，属指标真实边界。
+- 回归：`core/segment_engine/test_self_split.py`（5 项）、`test_amodal_evidence.py`（8 项，含纹理抹平与邻域外推两项新用例）通过；主回归 88 passed + 4 subtests。
+- 状态 A（限上述样例与合成用例）；Windows/Cubism 宿主、真实角色整模与 4K 画布未验。证据等级 S、T。

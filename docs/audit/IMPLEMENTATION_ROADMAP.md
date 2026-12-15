@@ -32,7 +32,7 @@
 
 | 任务 ID | 优先级 | 代码修改范围 | 工作 | 依赖 | 验收 |
 |---|---|---|---|---|---|
-| AUD-004、CAP-002 | P1 | core/segment_engine/amodal.py、composer.py、l2d_sam.py | 学习式补全后端 | 第一阶段质量、官方权重与许可 | 实际模型/revision、隐藏区证据及无权重降级 |
+| AUD-004、CAP-002 | P1 | core/segment_engine/amodal.py、composer.py | 非学习式补全（Laplace/Telea/最近邻）与内容评分五轴已就位；**学习式补全后端按产品决定不做**，pix2gestalt 适配已删除 | 固定补全输入 | 可见像素保持、方法与可疑点可追踪；学习式重建不作为交付项 |
 | CAP-002/004/005 | P2 | core/segment_engine/layer_manifest.py、composer.py、llm_bridge/、tools/score_layering.py | 重建契约与单变量实验 | 掩码、遮挡图、授权样本 | 坐标/alpha 一致，可见保持，隐藏区逐类评价 |
 | CAP-002/004/005 | P2 | core/gpu_probe.py、模型适配与既有工具脚本 | 6GB/8GB 资源验证 | 设备登记、单图适配 | 分设备峰值、速度、失败、释放与固定集成功率 |
 | 原生 split_kernel | P2 | core/native_kernel.py、native/split_kernel/ | 热点对拍 | 固定输入与既有 native 接口 | 同输入逐字节一致，业务无回归 |

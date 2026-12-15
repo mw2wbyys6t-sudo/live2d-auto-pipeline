@@ -45,7 +45,7 @@ func TestInstallSteps_NoRuntimeRestoreOffWindows(t *testing.T) {
 }
 
 func TestInstallSteps_OtherGroupsAreSingleStep(t *testing.T) {
-	for _, group := range []string{"tts", "mediapipe", "asr", "diffusion", "sam2_gd"} {
+	for _, group := range []string{"tts", "mediapipe", "asr", "diffusion"} {
 		steps := installSteps(group, "windows")
 		if len(steps) != 1 {
 			t.Errorf("%s 不该有恢复步骤，实际 %v", group, steps)

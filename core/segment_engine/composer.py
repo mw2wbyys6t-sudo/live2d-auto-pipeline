@@ -48,8 +48,9 @@ class LayerComposer:
     UNDERLAY_LAYER = UNDERLAY_LAYER
 
     STANDARD_LAYER_ORDER: List[str] = [
-        # --- l2d_sam_iter2 的 19 类部位名 ---
-        # 这些名字来自 See-through 的部位解析模型，跟本表原有的语义名字并存。
+        # --- 19 类部位命名（历史兼容） ---
+        # 这些名字来自已移除的 See-through 部位解析后端；旧产物/外部 PSD 里仍可能
+        # 出现，所以顺序表继续登记，跟本表原有的语义名字并存。
         # 不列进来的名字会被 reorder_layers 按字母序追加到最后（=画在所有层之上），
         # 遮挡关系也会反过来，所以每个 19 类名都必须在正确位置显式出现。
         #
@@ -200,7 +201,7 @@ class LayerComposer:
     AMODAL_PARTS = {
         "hair_back", "hair_back_left", "hair_back_right", "hair_mid",
         "clothes_top", "clothes_inner", "neck",
-        # l2d_sam_iter2
+        # 19 类命名（历史兼容）
         "hair", "topwear", "bottomwear", "legwear", "neckwear",
     }
 
@@ -212,7 +213,7 @@ class LayerComposer:
 
     #: 画在脸上的五官层。导出脸底层时这些区域的像素要被肤色补掉。
     #:
-    #: 19 类的 ``eyes`` 也要列上：l2d_sam_iter2 实测在同一张立绘上
+    #: 19 类命名的 ``eyes`` 也要列上：该后端（已移除）实测在同一张立绘上
     #: ``face ∩ eyes`` = 539px（占眼睛的 32%），不擦掉的话眨眼时脸上会留着一副
     #: 没被压扁的眼睛。
     FACE_FEATURE_PARTS = (
@@ -255,7 +256,7 @@ class LayerComposer:
     #: 但高饱和（实测 0.58），睫毛/眼线是暗的，两者照常擦掉。
     FEATURE_ERASE_HAIR_SAT = 0.20
 
-    #: SAM2 常沿绘画边界切成零交集硬接。补画必须先认出「紧贴在后排层前面的
+    #: 部件拆分常沿绘画边界切成零交集硬接。补画必须先认出「紧贴在后排层前面的
     #: 前排层」，否则遮挡检测要求输入已经重叠，AmodalCompleter 永远不会触发。
     #: 12px 覆盖常见抗锯齿/描边宽度，又不足以把相隔一整段肢体的层误判成遮挡。
     OCCLUSION_HARD_CUT_MARGIN = 12
@@ -640,6 +641,21 @@ class LayerComposer:
                     int(completion_evidence.get("hole_pixels", 0))
                     if completion_evidence else None
                 ),
+                # 语义风险证据：邻域支撑（洞四周是不是本层像素）与纹理保持
+                # （补画有没有把纹理抹成平板）——这两项专门覆盖「局部连续但
+                # 语义错误」的补画；semantic_flags 是机器可读的失分原因。
+                "completion_support_score": (
+                    completion_evidence.get("support_score")
+                    if completion_evidence else None
+                ),
+                "completion_texture_score": (
+                    completion_evidence.get("texture_score")
+                    if completion_evidence else None
+                ),
+                "completion_semantic_flags": (
+                    list(completion_evidence.get("semantic_flags") or [])
+                    if completion_evidence else []
+                ),
                 # 拆分降级证据：部件无法按语义安全拆分时，原因原文随层写出。
                 "split_warnings": list(split_degraded.get(part, [])),
                 "split_limited": bool(split_degraded.get(part)),
@@ -693,8 +709,8 @@ class LayerComposer:
         if underlay:
             self._add_underlay(layers, original_image, out)
 
-        # 来源记账：拆分/合成出来的层不能冒充检测结果。检测层由调用方（sam2_gd
-        # 的 parts_report）补 provenance/confidence；这里只负责把「相对输入新增」
+        # 来源记账：拆分/合成出来的层不能冒充检测结果。检测层由调用方（自定义
+        # 分层模型的 parts_report）补 provenance/confidence；这里只负责把「相对输入新增」
         # 的层标成 derived，并给每层留下可追溯的 source_mask。
         for part, info in layers.items():
             info.setdefault("source_mask", part)

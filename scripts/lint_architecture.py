@@ -54,8 +54,8 @@ Architecture Lint — Pygmalion Studio (FF-1 红线)
 
 误报规避（第三方包，规则设计天然不报）
 ------------------------------------
-    - core/segment_engine/semantic.py 的 `from segment_anything import ...`
-      → 第三方包，顶层模块名 `segment_anything` 不在项目层白名单内。
+    - core/custom_model/runner.py 的 `import onnxruntime as ort`
+      → 第三方包，顶层模块名 `onnxruntime` 不在项目层白名单内。
     - drivers/live2d_runtime/*.py 的 `import live2d.v3 as sdk`
       → 第三方包 live2d-py，顶层模块名 `live2d` ≠ 项目层 `live2d_builder`（精确前缀匹配）。
     - drivers/live2d_runtime/native.py 的 `importlib.import_module('live2d.v3')`

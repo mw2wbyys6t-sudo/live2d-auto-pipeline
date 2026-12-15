@@ -108,66 +108,6 @@ def test_manifest_exposes_content_score_and_low_warning(tmp_path):
     assert any("内容评分偏低" in w for w in manifest.warnings)
 
 
-def test_injected_learned_adapter_is_used():
-    image, vis, occ = _occluded_input()
-
-    def adapter(rgb, mask):
-        out = rgb.copy()
-        out.paste((30, 200, 90), mask=mask)
-        return out
-
-    completer = AmodalCompleter(device="cpu")
-    completer.set_learned_backend(adapter)
-    completed = completer.complete(image, vis, occ)
-
-    assert completer.last_method == "pix2gestalt"
-    pixel = np.array(completed)[occ][0]
-    assert tuple(int(v) for v in pixel[:3]) == (30, 200, 90)
-    backend = completer.last_evidence["learned_backend"]
-    assert backend["used"] is True and backend["reason"] is None
-
-
-def test_learned_adapter_failure_degrades_with_reason():
-    image, vis, occ = _occluded_input()
-
-    def boom(rgb, mask):
-        raise RuntimeError("cuda out of memory")
-
-    completer = AmodalCompleter(device="cpu")
-    completer.set_learned_backend(boom)
-    completed = completer.complete(image, vis, occ)
-
-    assert completer.last_method in {"diffusion", "telea"}
-    assert np.array(completed)[occ][:, 3].min() == 255
-    backend = completer.last_evidence["learned_backend"]
-    assert backend["used"] is False
-    assert "cuda out of memory" in backend["reason"]
-
-
-def test_learned_backend_switch_off(monkeypatch):
-    image, vis, occ = _occluded_input()
-    monkeypatch.setenv(AmodalCompleter.LEARNED_ADAPTER_ENV, "nowhere.module:factory")
-
-    completer = AmodalCompleter(device="cpu", learned_backend="off")
-    completer.complete(image, vis, occ)
-    assert completer.last_method in {"diffusion", "telea"}
-    assert completer.last_evidence["learned_backend"]["configured"] is False
-    assert completer.last_evidence["learned_backend"]["reason"] == "disabled_by_config"
-
-
-def test_learned_backend_reports_missing_checkpoint(monkeypatch, tmp_path):
-    image, vis, occ = _occluded_input()
-    monkeypatch.setenv(AmodalCompleter.LEARNED_ADAPTER_ENV, "nowhere.module:factory")
-    missing = tmp_path / "pix2gestalt.ckpt"
-    monkeypatch.setenv(AmodalCompleter.LEARNED_CKPT_ENV, str(missing))
-
-    completer = AmodalCompleter(device="cpu")
-    completer.complete(image, vis, occ)
-    reason = completer.last_evidence["learned_backend"]["reason"]
-    assert reason.startswith("checkpoint_missing:"), reason
-    assert completer.last_method in {"diffusion", "telea"}
-
-
 def _content_score_cases():
     """四种补画 archetype + 已知真值：完美、Telea、未补、随机噪声。"""
     from core.segment_engine import amodal as amodal_module
@@ -193,11 +133,54 @@ def _content_score_cases():
     return {"perfect": gt, "telea": telea, "no_fill": occluder, "noise": noise}, vis, occ
 
 
+def _textured_input():
+    """可见区有纹理、洞被抹成纯平色：局部连续但语义错误（去掉纹理）。"""
+    h = w = 120
+    rng = np.random.default_rng(11)
+    base = np.array([210, 130, 90], dtype=np.int16)
+    rgb = np.clip(base + rng.integers(-18, 19, size=(h, w, 3)), 0, 255).astype(np.uint8)
+    vis = np.ones((h, w), dtype=bool)
+    occ = np.zeros((h, w), dtype=bool)
+    vis[45:75, 45:75] = False
+    occ[45:75, 45:75] = True
+    rgb[occ] = base.astype(np.uint8)  # 平板填充：颜色对，纹理没了
+    return rgb, vis, occ
+
+
+def test_flattened_fill_is_flagged_even_when_color_matches():
+    """最近邻/扩散把纹理区抹平时，边界与调色板都对，但纹理保持分会揭穿它。"""
+    rgb, vis, occ = _textured_input()
+    evidence = AmodalCompleter.content_evidence(rgb, vis, occ)
+
+    assert evidence["palette_score"] > 0.9, evidence
+    assert evidence["texture_score"] < 0.5, evidence
+    assert "texture_flattened" in evidence["semantic_flags"], evidence
+
+
+def test_extrapolated_fill_is_flagged_when_hole_surrounded_by_other_layer():
+    """洞的四周不是本层像素：补画是在别的部件颜色上外推，标记为语义风险。"""
+    h = w = 120
+    rgb = np.full((h, w, 3), (40, 40, 40), dtype=np.uint8)
+    vis = np.zeros((h, w), dtype=bool)
+    vis[0:8, :] = True              # 本层只在顶部一条可见
+    occ = np.zeros((h, w), dtype=bool)
+    occ[50:70, 50:70] = True
+    rgb[occ] = (40, 40, 40)         # 与可见区同色：边界/调色板都不会扣分
+
+    evidence = AmodalCompleter.content_evidence(rgb, vis, occ)
+    assert evidence["support_score"] is not None
+    assert evidence["support_score"] < 0.5, evidence
+    assert "extrapolated_support" in evidence["semantic_flags"], evidence
+    # 这正是旧指标的盲区：局部指标都给高分，只有语义标记能拦住它。
+    assert evidence["boundary_score"] is None or evidence["boundary_score"] > 0.5
+
+
 def test_content_score_threshold_is_calibrated():
     """评分阈值必须把"没补/乱补"判低分，同时放过真值补画。
 
-    标定数据见 ``CONTENT_SCORE_WARN_THRESHOLD``：0.45 时未补与噪声 110/110
-    全部拦下，真值补画只在强边界处偶有误报。
+    标定数据见 ``CONTENT_SCORE_WARN_THRESHOLD`` 与
+    ``tools/calibrate_content_score.py`` 的可复现协议：未补/噪声全部拦下，
+    真值补画只在强边界处偶有误报。
     """
     from core.segment_engine.layer_manifest import CONTENT_SCORE_WARN_THRESHOLD
 

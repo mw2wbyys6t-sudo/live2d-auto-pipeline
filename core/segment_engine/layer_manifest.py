@@ -52,27 +52,30 @@ _RIG_CAPABLE_SOURCES = frozenset({
     SOURCE_CUSTOM,
 })
 
-#: ``detected`` 层置信度的噪声下限。GroundingDINO 的 box 得分正常就在
-#: 0.26–0.5 区间，ROI/颜色补救通道更低（闭口线 mouth≈0.17）；旧闸门的 0.5
-#: 会把健康链路判红。证据诚实度只要求「有数值且不是噪声」，故取 0.1。
+#: ``detected`` 层置信度的噪声下限。颜色/几何拆分没有检测器打分，只有少数
+#: 学习式来源（自定义模型、闭口线兜底通道）会给很低的分（mouth≈0.17）；
+#: 旧闸门的 0.5 会把健康链路判红。证据诚实度只要求「有数值且不是噪声」，故取 0.1。
 DETECTOR_EVIDENCE_FLOOR = 0.1
 
 #: 遮挡补全内容评分的告警阈值（低于它写警告，不改变 quality_ready）。
 #:
-#: 标定证据（2026-12-15，298 个样本，均有补画真值）：
-#: 12 张真实图层（KMeans 分层的最大连通块内挖 28px/64px 方洞）+ 3 类合成
-#: 图（平涂/双色/渐变）× 2 种洞大小 × 6 种补画方式（扩散、Telea、最近邻、
-#: 未补、随机噪声、真值）。以洞内平均色差 MAE≤24 记"可用"、MAE>48 记"错"：
+#: 标定证据（2026-12-15，156 个样本；协议与明细见
+#: ``tools/calibrate_content_score.py``，可一键复跑）：
+#: 12 张 KMeans 真实图层（最大连通块内按内切圆挖 28/64px 方洞，并且洞被夹到
+#: 连通块内）+ 3 类合成图（平涂/双色/渐变）× 2 种洞大小 × 6 种补画方式
+#: （真值、Telea、扩散、最近邻、未补、随机噪声）。洞内与真值 MAE≤24 记「可用」，
+#: >48 记「错误」：
 #:
-#: * 0.45：未补 54/54、随机噪声 56/56 全部被判低分（拦下）；
-#:   可用样本 118 个里误报 5 个（4.2%，2 个真值补画在强边界处）；
-#:   明显错误 150 个里漏报 38 个（25%）。
-#: * 漏报集中在"最近邻填充"（25 个）：它把邻域颜色抹过去，局部边界与调色板
-#:   都连续，纯局部指标无法识别语义错误——这是该指标的已知边界，写进警告
-#:   文案而不是假装能拦。（剔除最近邻后：错误 125 个漏报 13 个 = 10.4%，
-#:   可用 96 个误报 5 个 = 5.2%。）
-#: * 0.35 是没标定过的旧值：同样样本上漏报 73/150，明显更差。
-CONTENT_SCORE_WARN_THRESHOLD = 0.45
+#: * **0.65**（当前值）：可用 92 个误报 0 个（0%），错误 59 个漏报 12 个（20.3%）。
+#:   可用样本最低分 0.705，留 0.055 的余量；错误样本最高分 0.953。
+#: * 0.45（上一版阈值）：同一批样本漏报 46/59（78%），因为新增的邻域支撑 /
+#:   纹理保持 / 结构延续三轴把「局部连续但语义错误」的样本分拉高了。
+#: * 0.72 起开始出现误报（2/92），0.80 时 9/92，故不取更高。
+#:
+#: 残留漏报集中在「洞内真值本身有渐变/阴影，而补画给了平滑过渡」：所有局部
+#: 证据都对，只有与真值比色才有差别，属于该指标的真实边界——写进警告文案，
+#: 不假装能拦。
+CONTENT_SCORE_WARN_THRESHOLD = 0.65
 
 #: 允许走合成通道且不算伪件的基名：这些本来就是「源图没有、必须合成」的表情
 #: 辅助层（闭眼图、泪痕、腮红、口内、有证据时兜底的眉毛）。眼睛/手等应检测
@@ -97,14 +100,10 @@ _METHOD_TO_SOURCE: Dict[str, str] = {
     "color": SOURCE_COLOR_CLUSTER,
     "color_cluster": SOURCE_COLOR_CLUSTER,
     "semantic": SOURCE_SEMANTIC,
-    # l2d_sam_iter2 是部位级学习分割，不能因为名字没登记就落进「纯颜色启发式
-    # 兜底」——那会让 layer_manifest.json 把真实模型结果标成严重降级。
-    "l2d_sam_iter2": SOURCE_SEMANTIC,
-    "l2d_sam": SOURCE_SEMANTIC,
-    # sam2_gd 同理：GroundingDINO 识别 + SAM2 分割是真部位级学习分割；
-    # 未登记时 source_for_method 会把它落进纯颜色兜底并误判不可绑定。
-    "sam2_groundingdino": SOURCE_SEMANTIC,
-    "sam1_groundingdino": SOURCE_SEMANTIC,
+    # 自有的边缘/连通域/几何/颜色拆分（self_split.py）：前景来自学习式模型时
+    # 与「前景门控 + 颜色拆分」同级；前景自估时按纯颜色兜底处理，不冒充语义。
+    "self_split_fg_gated": SOURCE_SEMANTIC_FG_GATED,
+    "self_split_color": SOURCE_SEMANTIC_HSV_FALLBACK,
     "semantic_fg_gated_color": SOURCE_SEMANTIC_FG_GATED,
     "semantic_hsv_fallback": SOURCE_SEMANTIC_HSV_FALLBACK,
     "custom_segmentation": SOURCE_CUSTOM,
@@ -294,7 +293,7 @@ _UNKNOWN_SPEC = {
 
 ALIASES: Dict[str, Tuple[str, Optional[str]]] = {
     "scalp": ("hair_back", None),
-    # l2d_sam_iter2 只给一整块头发，没有前后之分；未二次拆分时按后发登记，
+    # 19 类命名只给一整块头发，没有前后之分；未二次拆分时按后发登记，
     # 与 layers52 的 primary=1 保持一致。
     "hair": ("hair_back", None),
     "hair_front": ("hair_bangs", None),
@@ -510,15 +509,21 @@ class LayerEntry:
     amodal_completed: bool = False
     #: 遮挡补全新增的像素数（0 = 没有推断像素）。面积可核对才叫可追溯。
     completed_pixels: int = 0
-    #: 补全实际使用的算法（pix2gestalt/diffusion/telea/simple_fill/none）与基线可信度。
+    #: 补全实际使用的算法（diffusion/telea/simple_fill/none）与基线可信度。
     #: 两者必须成对出现，否则视为证据缺失，不得宣称高质量。
     completion_method: Optional[str] = None
     completion_confidence: Optional[float] = None
-    #: 补全内容证据（与上面的方法先验分开）：本块补画的边界连续性与调色板
-    #: 一致性综合分，以及实际补画的洞面积。None = 没补画或旧产物没有该字段。
+    #: 补全内容证据（与上面的方法先验分开）：本块补画的边界连续性、调色板
+    #: 一致性、邻域支撑与纹理保持的综合分，以及实际补画的洞面积。
+    #: None = 没补画或旧产物没有该字段。
     completion_content_score: Optional[float] = None
     completion_boundary_score: Optional[float] = None
     completion_hole_pixels: Optional[int] = None
+    #: 语义风险证据：邻域支撑（洞四周是否本层像素）与纹理保持（补画有没有把
+    #: 纹理抹平）；semantic_flags 是机器可读的失分原因。
+    completion_support_score: Optional[float] = None
+    completion_texture_score: Optional[float] = None
+    completion_semantic_flags: List[str] = field(default_factory=list)
     #: 拆分降级证据：部件无法按语义安全拆分时的原因原文（只导出候选，不算高质量）。
     split_warnings: List[str] = field(default_factory=list)
     split_limited: bool = False
@@ -552,6 +557,9 @@ class LayerEntry:
             "completion_content_score": self.completion_content_score,
             "completion_boundary_score": self.completion_boundary_score,
             "completion_hole_pixels": self.completion_hole_pixels,
+            "completion_support_score": self.completion_support_score,
+            "completion_texture_score": self.completion_texture_score,
+            "completion_semantic_flags": list(self.completion_semantic_flags),
             "split_warnings": list(self.split_warnings),
             "split_limited": bool(self.split_limited),
             "derived": bool(self.derived),
@@ -772,6 +780,19 @@ def build_manifest(
                     if isinstance(layer.get("completion_hole_pixels"), (int, float))
                     else None
                 ),
+                completion_support_score=(
+                    float(layer["completion_support_score"])
+                    if isinstance(layer.get("completion_support_score"), (int, float))
+                    else None
+                ),
+                completion_texture_score=(
+                    float(layer["completion_texture_score"])
+                    if isinstance(layer.get("completion_texture_score"), (int, float))
+                    else None
+                ),
+                completion_semantic_flags=[
+                    str(flag) for flag in (layer.get("completion_semantic_flags") or [])
+                ],
                 split_warnings=[str(w) for w in (layer.get("split_warnings") or [])],
                 split_limited=bool(layer.get("split_limited", False)),
                 derived=canonical in DERIVED_PARTS,
@@ -924,6 +945,18 @@ def build_manifest(
             + "、".join(
                 f"{entry.id}={entry.completion_content_score:.2f}"
                 for entry in low_content)
+        )
+    # 「局部连续但语义错误」的补画：四周不是本层像素（外推）或纹理被抹平。
+    # 这类补画的边界/调色板分可以很高，必须单独列出来，不能靠总分掩盖。
+    semantic_risk = [
+        entry for entry in completed_entries if entry.completion_semantic_flags
+    ]
+    if semantic_risk:
+        extra_warnings.append(
+            "补画语义风险（局部连续但内容为外推/抹平，需人工复核）："
+            + "、".join(
+                f"{entry.id}[{'|'.join(entry.completion_semantic_flags)}]"
+                for entry in semantic_risk)
         )
     # INV-A1/A2：拆分降级原因已随层写入；原因说明本身就是证据，不再一票否决，
     # 仅作提示（真正的高风险项走 manual_required / dishonest_evidence）。

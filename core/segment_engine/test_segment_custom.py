@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from core.custom_model import runner
-from core.segment_engine.sam2_gd import ModelUnavailable
+from core.segment_engine.errors import ModelUnavailable
 from core.segment_engine.semantic import SemanticSegmenter
 
 

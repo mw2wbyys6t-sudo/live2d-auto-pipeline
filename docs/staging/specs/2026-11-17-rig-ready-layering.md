@@ -1,5 +1,7 @@
 # 高质量 Rig-ready 分层与 PSD 结构
 
+> 归档说明（2026-12-15）：本文中涉及 SAM/SAM2+GroundingDINO、l2d_sam_iter2、pix2gestalt 的方案已按产品决定废弃，分层与遮挡补全改走 KMeans + ISNet/自有颜色与边缘拆分、扩散/Telea 补画；本文保留为当时决策记录。
+
 date: 2026-11-17
 milestone: M1-M3（见 docs/ROADMAP.md）
 status: 已批准（2026-11-17）；M1 离线验收完成，未验证项见计划验证记录

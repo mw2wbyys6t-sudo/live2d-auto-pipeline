@@ -1,5 +1,7 @@
 # Desktop-Ready Sprint 2 — 桌面应用包装实施计划
 
+> 归档说明（2026-12-15）：本文中涉及 SAM/SAM2+GroundingDINO、l2d_sam_iter2、pix2gestalt 的方案已按产品决定废弃，分层与遮挡补全改走 KMeans + ISNet/自有颜色与边缘拆分、扩散/Telea 补画；本文保留为当时决策记录。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 把 Live2D Master Agent 从"双击 start.py 启动器"升级到"下载 .dmg/.msi/.deb 双击安装的真正桌面应用"，同时补全 Sprint 1 标记的 A 类业务缺口（rotation 变形器参数绑定 + F-06 多参数带轴序编译器接入）与 6 处中低优先级 FF-16 红线。

@@ -17,7 +17,6 @@ import (
 // 按需下载的重型能力组白名单（与 core/capabilities.py 的 GROUPS 对齐）。
 // 只允许这里列出的 pip spec，避免前端任意注入包名；基础包主链路不依赖这些。
 var capabilityPlans = map[string][]string{
-	"sam2_gd":   {"torch", "torchvision", "transformers", "segment-anything"},
 	"rembg":     {"rembg[cpu]"},
 	"mediapipe": {"mediapipe"},
 	"asr":       {"faster-whisper"},

@@ -4,17 +4,24 @@ Pygmalion Studio - Amodal Completion
 
 Fills in occluded regions (e.g. hair behind the face, clothes behind arms)
 so that extracted layers remain complete as standalone textures for Live2D
-rigging. Primary method is OpenCV inpainting; falls back to nearest-neighbor
-color fill if OpenCV is unavailable, and exposes a stub for a learned
-pix2gestalt-style model.
+rigging. Everything here is repo-owned: large holes use an isotropic diffusion
+(Laplace) fill, small holes use OpenCV Telea, and the last resort is a
+nearest-neighbour fill. There is deliberately **no** learned / pix2gestalt
+backend: the product decision is that occlusion completion stays on the
+diffusion/Telea + content-scoring route.
+
+``content_evidence`` scores each completion on five independent axes
+(boundary continuity, palette conformance, neighbour support, texture
+preservation, structure continuation). The last three exist specifically for
+the blind spot of purely local scores — a fill can be *locally* continuous yet
+semantically wrong (nearest-neighbour smearing turns a textured region into a
+flat plateau, cuts off line work at the hole edge, or extrapolates a layer's
+colour across another part).
 """
 
 from __future__ import annotations
 
-import importlib
-import os
-from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Dict, Optional
 
 import numpy as np
 from PIL import Image
@@ -57,10 +64,9 @@ class AmodalCompleter:
     DIFFUSION_TOL = 0.05
 
     #: 各补画方法的基线可信度。按方法而非像素内容打分，单调、可解释：
-    #: 学习式补画最可信；扩散在平涂上有边界约束；Telea 小洞可用；
-    #: 最近邻兜底只保证不漏底。
+    #: 扩散在平涂上有边界约束；Telea 小洞可用；最近邻兜底只保证不漏底。
+    #: 方法先验与内容证据（content_evidence）分开记录，两者不可互相替代。
     COMPLETION_CONFIDENCE = {
-        "pix2gestalt": 0.90,
         "diffusion": 0.40,
         "telea": 0.60,
         "simple_fill": 0.30,
@@ -73,41 +79,21 @@ class AmodalCompleter:
     #: 调色板一致性的通道余量下限（可见区通道跨度很窄时也要留出抗锯齿余量）。
     PALETTE_MARGIN = 16
 
-    #: 学习式补全（pix2gestalt 一类）开关：``auto`` 有适配器就用，``off`` 禁用。
-    LEARNED_BACKEND_ENV = "LIVE2D_AMODAL_LEARNED"
-    #: 适配器工厂入口（``pkg.module:factory``）。工厂签名
-    #: ``factory(device: str, checkpoint: str | None) -> callable``，返回的可调用
-    #: 对象接收 ``(rgb_image, mask_image)`` 并返回 RGB 图或 ``None``。
-    #:
-    #: 为什么用「外部注册 + 环境变量」而不是直接 import pix2gestalt：它的权重
-    #: ``cvlab/pix2gestalt-weights`` 是 **CC-BY-NC-4.0（非商用）**，不能随桌面
-    #: 安装包分发，也不在本仓库许可清单里。这里只提供确定性的接入点与降级，
-    #: 是否安装、用哪套权重由使用方在许可允许的范围内决定。
-    LEARNED_ADAPTER_ENV = "LIVE2D_AMODAL_ADAPTER"
-    #: 适配器权重路径；不设置或文件不存在时跳过学习式补全并记录原因。
-    LEARNED_CKPT_ENV = "LIVE2D_PIX2GESTALT_CKPT"
+    #: 纹理保持分：补画区与可见区的颜色标准差之比，落在 [1/ratio, ratio]
+    #: 之外开始扣分。3 倍是标定得到的宽容度（±3 倍以内的纹理强弱都算合理）。
+    TEXTURE_RATIO_TOLERANCE = 3.0
+    #: 可见区标准差低于这个值时视为平涂，不做纹理判定（避免除零误伤）。
+    TEXTURE_FLAT_STD = 3.0
 
-    def __init__(self, device: str = "auto", learned_backend: Optional[str] = None) -> None:
+    def __init__(self, device: str = "auto") -> None:
         """Initialize the completer.
 
         Args:
             device: Torch device string (``"auto"``, ``"cpu"``, ``"cuda"``).
-                Only meaningful for the learned backend.
-            learned_backend: ``"auto"``（默认，配置了就尝试学习式补全）或
-                ``"off"``（禁用，只用扩散/Telea）。不传时读
-                ``LIVE2D_AMODAL_LEARNED``。
+                当前补画算法全部是 CPU 上的 OpenCV/NumPy 实现，参数保留只为
+                与调用方（composer/workflow）的接口一致。
         """
         self.device = self._resolve_device(device)
-        self._pix2gestalt = None  # injected or env-registered adapter
-        #: 学习式后端开关：显式参数 > 环境变量 > ``auto``。
-        self.learned_backend = (
-            learned_backend
-            or os.environ.get(self.LEARNED_BACKEND_ENV, "auto")
-        ).strip().lower()
-        self._learned_loader_tried = False
-        #: 学习式补全没被采用的原因（``None`` 表示用上了或还没尝试）。
-        #: 这是"为什么没用学习式"的唯一结构化来源，会写进 ``last_evidence``。
-        self.last_learned_reason: Optional[str] = None
         #: 最近一次 :meth:`complete` 实际使用的补画方法（供 composer 记入
         #: manifest；``None`` 表示还没调用过）。
         self.last_method: Optional[str] = None
@@ -174,13 +160,11 @@ class AmodalCompleter:
                 "visible_pixels": int(vis.sum()),
                 "boundary_score": None,
                 "palette_score": None,
+                "support_score": None,
+                "texture_score": None,
+                "edge_score": None,
                 "content_score": None,
-                "learned_backend": {
-                    "configured": (self.learned_backend
-                                   not in ("off", "none", "disabled", "0", "false")),
-                    "used": False,
-                    "reason": "no_occlusion",
-                },
+                "semantic_flags": [],
             }
             return image
 
@@ -191,21 +175,11 @@ class AmodalCompleter:
         rgb = arr[:, :, :3].copy()
 
         unknown = (~known).astype(np.uint8) * 255
-
-        filled: Optional[np.ndarray] = None
-
-        # 1) Try pix2gestalt learned model if available
         self.last_method = "unknown"
-        try:
-            filled = self._inpaint_pix2gestalt(Image.fromarray(rgb, "RGB"), ~known)
-            if filled is not None:
-                rgb = np.array(filled.convert("RGB"))
-                self.last_method = "pix2gestalt"
-        except Exception as exc:  # pragma: no cover - model/runtime
-            log.warning(f"pix2gestalt inpainting failed ({exc}); trying cv2")
 
-        # 2) OpenCV Telea inpainting on RGB
-        if filled is None and HAS_CV2 and known.any():
+        # 补画只有三条自有路线：大洞扩散（调和填充）、小洞 Telea、无 cv2 时
+        # 最近邻兜底。没有任何学习式/外部补全后端。
+        if HAS_CV2 and known.any():
             try:
                 # 裁到目标包围盒再补：unknown 现在覆盖整张画布，全图 Telea
                 # 会把几十万像素都推进 marching heap。已知像素全部在框内，
@@ -226,7 +200,7 @@ class AmodalCompleter:
                 log.warning(f"OpenCV inpainting failed ({exc}); using simple fill")
                 rgb = self._simple_fill(rgb, occ, known=known)
                 self.last_method = "simple_fill"
-        elif filled is None:
+        else:
             rgb = self._simple_fill(rgb, occ, known=known)
             self.last_method = "simple_fill"
 
@@ -239,14 +213,6 @@ class AmodalCompleter:
 
         evidence = self.content_evidence(rgb, vis, occ)
         evidence["method"] = self.last_method
-        # 「为什么没用学习式补全」与「用了哪种方法」一起记：方法名只说结果，
-        # 这里说原因（未配置适配器 / 权重缺失 / 推理失败 / 显式关闭）。
-        evidence["learned_backend"] = {
-            "configured": (self.learned_backend
-                           not in ("off", "none", "disabled", "0", "false")),
-            "used": self.last_method == "pix2gestalt",
-            "reason": self.last_learned_reason,
-        }
         self.last_evidence = evidence
         return Image.fromarray(out, "RGBA")
 
@@ -259,19 +225,28 @@ class AmodalCompleter:
     ) -> Dict:
         """给「这一块补得怎么样」打分，与方法先验分开。
 
-        为什么需要：``COMPLETION_CONFIDENCE`` 只按方法名给固定分（学习式 0.9、
+        为什么需要：``COMPLETION_CONFIDENCE`` 只按方法名给固定分（扩散 0.4、
         Telea 0.6……），同一方法在平涂小洞和复杂遮挡上得分完全一样，既不能
-        用于交付判断，也无法暴露补画失败。这里只看补画结果本身：
+        用于交付判断，也无法暴露补画失败。这里只看补画结果本身，四个轴：
 
         * ``boundary_score``：洞内侧一圈每个像素与它紧邻可见像素的**平均色差**
           （不是两圈均值之差——渐变、两色交界处均值天生差很多，真值补画也会
           被误判）。补画的边界应该和四周衔接；色差越大越可能是错色/条纹。
         * ``palette_score``：补出来的像素有多少落在可见区颜色范围（含余量）
           之外。整块灰底、越界色渗出都会在这里掉分。
-        * ``content_score``：两者加权（各 0.6 / 0.4，边界缺失时只用调色板）。
+        * ``support_score``：洞的相邻外圈里有多少像素**属于本层的可见像素**。
+          本层可见像素离洞很远时，补画实际上是在别的部件颜色上外推——这是
+          「局部连续但语义错误」的第一个来源（例如后排头发被脸压住，四周
+          全是皮肤色）。
+        * ``texture_score``：补画区与可见区的颜色标准差之比。最近邻/扩散把
+          纹理区抹成一块平板时该比值趋近 0，是这类语义错误的第二个来源。
 
-        分数不代表语义正确（那需要真实学习式补全与标注评估），但它把「方法
-        先验」和「本块内容证据」分成了两个可独立核对的字段。
+        ``semantic_flags`` 把上述失分点写成机器可读的标签，供清单/审计直接
+        引用，而不是让使用者去猜分数含义。
+
+        分数仍不等于「语义一定正确」——那需要带标注的真值评估；但它能把
+        「方法先验」和「本块内容证据」分开，并覆盖纯局部指标看不到的两类
+        语义错误。
         """
         vis = np.asarray(visible_mask, dtype=bool)
         occ = np.asarray(occluded_mask, dtype=bool)
@@ -281,7 +256,11 @@ class AmodalCompleter:
             "visible_pixels": int(vis.sum()),
             "boundary_score": None,
             "palette_score": None,
+            "support_score": None,
+            "texture_score": None,
+            "edge_score": None,
             "content_score": None,
+            "semantic_flags": [],
         }
         if not occ.any() or not vis.any():
             return evidence
@@ -311,18 +290,78 @@ class AmodalCompleter:
                     evidence["boundary_score"] = round(
                         max(0.0, 1.0 - delta / cls.BOUNDARY_TOLERANCE), 4)
 
+            # 邻域支撑：洞外一圈里属于本层可见像素的比例。低于一半说明补画
+            # 主要在被别的部件包围的空洞里外推颜色。
+            ring_out = cv2.dilate(occ.astype(np.uint8), kernel).astype(bool) & ~occ
+            if ring_out.any():
+                evidence["support_score"] = round(
+                    float((ring_out & vis).sum()) / float(ring_out.sum()), 4)
+
+            # 结构延续：洞外圈有描线/边的地方，洞里是否也有边接上。最近邻/平板
+            # 补画会把线整根截断——这是"局部连续但语义错误"的第三类证据。
+            gray = cv2.cvtColor(np.ascontiguousarray(rgb, dtype=np.uint8),
+                                cv2.COLOR_RGB2GRAY)
+            edge = cv2.Canny(gray, 40, 120) > 0
+            edge_ring = edge & ring_out
+            if int(edge_ring.sum()) >= 8:
+                big = np.ones((11, 11), np.uint8)
+                inner_near = cv2.dilate(
+                    edge_ring.astype(np.uint8), big).astype(bool) & occ & edge
+                continued = cv2.dilate(
+                    inner_near.astype(np.uint8), big).astype(bool) & edge_ring
+                evidence["edge_score"] = round(
+                    float(continued.sum()) / float(edge_ring.sum()), 4)
+
         low = known.min(axis=0)
         high = known.max(axis=0)
         margin = np.maximum(cls.PALETTE_MARGIN, (high - low) * 0.15)
         outside = ((filled < low - margin) | (filled > high + margin)).any(axis=1)
         evidence["palette_score"] = round(1.0 - float(outside.mean()), 4)
 
+        # 纹理保持：补画区 vs 可见区的颜色离散度。可见区本身是平涂（std 很小）
+        # 时不做判定，避免把"平涂补平涂"误判成抹平。
+        known_std = float(np.linalg.norm(known.std(axis=0)))
+        fill_std = float(np.linalg.norm(filled.std(axis=0)))
+        if known_std < cls.TEXTURE_FLAT_STD:
+            evidence["texture_score"] = 1.0
+        else:
+            ratio = max(fill_std, 1e-3) / known_std
+            worst = cls.TEXTURE_RATIO_TOLERANCE
+            if ratio >= 1.0:
+                ratio = min(ratio, worst)
+                evidence["texture_score"] = round(
+                    max(0.0, 1.0 - np.log(ratio) / np.log(worst)), 4)
+            else:
+                evidence["texture_score"] = round(
+                    max(0.0, 1.0 - np.log(1.0 / max(ratio, 1.0 / worst)) / np.log(worst)), 4)
+
         boundary = evidence["boundary_score"]
         palette = evidence["palette_score"]
-        if boundary is None:
-            evidence["content_score"] = palette
-        else:
-            evidence["content_score"] = round(0.6 * boundary + 0.4 * palette, 4)
+        support = evidence["support_score"]
+        texture = evidence["texture_score"]
+        edge = evidence["edge_score"]
+        parts = [
+            (0.35, boundary), (0.25, palette), (0.15, support),
+            (0.10, texture), (0.15, edge),
+        ]
+        available = [(wgt, val) for wgt, val in parts if val is not None]
+        if available:
+            total_w = sum(wgt for wgt, _ in available)
+            evidence["content_score"] = round(
+                sum(wgt * val for wgt, val in available) / total_w, 4)
+
+        flags = []
+        if boundary is not None and boundary < 0.5:
+            flags.append("boundary_discontinuity")
+        if palette < 0.5:
+            flags.append("palette_drift")
+        if support is not None and support < 0.5:
+            flags.append("extrapolated_support")
+        if texture is not None and texture < 0.5:
+            flags.append("texture_flattened")
+        if edge is not None and edge < 0.5:
+            flags.append("structure_not_continued")
+        evidence["semantic_flags"] = flags
         return evidence
 
     # --------------------------------------------------------------- internal
@@ -391,98 +430,6 @@ class AmodalCompleter:
         radius = max(3, min(15, int(round(min(image.shape[:2]) * 0.02))))
         result_bgr = cv2.inpaint(bgr, mask, radius, cv2.INPAINT_TELEA)
         return cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
-
-    def set_learned_backend(
-        self,
-        adapter: Optional[Callable[[Image.Image, Image.Image], Optional[Image.Image]]],
-    ) -> None:
-        """注入学习式补全适配器（``adapter(rgb, mask) -> RGB | None``）。
-
-        嵌入方（桌面/服务/测试）用它在不改变调用方的前下接入 pix2gestalt 一类
-        模型。传 ``None`` 清空。
-        """
-        self._pix2gestalt = adapter
-        self._learned_loader_tried = True
-        self.last_learned_reason = None if adapter is not None else "adapter_cleared"
-
-    def _ensure_learned_backend(self):
-        """按开关与配置装载学习式后端；失败时记录原因并返回 ``None``。"""
-        if self._pix2gestalt is not None:
-            return self._pix2gestalt
-        if self._learned_loader_tried:
-            return None
-        self._learned_loader_tried = True
-
-        if self.learned_backend in ("off", "none", "disabled", "0", "false"):
-            self.last_learned_reason = "disabled_by_config"
-            return None
-        entry = (os.environ.get(self.LEARNED_ADAPTER_ENV) or "").strip()
-        if not entry:
-            self.last_learned_reason = "adapter_not_configured"
-            log.debug(
-                "未配置学习式补全适配器（LIVE2D_AMODAL_ADAPTER）；"
-                "遮挡区按扩散/Telea 补画")
-            return None
-        ckpt = (os.environ.get(self.LEARNED_CKPT_ENV) or "").strip() or None
-        if ckpt is not None and not Path(ckpt).is_file():
-            self.last_learned_reason = f"checkpoint_missing:{ckpt}"
-            log.warning(f"学习式补全权重不存在：{ckpt}；改用扩散/Telea")
-            return None
-        module_name, _, attr = entry.partition(":")
-        if not module_name or not attr:
-            self.last_learned_reason = f"adapter_spec_invalid:{entry}"
-            return None
-        try:
-            factory = getattr(importlib.import_module(module_name), attr)
-        except Exception as exc:
-            self.last_learned_reason = f"adapter_import_failed:{exc}"
-            log.warning(f"学习式补全适配器导入失败（{entry}）：{exc}")
-            return None
-        try:
-            adapter = factory(device=self.device, checkpoint=ckpt)
-        except Exception as exc:
-            self.last_learned_reason = f"adapter_factory_failed:{exc}"
-            log.warning(f"学习式补全适配器初始化失败（{entry}）：{exc}")
-            return None
-        if adapter is None:
-            self.last_learned_reason = "adapter_factory_returned_none"
-            return None
-        self._pix2gestalt = adapter
-        self.last_learned_reason = None
-        log.success(f"学习式遮挡补全已启用：{entry}")
-        return adapter
-
-    def _inpaint_pix2gestalt(
-        self,
-        image: Image.Image,
-        occluded_mask: np.ndarray,
-    ) -> Optional[Image.Image]:
-        """用学习式补全后端（pix2gestalt 一类）补遮挡区。
-
-        只负责"调用与降级"：后端从 :meth:`set_learned_backend` 注入，或由
-        ``LIVE2D_AMODAL_ADAPTER``（``pkg.module:factory``）创建。任何不可用
-        情况都返回 ``None`` 并把原因写进 ``last_learned_reason``，由调用方继续
-        走扩散/Telea 路径——不会静默假装补过。
-        """
-        adapter = self._ensure_learned_backend()
-        if adapter is None:
-            return None
-        try:
-            mask_img = Image.fromarray((occluded_mask.astype(np.uint8) * 255), "L")
-            result = adapter(image, mask_img)
-        except Exception as exc:
-            self.last_learned_reason = f"inference_failed:{exc}"
-            log.warning(f"学习式补全推理失败（{exc}）；改用扩散/Telea")
-            return None
-        if result is None:
-            self.last_learned_reason = "adapter_returned_none"
-            return None
-        if not hasattr(result, "convert"):
-            self.last_learned_reason = "adapter_bad_output"
-            log.warning(f"学习式补全返回类型异常：{type(result).__name__}")
-            return None
-        self.last_learned_reason = None
-        return result.convert("RGB")
 
     def _simple_fill(
         self,

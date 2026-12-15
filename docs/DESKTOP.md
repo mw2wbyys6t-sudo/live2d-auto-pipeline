@@ -143,10 +143,12 @@ scripts\build_tauri_release.bat
 - 内嵌 UI 是**构建时刻**的快照；改前端后必须重新构建安装包。
 - **torch 组不随包分发**（torch / torchvision / transformers / segment-anything /
   huggingface-hub）。三条依据：① `core/capabilities.py` 的设计契约本就写明重能力
-  不进包、由应用内按需下载，`api/services/capability_manager.go` 已实现一键安装；
-  ② 桌面端 `auto` 后端要求「有 torch **且**有 SAM 权重」才选 `sam`，而包里只内置
-  ISNet 权重，所以预装的 torch 在默认链路上不参与；③ 这组解压后约 400–500MB，
-  占原 1.4GB 安装包的三分之一。需要 SAM2 时在应用内「能力」页下载。
+  不进包、按需下载，`api/services/capability_manager.go` 已实现一键安装；
+  ② 分层只走 `isnet_onnx` 直连随包的 ISNet 权重，torch 在默认链路上完全不参与
+  （`_resolve_backend("auto")` 固定解析为 `isnet`，代码里已没有「有 torch 且有权重才选 sam」
+  的分支）；③ 这组解压后约 400–500MB，占原 1.4GB 安装包的三分之一。
+  能力页现有组只有 `rembg` / `mediapipe` / `asr` / `tts` / `diffusion` ——
+  SAM2/GroundingDINO 后端与对应的下载项、`optionalRegistry` 条目都已按产品决定删除。
 - Python 依赖走 `numpy 2.x` 线：`mediapipe` 必须 `>=0.10.30,<0.10.32` ——
   更低版本强制 `numpy<2`，与 scipy / scikit-learn / rembg 的 numpy 2 ABI 轮子冲突；
   `0.10.32+` 又会引入 `opencv-contrib-python` 与 `opencv-python-headless` 争抢 `cv2`。
@@ -176,4 +178,5 @@ TRANSFORMERS_CACHE={hf_cache}/hub
 
 1. ~~嵌入 Python 运行时~~ —— 已随安装包落地（ADR-007）。
 2. **自动更新**：`/api/info` 已提供版本，差一个更新器。
-3. **重型能力按需下载**：SAM2 / 面捕增强等继续走应用内下载器。
+3. **重型能力按需下载**：rembg、ASR、TTS、扩散等按需能力继续走应用内下载器；
+   SAM2/重型学习式分层后端已从产品中移除，不再提供对应下载项。
