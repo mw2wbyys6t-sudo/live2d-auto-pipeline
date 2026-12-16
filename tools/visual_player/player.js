@@ -34,6 +34,7 @@
     frameTimes: [],   // 真实 rAF 时间戳（毫秒），供验收工具算 p95/卡顿
     fps: 0,
     blink: { start: null, nextAt: 0, count: 0, last: 0 },  // 眨眼状态机
+    offset: null,     // [x,y] 设备像素：录制模式下给画面留安全边
   };
 
   const canvas = document.getElementById('stage');
@@ -42,6 +43,10 @@
   const layerList = document.getElementById('layers');
   const boneList = document.getElementById('bones');
   const noteEl = document.getElementById('note');
+
+  // ?video=1：固定 10s / 1080×1920 的录制模式。隐藏 UI、画布尺寸不跟随窗口、
+  // 时间线按帧号求值（不读 performance.now、不用随机数），同一帧号每次渲染一致。
+  const VIDEO_MODE = new URLSearchParams(location.search).get('video') === '1';
 
   // ------------------------------------------------------------ 矩阵工具
 
@@ -155,6 +160,27 @@
                   gapMinMs: 3000, gapMaxMs: 5000, doubleChance: 0.25,
                   doubleMinMs: 300, doubleMaxMs: 800 };
 
+  // ------------------------------------------------------------ 视频录制时间线
+
+  /** 录制规格（?video=1）。全部是常量：帧号 -> 画面，没有任何实时量。
+   *
+   *  * 画布 1080×1920（模型坐标 900×1600，等比 1.2 倍），30fps，共 300 帧 = 10.00s；
+   *  * 0–2s 待机、2–4s 挥手、4–10s 跳舞；
+   *  * 眨眼时刻固定，含一次 0.48s 间隔的连眨（2.30s / 2.78s）。
+   */
+  const VIDEO = {
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    frames: 300,
+    segments: { idle: [0, 2], wave: [2, 4], dance: [4, 10] },
+    blinks: [0.55, 2.30, 2.78, 5.10, 7.20, 9.15],
+    // 挥手：抬臂 2.00–2.35s、前臂摆 2.35–3.55s、放下 3.55–3.95s。
+    // 前臂周期 0.48s × 1.2s = 2.5 个周期（要求 2–3 个），摆动 ±16°。
+    wave: { start: 2.0, raiseEnd: 2.35, swingEnd: 3.55, end: 3.95,
+            angle: 74, foreAmp: 16, period: 0.48 },
+  };
+
   function scheduleBlink(now) {
     const blink = state.blink;
     blink.start = null;
@@ -190,6 +216,99 @@
     if (elapsed < BLINK.closeMs) return elapsed / BLINK.closeMs;
     if (elapsed < BLINK.closeMs + BLINK.holdMs) return 1;
     return 1 - (elapsed - BLINK.closeMs - BLINK.holdMs) / BLINK.openMs;
+  }
+
+  /** 视频模式眨眼：与 ``blinkClosure`` 同一条闭合曲线，但开始时刻来自固定表。 */
+  function videoBlink(t) {
+    const total = (BLINK.closeMs + BLINK.holdMs + BLINK.openMs) / 1000;
+    let closure = 0;
+    for (const start of VIDEO.blinks) {
+      const elapsed = t - start;
+      if (elapsed < 0 || elapsed >= total) continue;
+      const ms = elapsed * 1000;
+      let value;
+      if (ms < BLINK.closeMs) value = ms / BLINK.closeMs;
+      else if (ms < BLINK.closeMs + BLINK.holdMs) value = 1;
+      else value = 1 - (ms - BLINK.closeMs - BLINK.holdMs) / BLINK.openMs;
+      closure = Math.max(closure, value);
+    }
+    return closure;
+  }
+
+  /** 视频模式的基础姿态：0–2s 待机、2–4s 待机 + 挥手叠加、4–10s 跳舞。
+   *
+   * 4s 处按容器的 ``switch_fade_s`` 在**参数层**交叉淡入舞蹈；权重只由 t 决定，
+   * 不读 performance.now()，所以同一帧号每次渲染都得到同一组参数。
+   */
+  function videoParams(rig, t) {
+    const idle = paramsAt(rig, 'idle', t);
+    if (t < 4) return idle;
+    const dance = paramsAt(rig, 'dance', t);
+    const fade = (rig.container && rig.container.switch_fade_s) || 0.5;
+    const w = Math.min(1, (t - 4) / fade);
+    if (w >= 1) return dance;
+    const out = Object.create(null);
+    const names = new Set([...Object.keys(idle), ...Object.keys(dance)]);
+    for (const param of names) {
+      out[param] = (idle[param] || 0) * (1 - w) + (dance[param] || 0) * w;
+    }
+    return out;
+  }
+
+  /** 挥手：在骨骼通道上叠加抬臂与前臂摆动。
+   *
+   * 不动 rig.json 的参数表（``ParamArmL`` 被夹在 ±6°，改它会影响既有动作与 13 项
+   * 验收），而是直接给 ``arm_upper_*``/``arm_forearm_*`` 的 ``rot`` 加角度：
+   * 上臂绕肩抬到 74°（60–80° 区间），前臂在抬起后绕肘左右摆 ±16°，2.5 个周期，
+   * 最后原路放下。手腕没有独立骨骼，跟着前臂层一起摆。
+   *
+   * 侧别：这版 rig 的 ``arm_upper_L`` 枢轴 x=533 > 中线 447，是**画面右侧**的手臂。
+   */
+  function videoChannels(rig, params, t) {
+    const channels = channelsFrom(params, rig);
+    const wave = VIDEO.wave;
+    if (t < wave.start || t > wave.end) return channels;
+    let up;   // 0 = 静止，1 = 完全抬起；抬/放两段都用余弦缓动
+    if (t < wave.raiseEnd) {
+      up = 0.5 - 0.5 * Math.cos(Math.PI * (t - wave.start) / (wave.raiseEnd - wave.start));
+    } else if (t <= wave.swingEnd) {
+      up = 1;
+    } else {
+      up = 0.5 + 0.5 * Math.cos(Math.PI * (t - wave.swingEnd) / (wave.end - wave.swingEnd));
+    }
+    const addRot = (bone, deg) => {
+      const ch = channels[bone] || (channels[bone] = { rot: 0, tx: 0, ty: 0 });
+      ch.rot += deg;
+    };
+    addRot('arm_upper_L', -wave.angle * up);
+    // 前臂摆动只在完全抬起后开始；端点处 sin=0，与抬/放衔接处没有跳变
+    const swing = t > wave.raiseEnd && t <= wave.swingEnd
+      ? Math.sin(2 * Math.PI * (t - wave.raiseEnd) / wave.period) : 0;
+    addRot('arm_forearm_L', wave.foreAmp * up * swing);
+    // 头微微偏向挥手一侧，避免"只有一只手在动"的机械感
+    addRot('head', 2.0 * up);
+    return channels;
+  }
+
+  /** 渲染视频的一帧（t 为秒）。返回本帧的姿态读数，供录制脚本逐帧核对。 */
+  function renderVideoFrame(t, transparent) {
+    const rig = state.rig;
+    const params = videoParams(rig, t);
+    const closure = videoBlink(t);
+    state.time = t;
+    state.blink.last = closure;
+    params.ParamEyeClose = closure;
+    const channels = videoChannels(rig, params, t);
+    const mats = boneMatrices(rig, channels);
+    drawScene(rig, mats, params, closure, transparent);
+    state.lastParams = params;
+    const round = (v) => Math.round(v * 1000) / 1000;
+    return {
+      time: round(t),
+      closure: round(closure),
+      arm_upper_deg: round((channels.arm_upper_L && channels.arm_upper_L.rot) || 0),
+      arm_forearm_deg: round((channels.arm_forearm_L && channels.arm_forearm_L.rot) || 0),
+    };
   }
 
   /** 正向运动学：父先子后，得到每根骨骼的 world 矩阵。 */
@@ -257,7 +376,11 @@
 
   // ------------------------------------------------------------ 绘制
 
-  const SEAM = 0.6;   // 四边形外扩像素：抵消 clip 的抗锯齿缝
+  // 四边形/三角形外扩**设备像素**（不是模型像素）：clip 的抗锯齿过渡带约 ±0.5 设备
+  // 像素，相邻单元互相盖住这条带才不会露出背景。之前按模型像素外扩，在 1080×1920
+  // 录制（renderScale=1.2）时缝宽放大成可见的浅色细线，头发和转动的手臂上最明显。
+  const SEAM = 1.0;
+  const seamGrow = () => SEAM / (state.renderScale || 1);
 
   /** 把源图上的四边形 (s00,s10,s11,s01) 贴到目标四边形 (d00,d10,d11,d01)。
    *
@@ -283,7 +406,7 @@
       const vx = px - cx;
       const vy = py - cy;
       const len = Math.hypot(vx, vy) || 1;
-      const k = (len + SEAM) / len;
+      const k = (len + seamGrow()) / len;
       return [cx + vx * k, cy + vy * k];
     };
     const q0 = grow(d0[0], d0[1]);
@@ -297,7 +420,8 @@
     ctx.lineTo(q2[0], q2[1]);
     ctx.closePath();
     ctx.clip();
-    ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs, f * rs);
+    const ofs = state.offset || [0, 0];
+    ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs + ofs[0], f * rs + ofs[1]);
     const sx0 = Math.max(0, Math.floor(Math.min(s0[0], s1[0], s2[0])));
     const sy0 = Math.max(0, Math.floor(Math.min(s0[1], s1[1], s2[1])));
     const sx1 = Math.min(img.width, Math.ceil(Math.max(s0[0], s1[0], s2[0])));
@@ -325,7 +449,7 @@
       const vx = p[0] - cx;
       const vy = p[1] - cy;
       const len = Math.hypot(vx, vy) || 1;
-      const k = (len + SEAM) / len;
+      const k = (len + seamGrow()) / len;
       return [cx + vx * k, cy + vy * k];
     };
     const q0 = grow(d00);
@@ -344,7 +468,8 @@
     ctx.clip();
     // 模型坐标 -> 设备像素：把渲染缩放乘进仿射矩阵（setTransform 会覆盖基础
     // 缩放，所以必须自己乘上 renderScale）
-    ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs, f * rs);
+    const ofs = state.offset || [0, 0];
+    ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs + ofs[0], f * rs + ofs[1]);
     // 只画该单元对应的源矩形：整幅 drawImage 再裁剪会让每帧对 900×1600 的
     // 图做上百次全图采样（实测 AI 素材因此掉到 34fps）。
     const sx0 = Math.max(0, Math.floor(Math.min(s00[0], s10[0], s11[0], s01[0])));
@@ -420,7 +545,18 @@
         const u1 = us[k10];
         const v0 = vs[k00];
         const v1 = vs[k11];
-        drawQuad(img, [u0, v0], [u1, v0], [u1, v1], [u0, v1], p0, p1, p2, p3);
+        // 只有 4 个角仍是平行四边形时，才能用 (s00,s10,s01) 三点仿射一次画完：
+        // 此时 d11 落在仿射映射内，内容覆盖与裁剪路径一致。LBS 跨权重带的格子会
+        // 被拉成梯形，第 4 个角跑到仿射映射之外，那块就拿不到纹理，露出背景
+        // （实测抬臂 74° 时前臂上一串 1px 白缝、头发上出现楔形缺口）。
+        // 这种格子退回两个三角形各画一次：每个三角形都严格仿射，不会漏。
+        const skew = Math.hypot(p0[0] + p2[0] - p1[0] - p3[0], p0[1] + p2[1] - p1[1] - p3[1]) / 2;
+        if (skew * (state.renderScale || 1) > 0.2) {
+          drawTriangle(img, [u0, v0], [u1, v0], [u1, v1], p0, p1, p2);
+          drawTriangle(img, [u0, v0], [u1, v1], [u0, v1], p0, p2, p3);
+        } else {
+          drawQuad(img, [u0, v0], [u1, v0], [u1, v1], [u0, v1], p0, p1, p2, p3);
+        }
 
         if (state.showGrid) {
           ctx.save();
@@ -439,15 +575,213 @@
     }
   }
 
-  /** 眨眼遮罩依附的图层名：**绘制顺序里最后一只眼层**（盖在眼睛之上、刘海之下）。 */
+  /** 眨眼遮罩依附的图层名：**绘制顺序里最后一只眼层**（盖在眼睛之上、刘海之下）。
+   *
+   * 与 ``patch`` 开关无关：有的素材把眼白烘焙在脸层（patch=false），照样需要
+   * 一个"画在最后一只眼层之后"的位置来盖住眼睛。
+   */
   function eyePatchAnchor(rig) {
     const spec = (rig.param_layer_map || {}).ParamEyeClose;
-    if (!spec || !spec.patch) return '';
+    if (!spec) return '';
     let anchor = '';
     for (const layer of rig.layers) {
       if ((spec.layers || []).includes(layer.name)) anchor = layer.name;
     }
     return anchor;
+  }
+
+  /** 脸层原始像素的离屏副本（眨眼遮罩与压眼都要用它取像素）。 */
+  function faceCanvas(rig, faceLayer) {
+    if (state.faceCanvas && state.faceCanvas.rig === rig) return state.faceCanvas.canvas;
+    const img = state.images.get(faceLayer.src);
+    if (!img || !img.naturalWidth) return null;
+    const off = document.createElement('canvas');
+    off.width = img.naturalWidth;
+    off.height = img.naturalHeight;
+    off.getContext('2d').drawImage(img, 0, 0);
+    state.faceCanvas = { rig, canvas: off };
+    return off;
+  }
+
+  /** 眼框下方 4~6px 的平均色（脸颊），取脸层自己的像素当眼窝的皮肤色。 */
+  function skinColorAt(face, faceLayer, box) {
+    const g = face.getContext('2d');
+    const cx = Math.round((box[0] + box[2]) / 2 - faceLayer.box[0]);
+    const cy = Math.max(0, Math.round(box[3] - faceLayer.box[1] + 4));
+    let r = 0, gr = 0, b = 0, n = 0;
+    const d = g.getImageData(cx - 5, cy, 11, 3).data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] < 200) continue;
+      r += d[i];
+      gr += d[i + 1];
+      b += d[i + 2];
+      n += 1;
+    }
+    return n ? [Math.round(r / n), Math.round(gr / n), Math.round(b / n)] : [246, 214, 196];
+  }
+
+  /** 建一次"闭眼脸层"：眼框里除了"和刘海相连的暗像素"以外，其余全部擦成皮肤色。
+   *
+   * 这套 AI 素材把睫毛线、眼白、虹膜一股脑烘焙在 face 层里，没有独立眼层可用。
+   * 这里从眼框顶部一排暗像素做 4 连通：刘海的发丝和贴在它下面的睫毛线连成一片，
+   * 会被保留；孤立的虹膜/瞳孔/眼白不连通，全部擦成皮肤——闭眼就是"原来的睫毛线
+   * + 皮肤"，不用凭空画眼线，也不会像矩形补丁那样把刘海切出一条直边。
+   */
+  function closedEyeLayers(rig, faceLayer) {
+    if (state.closedEye && state.closedEye.rig === rig) return state.closedEye;
+    const face = faceCanvas(rig, faceLayer);
+    if (!face) return null;
+    const spec = (rig.param_layer_map || {}).ParamEyeClose || {};
+    const boxes = [];
+    for (const name of spec.layers || []) {
+      const layer = rig.layers.find((l) => l.name === name);
+      if (layer && !boxes.some((b) => b.join(',') === layer.box.join(','))) boxes.push(layer.box);
+    }
+    const off = document.createElement('canvas');
+    off.width = face.width;
+    off.height = face.height;
+    const g = off.getContext('2d');
+    g.drawImage(face, 0, 0);
+    const img = g.getImageData(0, 0, off.width, off.height);
+    const px = img.data;
+    const bx = faceLayer.box[0];
+    const by = faceLayer.box[1];
+    const lash = [];
+    for (const box of boxes) {
+      const x0 = Math.max(0, box[0] - bx);
+      const y0 = Math.max(0, box[1] - by);
+      const x1 = Math.min(off.width, box[2] - bx);
+      const y1 = Math.min(off.height, box[3] - by);
+      const w = x1 - x0;
+      const h = y1 - y0;
+      if (w < 8 || h < 8) continue;
+      // 每列从上往下找第一个"非暗"像素：它上面的刘海/发丝（暗）一律保留，
+      // 它下面的眼白/虹膜/眼睑全部擦成皮肤。刘海因此不会被齐平切掉。
+      const skin = skinColorAt(face, faceLayer, box);
+      const ink = (() => {
+        let ir = 0, ig = 0, ib = 0, n = 0;
+        for (let y = y0; y < y1; y += 1) {
+          for (let x = x0; x < x1; x += 1) {
+            const i = (y * off.width + x) * 4;
+            if (px[i + 3] < 200) continue;
+            if ((px[i] + px[i + 1] + px[i + 2]) / 3 >= 45) continue;
+            ir += px[i]; ig += px[i + 1]; ib += px[i + 2]; n += 1;
+          }
+        }
+        return n ? `rgb(${Math.round(ir / n)},${Math.round(ig / n)},${Math.round(ib / n)})`
+                 : 'rgb(40,30,40)';
+      })();
+      let firstErase = y1;
+      for (let x = x0; x < x1; x += 1) {
+        let start = -1;
+        for (let y = y0; y < y1; y += 1) {
+          const i = (y * off.width + x) * 4;
+          if (px[i + 3] < 100) continue;
+          if ((px[i] + px[i + 1] + px[i + 2]) / 3 < 65) continue;
+          if (px[i + 2] - px[i] > 8) continue;   // 偏蓝 = 发丝/高光，不当成"眼睛开头"
+          start = y;
+          break;
+        }
+        if (start < 0) continue;   // 整列都是头发，一点不碰
+        // 起点不低于眼框 30%：刘海发梢常在画面上半部，避免把发丝当成眼睛开头
+        start = Math.max(start, y0 + Math.round(h * 0.30));
+        const upper = y0 + h * 0.62;
+        for (let y = start; y < y1; y += 1) {
+          const i = (y * off.width + x) * 4;
+          if (px[i + 3] < 30) continue;
+          // 眼框上半部的偏蓝暗像素是刘海发丝，保留（虹膜在中下部，照常擦掉）
+          if (y < upper && px[i + 2] - px[i] > 12
+              && (px[i] + px[i + 1] + px[i + 2]) / 3 < 150) continue;
+          px[i] = skin[0];
+          px[i + 1] = skin[1];
+          px[i + 2] = skin[2];
+          px[i + 3] = 255;
+        }
+        if (start < firstErase) firstErase = start;
+      }
+      if (firstErase >= y1) continue;
+      lash.push({ box, lashY: firstErase, eyeBottom: y1 - 1, ink });   // 脸层图像坐标
+    }
+    g.putImageData(img, 0, 0);
+    state.closedEye = { rig, canvas: off, lash };
+    return state.closedEye;
+  }
+
+  /** 眨眼（素材把眼睛整只烘焙在脸层、没有独立眼层可压缩时用）。
+   *
+   * 用"闭眼脸层"按闭合度从眼睛上沿往下盖：闭合度 0.5 时下半只眼还露着（半闭），
+   * 闭合度 1 时眼白/虹膜全变成皮肤；眼睑边沿用眼框里采到的墨色画一条弧线当睫毛。
+   * 之前只压缩 ``eyes_*`` 层，但眼白/虹膜/睫毛都在 face 层里，压了也不闭。
+   */
+  function drawEyeClose(rig, mats, closure) {
+    const spec = (rig.param_layer_map || {}).ParamEyeClose;
+    const faceLayer = rig.layers.find((l) => l.name === (spec.patch_source || 'face'));
+    if (!spec || !faceLayer) return;
+    const built = closedEyeLayers(rig, faceLayer);
+    if (!built) return;
+    const seen = new Set();
+    for (const name of spec.layers || []) {
+      const layer = rig.layers.find((l) => l.name === name);
+      if (!layer) continue;
+      const key = layer.box.join(',');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const entry = built.lash.find((e) => e.box.join(',') === key);
+      if (!entry) continue;
+      const pts = deformLayer(layer, mats);
+      const cols = layer.cols;
+      const rows = layer.rows;
+      const p00 = pts[0];
+      const p10 = pts[cols];
+      const p11 = pts[(rows + 1) * (cols + 1) - 1];
+      const p01 = pts[rows * (cols + 1)];
+      const sx0 = Math.max(0, layer.box[0] - faceLayer.box[0]);
+      const sy0 = Math.max(0, layer.box[1] - faceLayer.box[1]);
+      const sx1 = Math.min(built.canvas.width, layer.box[2] - faceLayer.box[0]);
+      const sy1 = Math.min(built.canvas.height, layer.box[3] - faceLayer.box[1]);
+      if (sx1 <= sx0 || sy1 <= sy0) continue;
+      const top = entry.lashY;
+      const bottom = entry.eyeBottom;
+      const cut = top + (bottom - top) * Math.min(1, closure);
+      // 眼皮沿：从眼睛上沿往下盖，闭合度 1 时盖到眼框底
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(sx0 + faceLayer.box[0], top + faceLayer.box[1], sx1 - sx0, cut - top);
+      ctx.clip();
+      drawQuad(built.canvas, [sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1],
+               p00, p10, p11, p01);
+      ctx.restore();
+
+      // 眼睑边沿的睫毛弧线：贴着"眼皮下降线"，最下停在 0.78 高度（闭眼时在眼中部）
+      const at = (u, v) => [
+        (1 - u) * (1 - v) * p00[0] + u * (1 - v) * p10[0] + u * v * p11[0] + (1 - u) * v * p01[0],
+        (1 - u) * (1 - v) * p00[1] + u * (1 - v) * p10[1] + u * v * p11[1] + (1 - u) * v * p01[1],
+      ];
+      // 弧线用归一化坐标（0=眼框顶，1=眼框底）画，和四边形的参数空间一致
+      const boxTop = layer.box[1] - faceLayer.box[1];
+      const boxH = sy1 - sy0;
+      const topN = (top - boxTop) / boxH;
+      const lidN = Math.min(topN + (1 - topN) * 0.68,
+                            topN + (1 - topN) * Math.min(1, closure));
+      const bow = (1 - topN) * 0.11;
+      const ink = entry.ink || 'rgb(40,30,40)';
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, Math.max(0, (closure - 0.18) * 3));
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(1.8, boxH * 0.075);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let k = 0; k <= 12; k += 1) {
+        const t = k / 12;
+        const u = 0.10 + 0.80 * t;
+        const v = lidN + bow * Math.sin(Math.PI * t) - (1 - topN) * 0.03;
+        const p = at(u, v);
+        if (k === 0) ctx.moveTo(p[0], p[1]);
+        else ctx.lineTo(p[0], p[1]);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   /** 遮罩用的"去眼白"脸层副本：把脸层里近白的像素换成皮肤色，其余原样。
@@ -558,7 +892,15 @@
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const w = canvas.width;
     const h = canvas.height;
-    if (state.bg === 'checker') {
+    if (state.bg === 'video') {
+      // 录制背景：上暖下冷的浅色渐变，人物和分层边缘保持干净、不抢对比
+      const g = ctx.createLinearGradient(0, 0, 0, h);
+      g.addColorStop(0, '#fbf7f3');
+      g.addColorStop(0.55, '#f0f4fa');
+      g.addColorStop(1, '#e2eaf5');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+    } else if (state.bg === 'checker') {
       // 棋盘格必须真的画出来：只 clearRect 时画布是透明的，"棋盘"和"透明"看起来
       // 一样，也就分不清"角色没画上去"和"背景是透明的"。
       // 逐帧画上千个格子会吃掉 20fps 以上，所以离屏画一次复用。
@@ -609,6 +951,43 @@
     requestAnimationFrame(frame);
   }
 
+  /** 画一帧场景（背景 + 全部图层 + 眨眼遮罩 + 可选骨架）。
+   *
+   * 实时循环与 ``?video=1`` 录制共用这一段：录制只换"时间/参数从哪来"，
+   * 绘制路径完全一致，录出来的画面就是页面上看到的画面。
+   */
+  function drawScene(rig, mats, params, closure, transparent) {
+    if (transparent) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    } else {
+      paintBackground();
+    }
+    // 模型坐标 -> 设备像素：后面的图层/骨架/网格都按模型坐标画，缩放由这里统一给
+    const rs = state.renderScale || 1;
+    const ofs = state.offset || [0, 0];
+    ctx.setTransform(rs, 0, 0, rs, ofs[0], ofs[1]);
+    const eyeAnchor = eyePatchAnchor(rig);
+    const eyeSpec = (rig.param_layer_map || {}).ParamEyeClose || {};
+    const squashBlink = !eyeSpec.patch && closure > 0.02;
+    for (const layer of rig.layers) {
+      if (state.visible.get(layer.name) === false) continue;
+      // 眼睛整只烘焙在脸层的素材：眨眼时跳过眼层（只剩虹膜碎块和高光，压扁后会在
+      // 闭眼弧线下面多出一道细线），眼睛的像素由下面的"闭眼脸层"统一接管。
+      // 注意这里不能 continue：眼层同时也是取消眨眼遮罩的锚点层。
+      const hideEye = squashBlink && eyeSpec.layers && eyeSpec.layers.includes(layer.name);
+      if (!hideEye) drawLayer(layer, mats, params);
+      // 眨眼要盖在**最后一只眼层之后、刘海之前**。两条路：
+      //   * 眼白烘焙在脸层（patch=true）→ 贴"去眼白的脸层"遮罩；
+      //   * 眼睛整体烘焙在脸层、没有独立眼层（这批 AI 素材）→ 闭眼脸层 + 眼睑弧线。
+      if (closure > 0.02 && eyeAnchor === layer.name) {
+        if (eyeSpec.patch) drawEyePatch(rig, mats, closure);
+        else drawEyeClose(rig, mats, closure);
+      }
+    }
+    if (state.showSkeleton) drawSkeleton(rig, mats);
+  }
+
   function frameOnce(rig, now) {
     const dt = frame.last ? Math.min(0.05, (now - frame.last) / 1000) : 0;
     frame.last = now;
@@ -633,20 +1012,7 @@
     params.ParamEyeClose = closure;
     const mats = boneMatrices(rig, channelsFrom(params, rig));
 
-    paintBackground();
-    // 模型坐标 -> 设备像素：后面的图层/骨架/网格都按模型坐标画，缩放由这里统一给
-    const rs = state.renderScale || 1;
-    ctx.setTransform(rs, 0, 0, rs, 0, 0);
-    for (const layer of rig.layers) {
-      if (state.visible.get(layer.name) === false) continue;
-      drawLayer(layer, mats, params);
-      // 眨眼遮罩要盖在**脸层之上、刘海/眉毛之下**：眼白是烘焙在 face 层里的，
-      // 画在脸层之后正好覆盖，画在最后会把刘海和眉毛一起抹掉。
-      if (closure > 0.02 && eyePatchAnchor(rig) === layer.name) {
-        drawEyePatch(rig, mats, closure);
-      }
-    }
-    if (state.showSkeleton) drawSkeleton(rig, mats);
+    drawScene(rig, mats, params, closure);
 
     const fps = dt > 0 ? 1 / dt : 0;
     state.fps = state.fps ? state.fps * 0.9 + fps * 0.1 : fps;
@@ -787,6 +1153,55 @@
     });
   }
 
+  /** ?video=1 的初始化：隐藏 UI、固定画布、暴露逐帧渲染接口，不启动 rAF。
+   *
+   * 录制脚本按帧号调用 ``window.__video.renderFrame(i)`` 后直接读画布像素，
+   * 不依赖窗口是否可见、也不依赖显示器的刷新节奏——同一帧号重跑结果一致。
+   */
+  function setupVideoMode(rig) {
+    document.body.classList.add('video-mode');
+    state.bg = 'video';
+    state.playing = false;
+    state.showSkeleton = false;
+    state.showGrid = false;
+    state.motion = 'idle';
+    state.speed = 1;
+    state.amp = 1;
+    // 人物素材本身左右几乎顶边（手到画布边只剩 8px），成片再缩 4% 并居中，
+    // 四周留约 29px 安全边，手机上圆角/安全区不会切到手。
+    const fit = 0.96;
+    state.renderScale = (VIDEO.width / rig.canvas[0]) * fit;
+    state.offset = [
+      Math.round((VIDEO.width - rig.canvas[0] * state.renderScale) / 2),
+      Math.round((VIDEO.height - rig.canvas[1] * state.renderScale) / 2),
+    ];
+    canvas.width = VIDEO.width;
+    canvas.height = VIDEO.height;
+    canvas.style.width = `${VIDEO.width}px`;
+    canvas.style.height = `${VIDEO.height}px`;
+    for (const layer of rig.layers) state.visible.set(layer.name, true);
+    window.__player = state;
+    window.__video = {
+      spec: {
+        width: VIDEO.width,
+        height: VIDEO.height,
+        fps: VIDEO.fps,
+        frames: VIDEO.frames,
+        duration_s: VIDEO.frames / VIDEO.fps,
+        segments: VIDEO.segments,
+        blinks: VIDEO.blinks,
+        wave: VIDEO.wave,
+        background: 'linear-gradient(#fbf7f3 → #f0f4fa → #e2eaf5)',
+      },
+      /** 渲染第 index 帧（0..frames-1），返回该帧姿态读数。 */
+      /** transparent=true 时不画渐变背景，用于导出透明 WebM。 */
+      renderFrame(index, transparent) { return renderVideoFrame(index / VIDEO.fps, transparent); },
+    };
+    // 先渲染首帧：抓帧脚本连上来时画布已经是完整画面
+    renderVideoFrame(0);
+    document.title = `Pygmalion Studio · video ${VIDEO.width}×${VIDEO.height} @${VIDEO.fps}fps`;
+  }
+
   async function boot() {
     let rig;
     try {
@@ -803,6 +1218,7 @@
     // 超采样（每帧 144 万像素），实测只有 34fps；按显示尺寸渲染后像素量降到
     // 约 1/5，同时画面仍然是 1:1，不会发虚。
     const applyRenderScale = () => {
+      if (VIDEO_MODE) return;   // 录制模式画布固定 1080×1920，不跟随窗口
       const cssW = canvas.clientWidth || rig.canvas[0];
       const k = Math.min(1, Math.max(0.25, cssW / rig.canvas[0]));
       state.renderScale = k;
@@ -819,6 +1235,11 @@
       const img = await loadImage(src);
       if (img) state.images.set(src, img);
     }));
+
+    if (VIDEO_MODE) {
+      setupVideoMode(rig);
+      return;
+    }
 
     buildLayerList(rig);
     buildBoneList(rig);

@@ -119,3 +119,26 @@ output { color: var(--text); font-variant-numeric: tabular-nums; min-width: 46px
 .bones li { font-size: 12px; color: var(--muted); padding: 2px 6px; }
 .bones b { color: var(--text); font-weight: 600; }
 .note { color: var(--muted); font-size: 11px; margin: 10px 0 0; }
+
+/* ?video=1 录制模式：只留画布，固定 1080×1920 输出，不参与页面布局 */
+body.video-mode { background: #eef2f8; overflow: hidden; }
+body.video-mode header, body.video-mode aside, body.video-mode .row,
+body.video-mode .status { display: none; }
+body.video-mode main { display: block; padding: 0; margin: 0; }
+body.video-mode .stage { display: block; }
+body.video-mode .canvas-wrap {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  width: 1080px;
+  height: 1920px;
+  display: block;
+}
+body.video-mode canvas {
+  width: 1080px;
+  height: 1920px;
+  max-width: none;
+  border-radius: 0;
+  background: none;
+}

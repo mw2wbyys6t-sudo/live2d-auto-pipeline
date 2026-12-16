@@ -1,0 +1,31 @@
+{
+ "max_crack_px": 14.606,
+ "max_jitter_px": 0.029,
+ "new_transparent_pixels": 0,
+ "new_transparent_ratio": 0.0,
+ "coverage": {
+  "covered_pixels": 240309,
+  "unbound_pixels": 0,
+  "coverage_rate": 1.0
+ },
+ "shoulder_hip_follow_px": {
+  "arm_upper_L": 0.0,
+  "arm_upper_R": 0.0,
+  "thigh_L": 0.0,
+  "thigh_R": 0.0
+ },
+ "passed": false,
+ "seams": {
+  "neck": 3.386,
+  "chest": null,
+  "waist": null,
+  "shoulder_L": 14.606,
+  "shoulder_R": 0.0,
+  "elbow_L": 10.578,
+  "elbow_R": 0.033,
+  "hip_L": 1.578,
+  "hip_R": 0.069,
+  "knee_L": 0.131,
+  "knee_R": 0.137
+ }
+}
