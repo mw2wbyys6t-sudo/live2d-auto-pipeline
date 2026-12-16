@@ -147,9 +147,13 @@
 
   // ------------------------------------------------------------ 眨眼
 
-  // 一次眨眼：闭合 40ms → 全闭保持 110ms → 睁开 50ms（全闭 110ms，落在规范
-  // 100–150ms 内）。两次之间 3–5s 随机，避免机械节拍。
-  const BLINK = { closeMs: 40, holdMs: 110, openMs: 50, gapMinMs: 3000, gapMaxMs: 5000 };
+  // 一次眨眼：闭合 70ms → 全闭保持 100ms → 睁开 60ms（合计 230ms）。
+  // 数值来自参考片逐帧测量（pexels 7298096，30fps）：单次眨眼总时长 176~323ms、
+  // 全闭 100~233ms，且闭合沿明显慢于睁开沿；两段式遮罩/压层用这个比例才像人。
+  // 间隔 3~5s 随机；参考片里出现过 **0.75s 间隔的连眨**（双眨眼），按 25% 概率复现。
+  const BLINK = { closeMs: 70, holdMs: 100, openMs: 60,
+                  gapMinMs: 3000, gapMaxMs: 5000, doubleChance: 0.25,
+                  doubleMinMs: 300, doubleMaxMs: 800 };
 
   function scheduleBlink(now) {
     const blink = state.blink;
@@ -173,8 +177,14 @@
     const total = BLINK.closeMs + BLINK.holdMs + BLINK.openMs;
     const elapsed = now - blink.start;
     if (elapsed >= total) {
-      // 按"本次开始时间"排下一次，保证两次眨眼的**起点间隔**落在 3–5s
-      scheduleBlink(now - total);
+      // 按"本次开始时间"排下一次；参考片里眨眼常成对出现（间隔 0.3~0.8s），
+      // 25% 概率补一次连眨，其余按 3–5s 的正常节拍。
+      const double = Math.random() < BLINK.doubleChance;
+      const gap = double
+        ? BLINK.doubleMinMs + Math.random() * (BLINK.doubleMaxMs - BLINK.doubleMinMs)
+        : BLINK.gapMinMs + Math.random() * (BLINK.gapMaxMs - BLINK.gapMinMs);
+      blink.start = null;
+      blink.nextAt = now - total + gap;
       return 0;
     }
     if (elapsed < BLINK.closeMs) return elapsed / BLINK.closeMs;

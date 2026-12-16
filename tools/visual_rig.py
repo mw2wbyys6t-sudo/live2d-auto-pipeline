@@ -267,23 +267,28 @@ MOTIONS: Dict[str, Dict[str, Dict[str, float]]] = {
     # 幅度是**按接缝阈值标定**的：肘/肩接缝每多转 1° 大约多开 1.2px（AI 素材的
     # 前臂层最敏感），±6° 的臂摆会把肘缝顶到 2.5–6.9px。所以"跳"的观感交给
     # 节奏（3s 臂/踏步、6s 摇摆/胯、4s 呼吸）与重心横移，关节角度保持在阈值内。
+    # 舞蹈参数来自参考片**逐帧测量**（pexels 9499408 棚拍 25fps/22.5s，另一条
+    # pexels 3524778 复核）：重心/竖直起伏主周期 5.63s（两条片 5.42–5.63s）、
+    # 身体宽度（手臂开合）4.50s、肩相对胯 **超前 0.44s**、脚相对重心 **超前 0.40s**。
+    # 12s 容器要求周期整除 12，取最近的合法值：摇摆 6.0（+6%）、手臂 4.0（-11%）、
+    # 踏步 3.0（≈摇摆的一半）。相位按 0.44s/6s=0.073 圈折算。
     "dance": {
         "ParamBodyAngleZ": {"amp": 0.5, "period": 6.0, "phase": 0.0},
-        "ParamBodyShift": {"amp": 7.0, "period": 6.0, "phase": 0.25},
+        "ParamBodyShift": {"amp": 7.0, "period": 6.0, "phase": 0.0},
         "ParamBreath": {"amp": 0.30, "period": 4.0, "phase": 0.0},
         "ParamAngleX": {"amp": 3.6, "period": 6.0, "phase": 0.25},
         "ParamAngleY": {"amp": 2.4, "period": 6.0, "phase": 0.5},
         "ParamAngleZ": {"amp": 1.2, "period": 3.0, "phase": 0.0},
-        "ParamArmL": {"amp": 2.5, "period": 3.0, "phase": 0.0},
-        "ParamArmR": {"amp": -2.5, "period": 3.0, "phase": 0.0},
-        "ParamArmForearmL": {"amp": 1.0, "period": 3.0, "phase": 0.10},
-        "ParamArmForearmR": {"amp": -1.0, "period": 3.0, "phase": 0.10},
-        "ParamLegL": {"amp": 3.3, "period": 3.0, "phase": 0.0},
-        "ParamLegR": {"amp": 3.3, "period": 3.0, "phase": 0.5},
-        "ParamLegShinL": {"amp": -2.0, "period": 3.0, "phase": 0.25},
-        "ParamLegShinR": {"amp": -2.0, "period": 3.0, "phase": 0.75},
-        "ParamLegHipL": {"amp": 2.5, "period": 6.0, "phase": 0.0},
-        "ParamLegHipR": {"amp": -2.5, "period": 6.0, "phase": 0.0},
+        "ParamArmL": {"amp": 2.5, "period": 4.0, "phase": 0.0},
+        "ParamArmR": {"amp": -2.5, "period": 4.0, "phase": 0.0},
+        "ParamArmForearmL": {"amp": 1.0, "period": 4.0, "phase": 0.10},
+        "ParamArmForearmR": {"amp": -1.0, "period": 4.0, "phase": 0.10},
+        "ParamLegL": {"amp": 3.3, "period": 3.0, "phase": 0.067},
+        "ParamLegR": {"amp": 3.3, "period": 3.0, "phase": 0.567},
+        "ParamLegShinL": {"amp": -2.0, "period": 3.0, "phase": 0.317},
+        "ParamLegShinR": {"amp": -2.0, "period": 3.0, "phase": 0.817},
+        "ParamLegHipL": {"amp": 2.5, "period": 6.0, "phase": -0.073},
+        "ParamLegHipR": {"amp": -2.5, "period": 6.0, "phase": -0.073},
         "ParamMouthOpenY": {"amp": 0.10, "period": 6.0, "phase": 0.25},
     },
 }
