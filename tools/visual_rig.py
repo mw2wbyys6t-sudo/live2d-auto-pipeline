@@ -986,6 +986,74 @@ def _contour_vertices(mask: np.ndarray, box: Sequence[int],
     return verts
 
 
+def _ribbon_mesh(mask: np.ndarray, box: Sequence[int], cols: int, rows: int
+                 ) -> Dict[str, object]:
+    """宽/薄层：按 alpha 轮廓生成**显式顶点 + 三角形列表**（不再用规则四边形）。
+
+    与 ``_contour_vertices`` 的区别：这里不再假装"每层是一个 quad 网格"，而是直接把
+    每一列的上沿/下沿连成带状条（ribbon），中间按 ``rows`` 插值，三角形逐格给出。
+    这样领口/靴口/袜子/小腿这类整层很薄或长宽比很大的层，顶点才会真正落在轮廓上，
+    又不会出现被拉成斜条的退化四边形（上一轮 3.655/6.078px 的裂缝就是退化格子造成的）。
+
+    每列跨度不足 2px 时上下沿夹到 2px，保证三角形不退化；面积 < 0.5px² 的三角形丢弃。
+    """
+    x0, y0, x1, y1 = [int(v) for v in box]
+    sub = mask[y0:y1, x0:x1]
+    h, w = sub.shape
+    if h < 2 or w < 2:
+        verts = _grid(cols, rows, box)
+        tris = []
+        for j in range(rows):
+            for i in range(cols):
+                a = j * (cols + 1) + i
+                tris += [[a, a + 1, a + cols + 2], [a, a + cols + 2, a + cols + 1]]
+        return {"vertices": verts, "triangles": tris}
+    covered = sub.any(axis=0)
+    tops: List[float] = []
+    bots: List[float] = []
+    for i in range(cols + 1):
+        xi = int(round((w - 1) * i / cols))
+        if not covered[xi]:
+            left, right = xi, xi
+            while left > 0 and not covered[left]:
+                left -= 1
+            while right < w - 1 and not covered[right]:
+                right += 1
+            xi = left if covered[left] else right
+        if not covered[xi]:
+            tops.append(0.0)
+            bots.append(float(h - 1))
+            continue
+        rows_idx = np.nonzero(sub[:, xi])[0]
+        top, bot = float(rows_idx.min()), float(rows_idx.max())
+        if bot - top < 1.0:
+            mid = (top + bot) / 2.0
+            top, bot = mid - 1.0, mid + 1.0
+        tops.append(top)
+        bots.append(bot)
+    verts: List[List[float]] = []
+    for j in range(rows + 1):
+        for i in range(cols + 1):
+            x = x0 + (w - 1) * i / cols
+            # 上/下两排严格贴轮廓；中间排与规则网格各取一半，避免整列被拉成斜条
+            # （AI 领口全贴轮廓时 shoulder_L 裂缝 0.941→1.261px）。
+            contour_y = tops[i] + (bots[i] - tops[i]) * (j / rows)
+            grid_y = (h - 1) * (j / rows)
+            mix = 1.0 if j in (0, rows) else 0.45
+            y = y0 + grid_y * (1 - mix) + contour_y * mix
+            verts.append([round(float(x), 2), round(float(y), 2)])
+    tris: List[List[int]] = []
+    for j in range(rows):
+        for i in range(cols):
+            a = j * (cols + 1) + i
+            for tri in ((a, a + 1, a + cols + 2), (a, a + cols + 2, a + cols + 1)):
+                p0, p1, p2 = (verts[tri[0]], verts[tri[1]], verts[tri[2]])
+                area = abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])) / 2
+                if area >= 0.5:
+                    tris.append(list(tri))
+    return {"vertices": verts, "triangles": tris}
+
+
 def _layer_entry(
     mesher: MeshGenerator,
     filename: str,
@@ -1004,13 +1072,33 @@ def _layer_entry(
     cols, rows = _cells_for(box, cell)
     w_px = max(1, int(box[2]) - int(box[0]))
     h_px = max(1, int(box[3]) - int(box[1]))
-    # 只在"确实很薄"的层上换轮廓排布：短边 ≤14px。更宽的长条（袜子/小腿）按轮廓
-    # 重排会把整列顶点拉到形状上下沿，实测 AI 素材裂缝反而涨到 3.6/6.1px，故不启用。
+    # 薄层与宽薄层都换成"显式顶点 + 三角形列表"的带状网格（ribbon）：
+    #   * 短边 ≤14px（嘴、嘴腔、泪光）—— 3 排顶点；
+    #   * 短边 15~44px 且长宽比 ≥2.2（领口、靴口、袜子、小腿）—— 4 排顶点、列数封顶 8。
+    # 上一轮用"四边形 + 轮廓顶点"在这类层上会剪出斜条（裂缝 3.655/6.078px），
+    # 改成 ribbon 后每个三角形都贴着轮廓，且逐三角形贴图不依赖四边形共面。
+    slender = max(w_px, h_px) / max(1, min(w_px, h_px))
     thin = min(w_px, h_px) <= 14
-    if mask is not None and thin:
-        # 薄层：行数固定 2（三排顶点），位置按轮廓贴合
-        rows = 2
-        verts = _contour_vertices(mask, box, cols, rows)
+    wide_thin = (15 <= min(w_px, h_px) <= 44 and slender >= 2.2)
+    # 颈/头/手臂这些**接缝敏感**的层不做 ribbon（实测 AI neck 换 ribbon 后 idle 裂缝
+    # 0.945→1.251px）；领口/靴口/袜子/小腿这类"衣物薄层"才用带状网格。
+    seam_critical = bone.startswith(("neck", "head", "arm_"))
+    # 用户点名的"衣物薄层"：即使绑在颈/腿这类接缝骨上也要按轮廓排（领口、靴口、
+    # 袜子、小腿、腰带、嘴/鼻/泪）；其余层仍走规则网格，避免把接缝敏感层整体改形。
+    named = name.startswith(("collar", "boot_cuff", "sock", "calf", "legwear",
+                             "waistband", "mouth", "nose", "tear", "cheek"))
+    ribbon = None
+    if mask is not None and named and min(w_px, h_px) <= 64:
+        use_ribbon = True
+    else:
+        use_ribbon = (thin or wide_thin) and not seam_critical
+    if mask is not None and use_ribbon:
+        ribbon_rows = 2 if thin else (4 if min(w_px, h_px) >= 20 else 3)
+        ribbon = _ribbon_mesh(mask, box,
+                              cols if thin else min(max(cols, 4), 8),
+                              ribbon_rows)
+        verts = ribbon["vertices"]
+        cols, rows = (cols if thin else min(max(cols, 4), 8)), ribbon_rows
     else:
         verts = _grid(cols, rows, box)
     mesh = {"vertices": np.asarray(verts, dtype=float)}
@@ -1036,8 +1124,8 @@ def _layer_entry(
         "assigned_bone": bone,
         "parent_bone": parent,
         "vertex_count": len(verts),
-        **({"vertices": [[round(float(v[0]), 2), round(float(v[1]), 2)] for v in verts]}
-           if mask is not None and thin else {}),
+        **({"vertices": ribbon["vertices"], "triangles": ribbon["triangles"]}
+           if ribbon is not None else {}),
     }
 
 

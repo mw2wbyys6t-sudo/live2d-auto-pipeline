@@ -267,6 +267,47 @@
    * 三点定出（与拆分时上三角的取法完全相同），d11 只参与裁剪路径，所以格与
    * 格的边界仍是真实形变后的顶点位置，不会因为合并而错位或撕裂。
    */
+  /** 显式三角形贴图（ribbon 网格用）：源三角形 → 目标三角形，一次 clip + 一次 drawImage。 */
+  function drawTriangle(img, s0, s1, s2, d0, d1, d2) {
+    const den = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
+    if (Math.abs(den) < 1e-9) return;
+    const a = ((d1[0] - d0[0]) * (s2[1] - s0[1]) - (d2[0] - d0[0]) * (s1[1] - s0[1])) / den;
+    const b = ((d1[1] - d0[1]) * (s2[1] - s0[1]) - (d2[1] - d0[1]) * (s1[1] - s0[1])) / den;
+    const c = ((d2[0] - d0[0]) * (s1[0] - s0[0]) - (d1[0] - d0[0]) * (s2[0] - s0[0])) / den;
+    const d = ((d2[1] - d0[1]) * (s1[0] - s0[0]) - (d1[1] - d0[1]) * (s2[0] - s0[0])) / den;
+    const e = d0[0] - a * s0[0] - c * s0[1];
+    const f = d0[1] - b * s0[0] - d * s0[1];
+    const cx = (d0[0] + d1[0] + d2[0]) / 3;
+    const cy = (d0[1] + d1[1] + d2[1]) / 3;
+    const grow = (px, py) => {
+      const vx = px - cx;
+      const vy = py - cy;
+      const len = Math.hypot(vx, vy) || 1;
+      const k = (len + SEAM) / len;
+      return [cx + vx * k, cy + vy * k];
+    };
+    const q0 = grow(d0[0], d0[1]);
+    const q1 = grow(d1[0], d1[1]);
+    const q2 = grow(d2[0], d2[1]);
+    const rs = state.renderScale || 1;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(q0[0], q0[1]);
+    ctx.lineTo(q1[0], q1[1]);
+    ctx.lineTo(q2[0], q2[1]);
+    ctx.closePath();
+    ctx.clip();
+    ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs, f * rs);
+    const sx0 = Math.max(0, Math.floor(Math.min(s0[0], s1[0], s2[0])));
+    const sy0 = Math.max(0, Math.floor(Math.min(s0[1], s1[1], s2[1])));
+    const sx1 = Math.min(img.width, Math.ceil(Math.max(s0[0], s1[0], s2[0])));
+    const sy1 = Math.min(img.height, Math.ceil(Math.max(s0[1], s1[1], s2[1])));
+    if (sx1 > sx0 && sy1 > sy0) {
+      ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0, sx0, sy0, sx1 - sx0, sy1 - sy0);
+    }
+    ctx.restore();
+  }
+
   function drawQuad(img, s00, s10, s11, s01, d00, d10, d11, d01) {
     const den = (s10[0] - s00[0]) * (s01[1] - s00[1]) - (s01[0] - s00[0]) * (s10[1] - s00[1]);
     if (Math.abs(den) < 1e-9) return;
@@ -353,6 +394,15 @@
       }
     }
 
+    if (layer.triangles && layer.triangles.length) {
+      // ribbon 网格：逐三角形贴图（顶点顺序与 vertices 一致，UV = 顶点 - box 原点）
+      for (const tri of layer.triangles) {
+        const k0 = tri[0], k1 = tri[1], k2 = tri[2];
+        drawTriangle(img, [us[k0], vs[k0]], [us[k1], vs[k1]], [us[k2], vs[k2]],
+                     pts[k0], pts[k1], pts[k2]);
+      }
+      return;
+    }
     for (let j = 0; j < rows; j++) {
       for (let i = 0; i < cols; i++) {
         const i0 = j * (cols + 1) + i;

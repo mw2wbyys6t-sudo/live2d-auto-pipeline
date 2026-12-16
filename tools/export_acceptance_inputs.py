@@ -88,6 +88,7 @@ def build_rig(rig: Dict[str, object]) -> Dict[str, object]:
             vertices = [[round(x, 3), round(y, 3)] for y in ys for x in xs]
         meshes.append({
             "id": layer["name"],
+            **({"triangles": layer["triangles"]} if layer.get("triangles") else {}),
             "source": layer.get("src"),
             "box": list(box),
             "canvas": list(canvas),
