@@ -558,12 +558,11 @@ def derive_layout(masks: Dict[str, np.ndarray],
         f"thigh_{anatomical_side('R')}": hips["R"],
         f"shin_{anatomical_side('R')}": knees["R"],
     }
-    # ---- 枢轴：仍是"关节解出来的位置"，本轮**没有**夹回网格 ----
+    # ---- 枢轴：仍是"关节解出来的位置"；肩点会在拆层之后按几何重解 ----
     # 审计发现 AI 素材的 `arm_upper_L`/`arm_forearm_L`/`arm_upper_R` 枢轴落在自己网格外
     # （偏出 40~136px）：`_side_joint` 每侧只取一个代表包围盒，左右手高度不同时就会偏。
-    # 试过按"同侧两段联合包围盒"夹回，但 derive_layout 里的 `masks` 用的是源层名
-    # （hand_L），而枢轴在后续按关节拆层后还要用，简单夹取会改变手臂旋转语义且实测
-    # 未生效（pivot 未变）。这条留作待办：需要按"拆层后的绑定名"重做夹取，并重跑接缝。
+    # 修法不是夹取转轴（那会让枢轴与转轴分离、肩部跟随漂 3~4px），而是在拆层之后由
+    # `solve_arm_joints` 按"手臂链离胸枢轴最近端 / 前臂贴上臂处"重解肩肘并重算权重。
     bones = [{"name": name, "parent": parent,
               "pivot": [round(pivots[name][0], 2), round(pivots[name][1], 2)]}
              for name, parent in BONE_TREE]
@@ -690,6 +689,181 @@ def _assign_rotation_centers(bones: List[Dict[str, object]],
         px, py = bone.get("rotation_center") or bone["pivot"]
         bone["rotation_center"] = [round(min(max(float(px), x0), x1), 2),
                                    round(min(max(float(py), y0), y1), 2)]
+
+
+def _limb_split_frame(visible: np.ndarray,
+                      chest: Optional[Sequence[float]]) -> Optional[Tuple[np.ndarray, Tuple[float, float]]]:
+    """算肢体层的"沿主轴切开"坐标：返回 (单位主轴, 分割点)。
+
+    跨关节的整块手臂层以前按**水平线**切（``yy < pivot_y``）：手臂平举/斜伸时，
+    水平线是顺着手臂长度切的，接缝会沿整条手臂延伸，肘一转就裂 1.6px（实测 AI
+    素材右臂被切成上下两片、肘缝 1.651px）。这里改用主轴（PCA 第一主成分）的
+    中位分割点，切面始终垂直于肢体走向；对竖直的手臂（合成素材）结果与原来的
+    水平切几乎重合。
+    """
+    ys, xs = np.nonzero(visible)
+    if ys.size < 32:
+        return None
+    cx, cy = float(xs.mean()), float(ys.mean())
+    cov = np.cov(np.stack([xs - cx, ys - cy]))
+    vals, vecs = np.linalg.eigh(cov)
+    axis = vecs[:, int(np.argmax(vals))]
+    # 主轴朝"远离躯干"的一侧，保证 proj<0 那半是近端（上臂 / 大腿）
+    if chest is not None and (axis[0] * (cx - float(chest[0]))
+                              + axis[1] * (cy - float(chest[1]))) < 0:
+        axis = -axis
+    proj = (xs - cx) * axis[0] + (ys - cy) * axis[1]
+    mid = float(np.median(proj))
+    return axis, (cx + axis[0] * mid, cy + axis[1] * mid)
+
+
+def _bone_union_masks(rig_layers: List[Dict[str, object]], out_dir: Path,
+                      shape: Tuple[int, int]) -> Dict[str, np.ndarray]:
+    """按 ``assigned_bone`` 把子层掩码按 ``box`` 贴回整幅画布后求并集。"""
+    masks: Dict[str, np.ndarray] = {}
+    for layer in rig_layers:
+        path = Path(out_dir) / str(layer["src"])
+        if not path.is_file():
+            continue
+        vis = _visible(path)
+        x0, y0 = int(layer["box"][0]), int(layer["box"][1])
+        full = np.zeros(shape, dtype=bool)
+        h = min(vis.shape[0], shape[0] - y0)
+        w = min(vis.shape[1], shape[1] - x0)
+        if h <= 0 or w <= 0:
+            continue
+        full[y0:y0 + h, x0:x0 + w] = vis[:h, :w]
+        bone = str(layer["assigned_bone"])
+        masks[bone] = masks[bone] | full if bone in masks else full
+    return masks
+
+
+def solve_arm_joints(bones: List[Dict[str, object]],
+                        rig_layers: List[Dict[str, object]],
+                        out_dir: Path, mid_x: float) -> List[Dict[str, object]]:
+    """按像素几何重解手腕链的肩/肘枢轴，并让转轴与枢轴重合。
+
+    为什么要重解
+    ------------
+    ``derive_layout`` 每侧只取**一个**代表层包围盒来定肩点；素材里左右手高度、
+    朝向不同时（AI 素材左臂上举、右臂平伸）肩点会偏出 130px 以上。上一轮的
+    补救是把 ``rotation_center`` 夹回网格：转轴回到网格上，但枢轴与转轴分离，
+    手臂一转枢轴就相对胸锚点漂 3~4px（``shoulder_hip_follow_px`` 3.075/3.857，
+    超 1.0 门限）。而 Cubism 里枢轴本来就是网格上的关节中心，两者不该分离。
+
+    做法（纯几何，不靠层名猜）
+    --------------------------
+    * 肩 = **手臂链**（该侧上臂 + 前臂的全部绑定层）掩码里离**胸枢轴**最近的那片
+      像素的中心。用胸枢轴而不是"躯干掩码最近点"：手臂画在身体上时整段都会和躯干
+      重叠（实测合成素材接触区 2560px，取最近点的中心会把肩点拉低 88px），而
+      到胸枢轴的距离沿手臂单调增，最近端就是肩窝。
+    * 肘 = 前臂层掩码里离**上臂掩码**最近的那片像素的中心（两段真正接上的地方）。
+      接不上（间距 >40px，例如 AI 素材上臂只剩断续残段）就不动肘，保持原值。
+    * 解出来的点同时写进 ``pivot`` 与 ``rotation_center``：绕枢轴旋转时枢轴本身
+      不动，肩部跟随误差恒为 0。
+    """
+    import cv2
+
+    shape = (max(int(l["box"][3]) for l in rig_layers) + 1,
+             max(int(l["box"][2]) for l in rig_layers) + 1) if rig_layers else (0, 0)
+    if not shape[0]:
+        return []
+    masks = _bone_union_masks(rig_layers, out_dir, shape)
+    chest = next((tuple(float(v) for v in b["pivot"]) for b in bones
+                  if b.get("name") == "chest"), None)
+    if chest is None:
+        return []
+
+    def _nearest(ys, xs, d, tol=1.5):
+        """取距离最小的一圈像素的中心（顶点/像素级平均，抗单点噪声）。"""
+        near = d <= float(d.min()) + tol
+        return float(xs[near].mean()), float(ys[near].mean()), float(d.min()), int(near.sum())
+
+    solved: List[Dict[str, object]] = []
+    for side in ("L", "R"):
+        upper, fore = f"arm_upper_{side}", f"arm_forearm_{side}"
+        if upper not in masks:
+            continue
+        chain = masks[upper] | masks.get(fore, np.zeros(shape, dtype=bool))
+        ys, xs = np.nonzero(chain)
+        if not ys.size:
+            continue
+        # 只认这条手臂自己所在的半幅，避免把对侧手臂算进同一片"最近像素"
+        keep = (xs >= mid_x) if float(xs.mean()) >= mid_x else (xs < mid_x)
+        if not keep.any():
+            continue
+        ys, xs = ys[keep], xs[keep]
+        px, py, mind, npix = _nearest(
+            ys, xs, np.hypot(xs - chest[0], ys - chest[1]))
+        bone = next((b for b in bones if b.get("name") == upper), None)
+        if bone is None:
+            continue
+        before = [round(float(v), 2) for v in bone["pivot"]]
+        # 枢轴本来就落在手臂网格上（偏差 ≤12px）时**不动**：合成素材的肩点虽然
+        # 取的是上臂包围盒中心而不是内缘，肩缝 0.663/0.918px 已在阈值内、跟随
+        # 误差本来也是 0；无差别重解只会把枢轴向内挪 23px、把肩缝顶到 1.079px。
+        chain_dist = cv2.distanceTransform(
+            (~chain).astype(np.uint8), cv2.DIST_L2, 5)
+        ox = int(np.clip(round(before[0]), 0, shape[1] - 1))
+        oy = int(np.clip(round(before[1]), 0, shape[0] - 1))
+        off = float(chain_dist[oy, ox])
+        if off <= 12.0:
+            solved.append({"bone": upper, "joint": "shoulder", "status": "kept",
+                           "reason": f"枢轴离手臂网格 {off:.1f}px ≤ 12px，不需要重解"})
+            continue
+        bone["pivot"] = [round(px, 2), round(py, 2)]
+        bone["rotation_center"] = [round(px, 2), round(py, 2)]
+        bone["pivot_source"] = "arm_chain_chest_proximal"
+        solved.append({"bone": upper, "joint": "shoulder", "pivot_before": before,
+                       "pivot_after": bone["pivot"],
+                       "rotation_center": bone["rotation_center"],
+                       "chest_distance_px": round(mind, 3),
+                       "contact_pixels": npix})
+        # ---- 肘：前臂离上臂最近的一圈像素（两段真正接上的地方）----
+        if fore not in masks or not masks[fore].any():
+            continue
+        dist_to_upper = cv2.distanceTransform(
+            (~masks[upper]).astype(np.uint8), cv2.DIST_L2, 5)
+        ys2, xs2 = np.nonzero(masks[fore])
+        px2, py2, mind2, npix2 = _nearest(ys2, xs2, dist_to_upper[ys2, xs2])
+        if mind2 > 40.0:
+            solved.append({"bone": fore, "joint": "elbow", "status": "kept",
+                           "reason": f"前臂与上臂最近距离 {mind2:.1f}px > 40px，不动肘"})
+            continue
+        bone2 = next((b for b in bones if b.get("name") == fore), None)
+        if bone2 is None:
+            continue
+        before2 = [round(float(v), 2) for v in bone2["pivot"]]
+        bone2["pivot"] = [round(px2, 2), round(py2, 2)]
+        bone2["rotation_center"] = [round(px2, 2), round(py2, 2)]
+        bone2["pivot_source"] = "forearm_upper_contact"
+        solved.append({"bone": fore, "joint": "elbow", "pivot_before": before2,
+                       "pivot_after": bone2["pivot"],
+                       "rotation_center": bone2["rotation_center"],
+                       "upper_distance_px": round(mind2, 3),
+                       "contact_pixels": npix2})
+    return solved
+
+
+def _recompute_layer_weights(rig_layers: List[Dict[str, object]],
+                             anchors: Dict[str, Tuple[float, float]],
+                             mesher: MeshGenerator) -> None:
+    """枢轴改过之后按新锚点重算每层的蒙皮权重（与 ``_layer_entry`` 同一套算法）。"""
+    for layer in rig_layers:
+        verts = layer.get("vertices")
+        if verts is None:
+            verts = _grid(int(layer["cols"]), int(layer["rows"]), layer["box"])
+        mesh = {"vertices": np.asarray(verts, dtype=float)}
+        skin = mesher.compute_bone_weights(
+            mesh, anchors, str(layer["assigned_bone"]), layer.get("parent_bone"))
+        weights = np.asarray(skin["weights"], dtype=float)
+        if weights.size:
+            sharp = np.power(np.clip(weights, 0.0, 1.0), WEIGHT_SHARPEN)
+            sums = sharp.sum(axis=1, keepdims=True)
+            sharp = np.divide(sharp, sums, out=weights.copy(), where=sums > 1e-12)
+            skin["weights"] = sharp.tolist()
+        layer["bones"] = skin["bone_names"]
+        layer["weights"] = skin["weights"]
 
 
 def _weight_anchors(pivots: Dict[str, Tuple[float, float]],
@@ -1586,8 +1760,19 @@ def build_rig(
                        and parent_y < pivot_y - 1.0
                        and ys.min() < pivot_y - 0.35 * (pivot_y - parent_y))
             if crosses:
-                for suffix, mask in (("_upper", visible & (yy < pivot_y)),
-                                     ("_lower", visible & (yy >= pivot_y))):
+                # 手臂按垂直于走向的切面切（Pivot 处沿主轴的中位点）；腿仍按水平线切，
+                # 竖直的腿两者等价，不动腿能少一片回归面。
+                frame = (_limb_split_frame(visible, bone_positions.get("chest"))
+                         if bone.startswith("arm_") else None)
+                if frame is not None:
+                    axis, origin = frame
+                    proj = ((xx - origin[0]) * axis[0] + (yy - origin[1]) * axis[1])
+                    segments = (("_upper", visible & (proj < 0)),
+                                ("_lower", visible & (proj >= 0)))
+                else:
+                    segments = (("_upper", visible & (yy < pivot_y)),
+                                ("_lower", visible & (yy >= pivot_y)))
+                for suffix, mask in segments:
                     if not mask.any():
                         continue
                     sub_bone = parent_bone if suffix == "_upper" else bone
@@ -1636,6 +1821,15 @@ def build_rig(
 
     # ---- 手臂/腿的旋转中心夹回自己的网格（改语义，不改权重）----
     _assign_rotation_centers(layout["bones"], rig_layers)
+    # ---- 肩枢轴按几何重解：pivot 落在手臂链与躯干的连接处，转轴与它重合 ----
+    # 顺序有意放在夹取之后：重解的结果就是"枢轴自己已经在网格上"，不需要再夹；
+    # 改完枢轴必须按新锚点重算权重，否则权重还按旧肩点算（见 _recompute_layer_weights）。
+    arm_solve = solve_arm_joints(layout["bones"], rig_layers, out_dir, mid_x)
+    if arm_solve:
+        bone_positions = {b["name"]: tuple(b["pivot"]) for b in layout["bones"]}
+        weight_anchors = _weight_anchors(
+            bone_positions, canvas, (layout.get("evidence") or {}).get("head_box"))
+        _recompute_layer_weights(rig_layers, weight_anchors, mesher)
 
     # 每个参数按**自己的前缀**找目标层（以前所有参数共用 mouth_targets，
     # 加第二个参数时会让眼睛也被当成嘴层去缩放）。
@@ -1752,6 +1946,7 @@ def build_rig(
         "motions": MOTIONS,
         "motion_presets": MOTION_PRESETS,
         "draw_order": [layer["name"] for layer in rig_layers],
+        "arm_pivot_solve": arm_solve,
         "source_prefix": backbone_prefix,
     }
     (out_dir / "rig.json").write_text(

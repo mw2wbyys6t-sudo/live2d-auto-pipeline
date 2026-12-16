@@ -1,0 +1,145 @@
+{
+  "note": "肩/肘枢轴重解：pivot 与 rotation_center 重合，follow 归零；合成素材枢轴本来就在网格上，走 kept 分支不动",
+  "before": {
+    "AI arm_upper_L idle/dance follow": 3.075,
+    "AI arm_upper_L dance": 3.857,
+    "AI idle crack": 0.942,
+    "AI dance crack": 1.253,
+    "合成 idle/dance": [
+      0.663,
+      0.918
+    ]
+  },
+  "after": {
+    "visual_test_20261215": {
+      "idle": {
+        "crack": 0.663,
+        "follow": {
+          "arm_upper_L": 0.0,
+          "arm_upper_R": 0.0,
+          "thigh_L": 0.0,
+          "thigh_R": 0.0
+        }
+      },
+      "dance": {
+        "crack": 0.918,
+        "follow": {
+          "arm_upper_L": 0.0,
+          "arm_upper_R": 0.0,
+          "thigh_L": 0.0,
+          "thigh_R": 0.0
+        }
+      }
+    },
+    "visual_test_gen_20261215": {
+      "idle": {
+        "crack": 0.868,
+        "follow": {
+          "arm_upper_L": 0.0,
+          "arm_upper_R": 0.0,
+          "thigh_L": 0.0,
+          "thigh_R": 0.0
+        }
+      },
+      "dance": {
+        "crack": 0.967,
+        "follow": {
+          "arm_upper_L": 0.0,
+          "arm_upper_R": 0.0,
+          "thigh_L": 0.0,
+          "thigh_R": 0.0
+        }
+      }
+    }
+  },
+  "solve": {
+    "visual_test_20261215": [
+      {
+        "bone": "arm_upper_L",
+        "joint": "shoulder",
+        "status": "kept",
+        "reason": "枢轴离手臂网格 3.0px ≤ 12px，不需要重解"
+      },
+      {
+        "bone": "arm_upper_R",
+        "joint": "shoulder",
+        "status": "kept",
+        "reason": "枢轴离手臂网格 2.0px ≤ 12px，不需要重解"
+      }
+    ],
+    "visual_test_gen_20261215": [
+      {
+        "bone": "arm_upper_L",
+        "joint": "shoulder",
+        "pivot_before": [
+          704.0,
+          380.0
+        ],
+        "pivot_after": [
+          533.71,
+          651.29
+        ],
+        "rotation_center": [
+          533.71,
+          651.29
+        ],
+        "chest_distance_px": 103.596,
+        "contact_pixels": 7
+      },
+      {
+        "bone": "arm_forearm_L",
+        "joint": "elbow",
+        "pivot_before": [
+          704.0,
+          557.0
+        ],
+        "pivot_after": [
+          714.9,
+          681.7
+        ],
+        "rotation_center": [
+          714.9,
+          681.7
+        ],
+        "upper_distance_px": 1.0,
+        "contact_pixels": 90
+      },
+      {
+        "bone": "arm_upper_R",
+        "joint": "shoulder",
+        "pivot_before": [
+          153.5,
+          607.0
+        ],
+        "pivot_after": [
+          293.57,
+          639.21
+        ],
+        "rotation_center": [
+          293.57,
+          639.21
+        ],
+        "chest_distance_px": 159.413,
+        "contact_pixels": 14
+      },
+      {
+        "bone": "arm_forearm_R",
+        "joint": "elbow",
+        "pivot_before": [
+          153.5,
+          670.5
+        ],
+        "pivot_after": [
+          174.87,
+          685.56
+        ],
+        "rotation_center": [
+          174.87,
+          685.56
+        ],
+        "upper_distance_px": 1.0,
+        "contact_pixels": 85
+      }
+    ]
+  }
+}

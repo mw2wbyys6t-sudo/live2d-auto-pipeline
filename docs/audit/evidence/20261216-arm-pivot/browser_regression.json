@@ -1,0 +1,42 @@
+[
+  {
+    "port": 8777,
+    "asset": "visual_test_20261215",
+    "hidden": false,
+    "layers": 38,
+    "bones": 15,
+    "pausedByError": null,
+    "blinks_in_8s": 3,
+    "wrap_step_px": 0.0966,
+    "max_step_px": 0.144,
+    "fps": {
+      "avg": 59.84,
+      "p95_ms": 16.8,
+      "worst_1s": 60.0,
+      "jank": 0.0,
+      "frames": 419
+    },
+    "console_errors": [],
+    "log_errors": []
+  },
+  {
+    "port": 8778,
+    "asset": "visual_test_gen_20261215",
+    "hidden": false,
+    "layers": 33,
+    "bones": 15,
+    "pausedByError": null,
+    "blinks_in_8s": 4,
+    "wrap_step_px": 0.0978,
+    "max_step_px": 0.1442,
+    "fps": {
+      "avg": 57.69,
+      "p95_ms": 16.8,
+      "worst_1s": 54.0,
+      "jank": 0.0223,
+      "frames": 404
+    },
+    "console_errors": [],
+    "log_errors": []
+  }
+]
