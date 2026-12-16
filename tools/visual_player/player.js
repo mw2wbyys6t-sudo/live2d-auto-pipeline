@@ -197,7 +197,9 @@
     const mats = Object.create(null);
     for (const bone of rig.bones) {
       const ch = channels[bone.name] || { rot: 0, tx: 0, ty: 0 };
-      const [px, py] = bone.pivot;
+      // 转轴优先用 rig 给的 rotation_center（已被夹到自己的网格内）；
+      // 没有该字段时退回枢轴，行为与旧版一致。
+      const [px, py] = bone.rotation_center || bone.pivot;
       const rad = (ch.rot || 0) * Math.PI / 180;
       let local;
       if (rad) {
@@ -227,11 +229,14 @@
     const names = layer.bones;
     const weights = layer.weights;
     const pts = new Array((cols + 1) * (rows + 1));
+    const verts = layer.vertices;   // 薄层按轮廓排的顶点（没有则退回规则网格）
     let vi = 0;
     for (let j = 0; j <= rows; j++) {
       const ry = y0 + (y1 - y0) * (j / rows);
       for (let i = 0; i <= cols; i++) {
         const rx = x0 + (x1 - x0) * (i / cols);
+        const vx = verts ? verts[vi][0] : rx;
+        const vy = verts ? verts[vi][1] : ry;
         const w = weights[vi] || [1];
         let x = 0;
         let y = 0;
@@ -240,8 +245,8 @@
           if (!wk) continue;
           const m = mats[names[k]];
           if (!m) continue;
-          x += wk * (m[0] * rx + m[2] * ry + m[4]);
-          y += wk * (m[1] * rx + m[3] * ry + m[5]);
+          x += wk * (m[0] * vx + m[2] * vy + m[4]);
+          y += wk * (m[1] * vx + m[3] * vy + m[5]);
         }
         pts[vi] = [x, y];
         vi++;
@@ -332,14 +337,21 @@
       }
     }
     const source = scale && scale.mode === 'source' ? scale : null;
-    const sx = (i) => {
-      const v = bx + (bw * i) / cols;
-      return source && source.axis === 'x' ? cx + (v - cx) * source.k - bx : v - bx;
-    };
-    const sy = (j) => {
-      const v = by + (bh * j) / rows;
-      return source && source.axis !== 'x' ? cy + (v - cy) * source.k - by : v - by;
-    };
+    // 源坐标逐顶点算：薄层顶点是轮廓点，UV 必须跟着顶点走（不能用等分网格的 i/j）
+    const vts = layer.vertices;
+    const us = new Array((cols + 1) * (rows + 1));
+    const vs = new Array((cols + 1) * (rows + 1));
+    for (let j = 0; j <= rows; j++) {
+      for (let i = 0; i <= cols; i++) {
+        const k = j * (cols + 1) + i;
+        let vx = vts ? vts[k][0] : bx + (bw * i) / cols;
+        let vy = vts ? vts[k][1] : by + (bh * j) / rows;
+        if (source && source.axis === 'x') vx = cx + (vx - cx) * source.k;
+        else if (source) vy = cy + (vy - cy) * source.k;
+        us[k] = vx - bx;
+        vs[k] = vy - by;
+      }
+    }
 
     for (let j = 0; j < rows; j++) {
       for (let i = 0; i < cols; i++) {
@@ -351,10 +363,13 @@
         const p1 = pts[i1];
         const p2 = pts[i2];
         const p3 = pts[i3];
-        const u0 = sx(i);
-        const u1 = sx(i + 1);
-        const v0 = sy(j);
-        const v1 = sy(j + 1);
+        const k00 = j * (cols + 1) + i;
+        const k10 = k00 + 1;
+        const k11 = k10 + cols + 1;
+        const u0 = us[k00];
+        const u1 = us[k10];
+        const v0 = vs[k00];
+        const v1 = vs[k11];
         drawQuad(img, [u0, v0], [u1, v0], [u1, v1], [u0, v1], p0, p1, p2, p3);
 
         if (state.showGrid) {

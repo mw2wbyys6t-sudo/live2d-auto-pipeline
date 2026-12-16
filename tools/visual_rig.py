@@ -666,6 +666,32 @@ def _visible(path: Path) -> np.ndarray:
     return np.array(Image.open(path).convert("RGBA"))[:, :, 3] > 0
 
 
+def _assign_rotation_centers(bones: List[Dict[str, object]],
+                             rig_layers: List[Dict[str, object]]) -> None:
+    """给四肢骨写 ``rotation_center``：转轴 = 枢轴，但**必须落在自己的网格里**。
+
+    审计发现 AI 素材的 ``arm_upper_L`` 枢轴落在网格外 136px、``arm_forearm_L`` 偏 40px
+    （``_side_joint`` 每侧只取一个代表包围盒，左右手高度不同就会偏）。Cubism 里枢轴就是
+    网格上的关节中心，绕网格外的点旋转等于给接缝加杠杆。这里不移动 ``pivot``（权重锚点
+    仍按关节位置算），而是把播放器用的**旋转中心**夹到绑定层联合包围盒内；rest 姿态下
+    局部矩阵仍是单位阵，所以待机姿态与权重一个字节都不变。
+    """
+    for bone in bones:
+        name = str(bone.get("name") or "")
+        if not name.startswith(("arm_upper_", "arm_forearm_", "thigh_", "shin_")):
+            continue
+        boxes = [layer["box"] for layer in rig_layers if layer.get("assigned_bone") == name]
+        if not boxes:
+            continue
+        x0 = min(float(b[0]) for b in boxes)
+        y0 = min(float(b[1]) for b in boxes)
+        x1 = max(float(b[2]) for b in boxes)
+        y1 = max(float(b[3]) for b in boxes)
+        px, py = bone.get("rotation_center") or bone["pivot"]
+        bone["rotation_center"] = [round(min(max(float(px), x0), x1), 2),
+                                   round(min(max(float(py), y0), y1), 2)]
+
+
 def _weight_anchors(pivots: Dict[str, Tuple[float, float]],
                     canvas: Sequence[int],
                     head_box: Optional[Sequence[int]] = None
@@ -910,6 +936,56 @@ def glue_seam_strip(rig_layers: List[Dict[str, object]],
     return {"seam_pixel_pairs": stats, "stabilised_vertices": touched}
 
 
+def _contour_vertices(mask: np.ndarray, box: Sequence[int],
+                      cols: int, rows: int) -> List[List[float]]:
+    """按 alpha 轮廓排布顶点：每一列的顶点落在该列**内容的上沿/下沿之间**。
+
+    规则网格硬切薄层（领口 93×21、靴口 34×10、嘴腔 16×4）时，中间那几行会横穿
+    形状外面，顶点既不在轮廓上、也拿不到有效像素，权重过渡只能落在一条线上。
+    Cubism 的做法是让 ArtMesh 顶点贴着轮廓走；这里保持"每层一个 quad 网格"的
+    拓扑不变（播放器仍是逐格贴图），只在**纵向上按列贴合轮廓**：
+    每列取 alpha 的最高/最低行，行坐标在两者之间插值。
+    顶点数不变（还是 (cols+1)×(rows+1)），只是位置不再是等分网格。
+    """
+    x0, y0, x1, y1 = [int(v) for v in box]
+    sub = mask[y0:y1, x0:x1]
+    h, w = sub.shape
+    if h < 2 or w < 2:
+        return _grid(cols, rows, box)
+    covered = sub.any(axis=0)
+    tops: List[int] = []
+    bots: List[int] = []
+    for i in range(cols + 1):
+        xi = int(round((w - 1) * i / cols))
+        # 该列没覆盖时取最近的有效列（避免薄层两端出现 0 高度）
+        if not covered[xi]:
+            left = xi
+            right = xi
+            while left > 0 and not covered[left]:
+                left -= 1
+            while right < w - 1 and not covered[right]:
+                right += 1
+            xi = left if covered[left] else right
+        if not covered[xi]:
+            tops.append(0)
+            bots.append(h - 1)
+            continue
+        rows_idx = np.nonzero(sub[:, xi])[0]
+        tops.append(int(rows_idx.min()))
+        bots.append(int(rows_idx.max()))
+    verts: List[List[float]] = []
+    for j in range(rows + 1):
+        for i in range(cols + 1):
+            x = x0 + (w - 1) * i / cols
+            top, bot = tops[i], bots[i]
+            if bot - top < 2:          # 1px 高的列会把格子压成退化四边形，夹到 3px
+                mid = (top + bot) / 2.0
+                top, bot = mid - 1.0, mid + 1.0
+            y = y0 + top + (bot - top) * (j / rows)
+            verts.append([round(float(x), 2), round(float(y), 2)])
+    return verts
+
+
 def _layer_entry(
     mesher: MeshGenerator,
     filename: str,
@@ -918,6 +994,7 @@ def _layer_entry(
     bone: str,
     parent: Optional[str],
     anchors: Dict[str, Tuple[float, float]],
+    mask: Optional[np.ndarray] = None,
 ) -> Dict[str, object]:
     """构造单层的形变网格 + 逐顶点蒙皮权重。"""
     # 贴缝带层（root / thigh_*）单独细化：胯缝的裂缝度量比较的是同层 1px 邻点，
@@ -925,7 +1002,17 @@ def _layer_entry(
     # 收到 24px，其余层不动（全图细化会把顶点数翻 4 倍、FPS 掉到 40 以下）。
     cell = SEAM_CELL_PX if bone in SEAM_REFINE_BONES else CELL_PX
     cols, rows = _cells_for(box, cell)
-    verts = _grid(cols, rows, box)
+    w_px = max(1, int(box[2]) - int(box[0]))
+    h_px = max(1, int(box[3]) - int(box[1]))
+    # 只在"确实很薄"的层上换轮廓排布：短边 ≤14px。更宽的长条（袜子/小腿）按轮廓
+    # 重排会把整列顶点拉到形状上下沿，实测 AI 素材裂缝反而涨到 3.6/6.1px，故不启用。
+    thin = min(w_px, h_px) <= 14
+    if mask is not None and thin:
+        # 薄层：行数固定 2（三排顶点），位置按轮廓贴合
+        rows = 2
+        verts = _contour_vertices(mask, box, cols, rows)
+    else:
+        verts = _grid(cols, rows, box)
     mesh = {"vertices": np.asarray(verts, dtype=float)}
     skin = mesher.compute_bone_weights(mesh, anchors, bone, parent)
     # 反距离权重太"软"：肘部顶点离肩枢轴 177px、离胸枢轴 300px，仍吃到 37%
@@ -949,6 +1036,8 @@ def _layer_entry(
         "assigned_bone": bone,
         "parent_bone": parent,
         "vertex_count": len(verts),
+        **({"vertices": [[round(float(v[0]), 2), round(float(v[1]), 2)] for v in verts]}
+           if mask is not None and thin else {}),
     }
 
 
@@ -1420,13 +1509,13 @@ def build_rig(
                     sub.save(layer_dir / fname)
                     rig_layers.append(_layer_entry(
                         mesher, fname, sub_name, box, sub_bone,
-                        PARENT.get(sub_bone), weight_anchors))
+                        PARENT.get(sub_bone), weight_anchors, mask))
                 continue
             sub, box = _crop(image, visible)
             fname = f"{len(rig_layers):03d}_{raw}.png"
             sub.save(layer_dir / fname)
             rig_layers.append(_layer_entry(
-                mesher, fname, name, box, bone, parent, weight_anchors))
+                mesher, fname, name, box, bone, parent, weight_anchors, visible))
             continue
 
         joint_key = spec.get("joint")
@@ -1455,7 +1544,10 @@ def build_rig(
                 fname = f"{len(rig_layers):03d}_{sub_name}.png"
                 sub.save(layer_dir / fname)
                 rig_layers.append(_layer_entry(
-                    mesher, fname, sub_name, box, bone, parent, weight_anchors))
+                    mesher, fname, sub_name, box, bone, parent, weight_anchors, mask))
+
+    # ---- 手臂/腿的旋转中心夹回自己的网格（改语义，不改权重）----
+    _assign_rotation_centers(layout["bones"], rig_layers)
 
     # 每个参数按**自己的前缀**找目标层（以前所有参数共用 mouth_targets，
     # 加第二个参数时会让眼睛也被当成嘴层去缩放）。
@@ -1685,7 +1777,7 @@ def _bone_matrices(rig: Dict[str, object],
     mats: Dict[str, List[float]] = {}
     for bone in rig["bones"]:
         ch = channels.get(bone["name"]) or {"rot": 0.0, "tx": 0.0, "ty": 0.0}
-        px, py = bone["pivot"]
+        px, py = bone.get("rotation_center") or bone["pivot"]
         rad = math.radians(float(ch.get("rot") or 0.0))
         if rad:
             c, s = math.cos(rad), math.sin(rad)
@@ -1904,7 +1996,7 @@ def _bone_points(rig: Dict[str, object], mats: Dict[str, Sequence[float]]
     out = {}
     for bone in rig["bones"]:
         m = mats[bone["name"]]
-        px, py = bone["pivot"]
+        px, py = bone.get("rotation_center") or bone["pivot"]
         out[bone["name"]] = (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5])
     return out
 

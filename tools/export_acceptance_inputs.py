@@ -81,7 +81,11 @@ def build_rig(rig: Dict[str, object]) -> Dict[str, object]:
         cols, rows = int(layer["cols"]), int(layer["rows"])
         xs = [box[0] + (box[2] - box[0]) * i / cols for i in range(cols + 1)]
         ys = [box[1] + (box[3] - box[1]) * j / rows for j in range(rows + 1)]
-        vertices = [[round(x, 3), round(y, 3)] for y in ys for x in xs]
+        if layer.get("vertices"):
+            # 薄层按轮廓排的顶点：原样透出，保证验收侧看到的是同一套网格
+            vertices = [[round(float(v[0]), 3), round(float(v[1]), 3)] for v in layer["vertices"]]
+        else:
+            vertices = [[round(x, 3), round(y, 3)] for y in ys for x in xs]
         meshes.append({
             "id": layer["name"],
             "source": layer.get("src"),
