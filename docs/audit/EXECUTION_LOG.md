@@ -1198,9 +1198,137 @@ RGB 差（alpha 完全一致），而同一目录里流水线自己产出的 `pr
 `transparent.png` 逐像素一致（0.0）。说明差异出在冻结图层包本身（图层集与参考图不同源），
 不是本轮绑定改动造成——本轮没有改任何 PNG。需要重新跑一次完整流水线导出图层才能定论。
 
+> 2026-12-16 复核结论：**该判断已推翻**。231.561 是校验脚本的预乘/直通混淆，图层包本身
+> 逐字节正确。见下文「冻结图层包重跑复核」。
+
 ### 4. 页面
 
 修复一处本轮引入的 bug：`drawLayer` 里调用了 `drawTriangle` 但函数体没插进文件，
 页面 `pausedByError="drawTriangle is not defined"`（时间不走、0 帧）。补回函数后
 `pausedByError=null`，两页 59.84 / 59.22fps、p95 16.8ms、卡顿 0%、控制台 0 error、
 眨眼正常、舞蹈回绕 0.0966 / 0.0978px。
+
+## 2026-12-16 · 冻结图层包重跑复核（`max diff=231.561` 结案）
+
+### 1. 结论先行
+
+上一节把 AI 素材的重建差异判成「冻结图层包与参考图不同源」，**这个判断是错的**。
+差异出在校验脚本本身：`/tmp/recon_check.py` 做 source-over 时用的是**预乘累加**
+（`acc = src·a + acc·(1-a)`），却直接拿预乘 RGB 去比参考图的**直通** RGB，漏了
+「除以合成后的 alpha」这一步。半透明抗锯齿边上按 `(1-a)` 整体压暗，于是出现
+231.561 的假差异。
+
+复现证据（`evidence/20261216-layering-rerun/recon_formula_diagnosis.json`）：
+
+| 口径 | max RGB diff | 差异像素 | 差异像素 alpha 范围 | alpha=255 处 diff |
+|---|---|---|---|---|
+| 旧脚本（预乘累加） | 231.561 | 12487 / 240309 | 11 ~ 244（均值 126.6） | **0.000** |
+| 正确公式（除以合成 alpha） | **0** | **0** | — | 0.000 |
+
+差异像素**全部**落在半透明边（alpha=255 处一个都没有），与「缺层/重层/错序」的特征
+（整块不透明区域错色、alpha 对不上）完全不同；这也是上一节看到 `max alpha diff=0.000`
+的原因——层与层之间的覆盖关系本来是对的。
+
+### 2. 从冻结透明图重跑（不重新生成素材）
+
+输入：`inputs/visual_test_gen_20261215/transparent.png`，sha256
+`2125a9993ebba587d307a7a7542b7d1fea4ca62e0c74d1239b253a5770b81688`（重跑目录里的副本
+先核对 sha256 再喂给流水线，`assets_meta.json` 标记 `source` 冻结，`ensure_assets` 不会重画）。
+
+```
+HOME=/tmp/home python tools/visual_test_pipeline.py --out output/visual_test_gen_20261216_rerun
+```
+
+| 后端 | 层数 | method | 归属率 | 泄漏 | 重建 max diff | 备注 |
+|---|---|---|---|---|---|---|
+| self_split（播放器用这套） | **30** | self_split_color | 1.000 | 0px | **0** | 6.85s / 451.9MB |
+| self_split_bg | 25 | self_split_color | 1.000 | 0px | 0 | 不透明原图入参 |
+| isnet | 36 | **semantic_hsv_fallback** | 1.000 | 0px | 0 | 本机无 `isnet-anime.onnx`，如实降级 |
+| kmeans | 4 | kmeans | 1.000 | 0px | 0 | 只按颜色聚类 |
+
+### 3. 新导出层 vs 冻结层（逐层）
+
+`evidence/20261216-layering-rerun/layer_identity.json`：30 层**名称集合相同、draw_order
+完全相同、30/30 逐字节一致**（`sha256_equal=true`），没有缺失、重复或错序。
+所以「定位到具体层」这一步的答案是：**没有坏层，坏的是校验口径**。
+
+### 4. 完整重建校验（本轮口径修正后）
+
+| 素材 | 层数 | max RGB diff | max alpha diff | coverage | 未绑定 | 额外可见 |
+|---|---|---|---|---|---|---|
+| 合成 | 38 | **0** | 0 | **1.000000** | **0** | 0 |
+| AI | 33（rig 拆分后） | **0** | 0 | **1.000000** | **0** | 0 |
+
+口径：按 `rig.json` 的 `draw_order` 把播放器实际使用的层（含 hand/sock 拆分、按 `box` 回贴）
+做非预乘 source-over，与冻结 `transparent.png` 逐像素比。
+
+### 5. rig / 播放器重建（两页都重建）
+
+| 指标 | 合成 | AI |
+|---|---|---|
+| 骨骼 / 形变层 / 三角形 | 15 / 38 / — | 15 / 33 / 1516 |
+| 拆层一致性 | identical（xor 0px） | identical（xor 0px） |
+| coverage / 未绑定 | 1.0 / 0 | 1.0 / 0 |
+| 权重行和 / 零权重顶点 | [1.0, 1.0] / 0 | [1.0, 1.0] / 0 |
+| 新增透明 | 0px | 0px |
+| 裂缝 idle / dance | **0.663 / 0.918** | **0.942 / 1.253** |
+| 抖动 max | 0.069px | 0.088px |
+| `evaluate_deformation.passed` | true | **false**（见 6） |
+
+裂缝与上一轮持平（目标「不高于当前」达成），没有回退。
+
+### 6. 仍未清零的一项：肩部跟随（如实记录，未改阈值）
+
+AI 素材 `shoulder_hip_follow_px.arm_upper_L = 3.075`（idle）/ `3.857`（dance），超过
+`evaluate_deformation` 的 1.0 门限，因此流水线内部判定 `FAIL`。这不是本轮重跑造成的：
+上一轮把手臂骨的 `rotation_center` 夹进绑定层网格后，转轴与 `pivot` 不再重合，
+手臂旋转时 `pivot` 相对 chest 锚点会走 3~4px。对照冻结的旧 rig（无 `rotation_center`）
+同一指标为 0.0，但 idle 裂缝是 1.661px（现在 0.942px）——两者是同一处取舍的两端。
+
+外部的 13 项验收不查这一项，两套素材都是 13/13 PASS；但它是真实存在的几何偏差，
+按要求**没有动阈值**，记为待办：正解是按实际肩关节位置重解 `arm_upper_L/R` 的枢轴，
+而不是继续夹取转轴。等级：**C（部分实现，已知缺口）**。
+
+### 7. 13 项验收（外部独立工具 + `--config`）
+
+| 检查 | 合成 | AI |
+|---|---|---|
+| layer_inputs / attribution / leak | PASS（30·38 层、归属 1.0、泄漏 0） | PASS |
+| overlap / layer_order | PASS（未声明重叠对 2 / 11，均 ≤ 阈值） | PASS |
+| composite_xor | PASS（透底 0、hole_ratio 0） | PASS |
+| quality_gate | PASS（硬缺陷 0、软缺陷 0） | PASS |
+| rig_structure / bone_weights | PASS（15 骨、563/1081 行权重和 1） | PASS |
+| motion_contract / loop / switch | PASS（7 动作、119 曲线、首尾跳变 0、切换 0.0587） | PASS |
+| fps | PASS（59.837） | PASS（57.117） |
+| **合计** | **PASS 13 / FAIL 0** | **PASS 13 / FAIL 0** |
+
+口径说明：流水线自带的 `check_layers` 在 self_split 上还报 1 个软缺陷
+（`hair_back_left` 碎成 4 块、最大块 0.50 < 0.6），外部工具的 `quality_gate` 不认这一条；
+两个口径都记在证据里，没有互相覆盖。
+
+### 8. 浏览器回归（窗口强制 visible 后测）
+
+| 指标 | 合成（:8777） | AI（:8778） |
+|---|---|---|
+| 平均 FPS / p95 / 卡顿 | 59.84 / 16.8ms / 0% | 57.12（复测 58.0 / 58.16 / 58.0）/ 16.8ms / 2.5% |
+| worst 1s | 60 | 53 |
+| 眨眼（8s） | 3 次 | 3 次 |
+| 舞蹈循环回绕 / 最大步长 | 0.0966 / 0.144px | 0.0978 / 0.1442px |
+| 控制台 | 0 error / 0 log-error | 0 error / 0 log-error |
+| `pausedByError` | null | null |
+
+AI 页比上一轮低约 1.2fps：层数/裂度未变，但本轮 rig 由当前代码重建（ribbon 网格使
+三角形数到 1516），且在 900×1600 画布上逐三角形贴图；仍 ≥55 目标。两页截图见
+`evidence/20261216-layering-rerun/page_8777.png` / `page_8778.png`。
+
+### 9. 等级与证据
+
+- **A**：从冻结透明图重跑分层 = 30 层逐字节可复现；`max diff=0`、`coverage=1`、
+  未绑定 0（两套素材、播放器实际层包口径）；13/13 验收 PASS；两页控制台 0 error。
+- **B**：AI 页 57.1fps（目标 ≥55，比上一轮 59.2 低 2fps），卡顿 2.5%（阈值 10%）。
+- **C**：`shoulder_hip_follow_px.arm_upper_L=3.075/3.857` 超内部 1.0 门限（旧取舍的代价）。
+- 证据目录：`docs/audit/evidence/20261216-layering-rerun/`（`layer_identity.json`、
+  `recon_players.json`、`recon_formula_diagnosis.json`、`rig_rebuild.json`、
+  `acceptance_ai.json`、`acceptance_syn.json`、`browser_regression.json`、
+  `pipeline_rerun.log`、两张页面截图）。
+- 未提交、未推送。
