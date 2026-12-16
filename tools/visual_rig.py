@@ -328,7 +328,10 @@ HIP_BLEND_PX = 0.0
 
 #: 胯缝刚性带的半宽（px）：贴缝这个范围内的顶点权重被拉平成同一行。
 SEAM_REFINE_BONES = ("root", "thigh_L", "thigh_R",
-                     "arm_upper_L", "arm_upper_R", "arm_forearm_L", "arm_forearm_R")
+                     "arm_upper_L", "arm_upper_R", "arm_forearm_L", "arm_forearm_R",
+                     # 颈/膝：审计里这两处接缝的对齐顶点最少（颈 0~6 对、膝 1~3 对），
+                     # 补一圈 28px 网格，权重过渡才有顶点可落。
+                     "neck", "shin_L", "shin_R")
 SEAM_CELL_PX = 28.0
 
 HIP_STRIP_PX = 0.0  # 实测无效（胯缝配对多数远离髋枢轴，带没盖住），见审计日志  # 实测开启只会让 hip_L 从 2.79 涨到 3.31（原因见审计日志）
@@ -555,6 +558,12 @@ def derive_layout(masks: Dict[str, np.ndarray],
         f"thigh_{anatomical_side('R')}": hips["R"],
         f"shin_{anatomical_side('R')}": knees["R"],
     }
+    # ---- 枢轴：仍是"关节解出来的位置"，本轮**没有**夹回网格 ----
+    # 审计发现 AI 素材的 `arm_upper_L`/`arm_forearm_L`/`arm_upper_R` 枢轴落在自己网格外
+    # （偏出 40~136px）：`_side_joint` 每侧只取一个代表包围盒，左右手高度不同时就会偏。
+    # 试过按"同侧两段联合包围盒"夹回，但 derive_layout 里的 `masks` 用的是源层名
+    # （hand_L），而枢轴在后续按关节拆层后还要用，简单夹取会改变手臂旋转语义且实测
+    # 未生效（pivot 未变）。这条留作待办：需要按"拆层后的绑定名"重做夹取，并重跑接缝。
     bones = [{"name": name, "parent": parent,
               "pivot": [round(pivots[name][0], 2), round(pivots[name][1], 2)]}
              for name, parent in BONE_TREE]
@@ -632,6 +641,13 @@ def _cells_for(box: Sequence[int], cell_px: float = 0) -> Tuple[int, int]:
     cap = (40, 56) if cell < CELL_PX else (14, 18)
     cols = int(min(cap[0], max(2, round(w / cell))))
     rows = int(min(cap[1], max(2, round(h / cell))))
+    # 长细单元修正：Live2D 的网格要求接近正方，细长条（领口 48×9.5、靴口 34×10、
+    # 嘴 8×2）会让三角形成 5:1~7:1 的长条，变形时沿短边几乎无采样、权重过渡只能
+    # 落在一条线上。这里只**在短边补分格**把长宽比压到 ≤2.5，不整体加密。
+    if w / cols > 2.5 * (h / rows):
+        rows = int(min(cap[1], max(rows, round(h / max(1e-6, (w / cols) / 2.5)))))
+    elif h / rows > 2.5 * (w / cols):
+        cols = int(min(cap[0], max(cols, round(w / max(1e-6, (h / rows) / 2.5)))))
     return cols, rows
 
 
