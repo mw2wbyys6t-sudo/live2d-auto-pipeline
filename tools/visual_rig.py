@@ -163,6 +163,19 @@ PARAM_TABLE: Dict[str, Dict[str, object]] = {
                       "idle_amp": -2.0, "root_level": True, "follows": "hip_R"},
     "ParamMouthOpenY": {"unit": "ratio", "min": -0.15, "max": 0.15,
                         "period_s": 6.0, "idle_amp": 0.15},
+    # 眨眼不是正弦循环（一次闭合只有 100~150ms），曲线表达不了这个脉冲，所以
+    # 登记进参数表只为了**夹取范围 + motion3 参数声明**，实际值由播放器的眨眼
+    # 状态机每帧写进参数（见 player.js 的 blinkClosure）。
+    "ParamEyeClose": {"unit": "ratio", "min": 0.0, "max": 1.0,
+                      "period_s": 4.0, "idle_amp": 0.0,
+                      "note": "0=睁眼，1=全闭；播放器状态机驱动，动作曲线里恒为 0"},
+    # 身体摇摆（舞蹈用）：绕胸/脊柱的缓慢左右摆，待机幅度 0 不驱动。
+    "ParamBodyAngleZ": {"unit": "deg", "min": -4.0, "max": 4.0,
+                        "period_s": 6.0, "idle_amp": 0.0},
+    # 重心横移（舞蹈用）：整体左右挪几像素。旋转会剪开肩缝（实测 3° 就把肩接缝
+    # 顶到 2.5px），横移是刚体平移，不产生接缝差，所以摆动的"幅度"主要交给它。
+    "ParamBodyShift": {"unit": "px", "min": -10.0, "max": 10.0,
+                       "period_s": 6.0, "idle_amp": 0.0},
 }
 
 #: 参数 -> 骨骼通道。``scale`` 把参数值换算成通道单位（度 / 像素）。
@@ -178,19 +191,33 @@ PARAM_MAP: Dict[str, List[Dict[str, object]]] = {
     "ParamArmR": [{"bone": "arm_upper_R", "channel": "rot", "scale": 1.0}],
     "ParamArmForearmL": [{"bone": "arm_forearm_L", "channel": "rot", "scale": 1.0}],
     "ParamArmForearmR": [{"bone": "arm_forearm_R", "channel": "rot", "scale": 1.0}],
-    # 髋辅助骨：吃 thigh 旋转的 0.5 倍（Live2D 里髋变形器通常跟半程），
-    # 让胯缝两侧的位移差减半，而不是让某一边完全不动。
-    "ParamLegHipL": [{"bone": "leg_hip_L", "channel": "rot", "scale": 0.0}],
-    "ParamLegHipR": [{"bone": "leg_hip_R", "channel": "rot", "scale": 0.0}],
+    # 髋辅助骨：吃 thigh 旋转的 1.0 倍（scale 1 = 参数值即角度）。待机动作里这两
+    # 个参数的 amp 全是 0（见 _pad_motions），所以静止姿态与 28px 贴缝带标定不受
+    # 影响；舞蹈动作才用它们做左右反向的胯部转动。
+    "ParamLegHipL": [{"bone": "leg_hip_L", "channel": "rot", "scale": 1.0}],
+    "ParamLegHipR": [{"bone": "leg_hip_R", "channel": "rot", "scale": 1.0}],
     "ParamLegL": [{"bone": "thigh_L", "channel": "rot", "scale": 1.0}],
     "ParamLegR": [{"bone": "thigh_R", "channel": "rot", "scale": 1.0}],
     "ParamLegShinL": [{"bone": "shin_L", "channel": "rot", "scale": 1.0}],
     "ParamLegShinR": [{"bone": "shin_R", "channel": "rot", "scale": 1.0}],
+    # 身体摇摆：胸椎各转一部分，叠加起来才是"整个人在摆"而不是"胸在扭"。
+    "ParamBodyAngleZ": [{"bone": "chest", "channel": "rot", "scale": 1.0},
+                        {"bone": "spine", "channel": "rot", "scale": 0.5}],
+    # 重心横移：整幅平移（刚体），不剪接缝。
+    "ParamBodyShift": [{"bone": "root", "channel": "tx", "scale": 1.0}],
 }
 
-#: 参数 -> 图层缩放（嘴没有骨骼，用图层纵向缩放表达开合）。
+#: 参数 -> 图层缩放（嘴、眼睛没有独立骨骼，用图层纵向缩放表达开合）。
 PARAM_LAYER_MAP: Dict[str, Dict[str, object]] = {
     "ParamMouthOpenY": {"prefixes": ["mouth", "lip"], "axis": "y", "scale": 3.0},
+    # 眨眼：只压缩**眼睛本身**的层（eyelid/eyewhite/irides/eye_pupil/eyes_/tear），
+    # 眉毛(eyebrow)、腮红(cheek)不参与——名字前缀不同，不会命中。泪光层也跟着压缩，
+    # 否则眼睛闭上了、高光还浮在原地。
+    # mode=geometry：压缩的是**形变网格的纵向尺寸**（眼睛整体变薄、露出下面的皮肤），
+    # 不是采样区域——采样压缩只会把眼睛放大，看起来不会闭眼。
+    # 1 + (-0.88)·close：睁眼 1.00、全闭 0.12。
+    "ParamEyeClose": {"prefixes": ["eyelid", "eyewhite", "irides", "eye_pupil", "eyes_", "tear"],
+                      "axis": "y", "scale": -0.88, "mode": "geometry"},
 }
 
 #: 动作曲线：动作名 -> {参数: {amp, period, phase}}。
@@ -233,6 +260,32 @@ MOTIONS: Dict[str, Dict[str, Dict[str, float]]] = {
         "ParamLegShinL": {"amp": -4.0, "period": 3.0, "phase": 0.25},
         "ParamLegShinR": {"amp": -4.0, "period": 3.0, "phase": 0.75},
     },
+    # 舞蹈：所有周期都是 3/4/6s，最小公倍数 12s，正好等于容器时长——
+    # 所以整个组合每 12s 精确重复一次，容器回绕处参数连续（无跳变）。
+    # 舞蹈：所有周期都是 3/4/6s，最小公倍数 12s，正好等于容器时长——
+    # 所以整个组合每 12s 精确重复一次，容器回绕处参数连续（无跳变）。
+    # 幅度是**按接缝阈值标定**的：肘/肩接缝每多转 1° 大约多开 1.2px（AI 素材的
+    # 前臂层最敏感），±6° 的臂摆会把肘缝顶到 2.5–6.9px。所以"跳"的观感交给
+    # 节奏（3s 臂/踏步、6s 摇摆/胯、4s 呼吸）与重心横移，关节角度保持在阈值内。
+    "dance": {
+        "ParamBodyAngleZ": {"amp": 0.5, "period": 6.0, "phase": 0.0},
+        "ParamBodyShift": {"amp": 7.0, "period": 6.0, "phase": 0.25},
+        "ParamBreath": {"amp": 0.30, "period": 4.0, "phase": 0.0},
+        "ParamAngleX": {"amp": 3.6, "period": 6.0, "phase": 0.25},
+        "ParamAngleY": {"amp": 2.4, "period": 6.0, "phase": 0.5},
+        "ParamAngleZ": {"amp": 1.2, "period": 3.0, "phase": 0.0},
+        "ParamArmL": {"amp": 2.5, "period": 3.0, "phase": 0.0},
+        "ParamArmR": {"amp": -2.5, "period": 3.0, "phase": 0.0},
+        "ParamArmForearmL": {"amp": 1.0, "period": 3.0, "phase": 0.10},
+        "ParamArmForearmR": {"amp": -1.0, "period": 3.0, "phase": 0.10},
+        "ParamLegL": {"amp": 3.3, "period": 3.0, "phase": 0.0},
+        "ParamLegR": {"amp": 3.3, "period": 3.0, "phase": 0.5},
+        "ParamLegShinL": {"amp": -2.0, "period": 3.0, "phase": 0.25},
+        "ParamLegShinR": {"amp": -2.0, "period": 3.0, "phase": 0.75},
+        "ParamLegHipL": {"amp": 2.5, "period": 6.0, "phase": 0.0},
+        "ParamLegHipR": {"amp": -2.5, "period": 6.0, "phase": 0.0},
+        "ParamMouthOpenY": {"amp": 0.10, "period": 6.0, "phase": 0.25},
+    },
 }
 
 #: 网页里的动作组合：``parts`` 列出的子动作同时叠加（参数会按 PARAM_TABLE 夹取）。
@@ -244,6 +297,7 @@ MOTION_PRESETS: Dict[str, Dict[str, object]] = {
     "all": {"label": "呼吸 + 头摆 + 臂摆", "parts": ["idle", "head_sway", "arm_swing"]},
     "full": {"label": "全动作（含腿部踏步）",
              "parts": ["idle", "head_sway", "arm_swing", "leg_walk"]},
+    "dance": {"label": "舞蹈（12s 循环：摇摆+胯肩+臂+踏步+头）", "parts": ["dance"]},
 }
 
 #: 形变网格的目标格边长（像素）：越小越平滑，代价是网页每帧的三角形数量。
@@ -268,7 +322,8 @@ GLUE_PX = 14.0
 HIP_BLEND_PX = 0.0
 
 #: 胯缝刚性带的半宽（px）：贴缝这个范围内的顶点权重被拉平成同一行。
-SEAM_REFINE_BONES = ("root", "thigh_L", "thigh_R")
+SEAM_REFINE_BONES = ("root", "thigh_L", "thigh_R",
+                     "arm_upper_L", "arm_upper_R", "arm_forearm_L", "arm_forearm_R")
 SEAM_CELL_PX = 28.0
 
 HIP_STRIP_PX = 0.0  # 实测无效（胯缝配对多数远离髋枢轴，带没盖住），见审计日志  # 实测开启只会让 hip_L 从 2.79 涨到 3.31（原因见审计日志）
@@ -1381,9 +1436,11 @@ def build_rig(
                 rig_layers.append(_layer_entry(
                     mesher, fname, sub_name, box, bone, parent, weight_anchors))
 
-    mouth_targets = [layer["name"] for layer in rig_layers
-                     if any(_normalise(layer["name"]).startswith(p)
-                            for p in PARAM_LAYER_MAP["ParamMouthOpenY"]["prefixes"])]
+    # 每个参数按**自己的前缀**找目标层（以前所有参数共用 mouth_targets，
+    # 加第二个参数时会让眼睛也被当成嘴层去缩放）。
+    def _layer_targets(prefixes: Sequence[str]) -> List[str]:
+        return [layer["name"] for layer in rig_layers
+                if any(_normalise(layer["name"]).startswith(p) for p in prefixes)]
     # 平滑半径按画布长边缩放：同一个 48px 网格在 600×900 和 900×1600 上覆盖的
     # 相对面积不同，固定 120px 会把大图的小零件整块抹平（靴子层 45% 权重跑到
     # root），固定 58px 又压不住大图的胯缝（3.29px）。
@@ -1399,9 +1456,48 @@ def build_rig(
     smoothing = {**smoothing, "seam_glue": glue_info,
                  "seam_pair_counts": {s["joint"]: len(s["pairs"]) for s in seam_pairs}}
     param_layer_map = {
-        name: {**spec, "layers": mouth_targets}
+        name: {**spec, "layers": _layer_targets(spec["prefixes"])}
         for name, spec in PARAM_LAYER_MAP.items()
     }
+    # 眨眼遮罩：有的素材把眼白**烘焙在 face 层里**（合成素材），只压缩眼睛层闭不上，
+    # 脸层原有的白色眼球会露出来。这种情况记一个 patch 标记，播放器用 face 层自己的
+    # 皮肤区域把眼睛盖住——颜色和纹理都来自已有图层，不新增素材。
+    eye_spec = param_layer_map.get("ParamEyeClose")
+    if eye_spec:
+        face_layer = next((l for l in rig_layers if l["name"] == "face"), None)
+        baked = 0
+        eye_area = 0
+        if face_layer is not None:
+            face_rgb = np.array(Image.open(out_dir / str(face_layer["src"])).convert("RGB"))
+            fx0, fy0 = int(face_layer["box"][0]), int(face_layer["box"][1])
+            for eye_name in eye_spec["layers"]:
+                eye = next(l for l in rig_layers if l["name"] == eye_name)
+                x0, y0, x1, y1 = [int(v) for v in eye["box"]]
+                eye_area += max(0, x1 - x0) * max(0, y1 - y0)
+                sub = face_rgb[max(0, y0 - fy0):max(0, y1 - fy0), max(0, x0 - fx0):max(0, x1 - fx0)]
+                if sub.size:
+                    baked += int(((sub[:, :, 0] > 225) & (sub[:, :, 1] > 225) & (sub[:, :, 2] > 225)).sum())
+        eye_spec["patch"] = bool(baked > 0.25 * max(1, eye_area))
+        eye_spec["patch_source"] = "face" if face_layer is not None else None
+        eye_spec["baked_eye_white_px"] = baked
+        eye_spec["eye_box_area_px"] = eye_area
+        eye_spec["baked_ratio"] = round(baked / max(1, eye_area), 4)
+        # 遮罩色：取眼睛包围盒正下方那条皮肤的平均色（合成素材是平涂，直接用平色；
+        # AI 素材也够接近，比拉伸一小块纹理更稳）。
+        color = None
+        if face_layer is not None:
+            fx0, fy0 = int(face_layer["box"][0]), int(face_layer["box"][1])
+            samples = []
+            for eye_name in eye_spec["layers"]:
+                eye = next(l for l in rig_layers if l["name"] == eye_name)
+                x0, _, x1, y3 = [int(v) for v in eye["box"]]
+                sub = face_rgb[max(0, y3 + 4 - fy0):max(0, y3 + 12 - fy0),
+                               max(0, x0 - fx0):max(0, x1 - fx0)]
+                if sub.size:
+                    samples.append(sub.reshape(-1, 3))
+            if samples:
+                color = np.concatenate(samples).mean(axis=0).round().astype(int).tolist()
+        eye_spec["patch_color"] = color
     # 绑定审计表：名字里的侧别 vs 画面位置 vs 实际骨骼，一列一列摆出来。
     bone_pivot = {b["name"]: b["pivot"] for b in layout["bones"]}
     bindings_detail = []

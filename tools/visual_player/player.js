@@ -33,6 +33,7 @@
     checker: null,    // 离屏棋盘格缓存
     frameTimes: [],   // 真实 rAF 时间戳（毫秒），供验收工具算 p95/卡顿
     fps: 0,
+    blink: { start: null, nextAt: 0, count: 0, last: 0 },  // 眨眼状态机
   };
 
   const canvas = document.getElementById('stage');
@@ -123,15 +124,62 @@
     return out;
   }
 
-  /** 嘴这类没有骨骼的参数：按参数做图层缩放（ParamMouthOpenY ±0.15）。 */
+  /** 嘴这类没有骨骼的参数：按参数做图层缩放（ParamMouthOpenY ±0.15）。
+   *
+   * ``mode`` 决定缩放作用在哪一侧：
+   *   * 缺省（source）——只改**采样区域**，把嘴的上下沿拉开/压紧，观感是"张嘴"；
+   *   * ``geometry``——改**形变网格的纵向尺寸**（眼睛整体变薄，露出下面的皮肤），
+   *     这是"闭眼"要的效果：采样压缩只会把眼睛放大，看着并不闭。
+   */
   function layerParamScale(rig, layer, params) {
     const map = rig.param_layer_map || {};
     for (const param of Object.keys(map)) {
       const spec = map[param] || {};
       if (!(spec.layers || []).includes(layer.name)) continue;
-      return { axis: spec.axis || 'y', k: 1 + (spec.scale || 0) * (params[param] || 0) };
+      return {
+        axis: spec.axis || 'y',
+        mode: spec.mode || 'source',
+        k: 1 + (spec.scale || 0) * (params[param] || 0),
+      };
     }
     return null;
+  }
+
+  // ------------------------------------------------------------ 眨眼
+
+  // 一次眨眼：闭合 40ms → 全闭保持 110ms → 睁开 50ms（全闭 110ms，落在规范
+  // 100–150ms 内）。两次之间 3–5s 随机，避免机械节拍。
+  const BLINK = { closeMs: 40, holdMs: 110, openMs: 50, gapMinMs: 3000, gapMaxMs: 5000 };
+
+  function scheduleBlink(now) {
+    const blink = state.blink;
+    blink.start = null;
+    blink.nextAt = now + BLINK.gapMinMs + Math.random() * (BLINK.gapMaxMs - BLINK.gapMinMs);
+  }
+
+  /** 立即眨一次（手动按钮用；自动节拍不动，眨完按原节奏继续）。 */
+  function triggerBlink() {
+    if (state.blink.start === null) state.blink.nextAt = 0;
+  }
+
+  /** 当前眼睛闭合度 0（睁）~1（全闭）；到点就推进状态机并计数。 */
+  function blinkClosure(now) {
+    const blink = state.blink;
+    if (blink.start === null) {
+      if (now < blink.nextAt) return 0;
+      blink.start = now;
+      blink.count += 1;
+    }
+    const total = BLINK.closeMs + BLINK.holdMs + BLINK.openMs;
+    const elapsed = now - blink.start;
+    if (elapsed >= total) {
+      // 按"本次开始时间"排下一次，保证两次眨眼的**起点间隔**落在 3–5s
+      scheduleBlink(now - total);
+      return 0;
+    }
+    if (elapsed < BLINK.closeMs) return elapsed / BLINK.closeMs;
+    if (elapsed < BLINK.closeMs + BLINK.holdMs) return 1;
+    return 1 - (elapsed - BLINK.closeMs - BLINK.holdMs) / BLINK.openMs;
   }
 
   /** 正向运动学：父先子后，得到每根骨骼的 world 矩阵。 */
@@ -263,17 +311,24 @@
     const by = layer.box[1];
     const bw = layer.box[2] - layer.box[0];
     const bh = layer.box[3] - layer.box[1];
-    // 参数驱动的图层缩放（嘴）：只改源坐标采样，不改网格
+    // 参数驱动的图层缩放：嘴（source 模式）只改源坐标采样；眼睛（geometry 模式）
+    // 直接把形变后的网格绕图层中心压薄——眼睛整体变薄、露出下面的皮肤才是闭眼。
     const scale = layerParamScale(state.rig, layer, params);
     const cy = by + bh / 2;
     const cx = bx + bw / 2;
+    if (scale && scale.mode === 'geometry') {
+      for (let p = 0; p < pts.length; p++) {
+        pts[p][1] = cy + (pts[p][1] - cy) * scale.k;
+      }
+    }
+    const source = scale && scale.mode === 'source' ? scale : null;
     const sx = (i) => {
       const v = bx + (bw * i) / cols;
-      return scale && scale.axis === 'x' ? cx + (v - cx) * scale.k - bx : v - bx;
+      return source && source.axis === 'x' ? cx + (v - cx) * source.k - bx : v - bx;
     };
     const sy = (j) => {
       const v = by + (bh * j) / rows;
-      return scale && scale.axis !== 'x' ? cy + (v - cy) * scale.k - by : v - by;
+      return source && source.axis !== 'x' ? cy + (v - cy) * source.k - by : v - by;
     };
 
     for (let j = 0; j < rows; j++) {
@@ -307,6 +362,89 @@
         }
       }
     }
+  }
+
+  /** 眨眼遮罩依附的图层名：**绘制顺序里最后一只眼层**（盖在眼睛之上、刘海之下）。 */
+  function eyePatchAnchor(rig) {
+    const spec = (rig.param_layer_map || {}).ParamEyeClose;
+    if (!spec || !spec.patch) return '';
+    let anchor = '';
+    for (const layer of rig.layers) {
+      if ((spec.layers || []).includes(layer.name)) anchor = layer.name;
+    }
+    return anchor;
+  }
+
+  /** 遮罩用的"去眼白"脸层副本：把脸层里近白的像素换成皮肤色，其余原样。
+   *
+   * 眼白是烘焙在 face 层里的，直接贴一块皮肤会看出矩形；这里改的是**脸层自己的
+   * 像素**，所以除眼白外每一点都不变，边缘自然无缝。只在需要遮罩的素材上构建一次。
+   */
+  function eyeMaskImage(rig) {
+    if (state.eyeMask && state.eyeMask.rig === rig) return state.eyeMask.canvas;
+    const spec = (rig.param_layer_map || {}).ParamEyeClose;
+    if (!spec || !spec.patch) return null;
+    const faceLayer = rig.layers.find((l) => l.name === spec.patch_source);
+    const img = faceLayer && state.images.get(faceLayer.src);
+    if (!img || !img.complete || !img.naturalWidth) return null;
+    const off = document.createElement('canvas');
+    off.width = img.naturalWidth;
+    off.height = img.naturalHeight;
+    const g = off.getContext('2d');
+    g.drawImage(img, 0, 0);
+    const data = g.getImageData(0, 0, off.width, off.height);
+    const px = data.data;
+    const color = spec.patch_color || [246, 214, 196];
+    for (let i = 0; i < px.length; i += 4) {
+      if (px[i] > 215 && px[i + 1] > 215 && px[i + 2] > 215 && px[i + 3] > 0) {
+        px[i] = color[0];
+        px[i + 1] = color[1];
+        px[i + 2] = color[2];
+      }
+    }
+    g.putImageData(data, 0, 0);
+    state.eyeMask = { rig, canvas: off };
+    return off;
+  }
+
+  /** 眨眼遮罩：把"去眼白"的脸层贴在眼睛位置上，透明度跟随闭合度。
+   *
+   * 有的素材把眼白**烘焙在 face 层里**（合成素材），只压缩眼睛层闭不上——脸层原有的
+   * 白色眼球会露出来。这里把"去眼白"的脸层副本贴回眼睛位置，透明度跟随闭合度。
+   * 纹理来自已有图层，没有新增素材。
+   */
+  function drawEyePatch(rig, mats, closure) {
+    const spec = (rig.param_layer_map || {}).ParamEyeClose;
+    if (!spec || !spec.patch) return;
+    const mask = eyeMaskImage(rig);
+    const faceLayer = rig.layers.find((l) => l.name === spec.patch_source);
+    if (!mask || !faceLayer) return;
+    const seen = new Set();
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, closure * 1.25);
+    for (const name of spec.layers || []) {
+      const layer = rig.layers.find((l) => l.name === name);
+      if (!layer) continue;
+      // 同一个包围盒上的眼层（eyelid/eyewhite/irides）只盖一次
+      const key = layer.box.join(',');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const pts = deformLayer(layer, mats);
+      const cols = layer.cols;
+      const rows = layer.rows;
+      const d00 = pts[0];
+      const d10 = pts[cols];
+      const d11 = pts[(rows + 1) * (cols + 1) - 1];
+      const d01 = pts[rows * (cols + 1)];
+      // 源矩形 = 该眼层包围盒在脸层图里的位置（脸层自己的像素坐标）
+      const sx0 = Math.max(0, layer.box[0] - faceLayer.box[0]);
+      const sy0 = Math.max(0, layer.box[1] - faceLayer.box[1]);
+      const sx1 = Math.min(mask.width, layer.box[2] - faceLayer.box[0]);
+      const sy1 = Math.min(mask.height, layer.box[3] - faceLayer.box[1]);
+      if (sx1 <= sx0 || sy1 <= sy0) continue;
+      drawQuad(mask, [sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1], d00, d10, d11, d01);
+    }
+    ctx.restore();
   }
 
   function drawSkeleton(rig, mats) {
@@ -413,6 +551,11 @@
     const tq = Math.min(dur - 1 / animFps, Math.floor(state.time * animFps) / animFps);
 
     const params = paramsBlended(rig, tq);
+    // 眨眼：眼层纵向压缩，值由状态机写进参数（动作曲线里 ParamEyeClose 恒为 0，
+    // 这样切换动作不会把眼睛带成半闭）。暂停时也走这条路径——暂停仍逐帧重画。
+    const closure = blinkClosure(now);
+    state.blink.last = closure;
+    params.ParamEyeClose = closure;
     const mats = boneMatrices(rig, channelsFrom(params, rig));
 
     paintBackground();
@@ -422,6 +565,11 @@
     for (const layer of rig.layers) {
       if (state.visible.get(layer.name) === false) continue;
       drawLayer(layer, mats, params);
+      // 眨眼遮罩要盖在**脸层之上、刘海/眉毛之下**：眼白是烘焙在 face 层里的，
+      // 画在脸层之后正好覆盖，画在最后会把刘海和眉毛一起抹掉。
+      if (closure > 0.02 && eyePatchAnchor(rig) === layer.name) {
+        drawEyePatch(rig, mats, closure);
+      }
     }
     if (state.showSkeleton) drawSkeleton(rig, mats);
 
@@ -502,6 +650,8 @@
     });
 
     document.getElementById('play').addEventListener('click', togglePlay);
+    // 手动眨眼：不管自动节拍在哪，点一下立刻眨一次
+    document.getElementById('blink').addEventListener('click', triggerBlink);
     document.getElementById('skeleton').addEventListener('change', (e) => {
       state.showSkeleton = e.target.checked;
     });
@@ -615,7 +765,14 @@
       return out;
     };
     state.paramsProbe = () => paramsBlended(rig, state.time);
+    // 眨眼探针：次数 / 当前闭合度 / 距离下次自动眨眼的时间（毫秒）
+    state.blinkInfo = () => ({
+      count: state.blink.count,
+      closure: Math.round(state.blink.last * 1000) / 1000,
+      next_in_ms: Math.max(0, Math.round(state.blink.nextAt - performance.now())),
+    });
     window.__player = state;
+    scheduleBlink(performance.now());
     requestAnimationFrame(frame);
   }
 
