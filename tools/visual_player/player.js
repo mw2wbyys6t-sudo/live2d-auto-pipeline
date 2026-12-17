@@ -133,12 +133,15 @@
    *
    * ``mode`` 决定缩放作用在哪一侧：
    *   * 缺省（source）——只改**采样区域**，把嘴的上下沿拉开/压紧，观感是"张嘴"；
-   *   * ``geometry``——改**形变网格的纵向尺寸**（眼睛整体变薄，露出下面的皮肤），
-   *     这是"闭眼"要的效果：采样压缩只会把眼睛放大，看着并不闭。
+   *   * ``geometry``——改**形变网格的纵向尺寸**（眼睛整体变薄，露出下面的皮肤）。
+   *
+   * ``ParamEyeClose`` 不走这里：闭眼改由眼睑补丁（``drawEyelids``）负责，再叠一层
+   * 压扁就是"眼睑下来 + 眼睛还没了一半"的双重效果，半闭帧会明显失真。
    */
   function layerParamScale(rig, layer, params) {
     const map = rig.param_layer_map || {};
     for (const param of Object.keys(map)) {
+      if (param === 'ParamEyeClose') continue;
       const spec = map[param] || {};
       if (!(spec.layers || []).includes(layer.name)) continue;
       return {
@@ -152,13 +155,21 @@
 
   // ------------------------------------------------------------ 眨眼
 
-  // 一次眨眼：闭合 70ms → 全闭保持 100ms → 睁开 60ms（合计 230ms）。
-  // 数值来自参考片逐帧测量（pexels 7298096，30fps）：单次眨眼总时长 176~323ms、
-  // 全闭 100~233ms，且闭合沿明显慢于睁开沿；两段式遮罩/压层用这个比例才像人。
+  // 一次眨眼：快闭 85ms → 短停 70ms → 慢睁 135ms（合计 290ms）。
+  // 参考片逐帧测量（pexels 7298096，30fps）：单次眨眼 176~323ms，闭合沿约为睁开沿
+  // 的 0.6 倍，全闭只停 1~2 帧。旧版 70/100/60 是"快睁慢闭"（闭 70ms 里还含线性段），
+  // 睁得太急，看起来像被掐断；现在闭快、停短、睁慢，总时长仍在 230~300ms 内。
+  // 每段都用正弦缓入缓出（两端斜率为 0），不出现线性速度突变的"机械开合"。
   // 间隔 3~5s 随机；参考片里出现过 **0.75s 间隔的连眨**（双眨眼），按 25% 概率复现。
-  const BLINK = { closeMs: 70, holdMs: 100, openMs: 60,
+  const BLINK = { closeMs: 85, holdMs: 70, openMs: 135,
                   gapMinMs: 3000, gapMaxMs: 5000, doubleChance: 0.25,
                   doubleMinMs: 300, doubleMaxMs: 800 };
+
+  /** 缓入缓出（正弦）：两端斜率为 0，闭/睁的起止都不"顿"。 */
+  function easeInOut(x) {
+    const t = Math.min(1, Math.max(0, x));
+    return 0.5 - 0.5 * Math.cos(Math.PI * t);
+  }
 
   // ------------------------------------------------------------ 视频录制时间线
 
@@ -213,9 +224,9 @@
       blink.nextAt = now - total + gap;
       return 0;
     }
-    if (elapsed < BLINK.closeMs) return elapsed / BLINK.closeMs;
+    if (elapsed < BLINK.closeMs) return easeInOut(elapsed / BLINK.closeMs);
     if (elapsed < BLINK.closeMs + BLINK.holdMs) return 1;
-    return 1 - (elapsed - BLINK.closeMs - BLINK.holdMs) / BLINK.openMs;
+    return 1 - easeInOut((elapsed - BLINK.closeMs - BLINK.holdMs) / BLINK.openMs);
   }
 
   /** 视频模式眨眼：与 ``blinkClosure`` 同一条闭合曲线，但开始时刻来自固定表。 */
@@ -227,9 +238,9 @@
       if (elapsed < 0 || elapsed >= total) continue;
       const ms = elapsed * 1000;
       let value;
-      if (ms < BLINK.closeMs) value = ms / BLINK.closeMs;
+      if (ms < BLINK.closeMs) value = easeInOut(ms / BLINK.closeMs);
       else if (ms < BLINK.closeMs + BLINK.holdMs) value = 1;
-      else value = 1 - (ms - BLINK.closeMs - BLINK.holdMs) / BLINK.openMs;
+      else value = 1 - easeInOut((ms - BLINK.closeMs - BLINK.holdMs) / BLINK.openMs);
       closure = Math.max(closure, value);
     }
     return closure;
@@ -290,11 +301,16 @@
     return channels;
   }
 
-  /** 渲染视频的一帧（t 为秒）。返回本帧的姿态读数，供录制脚本逐帧核对。 */
-  function renderVideoFrame(t, transparent) {
+  /** 渲染视频的一帧（t 为秒）。返回本帧的姿态读数，供录制脚本逐帧核对。
+   *
+   * ``closureOverride`` 只给验收脚本用：在同一时刻强制指定闭合度，用来把
+   * "睁 / 半闭 / 全闭"三帧钉在同一姿态上比像素（默认仍走固定眨眼表）。
+   */
+  function renderVideoFrame(t, transparent, closureOverride) {
     const rig = state.rig;
     const params = videoParams(rig, t);
-    const closure = videoBlink(t);
+    const closure = closureOverride === undefined || closureOverride === null
+      ? videoBlink(t) : Math.min(1, Math.max(0, closureOverride));
     state.time = t;
     state.blink.last = closure;
     params.ParamEyeClose = closure;
@@ -620,240 +636,629 @@
     return n ? [Math.round(r / n), Math.round(gr / n), Math.round(b / n)] : [246, 214, 196];
   }
 
-  /** 建一次"闭眼脸层"：眼框里除了"和刘海相连的暗像素"以外，其余全部擦成皮肤色。
+  // ------------------------------------------------------------ 眼睑（闭眼）
+
+  /** 左右两只眼的定位框：把 ``ParamEyeClose`` 列出的眼层框按 x 分两簇后取并集。
    *
-   * 这套 AI 素材把睫毛线、眼白、虹膜一股脑烘焙在 face 层里，没有独立眼层可用。
-   * 这里从眼框顶部一排暗像素做 4 连通：刘海的发丝和贴在它下面的睫毛线连成一片，
-   * 会被保留；孤立的虹膜/瞳孔/眼白不连通，全部擦成皮肤——闭眼就是"原来的睫毛线
-   * + 皮肤"，不用凭空画眼线，也不会像矩形补丁那样把刘海切出一条直边。
+   * 图层框只用来**定位**，不当"眼睛大小"：这批素材里有几层是 amodal 外扩过的
+   * （生成素材的 ``eyewhite_right`` 框是 29×71，实际像素只占中间一条），框比眼睛
+   * 大好几倍。真正的眼裂由下面的像素分析定，眼睑几何跟着眼裂走。
    */
-  function closedEyeLayers(rig, faceLayer) {
-    if (state.closedEye && state.closedEye.rig === rig) return state.closedEye;
-    const face = faceCanvas(rig, faceLayer);
-    if (!face) return null;
+  function eyeClusters(rig) {
     const spec = (rig.param_layer_map || {}).ParamEyeClose || {};
-    const boxes = [];
+    const raw = [];
     for (const name of spec.layers || []) {
       const layer = rig.layers.find((l) => l.name === name);
-      if (layer && !boxes.some((b) => b.join(',') === layer.box.join(','))) boxes.push(layer.box);
+      if (!layer) continue;
+      // 泪层的框往下伸到眼睛下方，混进来会把"最低那段眼白"引到泪阜上（实测闭眼补丁
+      // 落到眼睛下面、眼睛仍然睁着）。眼裂只由真正的眼层定位。
+      if (/^tear/i.test(name)) continue;
+      if (!raw.some((b) => b[0] === layer.box[0] && b[1] === layer.box[1]
+                         && b[2] === layer.box[2] && b[3] === layer.box[3])) {
+        raw.push(layer.box.slice());
+      }
     }
-    const off = document.createElement('canvas');
-    off.width = face.width;
-    off.height = face.height;
-    const g = off.getContext('2d');
-    g.drawImage(face, 0, 0);
-    const img = g.getImageData(0, 0, off.width, off.height);
-    const px = img.data;
-    const bx = faceLayer.box[0];
-    const by = faceLayer.box[1];
-    const lash = [];
-    for (const box of boxes) {
-      const x0 = Math.max(0, box[0] - bx);
-      const y0 = Math.max(0, box[1] - by);
-      const x1 = Math.min(off.width, box[2] - bx);
-      const y1 = Math.min(off.height, box[3] - by);
-      const w = x1 - x0;
-      const h = y1 - y0;
-      if (w < 8 || h < 8) continue;
-      // 每列从上往下找第一个"非暗"像素：它上面的刘海/发丝（暗）一律保留，
-      // 它下面的眼白/虹膜/眼睑全部擦成皮肤。刘海因此不会被齐平切掉。
-      const skin = skinColorAt(face, faceLayer, box);
-      const ink = (() => {
-        let ir = 0, ig = 0, ib = 0, n = 0;
-        for (let y = y0; y < y1; y += 1) {
-          for (let x = x0; x < x1; x += 1) {
-            const i = (y * off.width + x) * 4;
-            if (px[i + 3] < 200) continue;
-            if ((px[i] + px[i + 1] + px[i + 2]) / 3 >= 45) continue;
-            ir += px[i]; ig += px[i + 1]; ib += px[i + 2]; n += 1;
+    if (raw.length < 2) return [];
+    const centers = raw.map((b) => (b[0] + b[2]) / 2).sort((a, b) => a - b);
+    let split = (centers[0] + centers[centers.length - 1]) / 2;
+    let gap = -1;
+    for (let i = 1; i < centers.length; i += 1) {
+      if (centers[i] - centers[i - 1] > gap) {
+        gap = centers[i] - centers[i - 1];
+        split = (centers[i] + centers[i - 1]) / 2;
+      }
+    }
+    const groups = [[], []];
+    for (const b of raw) groups[(b[0] + b[2]) / 2 < split ? 0 : 1].push(b);
+    return groups.filter((g) => g.length).map((g) => [
+      Math.min(...g.map((b) => b[0])), Math.min(...g.map((b) => b[1])),
+      Math.max(...g.map((b) => b[2])), Math.max(...g.map((b) => b[3])),
+    ]);
+  }
+
+  /** 眼区合成图：face + 眼层（不含泪层、不含刘海层）在眼框内的像素。
+   *
+   * 这批素材把一只眼睛拆到了两处：face 层带下半只眼，``eyes_*`` 层带上半只眼与
+   * 睫毛线，只看任何一层都拼不出完整眼裂，所以先合成一份再看。
+   */
+  function eyeComposite(rig, spec, faceLayer, pad) {
+    const w = pad[2] - pad[0];
+    const h = pad[3] - pad[1];
+    if (w < 6 || h < 5) return null;
+    const cv = document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    const g = cv.getContext('2d', { willReadFrequently: true });
+    const hv = document.createElement('canvas');
+    hv.width = w;
+    hv.height = h;
+    const hg = hv.getContext('2d', { willReadFrequently: true });
+    for (const layer of rig.layers) {
+      const isFace = layer === faceLayer;
+      const isEye = (spec.layers || []).includes(layer.name) && !/^tear/i.test(layer.name);
+      const isHair = /hair/i.test(layer.name);
+      if (!isFace && !isEye && !isHair) continue;
+      const img = state.images.get(layer.src);
+      if (!img || !img.naturalWidth) continue;
+      if (isHair) hg.drawImage(img, layer.box[0] - pad[0], layer.box[1] - pad[1]);
+      if (isFace || isEye) g.drawImage(img, layer.box[0] - pad[0], layer.box[1] - pad[1]);
+    }
+    const hairData = hg.getImageData(0, 0, w, h).data;
+    const hair = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i += 1) hair[i] = hairData[i * 4 + 3] > 96 ? 1 : 0;
+    return { w, h, data: g.getImageData(0, 0, w, h).data, hair };
+  }
+
+  /** 眼裂遮罩：在眼区合成图上**逐列自下而上**找出"眼白/虹膜"那一段，再吃掉紧邻睫毛。
+   *
+   * 为什么自下而上：眼睛上方紧贴刘海（亮灰或藏蓝），自上而下第一个"非皮肤"像素
+   * 经常落在发丝上——旧版正是在这里把刘海发梢刷成了 2~3px 皮肤小斑。眼睛下方一定
+   * 是皮肤，从下往上第一段"眼白/虹膜"就是眼睛本身，天然不会碰到眉毛和头发。
+   *
+   * 遮罩只用于"闭眼补丁盖哪里"，不改 face 图上的任何像素。
+   */
+  function apertureMask(comp, box, skin, patch) {
+    const { w, h, data } = comp;
+    const hair = comp.hair;
+    const interior = new Uint8Array(w * h);
+    const lash = new Uint8Array(w * h);
+    const lumOf = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i += 1) {
+      const o = i * 4;
+      const r = data[o];
+      const g = data[o + 1];
+      const b = data[o + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      lumOf[i] = lum;
+      if (data[o + 3] < 128) continue;
+      // 眼白：亮且偏冷（暖白是发丝高光）；虹膜：暗且偏蓝
+      if ((lum > 185 && b >= r - 5 && sat < 48) || (lum < 150 && b > r + 8)) interior[i] = 1;
+      // 睫毛：暖暗（红棕）或近黑
+      if ((r > b + 10 && lum < 145) || lum < 90) lash[i] = 1;
+    }
+
+    const mask = new Uint8Array(w * h);
+    const spanTop = new Float32Array(w).fill(-1);
+    const spanBot = new Float32Array(w).fill(-1);
+    for (let x = 0; x < w; x += 1) {
+      const runs = [];
+      let start = -1;
+      for (let y = 0; y < h; y += 1) {
+        const on = interior[y * w + x] === 1;
+        if (on && start < 0) start = y;
+        else if (!on && start >= 0) {
+          if (y - start >= 3) runs.push([start, y - 1]);
+          start = -1;
+        }
+      }
+      if (start >= 0 && h - start >= 3) runs.push([start, h - 1]);
+      if (!runs.length) continue;
+      const [t0, b0] = runs[runs.length - 1];   // 最低的那一段 = 眼睛
+      let top = t0;
+      let bot = b0;
+      while (top > 0 && lash[(top - 1) * w + x]) top -= 1;
+      while (bot < h - 1 && lash[(bot + 1) * w + x]) bot += 1;
+      spanTop[x] = top;
+      spanBot[x] = bot;
+    }
+    if (!patch) {
+      // AI 素材：眼层把刘海也框进来了，颜色分类又不可靠（虹膜是灰蓝、发丝是藏蓝，
+      // 两者色距很小，闭运算也拼不回整只眼）。改用最稳的结构先验：**眼睛在眼框的
+      // 下半部**——刘海从上方垂下只占上半。补丁只取下半部的非皮肤像素，天然避开
+      // 刘海与眉毛；刘海层（hair_front）画在补丁之上，碰到发梢也会被重新盖住。
+      const yFrom = Math.round(h * 0.42);
+      for (let y = yFrom; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const idx = y * w + x;
+          const o = idx * 4;
+          if (data[o + 3] < 128) continue;
+          if (Math.abs(data[o] - skin[0]) + Math.abs(data[o + 1] - skin[1])
+              + Math.abs(data[o + 2] - skin[2]) <= 45) continue;
+          mask[idx] = 1;
+        }
+      }
+    } else {
+      // 合成素材：眼白/虹膜与皮肤色差分明，逐列扫描出来最准
+      for (let x = 0; x < w; x += 1) {
+        if (spanBot[x] < 0) continue;
+        for (let y = Math.max(0, Math.floor(spanTop[x])); y <= Math.min(h - 1, Math.ceil(spanBot[x])); y += 1) {
+          mask[y * w + x] = 1;
+        }
+      }
+      // 这版素材的眼是"带墨线描边的圆角矩形"：逐列扫描只到描边内侧，闭眼后会剩一圈
+      // 眼线与描边（"眼周淡描边"）。从眼睛本体出发，沿**非皮肤**像素做 8 邻域连通扩张，
+      // 把描边连同它的抗锯齿一起并进掩膜；扩张遇皮肤即停——眉毛、头发与眼睛之间隔着
+      // 皮肤，因此不会被吞进来。
+      const notSkin = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i += 1) {
+        const o = i * 4;
+        if (data[o + 3] < 128) continue;
+        if (Math.abs(data[o] - skin[0]) + Math.abs(data[o + 1] - skin[1])
+            + Math.abs(data[o + 2] - skin[2]) > 34) notSkin[i] = 1;
+      }
+      const queue = [];
+      for (let i = 0; i < w * h; i += 1) if (mask[i]) queue.push(i);
+      for (let head = 0; head < queue.length; head += 1) {
+        const p = queue[head];
+        const px = p % w;
+        const py = (p - px) / w;
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            if (!dx && !dy) continue;
+            const nx = px + dx;
+            const ny = py + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            const q = ny * w + nx;
+            if (mask[q] || !notSkin[q]) continue;
+            mask[q] = 1;
+            queue.push(q);
           }
         }
-        return n ? `rgb(${Math.round(ir / n)},${Math.round(ig / n)},${Math.round(ib / n)})`
-                 : 'rgb(40,30,40)';
-      })();
-      let firstErase = y1;
-      for (let x = x0; x < x1; x += 1) {
-        let start = -1;
-        for (let y = y0; y < y1; y += 1) {
-          const i = (y * off.width + x) * 4;
-          if (px[i + 3] < 100) continue;
-          if ((px[i] + px[i + 1] + px[i + 2]) / 3 < 65) continue;
-          if (px[i + 2] - px[i] > 8) continue;   // 偏蓝 = 发丝/高光，不当成"眼睛开头"
-          start = y;
-          break;
-        }
-        if (start < 0) continue;   // 整列都是头发，一点不碰
-        // 起点不低于眼框 30%：刘海发梢常在画面上半部，避免把发丝当成眼睛开头
-        start = Math.max(start, y0 + Math.round(h * 0.30));
-        const upper = y0 + h * 0.62;
-        for (let y = start; y < y1; y += 1) {
-          const i = (y * off.width + x) * 4;
-          if (px[i + 3] < 30) continue;
-          // 眼框上半部的偏蓝暗像素是刘海发丝，保留（虹膜在中下部，照常擦掉）
-          if (y < upper && px[i + 2] - px[i] > 12
-              && (px[i] + px[i + 1] + px[i + 2]) / 3 < 150) continue;
-          px[i] = skin[0];
-          px[i + 1] = skin[1];
-          px[i + 2] = skin[2];
-          px[i + 3] = 255;
-        }
-        if (start < firstErase) firstErase = start;
       }
-      if (firstErase >= y1) continue;
-      lash.push({ box, lashY: firstErase, eyeBottom: y1 - 1, ink });   // 脸层图像坐标
     }
-    g.putImageData(img, 0, 0);
-    state.closedEye = { rig, canvas: off, lash };
-    return state.closedEye;
+
+    // 眼白与虹膜之间常被一道 2~3px 的深色（虹膜外圈 / 内睫毛）隔开，两个块各成一体。
+    // 先做一次闭运算把这道缝补上，再取最大连通块，否则"眼白那一半"会被当碎块丢掉
+    // （实测掩膜只剩虹膜那一块，闭眼时眼睛只闭了三分之二）。
+    const morph2 = (srcArr, grow) => {
+      const out = new Uint8Array(w * h);
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          if (grow) {
+            if (!srcArr[y * w + x]) continue;
+            for (let dy = -2; dy <= 2; dy += 1) {
+              const ny = y + dy;
+              if (ny < 0 || ny >= h) continue;
+              for (let dx = -2; dx <= 2; dx += 1) {
+                const nx = x + dx;
+                if (nx < 0 || nx >= w) continue;
+                out[ny * w + nx] = 1;
+              }
+            }
+            continue;
+          }
+          // 腐蚀：5×5 邻域必须全是前景
+          let ok = 1;
+          for (let dy = -2; dy <= 2 && ok; dy += 1) {
+            const ny = y + dy;
+            if (ny < 0 || ny >= h) { ok = 0; break; }
+            for (let dx = -2; dx <= 2 && ok; dx += 1) {
+              const nx = x + dx;
+              if (nx < 0 || nx >= w || !srcArr[ny * w + nx]) ok = 0;
+            }
+          }
+          if (ok) out[y * w + x] = 1;
+        }
+      }
+      return out;
+    };
+    // 合成素材的掩膜已经是"眼睛本体 + 描边"的单个连通块，5×5 闭运算的腐蚀会把
+    // 1~2px 的描边重新削掉，所以只有 AI 素材走闭运算。
+    const merged = patch ? mask : morph2(morph2(mask, true), false);
+
+    // 只保留最大连通块：发丝上偶尔也会出现一小段"眼白"，别把它算进眼睛
+    const label = new Int32Array(w * h).fill(-1);
+    const stack = [];
+    let best = -1;
+    let bestSize = 0;
+    let nextLabel = 0;
+    for (let s = 0; s < w * h; s += 1) {
+      if (!merged[s] || label[s] >= 0) continue;
+      const id = nextLabel;
+      nextLabel += 1;
+      stack.length = 0;
+      stack.push(s);
+      label[s] = id;
+      let size = 0;
+      while (stack.length) {
+        const p = stack.pop();
+        size += 1;
+        const px = p % w;
+        const py = (p - px) / w;
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            if (!dx && !dy) continue;
+            const nx = px + dx;
+            const ny = py + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            const q = ny * w + nx;
+            if (!merged[q] || label[q] >= 0) continue;
+            label[q] = id;
+            stack.push(q);
+          }
+        }
+      }
+      if (size > bestSize) {
+        bestSize = size;
+        best = id;
+      }
+    }
+    if (best < 0 || bestSize < 24) return null;
+    const only = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i += 1) if (label[i] === best) only[i] = 1;
+
+
+    // 外扩 1px 吃掉边缘抗锯齿；只放 1px 是因为眉毛离眼睛只有 2~3px
+    const grown = new Uint8Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        if (!only[y * w + x]) continue;
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            const nx = x + dx;
+            const ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+            grown[ny * w + nx] = 1;
+          }
+        }
+      }
+    }
+
+    // 注意：这里**不做**"偏蓝深色 = 发丝"的排除。虹膜本身就是藏蓝深色，排掉它会在
+    // 闭眼帧里留下一个空心眼圈；发丝在逐列扫描时已经被"最低那段眼白/虹膜"挡在外面。
+    let bx0 = w;
+    let by0 = h;
+    let bx1 = -1;
+    let by1 = -1;
+    let area = 0;
+    let inkR = 0;
+    let inkG = 0;
+    let inkB = 0;
+    let inkN = 0;
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const idx = y * w + x;
+        if (!grown[idx]) continue;
+        const o = idx * 4;
+        area += 1;
+        if (x < bx0) bx0 = x;
+        if (x > bx1) bx1 = x;
+        if (y < by0) by0 = y;
+        if (y > by1) by1 = y;
+        if (lumOf[idx] < 72) {
+          inkR += data[o];
+          inkG += data[o + 1];
+          inkB += data[o + 2];
+          inkN += 1;
+        }
+      }
+    }
+    if (area < 24 || bx1 < bx0) return null;
+
+    const ew = bx1 - bx0 + 1;
+    const eh = by1 - by0 + 1;
+    const mass = new Uint8Array(ew * eh);
+    const top = new Float32Array(ew).fill(-1);
+    const bottom = new Float32Array(ew).fill(-1);
+    for (let x = 0; x < ew; x += 1) {
+      for (let y = 0; y < eh; y += 1) {
+        if (!grown[(y + by0) * w + (x + bx0)]) continue;
+        mass[y * ew + x] = 1;
+        if (top[x] < 0) top[x] = y;
+        bottom[x] = y;
+      }
+    }
+    // 空列用左右邻居补齐；上下沿各做两遍 3 抽头平滑，眼睑线不能是锯齿
+    const fillEmpty = (arr) => {
+      let last = -1;
+      for (let x = 0; x < ew; x += 1) {
+        if (arr[x] >= 0) last = arr[x];
+        else if (last >= 0) arr[x] = last;
+      }
+      last = -1;
+      for (let x = ew - 1; x >= 0; x -= 1) {
+        if (arr[x] >= 0) last = arr[x];
+        else if (last >= 0) arr[x] = last;
+      }
+    };
+    const smooth = (arr) => {
+      const out = arr.slice();
+      for (let x = 1; x < ew - 1; x += 1) {
+        out[x] = (arr[x - 1] + 2 * arr[x] + arr[x + 1]) / 4;
+      }
+      return out;
+    };
+    fillEmpty(top);
+    fillEmpty(bottom);
+    let topS = top;
+    let botS = bottom;
+    for (let pass = 0; pass < 2; pass += 1) {
+      topS = smooth(topS);
+      botS = smooth(botS);
+    }
+
+    // 皮肤填充色：**逐列上下夹逼插值**。掩膜外的皮肤像素里，取每列最近的"上方皮肤"
+    // 和"下方皮肤"，按纵向距离线性插值。
+    // 用单一的"脸颊平均色"会在渲染色调有纵向渐变的脸上留下一个可见方块（实测补丁比
+    // 周围亮 15 个单位）；最近邻 BFS 也偏一边（整块被上方的浅色皮肤带跑）。上下插值
+    // 出来的颜色在上下边界上与周围完全连续。
+    const fillAll = new Uint8ClampedArray(w * h * 3);
+    const isSrc = new Uint8Array(w * h);
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const idx = y * w + x;
+        if (grown[idx]) continue;
+        const o = idx * 4;
+        if (data[o + 3] < 200) continue;
+        if (Math.abs(data[o] - skin[0]) + Math.abs(data[o + 1] - skin[1])
+            + Math.abs(data[o + 2] - skin[2]) > 34) continue;
+        isSrc[idx] = 1;
+      }
+    }
+    for (let x = 0; x < w; x += 1) {
+      const aboveY = new Int32Array(h).fill(-1);
+      const belowY = new Int32Array(h).fill(-1);
+      let last = -1;
+      for (let y = 0; y < h; y += 1) {
+        if (isSrc[y * w + x]) last = y;
+        aboveY[y] = last;
+      }
+      last = -1;
+      for (let y = h - 1; y >= 0; y -= 1) {
+        if (isSrc[y * w + x]) last = y;
+        belowY[y] = last;
+      }
+      for (let y = 0; y < h; y += 1) {
+        const idx = y * w + x;
+        if (!grown[idx]) continue;
+        const up = aboveY[y];
+        const dn = belowY[y];
+        const o = idx * 4;
+        let r2;
+        let g2;
+        let b2;
+        if (up >= 0 && dn >= 0 && dn > up) {
+          const t = (y - up) / (dn - up);
+          const a = up * w + x;
+          const c = dn * w + x;
+          r2 = data[a * 4] * (1 - t) + data[c * 4] * t;
+          g2 = data[a * 4 + 1] * (1 - t) + data[c * 4 + 1] * t;
+          b2 = data[a * 4 + 2] * (1 - t) + data[c * 4 + 2] * t;
+        } else if (up >= 0 || dn >= 0) {
+          const src2 = (up >= 0 ? up : dn) * w + x;
+          r2 = data[src2 * 4];
+          g2 = data[src2 * 4 + 1];
+          b2 = data[src2 * 4 + 2];
+        } else {
+          r2 = skin[0];
+          g2 = skin[1];
+          b2 = skin[2];
+        }
+        fillAll[idx * 3] = r2;
+        fillAll[idx * 3 + 1] = g2;
+        fillAll[idx * 3 + 2] = b2;
+      }
+    }
+    for (let i = 0; i < w * h; i += 1) {
+      if (fillAll[i * 3] || fillAll[i * 3 + 1] || fillAll[i * 3 + 2]) continue;
+      if (!grown[i]) continue;
+      fillAll[i * 3] = skin[0];
+      fillAll[i * 3 + 1] = skin[1];
+      fillAll[i * 3 + 2] = skin[2];
+    }
+
+    const ink = inkN
+      ? [Math.round(inkR / inkN), Math.round(inkG / inkN), Math.round(inkB / inkN)]
+      : [38, 30, 38];
+    const fill = new Uint8ClampedArray(ew * eh * 3);
+    for (let y = 0; y < eh; y += 1) {
+      for (let x = 0; x < ew; x += 1) {
+        const src = ((y + by0) * w + (x + bx0)) * 3;
+        const dst = (y * ew + x) * 3;
+        fill[dst] = fillAll[src];
+        fill[dst + 1] = fillAll[src + 1];
+        fill[dst + 2] = fillAll[src + 2];
+      }
+    }
+    return {
+      box: [bx0 + box[0], by0 + box[1], bx1 + 1 + box[0], by1 + 1 + box[1]],
+      w: ew,
+      h: eh,
+      mass,
+      top: topS,
+      bottom: botS,
+      ink,
+      skin,
+      fill,
+      area,
+      spanTop: Array.from(spanTop),
+      spanBot: Array.from(spanBot),
+    };
   }
 
-  /** 眨眼（素材把眼睛整只烘焙在脸层、没有独立眼层可压缩时用）。
-   *
-   * 用"闭眼脸层"按闭合度从眼睛上沿往下盖：闭合度 0.5 时下半只眼还露着（半闭），
-   * 闭合度 1 时眼白/虹膜全变成皮肤；眼睑边沿用眼框里采到的墨色画一条弧线当睫毛。
-   * 之前只压缩 ``eyes_*`` 层，但眼白/虹膜/睫毛都在 face 层里，压了也不闭。
-   */
-  function drawEyeClose(rig, mats, closure) {
-    const spec = (rig.param_layer_map || {}).ParamEyeClose;
+  /** 建一次两只眼的眼裂几何（按 rig 缓存）。全部从现有素材像素派生，不新增素材。 */
+  function buildEyelids(rig) {
+    if (state.eyelids && state.eyelids.rig === rig) return state.eyelids;
+    state.eyelids = null;
+    const spec = (rig.param_layer_map || {}).ParamEyeClose || {};
     const faceLayer = rig.layers.find((l) => l.name === (spec.patch_source || 'face'));
-    if (!spec || !faceLayer) return;
-    const built = closedEyeLayers(rig, faceLayer);
+    if (!faceLayer) return null;
+    const face = faceCanvas(rig, faceLayer);
+    if (!face) return null;
+    const eyes = [];
+    for (const box of eyeClusters(rig)) {
+      // 眼框四周留 3px：眼层贴着眼睛，只留 1px 会把补丁裁在框边上
+      const pad = [box[0] - 3, box[1] - 3, box[2] + 3, box[3] + 3];
+      const skin = skinColorAt(face, faceLayer, pad);
+      const comp = eyeComposite(rig, spec, faceLayer, pad);
+      if (!comp) continue;
+      const eye = apertureMask(comp, pad, skin, !!spec.patch);
+      if (!eye) continue;
+      eye.comp = comp;
+      eye.pad = pad;
+      const cv = document.createElement('canvas');
+      cv.width = eye.w + 2;
+      cv.height = eye.h + 2;
+      eye.canvas = cv;
+      eye.ctx = cv.getContext('2d', { willReadFrequently: true });
+      eye.image = eye.ctx.createImageData(eye.w + 2, eye.h + 2);
+      eyes.push(eye);
+    }
+    if (!eyes.length) return null;
+    state.eyelids = { rig, faceLayer, eyes };
+    return state.eyelids;
+  }
+
+  /** 把一只眼当前闭合度画进它自己的小画布（尺寸 = 眼裂包围盒）。
+   *
+   * 单列地推：上眼睑沿从眼裂顶下滑到 ``closed``，下眼睑从眼裂底上抬到同一条线，
+   * 闭合度 1 时两者汇成一条线（眼裂面积 0）。被盖住的部分填眼周皮肤色，沿眼睑线
+   * 补 2.5px 的淡阴影和一条两端收细的睫毛弧线——阴影与睫毛墨色都取自本素材。
+   */
+  function rasterEyelid(eye, closure) {
+    const c = Math.min(1, Math.max(0, closure));
+    if (c <= 0.004) return null;
+    const { w, h, top, bottom, mass, fill, image, ctx } = eye;
+    // 补丁画布四周多留 1px 透明边（OX/OY）：贴图时裁剪quad正好压在画布最外圈，
+    // 最外圈若有内容就会被裁掉一半、和下面的眼线混成一条 1px 灰线。
+    const OX = 1;
+    const OY = 1;
+    const cw = w + 2;
+    const px = image.data;
+    px.fill(0);
+    const reach = 3;                       // 阴影宽（px）
+    for (let x = 0; x < w; x += 1) {
+      const t0 = top[x];
+      const b0 = bottom[x];
+      if (t0 < 0) continue;
+      const span = b0 - t0;
+      if (span < 1.5) continue;
+      // 闭眼位置：靠眼裂下部（0.70），中间比两端高 0.04——闭眼时睑缘几乎是平的，
+      // 只在中段微微上弓；之前 0.12 的下凹弓看起来像"笑眼"，不像自然闭眼。
+      const closed = t0 + span * (0.70 - 0.04 * Math.sin(Math.PI * (x + 0.5) / w));
+      const lidY = t0 + (closed - t0) * c;
+      const botY = b0 - (b0 - closed) * c;
+      const yFrom = Math.max(0, Math.floor(t0) - 1);
+      const yTo = Math.min(h, Math.ceil(b0) + 2);
+      for (let y = yFrom; y < yTo; y += 1) {
+        const idx = y * w + x;
+        if (!mass[idx]) continue;
+        const yc = y + 0.5;
+        // 上眼睑覆盖 lidY 以上，下眼睑覆盖 botY 以下；两者并集
+        const cover = Math.max(lidY - yc, yc - botY);
+        if (cover <= -0.5) continue;
+        const alpha = Math.min(1, cover + 0.5);
+        // 眼睑线两侧 2px 轻微压暗：上眼睑略重、下眼睑更淡，给出眼睑厚度
+        const shade = Math.max(0, 1 - Math.abs(yc - lidY) / 2.2) * 0.24
+                    + Math.max(0, 1 - Math.abs(yc - botY) / 2.2) * 0.12;
+        const f = 1 - shade;
+        const o = ((y + OY) * cw + (x + OX)) * 4;
+        px[o] = fill[idx * 3] * f;
+        px[o + 1] = fill[idx * 3 + 1] * f;
+        px[o + 2] = fill[idx * 3 + 2] * f;
+        px[o + 3] = Math.round(alpha * 255);
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+
+    // 睫毛弧线：沿当前眼睑线画一条中间粗、两端细的实心带。
+    // 起始就带 30% 不透明度：眼睑一压下来就盖掉了原睫毛，新睫毛必须同时出现，
+    // 否则眨眼的第一帧会闪一下"没有睫毛的眼皮"。
+    const lashA = Math.min(1, 0.30 + c * 2.5);
+    if (lashA > 0.02) {
+      const pts = [];
+      for (let x = 0; x < w; x += 1) {
+        const t0 = top[x];
+        if (t0 < 0) continue;
+        const span = bottom[x] - t0;
+        if (span < 1.5) continue;
+        const closed = t0 + span * (0.70 - 0.04 * Math.sin(Math.PI * (x + 0.5) / w));
+        const lidY = t0 + (closed - t0) * c;
+        const thick = Math.max(1, span * 0.13) * (0.42 + 0.58 * Math.sin(Math.PI * (x + 0.5) / w));
+        pts.push([x + 0.5 + OX, lidY + OY, thick]);
+      }
+      if (pts.length > 1) {
+        ctx.save();
+        ctx.globalAlpha = lashA;
+        ctx.fillStyle = `rgb(${eye.ink[0]},${eye.ink[1]},${eye.ink[2]})`;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1] - pts[0][2] / 2);
+        for (const p of pts) ctx.lineTo(p[0], p[1] - p[2] / 2);
+        for (let i = pts.length - 1; i >= 0; i -= 1) {
+          const p = pts[i];
+          ctx.lineTo(p[0], p[1] + p[2] / 2);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    return eye.canvas;
+  }
+
+  /** 图层网格上任意源点 -> 形变后的模型坐标（格内双线性）。 */
+  function gridPoint(layer, pts, sx, sy) {
+    const b = layer.box;
+    const cols = layer.cols;
+    const rows = layer.rows;
+    const u = Math.min(1, Math.max(0, (sx - b[0]) / Math.max(1e-6, b[2] - b[0])));
+    const v = Math.min(1, Math.max(0, (sy - b[1]) / Math.max(1e-6, b[3] - b[1])));
+    const fu = u * cols;
+    const fv = v * rows;
+    const i = Math.min(cols - 1, Math.floor(fu));
+    const j = Math.min(rows - 1, Math.floor(fv));
+    const tu = fu - i;
+    const tv = fv - j;
+    const p00 = pts[j * (cols + 1) + i];
+    const p10 = pts[j * (cols + 1) + i + 1];
+    const p11 = pts[(j + 1) * (cols + 1) + i + 1];
+    const p01 = pts[(j + 1) * (cols + 1) + i];
+    return [
+      (1 - tu) * (1 - tv) * p00[0] + tu * (1 - tv) * p10[0] + tu * tv * p11[0] + (1 - tu) * tv * p01[0],
+      (1 - tu) * (1 - tv) * p00[1] + tu * (1 - tv) * p10[1] + tu * tv * p11[1] + (1 - tu) * tv * p01[1],
+    ];
+  }
+
+  /** 闭眼：把每只眼的眼睑补丁贴到它在 face 层上的位置（跟随头部形变）。 */
+  function drawEyelids(rig, mats, closure) {
+    const built = buildEyelids(rig);
     if (!built) return;
-    const seen = new Set();
-    for (const name of spec.layers || []) {
-      const layer = rig.layers.find((l) => l.name === name);
-      if (!layer) continue;
-      const key = layer.box.join(',');
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const entry = built.lash.find((e) => e.box.join(',') === key);
-      if (!entry) continue;
-      const pts = deformLayer(layer, mats);
-      const cols = layer.cols;
-      const rows = layer.rows;
-      const p00 = pts[0];
-      const p10 = pts[cols];
-      const p11 = pts[(rows + 1) * (cols + 1) - 1];
-      const p01 = pts[rows * (cols + 1)];
-      const sx0 = Math.max(0, layer.box[0] - faceLayer.box[0]);
-      const sy0 = Math.max(0, layer.box[1] - faceLayer.box[1]);
-      const sx1 = Math.min(built.canvas.width, layer.box[2] - faceLayer.box[0]);
-      const sy1 = Math.min(built.canvas.height, layer.box[3] - faceLayer.box[1]);
-      if (sx1 <= sx0 || sy1 <= sy0) continue;
-      const top = entry.lashY;
-      const bottom = entry.eyeBottom;
-      const cut = top + (bottom - top) * Math.min(1, closure);
-      // 眼皮沿：从眼睛上沿往下盖，闭合度 1 时盖到眼框底
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(sx0 + faceLayer.box[0], top + faceLayer.box[1], sx1 - sx0, cut - top);
-      ctx.clip();
-      drawQuad(built.canvas, [sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1],
-               p00, p10, p11, p01);
-      ctx.restore();
-
-      // 眼睑边沿的睫毛弧线：贴着"眼皮下降线"，最下停在 0.78 高度（闭眼时在眼中部）
-      const at = (u, v) => [
-        (1 - u) * (1 - v) * p00[0] + u * (1 - v) * p10[0] + u * v * p11[0] + (1 - u) * v * p01[0],
-        (1 - u) * (1 - v) * p00[1] + u * (1 - v) * p10[1] + u * v * p11[1] + (1 - u) * v * p01[1],
-      ];
-      // 弧线用归一化坐标（0=眼框顶，1=眼框底）画，和四边形的参数空间一致
-      const boxTop = layer.box[1] - faceLayer.box[1];
-      const boxH = sy1 - sy0;
-      const topN = (top - boxTop) / boxH;
-      const lidN = Math.min(topN + (1 - topN) * 0.68,
-                            topN + (1 - topN) * Math.min(1, closure));
-      const bow = (1 - topN) * 0.11;
-      const ink = entry.ink || 'rgb(40,30,40)';
-      ctx.save();
-      ctx.globalAlpha = Math.min(1, Math.max(0, (closure - 0.18) * 3));
-      ctx.strokeStyle = ink;
-      ctx.lineWidth = Math.max(1.8, boxH * 0.075);
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      for (let k = 0; k <= 12; k += 1) {
-        const t = k / 12;
-        const u = 0.10 + 0.80 * t;
-        const v = lidN + bow * Math.sin(Math.PI * t) - (1 - topN) * 0.03;
-        const p = at(u, v);
-        if (k === 0) ctx.moveTo(p[0], p[1]);
-        else ctx.lineTo(p[0], p[1]);
-      }
-      ctx.stroke();
-      ctx.restore();
+    const layer = built.faceLayer;
+    const pts = deformLayer(layer, mats);
+    const rs = state.renderScale || 1;
+    const ofs = state.offset || [0, 0];
+    const rects = [];
+    const quads = [];
+    for (const eye of built.eyes) {
+      const cv = rasterEyelid(eye, closure);
+      if (!cv) continue;
+      const [bx0, by0, bx1, by1] = eye.box;
+      // 画布比眼裂包围盒大 1px（透明边），所以四边形也外扩 1px
+      const q00 = gridPoint(layer, pts, bx0 - 1, by0 - 1);
+      const q10 = gridPoint(layer, pts, bx1 + 1, by0 - 1);
+      const q11 = gridPoint(layer, pts, bx1 + 1, by1 + 1);
+      const q01 = gridPoint(layer, pts, bx0 - 1, by1 + 1);
+      drawQuad(cv, [0, 0], [eye.w + 2, 0], [eye.w + 2, eye.h + 2], [0, eye.h + 2],
+               q00, q10, q11, q01);
+      const xs = [q00[0], q10[0], q11[0], q01[0]].map((x) => x * rs + ofs[0]);
+      const ys = [q00[1], q10[1], q11[1], q01[1]].map((y) => y * rs + ofs[1]);
+      rects.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
+      quads.push({ box: eye.box.slice(), quad: [q00, q10, q11, q01] });
     }
-  }
-
-  /** 遮罩用的"去眼白"脸层副本：把脸层里近白的像素换成皮肤色，其余原样。
-   *
-   * 眼白是烘焙在 face 层里的，直接贴一块皮肤会看出矩形；这里改的是**脸层自己的
-   * 像素**，所以除眼白外每一点都不变，边缘自然无缝。只在需要遮罩的素材上构建一次。
-   */
-  function eyeMaskImage(rig) {
-    if (state.eyeMask && state.eyeMask.rig === rig) return state.eyeMask.canvas;
-    const spec = (rig.param_layer_map || {}).ParamEyeClose;
-    if (!spec || !spec.patch) return null;
-    const faceLayer = rig.layers.find((l) => l.name === spec.patch_source);
-    const img = faceLayer && state.images.get(faceLayer.src);
-    if (!img || !img.complete || !img.naturalWidth) return null;
-    const off = document.createElement('canvas');
-    off.width = img.naturalWidth;
-    off.height = img.naturalHeight;
-    const g = off.getContext('2d');
-    g.drawImage(img, 0, 0);
-    const data = g.getImageData(0, 0, off.width, off.height);
-    const px = data.data;
-    const color = spec.patch_color || [246, 214, 196];
-    for (let i = 0; i < px.length; i += 4) {
-      if (px[i] > 215 && px[i + 1] > 215 && px[i + 2] > 215 && px[i + 3] > 0) {
-        px[i] = color[0];
-        px[i + 1] = color[1];
-        px[i + 2] = color[2];
-      }
-    }
-    g.putImageData(data, 0, 0);
-    state.eyeMask = { rig, canvas: off };
-    return off;
-  }
-
-  /** 眨眼遮罩：把"去眼白"的脸层贴在眼睛位置上，透明度跟随闭合度。
-   *
-   * 有的素材把眼白**烘焙在 face 层里**（合成素材），只压缩眼睛层闭不上——脸层原有的
-   * 白色眼球会露出来。这里把"去眼白"的脸层副本贴回眼睛位置，透明度跟随闭合度。
-   * 纹理来自已有图层，没有新增素材。
-   */
-  function drawEyePatch(rig, mats, closure) {
-    const spec = (rig.param_layer_map || {}).ParamEyeClose;
-    if (!spec || !spec.patch) return;
-    const mask = eyeMaskImage(rig);
-    const faceLayer = rig.layers.find((l) => l.name === spec.patch_source);
-    if (!mask || !faceLayer) return;
-    const seen = new Set();
-    ctx.save();
-    ctx.globalAlpha = Math.min(1, closure * 1.25);
-    for (const name of spec.layers || []) {
-      const layer = rig.layers.find((l) => l.name === name);
-      if (!layer) continue;
-      // 同一个包围盒上的眼层（eyelid/eyewhite/irides）只盖一次
-      const key = layer.box.join(',');
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const pts = deformLayer(layer, mats);
-      const cols = layer.cols;
-      const rows = layer.rows;
-      const d00 = pts[0];
-      const d10 = pts[cols];
-      const d11 = pts[(rows + 1) * (cols + 1) - 1];
-      const d01 = pts[rows * (cols + 1)];
-      // 源矩形 = 该眼层包围盒在脸层图里的位置（脸层自己的像素坐标）
-      const sx0 = Math.max(0, layer.box[0] - faceLayer.box[0]);
-      const sy0 = Math.max(0, layer.box[1] - faceLayer.box[1]);
-      const sx1 = Math.min(mask.width, layer.box[2] - faceLayer.box[0]);
-      const sy1 = Math.min(mask.height, layer.box[3] - faceLayer.box[1]);
-      if (sx1 <= sx0 || sy1 <= sy0) continue;
-      drawQuad(mask, [sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1], d00, d10, d11, d01);
-    }
-    ctx.restore();
+    state.eyeQuads = quads;
+    // 验收脚本按这块矩形统计"眼区近白像素/眼裂面积/眼周外像素"
+    state.eyeRects = rects;
   }
 
   function drawSkeleton(rig, mats) {
@@ -968,22 +1373,12 @@
     const ofs = state.offset || [0, 0];
     ctx.setTransform(rs, 0, 0, rs, ofs[0], ofs[1]);
     const eyeAnchor = eyePatchAnchor(rig);
-    const eyeSpec = (rig.param_layer_map || {}).ParamEyeClose || {};
-    const squashBlink = !eyeSpec.patch && closure > 0.02;
     for (const layer of rig.layers) {
       if (state.visible.get(layer.name) === false) continue;
-      // 眼睛整只烘焙在脸层的素材：眨眼时跳过眼层（只剩虹膜碎块和高光，压扁后会在
-      // 闭眼弧线下面多出一道细线），眼睛的像素由下面的"闭眼脸层"统一接管。
-      // 注意这里不能 continue：眼层同时也是取消眨眼遮罩的锚点层。
-      const hideEye = squashBlink && eyeSpec.layers && eyeSpec.layers.includes(layer.name);
-      if (!hideEye) drawLayer(layer, mats, params);
-      // 眨眼要盖在**最后一只眼层之后、刘海之前**。两条路：
-      //   * 眼白烘焙在脸层（patch=true）→ 贴"去眼白的脸层"遮罩；
-      //   * 眼睛整体烘焙在脸层、没有独立眼层（这批 AI 素材）→ 闭眼脸层 + 眼睑弧线。
-      if (closure > 0.02 && eyeAnchor === layer.name) {
-        if (eyeSpec.patch) drawEyePatch(rig, mats, closure);
-        else drawEyeClose(rig, mats, closure);
-      }
+      drawLayer(layer, mats, params);
+      // 眼睑补丁要盖在**最后一只眼层之后、刘海之前**。眼层本身照常画：补丁的遮罩
+      // 就是"眼层画到的像素"，半闭时露出的下半只眼仍然是眼层画的那只眼。
+      if (closure > 0.02 && eyeAnchor === layer.name) drawEyelids(rig, mats, closure);
     }
     if (state.showSkeleton) drawSkeleton(rig, mats);
   }
@@ -1195,7 +1590,55 @@
       },
       /** 渲染第 index 帧（0..frames-1），返回该帧姿态读数。 */
       /** transparent=true 时不画渐变背景，用于导出透明 WebM。 */
-      renderFrame(index, transparent) { return renderVideoFrame(index / VIDEO.fps, transparent); },
+      /** closure 给了就强制该闭合度（验收脚本钉同一姿态比像素用）。 */
+      renderFrame(index, transparent, closure) {
+        return renderVideoFrame(index / VIDEO.fps, transparent, closure);
+      },
+      /** 当前帧两只眼的设备像素矩形，供验收脚本统计眼区像素。 */
+      eyeRects() { return state.eyeRects || []; },
+      /** 眼区合成图的分类点阵（验收/调试用：看眼白、虹膜、睫毛、皮肤各在哪）。 */
+      eyeCompositeAscii(i) {
+        const built = buildEyelids(state.rig);
+        if (!built || !built.eyes[i] || !built.eyes[i].comp) return null;
+        const c = built.eyes[i].comp;
+        const rows = [];
+        for (let y = 0; y < c.h; y += 1) {
+          let line = '';
+          for (let x = 0; x < c.w; x += 1) {
+            const o = (y * c.w + x) * 4;
+            if (c.data[o + 3] < 128) { line += '_'; continue; }
+            const r = c.data[o];
+            const g = c.data[o + 1];
+            const b = c.data[o + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const sat = Math.max(r, g, b) - Math.min(r, g, b);
+            if ((lum > 185 && b >= r - 5 && sat < 48) || (lum < 150 && b > r + 8)) line += 'E';
+            else if ((r > b + 10 && lum < 145) || lum < 90) line += 'L';
+            else if (lum > 185) line += 'w';
+            else line += '.';
+          }
+          rows.push(line);
+        }
+        return rows;
+      },
+      /** 眼裂几何读数（面积、包围盒），供验收脚本核对遮罩没跑到眼外。 */
+      eyeInfo() {        const built = buildEyelids(state.rig);
+        if (!built) return null;
+        return built.eyes.map((e) => ({
+          box: e.box, width: e.w, height: e.h, aperture_px: e.area, ink: e.ink, skin: e.skin,
+          pad: e.pad, span_top: e.spanTop, span_bot: e.spanBot,
+          // 掩膜点阵（验收脚本用它核对遮罩形状，不用截图）
+          mask_ascii: (() => {
+            const rows = [];
+            for (let y = 0; y < e.h; y += 1) {
+              let line = '';
+              for (let x = 0; x < e.w; x += 1) line += e.mass[y * e.w + x] ? '#' : '.';
+              rows.push(line);
+            }
+            return rows;
+          })(),
+        }));
+      },
     };
     // 先渲染首帧：抓帧脚本连上来时画布已经是完整画面
     renderVideoFrame(0);

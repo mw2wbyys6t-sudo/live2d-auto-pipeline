@@ -1,0 +1,142 @@
+{
+  "by_closure": {
+    "0.00": [
+      {
+        "near_white": 157,
+        "sclera_white": 63,
+        "warm_white": 94,
+        "iris_px": 123,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 123,
+        "changed_px": 0
+      },
+      {
+        "near_white": 124,
+        "sclera_white": 70,
+        "warm_white": 54,
+        "iris_px": 9,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 9,
+        "changed_px": 0
+      }
+    ],
+    "0.50": [
+      {
+        "near_white": 72,
+        "sclera_white": 35,
+        "warm_white": 37,
+        "iris_px": 118,
+        "iris_in_changed": 1,
+        "iris_outside_changed": 117,
+        "changed_px": 1288
+      },
+      {
+        "near_white": 87,
+        "sclera_white": 66,
+        "warm_white": 21,
+        "iris_px": 9,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 9,
+        "changed_px": 1179
+      }
+    ],
+    "1.00": [
+      {
+        "near_white": 2,
+        "sclera_white": 0,
+        "warm_white": 2,
+        "iris_px": 91,
+        "iris_in_changed": 1,
+        "iris_outside_changed": 90,
+        "changed_px": 2211
+      },
+      {
+        "near_white": 3,
+        "sclera_white": 0,
+        "warm_white": 3,
+        "iris_px": 0,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 0,
+        "changed_px": 1887
+      }
+    ]
+  },
+  "outside_changed_px": 0,
+  "outside_max_diff": 0,
+  "eye_info": [
+    {
+      "box": [
+        375,
+        404,
+        433,
+        445
+      ],
+      "width": 58,
+      "height": 41,
+      "aperture_px": 1957,
+      "ink": [
+        37,
+        24,
+        31
+      ],
+      "skin": [
+        254,
+        222,
+        209
+      ]
+    },
+    {
+      "box": [
+        469,
+        409,
+        522,
+        445
+      ],
+      "width": 53,
+      "height": 36,
+      "aperture_px": 1498,
+      "ink": [
+        35,
+        22,
+        28
+      ],
+      "skin": [
+        253,
+        219,
+        207
+      ]
+    }
+  ],
+  "console_errors": [],
+  "log_errors": [],
+  "blinks_s": [
+    [
+      0.567,
+      0.833
+    ],
+    [
+      2.333,
+      2.6
+    ],
+    [
+      2.8,
+      3.067
+    ],
+    [
+      5.133,
+      5.4
+    ],
+    [
+      7.233,
+      7.5
+    ],
+    [
+      9.167,
+      9.433
+    ]
+  ],
+  "blink_count": 6,
+  "closure_peak": 1,
+  "frames": 300,
+  "duration_s": 10.0
+}

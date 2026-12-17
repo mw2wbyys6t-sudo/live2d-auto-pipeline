@@ -1,0 +1,200 @@
+{
+  "motion": "idle",
+  "source": "output/visual_test_gen_20261215/report.json#deformation",
+  "deformation": {
+    "side_evidence": {
+      "mismatched_layers": [],
+      "response": {
+        "matrix_px": {
+          "head_turn": {
+            "head": 0.0,
+            "arm_forearm_L": 0.0,
+            "arm_forearm_R": 0.0,
+            "shin_L": 0.0,
+            "shin_R": 0.0,
+            "head_top": 20.88
+          },
+          "arm_L_raise": {
+            "head": 0.0,
+            "arm_forearm_L": 63.81,
+            "arm_forearm_R": 0.0,
+            "shin_L": 0.0,
+            "shin_R": 0.0,
+            "head_top": 0.0
+          },
+          "arm_R_raise": {
+            "head": 0.0,
+            "arm_forearm_L": 0.0,
+            "arm_forearm_R": 44.26,
+            "shin_L": 0.0,
+            "shin_R": 0.0,
+            "head_top": 0.0
+          },
+          "leg_L_step": {
+            "head": 0.0,
+            "arm_forearm_L": 0.0,
+            "arm_forearm_R": 0.0,
+            "shin_L": 24.28,
+            "shin_R": 0.0,
+            "head_top": 0.0
+          },
+          "leg_R_step": {
+            "head": 0.0,
+            "arm_forearm_L": 0.0,
+            "arm_forearm_R": 0.0,
+            "shin_L": 0.0,
+            "shin_R": 24.02,
+            "head_top": 0.0
+          }
+        },
+        "cross_side_ratio_max": 0.0,
+        "head_turn_px": 20.88,
+        "arm_L_px": 63.81,
+        "arm_R_px": 44.26,
+        "leg_L_px": 24.28,
+        "leg_R_px": 24.02,
+        "note": "探针=单骨骼旋转 15°/20°，单位像素位移；cross_side_ratio_max 是左右串扰上限"
+      },
+      "passed": true
+    },
+    "motion": "idle",
+    "frames": 24,
+    "container": {
+      "duration_s": 12.0,
+      "fps": 30.0,
+      "steps": 360
+    },
+    "foreground_pixels": 240309,
+    "triangles": 1558,
+    "coverage": {
+      "covered_pixels": 240309,
+      "unbound_pixels": 0,
+      "coverage_rate": 1.0
+    },
+    "weights": {
+      "vertices": 1101,
+      "row_sum_min": 1.0,
+      "row_sum_max": 1.0,
+      "zero_weight_vertices": 0,
+      "min_positive_weight": 9e-06
+    },
+    "seams": [
+      {
+        "joint": "neck",
+        "region": "head",
+        "pairs": 1826,
+        "crack_px": 0.455,
+        "jitter_px": 0.018,
+        "threshold_px": 1.0,
+        "passed": true
+      },
+      {
+        "joint": "chest",
+        "status": "absent"
+      },
+      {
+        "joint": "waist",
+        "status": "absent"
+      },
+      {
+        "joint": "shoulder_L",
+        "region": "shoulder",
+        "pairs": 970,
+        "crack_px": 0.868,
+        "jitter_px": 0.049,
+        "threshold_px": 2.0,
+        "passed": true
+      },
+      {
+        "joint": "shoulder_R",
+        "region": "shoulder",
+        "pairs": 758,
+        "crack_px": 0.479,
+        "jitter_px": 0.029,
+        "threshold_px": 2.0,
+        "passed": true
+      },
+      {
+        "joint": "elbow_L",
+        "region": "elbow",
+        "pairs": 36,
+        "crack_px": 0.05,
+        "jitter_px": 0.003,
+        "threshold_px": 1.5,
+        "passed": true
+      },
+      {
+        "joint": "elbow_R",
+        "region": "elbow",
+        "pairs": 35,
+        "crack_px": 0.125,
+        "jitter_px": 0.007,
+        "threshold_px": 1.5,
+        "passed": true
+      },
+      {
+        "joint": "hip_L",
+        "region": "hip",
+        "pairs": 1029,
+        "crack_px": 0.39,
+        "jitter_px": 0.018,
+        "threshold_px": 2.0,
+        "passed": true
+      },
+      {
+        "joint": "hip_R",
+        "region": "hip",
+        "pairs": 388,
+        "crack_px": 0.405,
+        "jitter_px": 0.016,
+        "threshold_px": 2.0,
+        "passed": true
+      },
+      {
+        "joint": "knee_L",
+        "region": "knee",
+        "pairs": 200,
+        "crack_px": 0.383,
+        "jitter_px": 0.029,
+        "threshold_px": 1.5,
+        "passed": true
+      },
+      {
+        "joint": "knee_R",
+        "region": "knee",
+        "pairs": 205,
+        "crack_px": 0.381,
+        "jitter_px": 0.027,
+        "threshold_px": 1.5,
+        "passed": true
+      }
+    ],
+    "max_crack_px": 0.868,
+    "max_jitter_px": 0.049,
+    "new_transparent_pixels": 0,
+    "new_transparent_ratio": 0.0,
+    "edge_lost_pixels": 11590,
+    "shoulder_hip_follow_px": {
+      "arm_upper_L": 0.0,
+      "arm_upper_R": 0.0,
+      "thigh_L": 0.0,
+      "thigh_R": 0.0
+    },
+    "motion_per_bone_px": {
+      "arm_forearm_L": 17.744,
+      "arm_forearm_R": 14.775,
+      "arm_upper_L": 6.156,
+      "arm_upper_R": 4.244,
+      "chest": 5.21,
+      "head": 7.869,
+      "neck": 5.321,
+      "root": 15.482,
+      "shin_L": 22.222,
+      "shin_R": 22.404,
+      "thigh_L": 1.86,
+      "thigh_R": 1.849
+    },
+    "static_layers": [],
+    "passed": true
+  }
+}

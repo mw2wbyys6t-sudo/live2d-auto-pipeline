@@ -1499,3 +1499,115 @@ AI 页比上一轮低约 1.2fps：层数/裂度未变，但本轮 rig 由当前�
 `bounds.json`、`motion_energy.json`、`deformation_ai_idle.json`、`deformation_ai_dance.json`、
 `deformation_wave_peak.json`、`strip_blink.png`、`strip_wave.png`、`strip_dance.png`、
 `keyframe_idle/wave/dance.png`）。
+
+## 2026-12-17 · 眨眼重做（真眼睑闭合 + 自然时序）与十秒视频重渲染
+
+### 1. 素材与环境恢复（先说清前提）
+
+本轮开始时 `output/`（gitignore）已被清空，AI v2 立绘、30 张分层 PNG 和旧 MP4 全部丢失。
+从共享盘验收输入冻结副本恢复，未重新生成任何角色素材：
+
+- `original.png` sha256 `daec6bbf…66ad04`、`transparent.png` `2125a999…b81688`，
+  与 2026-12-16 验收记录一致；复制到 `output/visual_test_gen_20261215/` 并手写
+  `assets_meta.json`（`source` 指向共享盘 original.png，canvas [900,1600]）。
+- `tools/visual_test_pipeline.py --out output/visual_test_gen_20261215` 重建 15 骨 / 30 层 /
+  player，流水线自检 **crack idle 0.868px**，与 2026-12-16 基线逐位相同。
+- 合成素材同流程产出 `output/visual_test_20261215`（600×900，`ParamEyeClose.patch=true`）。
+- 两个 player 目录手动同步 `tools/visual_player/player.{js,css}` + `index.html`
+  （之前合成目录的 player.js 比 AI 目录旧 1 个版本，本轮已对齐）。
+
+### 2. 真正的眼睑闭合（`player.js`）
+
+旧实现有两条互不相干的路径：AI 素材靠 `ParamEyeClose.scale=-0.88 mode=geometry` 压眼层
+再擦除，闭眼只剩一条细缝；合成素材用皮肤色块遮罩，闭眼后残留眼线与描边。本轮改成
+**同一套"眼睑补丁"**，素材只在"掩膜怎么来"上分流：
+
+1. `eyeClusters()`（L647）：把 `ParamEyeClose.layers` 的眼层框按 x 分左右两簇取并集，
+   **跳过 `/^tear/`**（泪阜在下、眼白在上，混进来会把补丁定位到眼睛下方）。
+2. `eyeComposite()`（L684）：face + 眼层画进 pad 画布，得到逐像素的眼区合成图。
+3. `apertureMask()`（L720）：
+   - AI（`patch=false`）：用结构先验——眼睛在眼框下半部（`yFrom = 0.42h`），取与皮肤
+     曼哈顿距离 >45 的像素；再 5×5 闭运算补眼白/虹膜之间的深色缝、取最大连通块、外扩
+     1px。**不**按"偏蓝深色=发丝"排除（虹膜本身就是藏蓝，排掉会留空心眼圈）。
+   - 合成（`patch=true`）：逐列自下而上取**最低一段**眼白/虹膜，上下吃紧邻睫毛；
+     本轮补一步"沿非皮肤像素做 8 邻域连通扩张"，把墨线描边连同抗锯齿并进掩膜。
+     合成素材**跳过** 5×5 闭运算——腐蚀会把 1~2px 描边整条削掉（这正是"眼周淡描边"
+     的来源）。
+4. 填充色：逐列取掩膜外最近的"上方皮肤"和"下方皮肤"按纵向距离插值（单一肤色会在
+   渐变脸上留可见方块，最近邻会被上方浅色带跑）。
+5. `rasterEyelid()`（L1129）：`closed = t0 + span·(0.70 − 0.04·sin(πx/w))`，
+   `lidY = t0+(closed−t0)c`、`botY = b0−(b0−closed)c`，`alpha = min(1, cover+0.5)`；
+   上睑阴影 0.24、下睑 0.12；睫毛带厚 `max(1, 0.13·span)`、随 c 加深。
+6. `drawEyelids()`（L1234）：在**最后一只眼层之后、刘海/眉毛之前**画（锚点
+   `eyePatchAnchor()` L599），四边形外扩 1px 吃掉边缘抗锯齿。
+
+本轮修掉的伪影（均为实测定位，不是猜测）：泪层混入眼簇 → 补丁落到眼下方；外扩 2px →
+眉毛整条被盖；掩膜裁到 pad 边 → 眼角 1px 竖黑边；"整片挖掉 hair 层" → 全挖时左眼掩膜
+消失（已撤回）；BFS 填色 → 补丁比周围亮 15 单位（改上下插值）；合成闭运算腐蚀 →
+描边残留。
+
+### 3. 时序（L164）
+
+`BLINK = { closeMs: 85, holdMs: 70, openMs: 135 }`（合计 **290ms**，落在 230–300ms），
+三段都用 `easeInOut()`（正弦缓入缓出，两端斜率为 0，非分段线性）；间隔 3–5s 随机、
+25% 概率补一次 0.3–0.8s 连眨；`blinkClosure()`（实时）与 `videoBlink()`（录制，固定时刻表）
+共用同一条曲线。
+
+### 4. 验收读数
+
+| 指标 | AI v2 | 合成 |
+|---|---|---|
+| 全闭帧眼白近白像素（内缩 2px，冷白口径） | **0 / 0** | **0 / 0** |
+| 全闭帧虹膜像素（随眨眼变化区内） | 1 / 0（1px 眼线） | **0 / 0** |
+| 全闭帧暖白像素（额头皮肤高光，与睁眼帧逐字节相同） | 2 / 3 | 0 / 0 |
+| 眼矩形外变化像素 / 最大色差 | **0 / 0** | **0 / 0** |
+| 半闭帧仍有眼白（冷白） | 35 / 66 | 445 / 433 |
+| 裂缝 idle / dance | **0.868 / 0.967**（重测，等于基准） | 0.663 / 0.918（代码路径未触发） |
+| 13 项验收 | **PASS 13 / FAIL 0**（fps 50.34，p95 33.4ms） | **PASS 13 / FAIL 0**（fps 60.00，p95 16.8ms） |
+| 实时页 8s 平均 FPS / 控制台 | 56.83 / 0 error | 60.00 / 0 error |
+
+5 帧条带（睁→半闭→全闭→半闭→睁）与改造前同位置帧的对比见
+`blink_compare.png` / `blink_strip.png`；合成素材见 `blink_strip_syn.png`。
+13 项验收用质量侧独立工具 `layering_rig_acceptance.patched.py` + 两套素材各自的
+`acceptance_config.json`，输入由 `tools/export_acceptance_inputs.py` 从本轮 rig 只读导出；
+fps 用真实浏览器 rAF 帧时间（`fps.json`）。
+
+### 5. 十秒视频重渲染
+
+同一条 0–2s 待机+眨眼 / 2–4s 挥手 / 4–10s 跳舞时间线，用最终代码重出：
+
+- MP4：h264 High / 1080×1920 / yuv420p / 30-1 / **300 帧 / 10.000s / 2,407,471 B**，
+  `moov` 偏移 36（faststart）；300 个源帧 md5 **唯一 300、相邻重复 0**。
+- WebM：vp9 / yuva420p / 300 帧 / 10.000s / 4,276,061 B。
+- 眨眼 6 次：0.567、2.333、2.800、5.133、7.233、9.167s，closure 峰值 1，
+  含 2.333→2.800 的连眨。
+- 联系表 `output/video/pygmalion_ai_v2_10s_1080x1920_contact_sheet.png`。
+
+复现：
+
+```
+/tmp/venv-l2d/bin/python tools/render_video.py \
+  --report docs/audit/evidence/20261217-eyelid/render_report.json --webm
+```
+
+### 6. 已知限制
+
+- AI 全闭帧未内缩的整个眼矩形里仍有 `iris_px=313`，逐点定位是矩形左边缘的**发丝**
+  （藏蓝 (32,49,93)），不是眼白/虹膜；内缩 2px 后剩 91，其中 90 个同样是不随眨眼
+  变化的发丝，真正随补丁被遮住的只有 1px 眼线。统计口径已按"是否随眨眼变化"分开。
+- 合成素材半闭帧下眼睑边缘有 1px 浅灰过渡（补丁边缘 0.5 alpha 与下眼线混合），全闭时为 0。
+- 合成素材全闭帧仍能看到眉毛（`eyebrow_R` 下缘压在眼顶）和刘海发丝：它们是画在补丁
+  之上的独立层，符合"不改动眉毛和头发"的要求，但观感上是一条线与一道发丝。
+- AI 闭眼补丁上沿比下颌略浅（上下插值是逐列线性，额头本来更亮）。
+
+### 7. 等级
+
+- **A**：眼睑补丁派生、时序、掩膜双路径、伪影清理、5 帧条带、闭眼读数、两套 13/13、
+  裂缝 0.868/0.967、视频 300 帧规格，均有本轮实测证据。
+- **B**：合成半闭帧下睑边缘 1px 浅灰过渡；AI 补丁上沿明度略高于下颌（观感项，未达缺陷）。
+- 未改阈值、未动 `rig.json`/分层/权重/13 项判定集、未重新生成素材；未提交、未推送。
+
+证据：`docs/audit/evidence/20261217-eyelid/`（`render_report.json`、`verify.json`、
+`verify_syn.json`、`acceptance_ai.json`、`acceptance_syn.json`、`crack_idle.json`、
+`crack_dance.json`、`realtime.json`、`blink_compare.png`、`blink_strip.png`、
+`blink_strip_syn.png`）。
