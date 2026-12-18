@@ -1741,3 +1741,144 @@ SEAM 从 1 加到 20 都不变。修正：`cellSourceRect()` 给源矩形四周�
 `arm_pose_before_synth*.json`、`arm_pose_after_synth.json`、`turn_pose_ai.json`、`turn_pose_synth.json`、
 `wave_pose_strip_ai.png`、`turn_pose_strip_ai.png`、`turn_pose_strip_synth.png`、
 `acceptance_ai.json`、`acceptance_synth.json`、`video_render_report.json`）。未提交、未推送。
+
+## 2026-12-19 · 袖子拆层：挥手肩缝 ≤2px、肘缝 ≤1.5px、腋下拉伸 ≤2px
+
+目标：把 AI 立绘的袖子从衬衫/躯干同层拆成独立层，绑到 `arm_upper_L/R`（复用既有
+15 骨，**未新增**肩辅助骨）；合成素材 75° 肩缝 50.27px 先判性质再决定修/启用范围。
+
+### 1. 拆层与清单（30→32 层，拆层合成 max diff 0）
+
+`tools/visual_rig.py` 新增 `detect_shirt_sleeves` / `split_shirt_sleeves`，在
+`visual_test_pipeline.py` 的 `build_rig` 之前执行，仅对**没有独立手臂层**的素材
+（AI 立绘：`clothes_top` 同时画了躯干+两只短袖）启用；合成素材有 `arm_upper_*`/
+`arm_lower_*` 独立层，检测直接跳过（`applied=False, reason=素材已有独立手臂层`）。
+
+- 袖窿切割：由手臂皮肤主连通域 PCA 主轴 ∩ 腋下透明缺口顶点求解剖肩点；袖山外轮廓
+  拐点 `Q_top` 到腋下透明缺口顶点 `Q_armpit` 连线切分（只做像素分区，RGB/alpha 逐位不变）。
+  - L（画面右）：`Q_top=(562,550)`、`Q_armpit=(539,646)`，袖面积 6145px
+  - R（画面左）：`Q_top=(333,552)`、`Q_armpit=(361,644)`，袖面积 6534px
+  - 躯干保留 36796px；两只袖子互斥、并集 = 原 `clothes_top` 掩码
+- 清单 `layers_self_split/layer_manifest.json`：`layers/draw_order` 30→32，在
+  `clothes_top` 后插入 `clothes_top_L` / `clothes_top_R`（z=70，`provenance=split_from_clothes_top`，
+  `role=sleeve`，附 `sleeve_geometry`）；`clothes_top` 更新 bbox `[333,528,562,728]`、
+  pixel_count 36796，加 `split_children/split_note`；顶层新增
+  `layer_changes={operation, before:30, after:32, added:[clothes_top_L, clothes_top_R], updated:[clothes_top]}`；
+  `layer_provenance.json` / `layer_guide.json` 同步补条目（`layer_count` 更新）。
+- 验证：拆分前后全部图层按层序 source-over 合成逐通道对比 **max diff 0、变化像素 0**；
+  rig 侧 `split_identity xor 0px`（240309→240309）；rig 形变层 35→37。
+
+### 2. 绑定与渲染修正
+
+- **肩枢轴**：旧枢轴在可见手臂根部（袖口处）`(600.18,638.24)/(293.57,639.21)`；绕它
+  转袖子会把袖窿甩开 ~80px。改为解剖肩点（手臂主轴 ∩ 竖直 x=Q_armpit.x）：
+  `arm_upper_L=(539.0,610.32)`、`arm_upper_R=(361.0,611.89)`（`pivot_source=sleeve_armhole_arm_axis`）；
+  `solve_arm_joints` 排除袖子层（否则袖子掩码会把肩点拉进衣服），解完再覆盖解剖肩点。
+- **袖子网格**：顶点网格沿袖窿切线对齐（`cols=12/13, rows=2`，列距 8px，第一列正好落
+  在缝上 s=0），`vertices` 为斜交平行四边形；Python `SeamRuler` 增加 `custom_grid`
+  分支（三角形定位+重心插值位移），仅对袖子层生效，其它层读数与旧版一致。
+- **袖子权重**：`w_arm(p)=smoothstep(s/40)`（s 为到袖窿切线的有符号距离）。缝上一列
+  (s=0) 直接取**躯干层在投影点的权重**（截断到最大 3 根骨骼并重归一化，叠上手臂后
+  单顶点影响数 ≤4 以满足验收），再渐变到 `arm_upper_{side}`。只取 chest 会在 idle
+  呼吸/转头下留 2.1px 假缝；截断到 3 根后 idle 缝为 0.545px（<2px、PASS）。
+- **躯干/其它非手臂层**：`apply_sleeve_rigging` 把所有非手臂层里跨层平滑借来的手臂
+  权重清零并归一化（实测 `hair_back` 0.168、`clothes_bottom` 0.297、`frag_chest` 0.283
+  会被 75° 抬臂拽出红块/拉歪头发；清零后裙摆红块消失、头发稳定）。
+- **肘部权重场**：`apply_correction_bands` 从"到最近接触像素的无符号距离 + 按层加符号"
+  改为**两层共享的沿臂轴线性场** `w_fore(p)=clamp(0.5+s/band,0,1)`（s=(p-elbow)·u_肩→肘，
+  band=44×缩放）。线性函数在任意网格插值都精确，缝两侧相邻像素权重严格一致；整条
+  上臂只跟上臂、前臂只跟前臂（带外夹到 0/1）。AI 肘缝 45°±16° 由 2.509/2.248 降到
+  0.880/0.927；合成素材 R 肘缝 21.9→0.9~2.29。
+- **权重行和**：`_quant` 按 6 位小数量化并用最大项配平到 1.000000（验收输入导出会再
+  round 一次，长小数行曾出现 0.999999/1.000001 → `bone_weights` FAIL）；修后行和
+  [1.0,1.0]、单顶点影响数 ≤4、`bone_weights` PASS。
+- **播放器修复**（`tools/visual_player/player.js`）：
+  - `cellSourceRect` 取全部 4 个角点（原只取前 3 个；斜交袖格第 4 个角被截掉，格边
+    出现 1–2px 透明缝/灰线，实测 SEAM 加到 4 仍剩 207 个缺 α 像素）；
+  - `drawLayer` 四个角各自取源坐标 `us/vs[k]`（斜交网格不能用 (u0,v0)-(u1,v1) 矩形
+    对应，否则静止姿态就把袖子贴歪、袖口露灰楔）；
+  - `capabilities.wave`：rig.json 增加能力声明 `{sleeve_split, wave, wave_note}`，
+    AI 素材 `wave=true`，合成素材 `wave=false`；`videoChannels` 仅在
+    `rig.capabilities.wave !== false` 时启用挥手段。
+  - 下一步的挥手 75° 峰值帧（视频第 80 帧）与两侧条带已目视核对：袖口跟手臂、无白洞/灰块。
+
+### 3. 挥手 0°/45°/75° 前后对比（`probe_arm_pose.py`，L=画面右出手臂）
+
+| 姿态 | 肩缝 前→后 (px) | 肘缝 前→后 (px) | 腋下拉伸 前→后 (px) |
+| --- | --- | --- | --- |
+| 0° | 0 → 0 | 0 → 0 | 0 → 0 |
+| L 45° | 2.405 → **0.526** | 0 → 0（前臂 ±16°：2.509/2.248 → **0.880/0.927**） | 1.261 → **0.545** |
+| L 75° | 4.779 → **0.709** | 0 → 0（前臂 ±16°：0.905/1.081 → **0.643/0.582**） | 2.065 → **0.807** |
+| R 45° | 1.698 → **0.515** | 0 → 0（±16°：1.274/1.310 → **0.543/0.767**） | 1.706 → **0.530** |
+| R 75° | 2.695 → **0.703** | 0 → 0（±16°：0.682/0.275 → **0.235/0.626**） | 2.714 → **0.787** |
+
+全部组合（含前臂 +16°/−16°）：肩缝 max **0.709**、肘缝 max **0.927**、腋下拉伸
+max **0.807** → 三项均达标。条带：`wave_pose_strip_ai.png`（L 侧，前后 × 0/45/75）、
+`wave_pose_strip_ai_R.png`（R 侧）。
+
+### 4. 合成素材 75° 肩缝 50.27px：判定与处置
+
+- **性质：真实可见开口，不是尺子采样问题。** 75° 透明渲染扫描（模型 x 330..440、y 375..545）
+  逐行量到躯干与旋转后手臂之间存在背景/后发透明缺口，最大 **41.09px**（模型 y≈395 处，
+  另在 y≈435–450 约 34px）；与尺子 50.27px 同量级。
+- **根因**：合成素材是方块人偶，`clothes_top` 是纯躯干矩形，手臂本来就是独立矩形层
+  （`arm_upper_l/arm_lower_l`），没有袖子可拆；绕肩点刚体旋转 75° 后手臂离开躯干侧缘，
+  腋下楔形自然张开。50.27（现在 53.0）是该开口，不是连续表面被撕开。
+- **尝试过的修法**：给躯干靠臂区域加手臂权重带（B=55px，8×10 网格重采样）后尺子肩缝
+  50.27→**7.3px**，但渲染出白色躯干被拉成巨大三角翼（`synth_torso_blend_prototype.png` 原型目视），
+  形变不可接受，**已回退**，未写入 rig。
+- **本轮改进**：新肘部共享场让合成素材手臂变刚体（肘缝 21.9→0.9~2.29），条带可见手臂
+  不再橡皮管弯折；肩部开口仍在（48–54px 区间）。
+- **结论/明确启用范围**：wave 只对 AI 素材启用。已落到数据与代码：rig.json
+  `capabilities={sleeve_split:true,wave:true}`（AI）vs `{false,false}`（合成），
+  `player.js` 的 `videoChannels` 按 `capabilities.wave` 门控；`--side L` 条带见
+  `wave_pose_strip_synth.png`。合成素材其余 13 项验收仍为 PASS。
+
+### 5. 回头与视频回归
+
+- 转头（`turn_pose_ai.json`）：偏航 −22/0/+22 → 颈缝 **0.075/0/0.106px**（≤1）、胸缝 0、
+  脱脸 0、发际覆盖 0.808（Δ0）、内部空洞 0；合成素材颈缝 0.312/0/0.309px（其内部空洞
+  518→511/495px 是静止帧已有的透明缝，仍如实记录）。
+- 10s 视频重渲染（`docs/audit/evidence/20261219-sleeve-wave/video_render_report.json`）：
+  时间线 blink 0–1.5s / wave 1.5–4s / turn 4–6.5s / dance 6.5–10s；逐帧读数：挥手
+  上臂 **|76.0°|**、前臂 **|18.2°|**、**2.5 个周期**；转头偏航 **−22…+22°**；眨眼覆盖
+  四段，回正两次各眨一次。
+  - MP4：h264 / 1080×1920 / **300 帧 / 10.000s / 2,297,135B**，300 帧 md5 唯一、相邻
+    重复 0；透明 WebM：vp9 / 300 帧 / 4,075,190B；控制台 **0 error / 0 log error**。
+- idle 形变评估：裂缝 max **0.545px**（肩，PASS，阈值 2.0；上一版 0.356px，增量来自
+  袖缝上一列只保留 top-3 躯干权重，为满足验收 max_influences≤4）、抖动 max 0.023px、
+  新增透明 0px、权重行和 [1.0,1.0]、零权重顶点 0、拆层 XOR 0px。
+- 13 项验收（patched acceptance）：AI **13/13 PASS**（FPS **57.738**，p95 16.8ms，
+  0 error）；合成 **13/13 PASS**（FPS **60.003**）。FPS 均 ≥55。
+- 合成素材 FPS 60.0、AI FPS 57.74（袖子网格 36 格+逐顶点源坐标带来 ~1.5fps 成本，仍
+  高于 55 门限）。
+
+### 6. 等级
+
+- **A**：袖子拆层+清单变更（30→32 层、max diff 0、xor 0）；解剖肩点+共享梯度袖子
+  权重+肘部共享线性场；AI 挥手三项全部达标（肩 0.709 / 肘 0.927 / 腋下 0.807）；躯干
+  与其它层手臂残留清零；播放器三处渲染修正；10s 视频重渲染；两套 13/13 PASS、FPS≥55、
+  0 error；合成素材 50.27 性质判定有像素级证据并写入能力门控。
+- **B**：合成素材肘缝部分组合（R 45°−16° 2.291px）略高于 1.5px（非本次目标素材，不影响
+  AI 结论，如实记录）。
+- **C**：合成素材 75° 肩部开口 48–54px 仍存在（真实可见、无袖可拆；躯干权重带原型 7.3px
+  但形变不可接受已回退）；idle 肩缝 0.356→0.545px（仍 PASS）。
+- **D**：为合成素材合成"腋下补片/gusset"或重画带袖素材（未做，本轮以能力门控 wave 仅 AI）。
+
+### 7. 复现
+
+```
+/tmp/venv-l2d/bin/python tools/visual_test_pipeline.py --out output/visual_test_gen_20261215 --skip-layers
+/tmp/venv-l2d/bin/python tools/visual_test_pipeline.py --out output/visual_test_20261215 --skip-layers
+/tmp/venv-l2d/bin/python tools/probe_arm_pose.py --player-dir output/visual_test_gen_20261215/player \
+    --angles 0,45,75 --swing 16 --sides L,R --out docs/audit/evidence/20261219-sleeve-wave/arm_pose_after_ai.json
+/tmp/venv-l2d/bin/python tools/pose_strip.py --mode wave --before /tmp/base_prev/output/visual_test_gen_20261215/player \
+    --after output/visual_test_gen_20261215/player --side L --anchor 560,600 --cut 260 \
+    --out docs/audit/evidence/20261219-sleeve-wave/wave_pose_strip_ai.png
+/tmp/venv-l2d/bin/python tools/render_video.py --player-dir output/visual_test_gen_20261215/player \
+    --report docs/audit/evidence/20261219-sleeve-wave/video_render_report.json --webm
+```
+
+证据目录：`docs/audit/evidence/20261219-sleeve-wave/`（arm_pose_before/after_ai|synth.json、
+turn_pose_ai|synth.json、wave_pose_strip_ai(_R).png、wave_pose_strip_synth.png、
+fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未提交、未推送。

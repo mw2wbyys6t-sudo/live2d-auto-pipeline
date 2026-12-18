@@ -850,6 +850,17 @@ def main() -> int:
     play_src = out / "layers_self_split"
     layers, canvas_from_manifest = visual_rig.load_layers(play_src)
     canvas = canvas_from_manifest
+    # 衬衫层里含袖子时（AI 素材）把两只袖子拆成独立层并写回清单；合成素材的
+    # clothes_top 只是躯干、手臂本来就是独立层，检测会直接跳过。
+    sleeve_split = visual_rig.split_shirt_sleeves(play_src, layers, canvas)
+    if sleeve_split.get("applied"):
+        layers, canvas = visual_rig.load_layers(play_src)
+        print(f"[sleeve] 拆出袖子 {sleeve_split['added_layers']}：层数 "
+              f"{sleeve_split['before_layers']}→{sleeve_split['after_layers']}、"
+              f"合成 max diff {sleeve_split['composite_max_diff']}"
+              f"（变化像素 {sleeve_split['composite_changed_pixels']}）")
+    else:
+        print(f"[sleeve] 未拆袖子：{sleeve_split.get('reason')}")
 
     player = out / "player"
     player.mkdir(parents=True, exist_ok=True)
@@ -870,6 +881,8 @@ def main() -> int:
         "bones": [b["name"] for b in rig["bones"]],
         "motion_presets": list(rig["motion_presets"]),
         "split_identity": split_check,
+        "sleeve_split": sleeve_split,
+        "sleeve_rigging": rig.get("weight_smoothing", {}).get("sleeve_rigging"),
         "dir": str(player),
     }
     print(f"[rig] 骨骼 {len(rig['bones'])} 根、形变层 {len(rig['layers'])} 个、"

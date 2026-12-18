@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -603,6 +604,11 @@ def resolve_bone(name: str, x_center: float,
     """
     norm = _normalise(name)
     side = anatomical_side(side_of(x_center, mid_x))
+    # 从衬衫里拆出来的袖子（clothes_top_L / clothes_top_R / *sleeve*）绑到上臂骨：
+    # 必须在 "clothes_top → chest" 规则之前判，否则袖子又落回躯干。
+    if _is_sleeve_layer_name(name):
+        bone = f"arm_upper_{side}"
+        return bone, PARENT[bone]
     if any(key in norm for key in HEAD_PARTS):
         return "head", PARENT["head"]
     if "neck" in norm or "collar" in norm:
@@ -1839,6 +1845,8 @@ def apply_correction_bands(rig_layers: List[Dict[str, object]], out_dir: Path,
         touched = 0
         max_shift = 0.0
         for layer in rig_layers:
+            if layer.get("role") == "sleeve":
+                continue     # 袖子的权重由 apply_sleeve_rigging 统一重写
             own = str(layer["assigned_bone"])
             if own not in (upper, fore):
                 continue
@@ -1856,19 +1864,27 @@ def apply_correction_bands(rig_layers: List[Dict[str, object]], out_dir: Path,
                 weights = np.concatenate(
                     [weights, np.zeros((weights.shape[0], len(extra)))], axis=1)
             col = {k: i for i, k in enumerate(names)}
+            verts = layer.get("vertices") if layer.get("custom_grid") else None
+            # 共享场 = 沿"肩→肘"轴上到肘枢轴的有符号距离 s 的线性函数：
+            #   w_fore(p) = clamp(0.5 + s/band, 0, 1)
+            # 两层用同一个 w_fore(p)，线性函数在任意网格上插值都精确，所以缝两侧
+            # 相邻像素插出来的权重严格一致（旧版用"到最近接触像素的距离"再按层
+            # 加符号，两套网格重叠但顶点不对齐，插值后在肘缝差 0.2 权重 →
+            # 45° 前臂 ±16° 摆时肘缝 2.69px）。轴外（s<-band/2 / s>+band/2）
+            # 权重夹到 0/1：整条上臂只跟上臂、前臂只跟前臂，不再吃平滑残值。
+            u_axis = np.array([elbow_p[0] - shoulder_p[0],
+                               elbow_p[1] - shoulder_p[1]], dtype=float)
+            u_len = float(np.hypot(*u_axis))
+            u_axis = u_axis / u_len if u_len > 1e-6 else np.array([0.0, 1.0])
             vi = 0
             for j in range(rows + 1):
                 vy = y0 + (y1 - y0) * (j / rows)
                 for i in range(cols + 1):
                     vx = x0 + (x1 - x0) * (i / cols)
-                    if math.hypot(vx - elbow_p[0], vy - elbow_p[1]) > zone:
-                        vi += 1
-                        continue
-                    dist, _idx = tree.query((vx, vy))
-                    if dist > 0.5 * band:
-                        vi += 1
-                        continue
-                    t = min(1.0, max(0.0, 0.5 + sign * float(dist) / band))
+                    if verts is not None:
+                        vx, vy = float(verts[vi][0]), float(verts[vi][1])
+                    s_val = (vx - elbow_p[0]) * u_axis[0] + (vy - elbow_p[1]) * u_axis[1]
+                    t = min(1.0, max(0.0, 0.5 + s_val / band))
                     row = {fore: t, upper: 1.0 - t}
                     row = {k: v for k, v in row.items() if v > 1e-6}
                     shift = max((abs(row.get(k, 0.0) - weights[vi, col[k]])
@@ -1884,6 +1900,654 @@ def apply_correction_bands(rig_layers: List[Dict[str, object]], out_dir: Path,
         stats[f"elbow_{side}"] = {"joints": int(len(points)), "vertices": touched,
                                   "max_weight_shift": round(max_shift, 4)}
     return stats
+
+
+#: ---- 袖子拆分与绑定（AI 素材的衬衫把袖子和躯干画在同一层，单独拆出）----------
+#:
+#: 背景：衬衫层 ``clothes_top`` 同时包含躯干和两只短袖。抬臂 75° 时静止的袖子
+#: 留在躯干上、只转手臂皮肤，袖口张开 4.4px；把袖口那一圈衬衫顶点硬拌到手臂
+#: 骨上，又会把整件衬衫拽出鼓包（见 2026-12-18 实验记录）。正解是按袖窿把袖子
+#: 拆成独立层，绑到 ``arm_upper_*``（复用既有骨骼，不新增第 16/17 根骨）：
+#:
+#: * 袖窿切开：在手臂主轴与躯干侧缘交点（解剖肩点）附近，从袖山外轮廓拐点
+#:   ``Q_top`` 到腋下透明缺口顶点 ``Q_armpit`` 连一条直线，切开 ``clothes_top``；
+#:   拆层只做**像素分区**（互斥、并集不变），合成结果逐像素不变（max diff 0）。
+#: * 肩枢轴：手臂层（``hand_*``）的主轴与竖直 x=Q_armpit.x 的交点。旧枢轴落在
+#:   袖口外的可见手臂根部（PC 最近点），绕它转袖子会把袖窿甩开 ~80px；移到
+#:   解剖肩点后，袖口与手臂皮肤一起绕肩转，袖窿才是"绕枢轴滑动"而不是"被撕开"。
+#: * 袖子权重：沿袖窿外法向 s 的共享梯度 ``w_arm = smoothstep(s/ramp)``——
+#:   缝上一列顶点 ``s=0`` 权重 0（跟躯干静止），袖口方向 ``s>=ramp`` 权重 1
+#:   （跟手臂）。网格列与袖窿缝平行对齐（第一列落在缝上），接触像素插值出来
+#:   的权重≈0，缝上两侧位移一致 → 读数 ≤2px；躯干层去掉全部手臂权重、保持
+#:   静止，因此不会出现之前"拉衬衫鼓包"的问题。
+#: * 手臂皮肤层（``hand_*``）只保留手臂骨权重：跨层平滑曾把胸/根的份额摊到
+#:   上臂上（v00 仅 28% 跟手臂），手臂变橡皮管、袖口也对不齐；改后整条手臂
+#:   绕肩做刚体旋转，肘部仍由 ``apply_correction_bands`` 的共享权重场过渡。
+SLEEVE_RAMP_PX = 40.0
+SLEEVE_CELL_S = 8.0
+SLEEVE_GRID_ROWS = 2
+SLEEVE_MIN_AREA = 600
+SLEEVE_NAME_RE = re.compile(r"^(?:clothes_top|shirt|top)_(l|r)$")
+
+
+def _is_sleeve_layer_name(name: str) -> bool:
+    norm = _normalise(name)
+    return bool(SLEEVE_NAME_RE.match(norm)) or "sleeve" in norm
+
+
+def _smoothstep(x: float) -> float:
+    t = min(1.0, max(0.0, float(x)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _runs_1d(row: np.ndarray) -> List[Tuple[int, int]]:
+    idx = np.nonzero(row)[0]
+    if idx.size == 0:
+        return []
+    out: List[Tuple[int, int]] = []
+    start = prev = int(idx[0])
+    for value in idx[1:].tolist():
+        if value != prev + 1:
+            out.append((start, prev))
+            start = value
+        prev = value
+    out.append((start, prev))
+    return out
+
+
+def _layer_mask(path: Path, canvas: Tuple[int, int]) -> Optional[np.ndarray]:
+    if not path.is_file():
+        return None
+    arr = np.array(Image.open(path).convert("RGBA"))
+    if arr.shape[:2] != (int(canvas[1]), int(canvas[0])):
+        return None
+    return arr[:, :, 3] > 0
+
+
+def detect_shirt_sleeves(layers_dir: Path, layers: Sequence[Dict[str, object]],
+                         canvas: Tuple[int, int]) -> Dict[str, object]:
+    """检测 ``clothes_top`` 里是否含袖子，并解出两侧袖窿切线 / 解剖肩点。
+
+    只在**没有独立手臂层**（``arm_upper_*`` / ``arm_lower_*``）的素材上启用：
+    合成素材的 ``clothes_top`` 就是纯躯干矩形、手臂本来就是独立层，不能按这套
+    几何去切它（也不该把它的手臂权重改成刚体）。
+    """
+    import cv2
+
+    layers_dir = Path(layers_dir)
+    norm_layers = [(str(l.get("name") or ""), Path(str(l.get("path") or "")))
+                   for l in layers]
+    if any(_normalise(n).startswith(("arm_upper_", "arm_lower_", "arm_forearm_"))
+           for n, _ in norm_layers):
+        return {"applied": False,
+                "reason": "素材已有独立手臂层（arm_upper_*/arm_lower_*），clothes_top 只是躯干"}
+    top = [(n, p) for n, p in norm_layers if _normalise(n) == "clothes_top"]
+    if not top:
+        return {"applied": False, "reason": "没有 clothes_top 层"}
+    top_name, top_path = top[0]
+    rgba = np.array(Image.open(top_path).convert("RGBA"))
+    if rgba.shape[:2] != (int(canvas[1]), int(canvas[0])):
+        return {"applied": False, "reason": "clothes_top 画布尺寸与 canvas 不一致"}
+    mask = rgba[:, :, 3] > 0
+    H, W = mask.shape
+    masks: Dict[str, np.ndarray] = {}
+    for n, p in norm_layers:
+        m = _layer_mask(p, canvas)
+        if m is not None and m.any():
+            masks[n] = m
+    mid_x = float(derive_layout(masks, canvas)["mid_x"])
+    yy, xx = np.mgrid[0:H, 0:W]
+    sides: Dict[str, Dict[str, object]] = {}
+    for screen_side in ("L", "R"):
+        side_sign = -1 if screen_side == "L" else 1
+        side_mask = (xx < mid_x) if screen_side == "L" else (xx >= mid_x)
+        arm = np.zeros_like(mask)
+        for n, _p in norm_layers:
+            m = masks.get(n)
+            if m is None or _is_sleeve_layer_name(n):
+                continue
+            norm = _normalise(n)
+            if "clothes" in norm:
+                continue
+            ys_n, xs_n = np.nonzero(m)
+            if ys_n.size == 0:
+                continue
+            cx_n = float(xs_n.mean())
+            bone_n, _ = resolve_bone(n, cx_n, mid_x)
+            if not bone_n.startswith(("arm_upper_", "arm_forearm_")):
+                continue
+            if side_of(cx_n, mid_x) != screen_side:
+                continue
+            arm |= m
+        if not arm.any():
+            continue
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            arm.astype(np.uint8), 8)
+        main = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        comp = labels == main
+        ys, xs = np.nonzero(comp)
+        C = np.array([float(xs.mean()), float(ys.mean())])
+        cov = np.cov(np.stack([xs - C[0], ys - C[1]]))
+        vals, vecs = np.linalg.eigh(cov)
+        u = vecs[:, int(np.argmax(vals))]
+        if float(u[0]) * side_sign < 0:
+            u = -u
+        y0, y1 = int(ys.min()), int(ys.max())
+        # 躯干侧缘：手臂下半段那些行里，含中线的躯干 run 的外边界。
+        edge_samples = []
+        for y in range(max(0, y1 - 60), max(1, min(H, y1 - 15))):
+            tr = next((r for r in _runs_1d(mask[y]) if r[0] <= mid_x <= r[1]), None)
+            if tr is not None:
+                edge_samples.append(tr[1] if screen_side == "R" else tr[0])
+        if not edge_samples:
+            continue
+        torso_edge = float(np.median(edge_samples))
+        # 腋下：躯干 run 与袖子 run 之间、**贴着躯干侧缘**的第一条 1..12px 透明缺口。
+        # 只要求 gap 小不够：袖口下角自己也有 2px 缺口（x=599），会把腋点认到袖子上。
+        armpit = None
+        for y in range(y0 + 2, min(H, y1 + 1)):
+            rs = _runs_1d(mask[y])
+            torso_run = next((r for r in rs if r[0] <= mid_x <= r[1]), None)
+            if torso_run is None:
+                continue
+            if screen_side == "R":
+                nxt = [r for r in rs if r[0] > torso_run[1]]
+                if not nxt:
+                    continue
+                a = nxt[0][0]
+                gap = a - torso_run[1] - 1
+                center = (torso_run[1] + a) / 2.0
+                if 1 <= gap <= 12 and abs(center - torso_edge) <= 25:
+                    armpit = (center, float(y))
+                    break
+            else:
+                prv = [r for r in rs if r[1] < torso_run[0]]
+                if not prv:
+                    continue
+                b = prv[-1][1]
+                gap = torso_run[0] - b - 1
+                center = (b + torso_run[0]) / 2.0
+                if 1 <= gap <= 12 and abs(center - torso_edge) <= 25:
+                    armpit = (center, float(y))
+                    break
+        if armpit is None:
+            continue
+        q_arm = np.array(armpit, dtype=float)
+        # 袖山外轮廓拐点：外轮廓在 4 行内开始快速外扩的位置
+        ext: Dict[int, int] = {}
+        for y in range(int(q_arm[1]) - 10):
+            xs_row = np.nonzero(mask[y] & side_mask[y])[0]
+            if xs_row.size:
+                ext[y] = int(xs_row.min()) if screen_side == "L" else int(xs_row.max())
+        q_top = None
+        for y in sorted(ext):
+            if y + 4 in ext and abs(ext[y + 4] - ext[y]) >= 5:
+                q_top = np.array([float(ext[y]), float(y)])
+                break
+        if q_top is None:
+            continue
+        tvec = q_arm - q_top
+        tlen = float(np.hypot(*tvec))
+        if tlen < 10:
+            continue
+        tdir = tvec / tlen
+        nvec = np.array([tdir[1], -tdir[0]])
+        if float(np.dot(nvec, C - q_top)) < 0:
+            nvec = -nvec
+        s_map = (xx - q_top[0]) * nvec[0] + (yy - q_top[1]) * nvec[1]
+        below = yy > q_arm[1]
+        arm_side_below = ((xx - q_arm[0]) * side_sign) > 1.5
+        slv = (mask & side_mask & (s_map > 0) & (yy >= q_top[1] - 1)
+               & (~below | arm_side_below))
+        num2, labels2, stats2, _ = cv2.connectedComponentsWithStats(
+            slv.astype(np.uint8), 8)
+        keep = np.zeros_like(slv)
+        for comp_i in range(1, num2):
+            if int(stats2[comp_i, cv2.CC_STAT_AREA]) >= SLEEVE_MIN_AREA:
+                keep |= labels2 == comp_i
+        slv = keep
+        if int(slv.sum()) < SLEEVE_MIN_AREA:
+            continue
+        t_axis = (q_arm[0] - C[0]) / float(u[0])
+        pivot = np.array([q_arm[0], C[1] + t_axis * float(u[1])])
+        anat = anatomical_side(screen_side)
+        sides[anat] = {
+            "side": anat, "screen_side": screen_side,
+            "q_top": [round(float(q_top[0]), 2), round(float(q_top[1]), 2)],
+            "q_armpit": [round(float(q_arm[0]), 2), round(float(q_arm[1]), 2)],
+            "pivot": [round(float(pivot[0]), 2), round(float(pivot[1]), 2)],
+            "normal": [round(float(nvec[0]), 4), round(float(nvec[1]), 4)],
+            "tangent": [round(float(tdir[0]), 4), round(float(tdir[1]), 4)],
+            "arm_axis": [round(float(u[0]), 4), round(float(u[1]), 4)],
+            "ramp_px": SLEEVE_RAMP_PX,
+            "area_px": int(slv.sum()),
+            "mask": slv,
+        }
+    if len(sides) != 2:
+        return {"applied": False, "reason": "未能解出两侧袖窿几何",
+                "detected": sorted(sides)}
+    return {"applied": True, "top_layer": top_name, "mid_x": round(mid_x, 2),
+            "sides": sides}
+
+
+def _composite_layers(rgba_list: Sequence[np.ndarray]) -> np.ndarray:
+    """按层序做 source-over，返回 uint8 RGBA（用于核对拆层前后合成不变）。"""
+    out = np.zeros(rgba_list[0].shape, dtype=np.float32)
+    for arr in rgba_list:
+        src = arr.astype(np.float32)
+        sa = src[:, :, 3:4] / 255.0
+        da = out[:, :, 3:4] / 255.0
+        oa = sa + da * (1.0 - sa)
+        rgb = (src[:, :, :3] * sa + out[:, :, :3] * da * (1.0 - sa)) / np.maximum(oa, 1e-6)
+        out = np.concatenate([rgb, oa * 255.0], axis=2)
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+def split_shirt_sleeves(layers_dir: Path, layers: Sequence[Dict[str, object]],
+                        canvas: Tuple[int, int]) -> Dict[str, object]:
+    """把 ``clothes_top`` 里的两只袖子拆成独立层并更新清单（层数变化写清楚）。
+
+    只做像素分区：袖子 / 躯干互斥、并集等于原层，RGB 与 alpha 逐位不变。
+    返回的 ``composite_max_diff`` 来自拆分前后全部图层按层序合成后的逐通道差。
+    """
+    layers_dir = Path(layers_dir)
+    info = detect_shirt_sleeves(layers_dir, layers, canvas)
+    if not info.get("applied"):
+        return info
+    manifest_path = layers_dir / "layer_manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries: List[Dict[str, object]] = list(data.get("layers") or [])
+    draw_order: List[str] = list(data.get("draw_order") or [])
+    idx = next(i for i, e in enumerate(entries)
+               if str(e.get("id") or e.get("name")) == "clothes_top")
+    template = dict(entries[idx])
+    top_png = layers_dir / str(template.get("file") or "clothes_top.png")
+    orig = np.array(Image.open(top_png).convert("RGBA"))
+    orig_mask = orig[:, :, 3] > 0
+
+    # 拆分前合成（用拆层前的全部图层）
+    order_before = [str(e.get("file")) for e in entries
+                    if e.get("file") and (layers_dir / str(e.get("file"))).is_file()]
+    before_imgs = [np.array(Image.open(layers_dir / f).convert("RGBA"))
+                   for f in order_before]
+
+    sleeves = [info["sides"][k] for k in ("L", "R") if k in info["sides"]]
+    union = np.zeros_like(orig_mask)
+    for s in sleeves:
+        m = s["mask"]
+        if (union & m).any():
+            raise RuntimeError("袖子掩码互相重叠")
+        union |= m
+    if (union & ~orig_mask).any():
+        raise RuntimeError("袖子掩码越出 clothes_top 可见区域")
+    torso_mask = orig_mask & ~union
+
+    new_files: List[str] = []
+    new_entries: List[Dict[str, object]] = []
+    for s in sleeves:
+        anat = str(s["side"])
+        fname = f"clothes_top_{anat}.png"
+        arr = np.zeros_like(orig)
+        m = s["mask"]
+        arr[m] = orig[m]
+        Image.fromarray(arr, "RGBA").save(layers_dir / fname)
+        ys, xs = np.nonzero(m)
+        entry = dict(template)
+        entry.update({
+            "id": f"clothes_top_{anat}",
+            "name_zh": f"服装_上装_袖_{anat}",
+            "side": anat,
+            "file": fname,
+            "bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
+            "pixel_count": int(m.sum()),
+            "status": "derived",
+            "provenance": "split_from_clothes_top",
+            "source_mask": "clothes_top",
+            "derived": True,
+            "split_from": "clothes_top",
+            "role": "sleeve",
+            "sleeve_geometry": {k: v for k, v in s.items() if k != "mask"},
+        })
+        new_entries.append(entry)
+        new_files.append(fname)
+
+    torso = np.zeros_like(orig)
+    torso[torso_mask] = orig[torso_mask]
+    Image.fromarray(torso, "RGBA").save(layers_dir / "clothes_top.png")
+    ys_t, xs_t = np.nonzero(torso_mask)
+    template.update({
+        "bbox": [int(xs_t.min()), int(ys_t.min()), int(xs_t.max()), int(ys_t.max())],
+        "pixel_count": int(torso_mask.sum()),
+        "derived": True,
+        "split_children": [f"clothes_top_{s['side']}" for s in sleeves],
+        "role": "torso",
+        "split_note": "袖子已拆为 clothes_top_L / clothes_top_R 独立层（像素分区，合成不变）",
+    })
+    entries[idx] = template
+    entries[idx + 1:idx + 1] = new_entries
+    pos = draw_order.index("clothes_top") if "clothes_top" in draw_order else idx
+    draw_order[pos + 1:pos + 1] = [f"clothes_top_{s['side']}" for s in sleeves]
+    data["layers"] = entries
+    data["draw_order"] = draw_order
+    data["layer_changes"] = {
+        "operation": "split_sleeves_from_clothes_top",
+        "before": len(order_before),
+        "after": len(entries),
+        "added": [f"clothes_top_{s['side']}" for s in sleeves],
+        "updated": ["clothes_top"],
+        "note": ("把袖子从衬衫/躯干同层拆成独立层并绑到 arm_upper_L/R；"
+                 "只做像素分区，拆层合成逐像素不变（max diff 0）"),
+    }
+    manifest_path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+
+    # 拆分后合成，核对 max diff
+    order_after = [str(e.get("file")) for e in entries
+                   if e.get("file") and (layers_dir / str(e.get("file"))).is_file()]
+    after_imgs = [np.array(Image.open(layers_dir / f).convert("RGBA"))
+                  for f in order_after]
+    comp_before = _composite_layers(before_imgs)
+    comp_after = _composite_layers(after_imgs)
+    max_diff = int(np.abs(comp_before.astype(np.int16) - comp_after.astype(np.int16)).max())
+    pixel_diff = int(np.any(comp_before != comp_after, axis=2).sum())
+
+    # 更新 layer_provenance.json / layer_guide.json（如果存在）
+    prov_path = layers_dir / "layer_provenance.json"
+    if prov_path.is_file():
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+        pl = prov.get("layers") or {}
+        if "clothes_top" in pl:
+            pl["clothes_top"]["bbox"] = template["bbox"]
+        for s in sleeves:
+            anat = str(s["side"])
+            arr = np.array(Image.open(layers_dir / f"clothes_top_{anat}.png").convert("RGBA"))
+            ys, xs = np.nonzero(arr[:, :, 3] > 0)
+            import hashlib
+            pl[f"clothes_top_{anat}"] = {
+                "bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
+                "origin": [0, 0], "synthesized": False,
+                "alpha_checksum": hashlib.sha256(arr[:, :, 3].tobytes()).hexdigest(),
+            }
+        prov["layers"] = pl
+        prov_path.write_text(json.dumps(prov, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+    guide_path = layers_dir / "layer_guide.json"
+    if guide_path.is_file():
+        guide = json.loads(guide_path.read_text(encoding="utf-8"))
+        gl = list(guide.get("layers") or [])
+        gpos = next((i for i, e in enumerate(gl)
+                     if str(e.get("name")) == "clothes_top"), None)
+        if gpos is not None:
+            base = dict(gl[gpos])
+            base["bbox"] = template["bbox"]
+            base["pixel_count"] = template["pixel_count"]
+            base["size"] = [int(template["bbox"][2] - template["bbox"][0] + 1),
+                            int(template["bbox"][3] - template["bbox"][1] + 1)]
+            gl[gpos] = base
+            add = []
+            for s in sleeves:
+                anat = str(s["side"])
+                arr = np.array(Image.open(layers_dir / f"clothes_top_{anat}.png").convert("RGBA"))
+                ys, xs = np.nonzero(arr[:, :, 3] > 0)
+                rgb = arr[ys, xs, :3].mean(axis=0).round().astype(int).tolist() if ys.size else [0, 0, 0]
+                ent = dict(base)
+                ent.update({
+                    "name": f"clothes_top_{anat}",
+                    "path": str(layers_dir / f"clothes_top_{anat}.png"),
+                    "bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
+                    "size": [int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)],
+                    "pixel_count": int(len(xs)),
+                    "mean_color": rgb,
+                    "occluded_by": [],
+                    "split_from": "clothes_top",
+                })
+                add.append(ent)
+            gl[gpos + 1:gpos + 1] = add
+            for i, e in enumerate(gl):
+                e["draw_index"] = i
+            guide["layers"] = gl
+            guide["layer_count"] = len(gl)
+            guide_path.write_text(json.dumps(guide, ensure_ascii=False, indent=2),
+                                  encoding="utf-8")
+
+    side_summary = {}
+    for s in sleeves:
+        side_summary[str(s["side"])] = {k: v for k, v in s.items() if k != "mask"}
+    return {
+        "applied": True,
+        "operation": "split_sleeves_from_clothes_top",
+        "before_layers": len(order_before),
+        "after_layers": len(entries),
+        "added_layers": [f"clothes_top_{s['side']}" for s in sleeves],
+        "sleeve_area_px": int(union.sum()),
+        "torso_area_px": int(torso_mask.sum()),
+        "composite_max_diff": max_diff,
+        "composite_changed_pixels": pixel_diff,
+        "sides": side_summary,
+    }
+
+
+def _sleeve_layer_entry(filename: str, name: str, box: Sequence[int],
+                        bone: str, parent: Optional[str],
+                        geometry: Dict[str, object]) -> Dict[str, object]:
+    """袖子层：顶点按袖窿切线对齐（第一列正好落在缝上，法向 s=0）。"""
+    q_top = np.array(geometry["q_top"], dtype=float)
+    nvec = np.array(geometry["normal"], dtype=float)
+    tdir = np.array(geometry["tangent"], dtype=float)
+    ramp = float(geometry.get("ramp_px") or SLEEVE_RAMP_PX)
+    x0, y0, x1, y1 = (float(v) for v in box)
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    s_corner = [float((np.array(p) - q_top) @ nvec) for p in corners]
+    t_corner = [float((np.array(p) - q_top) @ tdir) for p in corners]
+    s_hi = max(SLEEVE_CELL_S * 2.0, max(s_corner))
+    cols = max(2, int(round(s_hi / SLEEVE_CELL_S)))
+    rows = SLEEVE_GRID_ROWS
+    t_lo, t_hi = min(t_corner), max(t_corner)
+    vertices: List[List[float]] = []
+    weights: List[List[float]] = []
+    for j in range(rows + 1):
+        tj = t_lo + (t_hi - t_lo) * (j / rows)
+        for i in range(cols + 1):
+            si = s_hi * (i / cols)
+            p = q_top + tdir * tj + nvec * si
+            vertices.append([round(float(p[0]), 3), round(float(p[1]), 3)])
+            w = round(_smoothstep(si / max(1e-6, ramp)), 6)
+            weights.append([w, round(1.0 - w, 6)])
+    return {
+        "name": name,
+        "src": f"layers/{filename}",
+        "box": [int(v) for v in box],
+        "cols": cols,
+        "rows": rows,
+        "bones": [bone, "chest"],
+        "weights": weights,
+        "assigned_bone": bone,
+        "parent_bone": parent,
+        "vertex_count": len(vertices),
+        "vertices": vertices,
+        "custom_grid": True,
+        "role": "sleeve",
+        "sleeve_geometry": {k: v for k, v in geometry.items() if k != "mask"},
+    }
+
+
+def apply_sleeve_rigging(rig_layers: List[Dict[str, object]],
+                         canvas: Tuple[int, int]) -> Dict[str, object]:
+    """袖子层的最终权重：躯干不动、手臂刚性、袖子沿袖窿法向在两者间做梯度。
+
+    放在 ``smooth_seam_weights`` / ``apply_correction_bands`` 之后：跨层平滑会把
+    躯干/胸的权重抹到手臂与袖子上（正是"袖子跟不动、手臂变软"的来源），这一
+    步把三类层的权重重写为确定形式：
+
+    * 躯干 ``clothes_top``：手臂列清零并归一化（躯干保持静止，不被手臂拽动）；
+    * 袖子层：``w_arm(p) = smoothstep(s/ramp)``（s 为到袖窿切线的有符号距离，
+      缝上 s=0）。**缝上一列（s=0）直接取躯干层在投影点的权重**，再按 ``w_arm``
+      过渡到 ``arm_upper_side``——这样呼吸/头部小动作时缝两侧位移完全一致
+      （只取 chest 会在 idle 的 ±2° 臂摆/呼吸下留下 2.1px 假缝）；
+    * 手臂皮肤层（``hand_*`` 等归到 arm_upper/arm_forearm 的非袖子层）：只保留
+      同侧上臂/前臂两列并归一化，肘部混合比例沿用矫正带的结果。
+    """
+    sleeve_layers = [l for l in rig_layers if l.get("role") == "sleeve"]
+    if not sleeve_layers:
+        return {"applied": False}
+    stats: Dict[str, object] = {"sleeve_layers": [], "torso": None, "arm_layers": []}
+
+    def _quant(row: Sequence[float]) -> List[float]:
+        """量化到 6 位小数并保证行和恰为 1.000000。
+
+        验收输入导出会把权重再 round(·, 6) 一次；长小数行（smoothstep 出来的
+        0.216853…）二次舍入后行和会变成 0.999999/1.000001，bone_weights 判
+        FAIL（实测袖层 14 行）。这里先按最大项配平到 6 位，二次舍入不再漂移。
+        """
+        vals = [round(float(v), 6) for v in row]
+        diff = round(1.0 - sum(vals), 6)
+        if diff != 0.0 and vals:
+            k = max(range(len(vals)), key=lambda i: vals[i])
+            vals[k] = round(vals[k] + diff, 6)
+        return vals
+
+    torso = next((l for l in rig_layers
+                  if l.get("role") != "sleeve"
+                  and _normalise(str(l.get("name") or "")) == "clothes_top"), None)
+    if torso is None:
+        return {"applied": False, "reason": "找不到躯干层的 clothes_top"}
+
+    # ---- 1) 所有"非手臂"层：清掉跨层平滑借来的手臂权重 ----
+    # 跨层平滑会把手臂权重抹到头发/脸/裙摆/腰封/领口上（实测 hair_back 0.168、
+    # clothes_bottom 0.297、frag_chest 0.283）。手臂只抬 ±2° 时看不出来；袖子拆层
+    # 后手臂绕肩抬 75°，这些残留会把裙摆拽出红块、把头发拉变形。袖子/手臂以外
+    # 的层都不该跟手臂骨走，这里统一清零并归一化、裁掉全零列。
+    arm_bones = {"arm_upper_L", "arm_forearm_L", "arm_upper_R", "arm_forearm_R"}
+    cleaned_layers = []
+    for layer in rig_layers:
+        own = str(layer.get("assigned_bone") or "")
+        if own in arm_bones:
+            continue
+        names = list(layer["bones"])
+        weights = np.asarray(layer["weights"], dtype=float)
+        arm_cols = [i for i, b in enumerate(names) if str(b) in arm_bones]
+        if not arm_cols:
+            continue
+        fallback_col = next((i for i, b in enumerate(names)
+                             if str(b) == own or str(b) == "chest"), 0)
+        for k in range(weights.shape[0]):
+            row = weights[k].copy()
+            for i in arm_cols:
+                row[i] = 0.0
+            total = float(row.sum())
+            if total <= 1e-9:
+                row[fallback_col] = 1.0
+                total = 1.0
+            weights[k] = row / total
+        keep_cols = [i for i in range(len(names)) if float(weights[:, i].max()) > 1e-9]
+        layer["bones"] = [names[i] for i in keep_cols]
+        layer["weights"] = [_quant(r) for r in weights[:, keep_cols].tolist()]
+        cleaned_layers.append({"layer": layer["name"], "arm_columns_zeroed": len(arm_cols)})
+    torso_names = list(torso["bones"])
+    torso_w = np.asarray(torso["weights"], dtype=float)
+    stats["torso"] = {"layer": torso["name"], "columns_kept": len(torso_names)}
+    stats["arm_weights_cleared"] = cleaned_layers
+
+    # 躯干层（规则网格）在任意点的权重：与 _pixel_displacement 同一套三角形重心插值
+    box = torso["box"]
+    t_cols, t_rows = int(torso["cols"]), int(torso["rows"])
+    x0, y0, x1, y1 = (float(v) for v in box)
+    t_width, t_height = max(1e-6, x1 - x0), max(1e-6, y1 - y0)
+
+    def torso_weights_at(qx: float, qy: float) -> np.ndarray:
+        fu = min(max((qx - x0) / t_width * t_cols, 0.0), t_cols - 1e-6)
+        fv = min(max((qy - y0) / t_height * t_rows, 0.0), t_rows - 1e-6)
+        ci, cj = int(math.floor(fu)), int(math.floor(fv))
+        u, v = fu - ci, fv - cj
+        i0 = cj * (t_cols + 1) + ci
+        i1, i2, i3 = i0 + 1, i0 + t_cols + 2, i0 + t_cols + 1
+        if u >= v:
+            lam = ((1.0 - u, i0), (u - v, i1), (v, i2))
+        else:
+            lam = ((1.0 - v, i0), (u, i2), (v - u, i3))
+        out = np.zeros(len(torso_names), dtype=float)
+        for w, idx in lam:
+            if w > 0:
+                out += w * torso_w[idx]
+        total = float(out.sum())
+        return out / total if total > 1e-12 else out
+
+    # ---- 2) 袖子：缝上一列复制躯干权重，沿法向渐变到手臂骨 ----
+    for layer in sleeve_layers:
+        own = str(layer["assigned_bone"])
+        geom = layer.get("sleeve_geometry") or {}
+        q_top = np.array(geom.get("q_top", [0.0, 0.0]), dtype=float)
+        nvec = np.array(geom.get("normal", [1.0, 0.0]), dtype=float)
+        ramp = float(geom.get("ramp_px") or SLEEVE_RAMP_PX)
+        verts = np.asarray(layer.get("vertices") or [], dtype=float)
+        bones = list(torso_names)
+        if own not in bones:
+            bones.append(own)
+        arm_idx = bones.index(own)
+        rows_out = []
+        for p in verts:
+            s_vec = p - q_top
+            s = float(s_vec @ nvec)
+            w = _smoothstep(s / max(1e-6, ramp))
+            q = p - nvec * s
+            base = torso_weights_at(float(q[0]), float(q[1]))
+            # 验收限制单顶点影响骨骼数 ≤4：躯干缝上顶点最多带 5 根（root/spine/
+            # chest/neck/head），袖子再叠 arm 会到 6 根。这里把躯干基权重截到
+            # 最大的 3 根（重归一化），叠上手臂后最多 4 根；在 75° 抬臂时躯干骨
+            # 全体静止，截断不改变缝上位移（idle 呼吸/转头差异 <0.4px）。
+            if len(base) > 3:
+                top = np.argsort(base)[-3:]
+                kept = np.zeros_like(base)
+                kept[top] = base[top]
+                total_kept = float(kept.sum())
+                if total_kept > 1e-12:
+                    base = kept / total_kept
+            row = np.zeros(len(bones), dtype=float)
+            row[:len(torso_names)] = (1.0 - w) * base
+            row[arm_idx] = w
+            total = float(row.sum())
+            if total > 1e-12:
+                row /= total
+            rows_out.append(_quant(row))
+        layer["bones"] = bones
+        layer["weights"] = rows_out
+        stats["sleeve_layers"].append(layer["name"])
+
+    # ---- 3) 手臂皮肤：只保留同侧上臂 + 前臂 ----
+    sleeve_sides = {str(l["assigned_bone"]).rsplit("_", 1)[-1] for l in sleeve_layers}
+    for layer in rig_layers:
+        own = str(layer.get("assigned_bone") or "")
+        if layer.get("role") == "sleeve":
+            continue
+        if not own.startswith(("arm_upper_", "arm_forearm_")):
+            continue
+        side = own.rsplit("_", 1)[-1]
+        if side not in sleeve_sides:
+            continue
+        keep = {f"arm_upper_{side}", f"arm_forearm_{side}"}
+        names = list(layer["bones"])
+        weights = np.asarray(layer["weights"], dtype=float)
+        cols = [i for i, b in enumerate(names) if b in keep]
+        if not cols:
+            names = names + sorted(keep)
+            weights = np.concatenate(
+                [weights, np.zeros((weights.shape[0], len(keep)))], axis=1)
+            cols = [i for i, b in enumerate(names) if b in keep]
+        own_col = names.index(own) if own in names else cols[0]
+        for k in range(weights.shape[0]):
+            row = np.zeros(len(names))
+            vals = weights[k, cols]
+            total = float(vals.sum())
+            if total <= 1e-9:
+                row[own_col] = 1.0
+            else:
+                for i, v in zip(cols, vals):
+                    row[i] = float(v) / total
+            weights[k] = row
+        layer["bones"] = names
+        layer["weights"] = [_quant(r) for r in weights.tolist()]
+        stats["arm_layers"].append(layer["name"])
+    return {"applied": True, **stats}
 
 
 def build_rig(
@@ -1946,6 +2610,8 @@ def build_rig(
             continue
 
         raw = _normalise(name)
+        sleeve_geom = layer.get("sleeve_geometry")
+        is_sleeve = bool(sleeve_geom)
         spec = SPLIT.get(raw)
         if spec is None:
             ys, xs = np.nonzero(visible)
@@ -1955,6 +2621,16 @@ def build_rig(
             def _emit(sub_name: str, mask: np.ndarray, sub_bone: str,
                       sub_parent: Optional[str]) -> None:
                 src_img = image
+                if sleeve_geom:
+                    # 袖子：网格列沿袖窿切线对齐（见 _sleeve_layer_entry），
+                    # 不做碎片剥离（袖子本身就是分区后的整块），权重稍后由
+                    # apply_sleeve_rigging 按共享梯度重写。
+                    sub, box = _crop(src_img, mask)
+                    fname = f"{len(rig_layers):03d}_{sub_name}.png"
+                    sub.save(layer_dir / fname)
+                    rig_layers.append(_sleeve_layer_entry(
+                        fname, sub_name, box, sub_bone, sub_parent, sleeve_geom))
+                    return
                 """落盘一层；肢体段先剥掉"离主体很远"的碎片（见 split_stray_components）。
 
                 碎片在静止时被上层盖住、看不出来，一抬臂就整片跟着肢体飞走：
@@ -2007,7 +2683,8 @@ def build_rig(
             # 上半部判给脖子骨（实测 face/hair_back 被切成 _upper/_lower 两层）。
             limb_segment = bone.startswith(("arm_upper_", "arm_forearm_",
                                             "thigh_", "shin_"))
-            crosses = (limb_segment and pivot_y is not None and parent_y is not None
+            crosses = (limb_segment and not is_sleeve
+                       and pivot_y is not None and parent_y is not None
                        and parent_y < pivot_y - 1.0
                        and ys.min() < pivot_y - 0.35 * (pivot_y - parent_y))
             if crosses:
@@ -2076,8 +2753,32 @@ def build_rig(
     # ---- 肩枢轴按几何重解：pivot 落在手臂链与躯干的连接处，转轴与它重合 ----
     # 顺序有意放在夹取之后：重解的结果就是"枢轴自己已经在网格上"，不需要再夹；
     # 改完枢轴必须按新锚点重算权重，否则权重还按旧肩点算（见 _recompute_layer_weights）。
-    arm_solve = solve_arm_joints(layout["bones"], rig_layers, out_dir, mid_x)
-    if arm_solve:
+    # 袖子层不参与肩/肘重解：它铺在袖窿上方，拿它当"手臂链"会把肩点拉进衣服里；
+    # 上臂/前臂枢轴仍由可见手臂皮肤（hand_*）解出，随后再按袖窿几何覆盖肩点。
+    arm_solve = solve_arm_joints(
+        layout["bones"],
+        [l for l in rig_layers if l.get("role") != "sleeve"],
+        out_dir, mid_x)
+    sleeve_pivot_log: List[Dict[str, object]] = []
+    for layer in rig_layers:
+        if layer.get("role") != "sleeve":
+            continue
+        own = str(layer["assigned_bone"])
+        side = own.rsplit("_", 1)[-1]
+        geom = layer.get("sleeve_geometry") or {}
+        pivot = geom.get("pivot")
+        bone = next((b for b in layout["bones"] if b["name"] == own), None)
+        if pivot is None or bone is None:
+            continue
+        before = [round(float(v), 2) for v in bone["pivot"]]
+        bone["pivot"] = [round(float(pivot[0]), 2), round(float(pivot[1]), 2)]
+        bone["rotation_center"] = list(bone["pivot"])
+        bone["pivot_source"] = "sleeve_armhole_arm_axis"
+        sleeve_pivot_log.append({"bone": own, "joint": "shoulder",
+                                 "pivot_before": before, "pivot_after": bone["pivot"],
+                                 "rotation_center": bone["rotation_center"]})
+    if arm_solve or sleeve_pivot_log:
+        arm_solve = list(arm_solve) + sleeve_pivot_log
         bone_positions = {b["name"]: tuple(b["pivot"]) for b in layout["bones"]}
         weight_anchors = _weight_anchors(
             bone_positions, canvas, (layout.get("evidence") or {}).get("head_box"))
@@ -2098,12 +2799,15 @@ def build_rig(
                                    pivots=bone_positions)
     # ---- 肩窝/肘部矫正权重带（接缝两侧共用一个几何权重场）----
     correction = apply_correction_bands(rig_layers, out_dir, canvas, bone_positions)
+    # ---- 袖子绑定（仅当 clothes_top 拆出了袖子层）：见 apply_sleeve_rigging ----
+    sleeve_rigging = apply_sleeve_rigging(rig_layers, canvas)
     # 定向 glue：按接缝口径的像素对做权重平均（见 _seam_vertex_pairs）
     seam_pairs = _seam_vertex_pairs(rig_layers, masks, canvas)
     glue_info = (glue_seam_strip(rig_layers, masks, canvas) if TARGETED_GLUE
                  else {"links": 0, "updated_last_pass": 0, "disabled": True})
     smoothing = {**smoothing, "seam_glue": glue_info,
                  "correction_bands": correction,
+                 "sleeve_rigging": sleeve_rigging,
                  "seam_pair_counts": {s["joint"]: len(s["pairs"]) for s in seam_pairs}}
     param_layer_map = {
         name: {**spec, "layers": _layer_targets(spec["prefixes"])}
@@ -2203,6 +2907,15 @@ def build_rig(
         "draw_order": [layer["name"] for layer in rig_layers],
         "arm_pivot_solve": arm_solve,
         "source_prefix": backbone_prefix,
+        # 能力声明：wave（抬臂 75° + 前臂摆动）只对"袖子已拆成独立层、共享梯度
+        # 权重"的素材启用（AI 立绘）。合成测试素材手臂是独立矩形、无袖可拆，
+        # 75° 肩部开口是真实可见的腋下开口，不声明 wave。
+        "capabilities": {
+            "sleeve_split": bool(sleeve_rigging.get("applied")),
+            "wave": bool(sleeve_rigging.get("applied")),
+            "wave_note": ("wave 只在袖子已拆层并做共享梯度绑定的素材上启用；"
+                           "其它素材的肩部开口为真实几何开口，不启用 wave"),
+        },
     }
     (out_dir / "rig.json").write_text(
         json.dumps(rig, ensure_ascii=False), encoding="utf-8")
@@ -2341,12 +3054,18 @@ def _layer_points(layer: Dict[str, object],
     x0, y0, x1, y1 = (float(v) for v in box)
     names = layer["bones"]
     weights = np.asarray(layer["weights"], dtype=float)
+    verts = layer.get("vertices") if layer.get("custom_grid") else None
+    if verts is not None and len(verts) != (cols + 1) * (rows + 1):
+        verts = None
     pts = np.zeros(((cols + 1) * (rows + 1), 2), dtype=float)
     vi = 0
     for j in range(rows + 1):
         ry = y0 + (y1 - y0) * (j / rows)
         for i in range(cols + 1):
             rx = x0 + (x1 - x0) * (i / cols)
+            if verts is not None:
+                # 自定义网格（袖子等）：顶点位置就是 rest 坐标，与播放器一致
+                rx, ry = float(verts[vi][0]), float(verts[vi][1])
             x = y = 0.0
             for k, bone in enumerate(names):
                 wk = float(weights[vi, k]) if vi < weights.shape[0] else 0.0
@@ -2365,8 +3084,52 @@ def _layer_points(layer: Dict[str, object],
 def _pixel_displacement(layer: Dict[str, object], rest: np.ndarray, posed: np.ndarray,
                         ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
     """像素处的位移：按所在格子的三角形做重心插值（与播放器的三角形划分一致）。"""
-    box = layer["box"]
     cols, rows = int(layer["cols"]), int(layer["rows"])
+    verts = layer.get("vertices") if layer.get("custom_grid") else None
+    if verts is not None and len(verts) == (cols + 1) * (rows + 1):
+        # 自定义网格（袖子）：顶点不在规则矩形上，不能在 bbox 里按比例求 (u,v)。
+        # 直接在 rest 顶点坐标里逐个三角形定位像素，再按重心坐标插值位移。
+        rest_v = np.asarray(rest, dtype=float)
+        disp_v = np.asarray(posed, dtype=float) - rest_v
+        out = np.zeros((len(xs), 2), dtype=float)
+        done = np.zeros(len(xs), dtype=bool)
+        px = np.asarray(xs, dtype=float)
+        py = np.asarray(ys, dtype=float)
+        for j in range(rows):
+            for i in range(cols):
+                i0 = j * (cols + 1) + i
+                i1 = i0 + 1
+                i2 = i0 + cols + 2
+                i3 = i0 + cols + 1
+                for a, b, c in ((i0, i1, i2), (i0, i2, i3)):
+                    todo = ~done
+                    if not todo.any():
+                        continue
+                    pa, pb, pc = rest_v[a], rest_v[b], rest_v[c]
+                    den = ((pb[0] - pa[0]) * (pc[1] - pa[1])
+                           - (pc[0] - pa[0]) * (pb[1] - pa[1]))
+                    if abs(den) < 1e-9:
+                        continue
+                    qx = px[todo] - pa[0]
+                    qy = py[todo] - pa[1]
+                    l1 = ((qx * (pc[1] - pa[1]) - qy * (pc[0] - pa[0])) / den)
+                    l2 = (((pb[0] - pa[0]) * qy - (pb[1] - pa[1]) * qx) / den)
+                    l0 = 1.0 - l1 - l2
+                    inside = (l0 >= -1e-6) & (l1 >= -1e-6) & (l2 >= -1e-6)
+                    if inside.any():
+                        idx = np.nonzero(todo)[0][inside]
+                        out[idx] = (l0[inside, None] * disp_v[a]
+                                    + l1[inside, None] * disp_v[b]
+                                    + l2[inside, None] * disp_v[c])
+                        done[idx] = True
+        if not done.all() and done.any():
+            # 少数落在网格外的抗锯齿边像素：取最近三角形顶点的位移
+            from scipy.spatial import cKDTree
+            tree = cKDTree(rest_v)
+            _d, nn = tree.query(np.stack([px[~done], py[~done]], axis=1))
+            out[~done] = disp_v[nn]
+        return out
+    box = layer["box"]
     x0, y0, x1, y1 = (float(v) for v in box)
     width = max(1e-6, x1 - x0)
     height = max(1e-6, y1 - y0)
@@ -2925,11 +3688,16 @@ def load_layers(layers_dir: Path, manifest_path: Optional[Path] = None) -> Tuple
         layer_path = Path(str(file_name))
         if not layer_path.is_absolute():
             layer_path = layers_dir / layer_path.name
-        layers.append({
+        item = {
             "name": entry.get("id") or entry.get("part_name") or entry.get("name"),
             "path": str(layer_path),
             "z": entry.get("z"),
-        })
+        }
+        if entry.get("role"):
+            item["role"] = entry["role"]
+        if entry.get("sleeve_geometry"):
+            item["sleeve_geometry"] = entry["sleeve_geometry"]
+        layers.append(item)
     layers.sort(key=lambda item: (item.get("z") is None, item.get("z") or 0))
     return layers, canvas
 

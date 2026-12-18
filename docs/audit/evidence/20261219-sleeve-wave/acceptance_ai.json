@@ -1,0 +1,1263 @@
+{
+  "schema_version": "1.0",
+  "tool": "tools/acceptance/layering_rig_acceptance.py",
+  "generated_at": "2026-12-18T17:57:06.868525+00:00",
+  "inputs": {
+    "layers": "/workspace/live2d-auto-pipeline-fhfanse7/output/visual_test_gen_20261215/layers_self_split",
+    "rig": "/workspace/live2d-auto-pipeline-fhfanse7/output/acceptance_inputs/visual_test_gen_20261215/rig.json",
+    "player": "/workspace/live2d-auto-pipeline-fhfanse7/output/acceptance_inputs/visual_test_gen_20261215/player",
+    "foreground": "/workspace/live2d-auto-pipeline-fhfanse7/output/visual_test_gen_20261215/transparent.png",
+    "source": "/workspace/live2d-auto-pipeline-fhfanse7/output/visual_test_gen_20261215/original.png",
+    "fps_log": "/workspace/live2d-auto-pipeline-fhfanse7/docs/audit/evidence/20261219-sleeve-wave/fps_ai.json",
+    "sha256": {
+      "rig": "8ff0c94aa14bffd4b0c2b6143d38256e609247cce0709bc6dc8bcd980a936f6b",
+      "foreground": "2125a9993ebba587d307a7a7542b7d1fea4ca62e0c74d1239b253a5770b81688",
+      "source": "daec6bbfd2d3bafa30a3d5277f6d6d3d001e1c37ac10117b3de88318e766ad04",
+      "fps_log": "9a2af42c88b9d035a21333404db2eb5eeea337a3f5105e13082e96cb22035637"
+    }
+  },
+  "config": {
+    "visible_alpha": 8,
+    "solid_alpha": 128,
+    "opaque_alpha": 250,
+    "attribution_min": 0.995,
+    "leak_max_ratio": 0.05,
+    "overlap_dup_max": 0.02,
+    "overlap_iou_max": 0.01,
+    "hole_min_area_px": 64,
+    "hole_max_ratio": 0.002,
+    "composite_xor_max_ratio": 0.01,
+    "rgb_tolerance": 12,
+    "rgb_mismatch_max_ratio": 0.005,
+    "duplicate_iou_min": 0.98,
+    "fragment_min_pixels": 200,
+    "fragment_max_components": 6,
+    "fragment_largest_min": 0.5,
+    "max_soft_defects": 4,
+    "weight_sum_tolerance": 0.001,
+    "max_influences": 4,
+    "motion_fps": 60.0,
+    "crossfade_seconds": 0.25,
+    "switch_at_fraction": 1.0,
+    "loop_jump_max": 0.02,
+    "switch_jump_max": 0.1,
+    "motion_frame_jump_max": 0.5,
+    "target_fps": 60,
+    "fps_min": 30.0,
+    "fps_p95_frame_ms": 50.0,
+    "jank_ratio_max": 0.1,
+    "jank_factor": 2.0,
+    "required_parts": "boot,boot_cuff,calf,cheek,clothes_bottom,clothes_top,collar,eyes,face,hair_back,hair_front,hand,mouth,mouth_cavity,neck,nose,skirt_inner,sock,tear,thigh,waistband",
+    "allowed_overlap_pairs": "calf_L:thigh_L,calf_R:thigh_R,cheek:face,cheek:hair_back,cheek:hair_back_left,clothes_bottom:skirt_inner,clothes_bottom:sock_L,clothes_bottom:thigh_L,clothes_bottom:thigh_R,clothes_bottom:waistband,clothes_top:collar,clothes_top:hand_L,clothes_top:hand_R,clothes_top:neck,clothes_top:waistband,collar:hair_back,collar:hair_back_left,collar:neck,eyes_left:face,eyes_left:hair_back,eyes_left:tear_left,eyes_right:face,eyes_right:hair_back_left,eyes_right:tear_right,face:hair_back,face:hair_back_left,face:hair_front,face:neck,face:tear_left,face:tear_right,hair_back:hair_front,hair_back:neck,hair_back:tear_left,hair_back_left:hair_front,hair_back_left:neck,hair_back_left:tear_right,mouth:mouth_cavity",
+    "motion_order": ""
+  },
+  "config_notes": [],
+  "summary": {
+    "state": "PASS",
+    "counts": {
+      "PASS": 13,
+      "FAIL": 0,
+      "BLOCKED": 0,
+      "INFO": 0
+    },
+    "failed": [],
+    "blocked": []
+  },
+  "checks": [
+    {
+      "id": "layer_inputs",
+      "title": "图层可读性与画布一致性",
+      "status": "PASS",
+      "measured": {
+        "layers": 32,
+        "canvas": "900x1600"
+      },
+      "threshold": {},
+      "failures": [],
+      "evidence": {
+        "order_source": "static",
+        "order_verified": true,
+        "warnings": []
+      }
+    },
+    {
+      "id": "attribution",
+      "title": "可见像素归属率",
+      "status": "PASS",
+      "measured": {
+        "visible_pixels": 240309,
+        "attributed_pixels": 240309,
+        "attribution_rate": 1.0,
+        "unclaimed_pixels": 0,
+        "unclaimed_regions": [],
+        "claiming_layers": 32
+      },
+      "threshold": {
+        "attribution_min": 0.995
+      },
+      "failures": [],
+      "evidence": {
+        "foreground": "output/visual_test_gen_20261215/transparent.png",
+        "note": "轮廓来自 transparent.png，颜色源来自 original.png"
+      }
+    },
+    {
+      "id": "leak",
+      "title": "轮廓外泄漏",
+      "status": "PASS",
+      "measured": {
+        "total_layer_pixels": 274082,
+        "leak_pixels": 0,
+        "leak_ratio": 0.0,
+        "top": [
+          {
+            "layer": "hair_back",
+            "pixels": 10471,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          },
+          {
+            "layer": "hair_back_left",
+            "pixels": 10294,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          },
+          {
+            "layer": "face",
+            "pixels": 14494,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          },
+          {
+            "layer": "cheek",
+            "pixels": 1408,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          },
+          {
+            "layer": "eyes_left",
+            "pixels": 1017,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          },
+          {
+            "layer": "eyes_right",
+            "pixels": 1023,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          },
+          {
+            "layer": "tear_left",
+            "pixels": 824,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          },
+          {
+            "layer": "tear_right",
+            "pixels": 903,
+            "leak_pixels": 0,
+            "leak_ratio": 0.0
+          }
+        ]
+      },
+      "threshold": {
+        "leak_max_ratio": 0.05
+      },
+      "failures": [],
+      "evidence": {
+        "foreground": "output/visual_test_gen_20261215/transparent.png"
+      }
+    },
+    {
+      "id": "overlap",
+      "title": "真实重叠（实心像素）",
+      "status": "PASS",
+      "measured": {
+        "pairs_over_0.5pct": 54,
+        "undeclared_pairs": 11,
+        "top": [
+          {
+            "a": "cheek",
+            "b": "face",
+            "intersection_px": 1407,
+            "dup_ratio": 1.0,
+            "iou": 0.097075,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=cheek:face"
+          },
+          {
+            "a": "eyes_left",
+            "b": "face",
+            "intersection_px": 1017,
+            "dup_ratio": 1.0,
+            "iou": 0.070167,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=eyes_left:face"
+          },
+          {
+            "a": "eyes_right",
+            "b": "face",
+            "intersection_px": 1023,
+            "dup_ratio": 1.0,
+            "iou": 0.070581,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=eyes_right:face"
+          },
+          {
+            "a": "face",
+            "b": "mouth",
+            "intersection_px": 57,
+            "dup_ratio": 1.0,
+            "iou": 0.003933,
+            "declared": false,
+            "reason": null
+          },
+          {
+            "a": "face",
+            "b": "mouth_cavity",
+            "intersection_px": 26,
+            "dup_ratio": 1.0,
+            "iou": 0.001794,
+            "declared": true,
+            "reason": "合成层 mouth_cavity 与 face 的声明关系"
+          },
+          {
+            "a": "face",
+            "b": "nose",
+            "intersection_px": 89,
+            "dup_ratio": 1.0,
+            "iou": 0.00614,
+            "declared": false,
+            "reason": null
+          },
+          {
+            "a": "face",
+            "b": "tear_left",
+            "intersection_px": 824,
+            "dup_ratio": 1.0,
+            "iou": 0.056851,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=face:tear_left"
+          },
+          {
+            "a": "face",
+            "b": "tear_right",
+            "intersection_px": 903,
+            "dup_ratio": 1.0,
+            "iou": 0.062302,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=face:tear_right"
+          },
+          {
+            "a": "mouth",
+            "b": "mouth_cavity",
+            "intersection_px": 26,
+            "dup_ratio": 1.0,
+            "iou": 0.45614,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=mouth:mouth_cavity"
+          },
+          {
+            "a": "eyes_right",
+            "b": "hair_back_left",
+            "intersection_px": 998,
+            "dup_ratio": 0.975562,
+            "iou": 0.097138,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=eyes_right:hair_back_left"
+          }
+        ]
+      },
+      "threshold": {
+        "overlap_dup_max": 0.02,
+        "overlap_iou_max": 0.01,
+        "solid_alpha": 128
+      },
+      "failures": [],
+      "evidence": {
+        "declared_pairs": [
+          {
+            "a": "cheek",
+            "b": "face",
+            "intersection_px": 1407,
+            "dup_ratio": 1.0,
+            "iou": 0.097075,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=cheek:face"
+          },
+          {
+            "a": "eyes_left",
+            "b": "face",
+            "intersection_px": 1017,
+            "dup_ratio": 1.0,
+            "iou": 0.070167,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=eyes_left:face"
+          },
+          {
+            "a": "eyes_right",
+            "b": "face",
+            "intersection_px": 1023,
+            "dup_ratio": 1.0,
+            "iou": 0.070581,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=eyes_right:face"
+          },
+          {
+            "a": "face",
+            "b": "mouth_cavity",
+            "intersection_px": 26,
+            "dup_ratio": 1.0,
+            "iou": 0.001794,
+            "declared": true,
+            "reason": "合成层 mouth_cavity 与 face 的声明关系"
+          },
+          {
+            "a": "face",
+            "b": "tear_left",
+            "intersection_px": 824,
+            "dup_ratio": 1.0,
+            "iou": 0.056851,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=face:tear_left"
+          },
+          {
+            "a": "face",
+            "b": "tear_right",
+            "intersection_px": 903,
+            "dup_ratio": 1.0,
+            "iou": 0.062302,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=face:tear_right"
+          },
+          {
+            "a": "mouth",
+            "b": "mouth_cavity",
+            "intersection_px": 26,
+            "dup_ratio": 1.0,
+            "iou": 0.45614,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=mouth:mouth_cavity"
+          },
+          {
+            "a": "eyes_right",
+            "b": "hair_back_left",
+            "intersection_px": 998,
+            "dup_ratio": 0.975562,
+            "iou": 0.097138,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=eyes_right:hair_back_left"
+          },
+          {
+            "a": "hair_back",
+            "b": "tear_left",
+            "intersection_px": 802,
+            "dup_ratio": 0.973301,
+            "iou": 0.076849,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=hair_back:tear_left"
+          },
+          {
+            "a": "clothes_top",
+            "b": "collar",
+            "intersection_px": 2060,
+            "dup_ratio": 0.825982,
+            "iou": 0.055581,
+            "declared": true,
+            "reason": "配置声明 allowed_overlap_pairs=clothes_top:collar"
+          }
+        ]
+      },
+      "notes": [
+        "抗锯齿边缘（alpha < solid_alpha）不计入真实重叠"
+      ]
+    },
+    {
+      "id": "layer_order",
+      "title": "图层顺序",
+      "status": "PASS",
+      "measured": {
+        "order_source": "static",
+        "layers": 32,
+        "z": [
+          5,
+          10,
+          14,
+          16,
+          20,
+          21,
+          48,
+          49,
+          55,
+          61,
+          63,
+          68,
+          69,
+          70,
+          70,
+          70,
+          73,
+          74,
+          88,
+          89,
+          91,
+          95,
+          104,
+          105,
+          106,
+          107,
+          110,
+          111,
+          113,
+          114,
+          115,
+          116
+        ]
+      },
+      "threshold": {},
+      "failures": [],
+      "evidence": {
+        "draw_order": [
+          "hair_back",
+          "hair_back_left",
+          "face",
+          "cheek",
+          "eyes_left",
+          "eyes_right",
+          "tear_left",
+          "tear_right",
+          "hair_front",
+          "nose",
+          "mouth_cavity",
+          "mouth",
+          "neck",
+          "clothes_top",
+          "clothes_top_L",
+          "clothes_top_R",
+          "waistband",
+          "collar",
+          "hand_L",
+          "hand_R",
+          "skirt_inner",
+          "clothes_bottom",
+          "thigh_L",
+          "calf_L",
+          "thigh_R",
+          "calf_R",
+          "sock_L",
+          "sock_R",
+          "boot_L",
+          "boot_R",
+          "boot_cuff_L",
+          "boot_cuff_R"
+        ]
+      }
+    },
+    {
+      "id": "composite_xor",
+      "title": "拆层合成 XOR / 透底",
+      "status": "PASS",
+      "measured": {
+        "foreground_pixels": 240309,
+        "composite_visible_pixels": 240309,
+        "hole_pixels": 0,
+        "hole_ratio": 0.0,
+        "hole_regions": [],
+        "xor_pixels": 0,
+        "xor_ratio": 0.0,
+        "rgb": {
+          "enabled": true,
+          "comparable_pixels": 227745,
+          "mean_abs_diff": 0.0,
+          "p99_abs_diff": 0,
+          "mismatch_pixels": 0,
+          "mismatch_ratio": 0.0
+        }
+      },
+      "threshold": {
+        "hole_max_ratio": 0.002,
+        "hole_min_area_px": 64,
+        "composite_xor_max_ratio": 0.01,
+        "rgb_tolerance": 12,
+        "rgb_mismatch_max_ratio": 0.005
+      },
+      "failures": [],
+      "evidence": {
+        "foreground": "output/visual_test_gen_20261215/transparent.png"
+      },
+      "notes": [
+        "合成顺序来自 static（已核验）"
+      ]
+    },
+    {
+      "id": "quality_gate",
+      "title": "质量门缺陷",
+      "status": "PASS",
+      "measured": {
+        "hard_defects": 0,
+        "soft_defects": 0,
+        "defect_count": 0
+      },
+      "threshold": {
+        "max_soft_defects": 4
+      },
+      "failures": [],
+      "evidence": {
+        "hard": [],
+        "soft": [],
+        "manifest_claims": {
+          "rig_ready": false,
+          "quality_ready": false,
+          "order_source": "static"
+        }
+      },
+      "notes": [
+        "硬缺陷必须为 0；软缺陷按 max_soft_defects 汇总（默认与仓库既有门槛 4 对齐）"
+      ]
+    },
+    {
+      "id": "rig_structure",
+      "title": "骨骼层级完整性",
+      "status": "PASS",
+      "measured": {
+        "bones": 15,
+        "ids": 15
+      },
+      "threshold": {},
+      "failures": [],
+      "evidence": {
+        "rig": "output/acceptance_inputs/visual_test_gen_20261215/rig.json",
+        "sample_bones": [
+          "arm_forearm_L",
+          "arm_forearm_R",
+          "arm_upper_L",
+          "arm_upper_R",
+          "chest",
+          "head",
+          "leg_hip_L",
+          "leg_hip_R",
+          "neck",
+          "root",
+          "shin_L",
+          "shin_R",
+          "spine",
+          "thigh_L",
+          "thigh_R"
+        ]
+      }
+    },
+    {
+      "id": "bone_weights",
+      "title": "骨骼权重每行和为 1",
+      "status": "PASS",
+      "measured": {
+        "tables": 37,
+        "rows": 1112,
+        "bad_rows": 0,
+        "sum_min": 0.999999,
+        "sum_max": 1.000001,
+        "sum_mean": 1.0,
+        "negative_rows": 0,
+        "max_influences": 4,
+        "unresolved_bone_refs": 0
+      },
+      "threshold": {
+        "weight_sum_tolerance": 0.001,
+        "max_influences": 4
+      },
+      "failures": [],
+      "evidence": {
+        "rig": "output/acceptance_inputs/visual_test_gen_20261215/rig.json",
+        "tables": [
+          {
+            "table": "meshes[0]",
+            "rows": 12,
+            "vertex_count": 12,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[1]",
+            "rows": 12,
+            "vertex_count": 12,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[2]",
+            "rows": 16,
+            "vertex_count": 16,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[3]",
+            "rows": 25,
+            "vertex_count": 25,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[4]",
+            "rows": 9,
+            "vertex_count": 9,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[5]",
+            "rows": 9,
+            "vertex_count": 9,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[6]",
+            "rows": 25,
+            "vertex_count": 25,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[7]",
+            "rows": 25,
+            "vertex_count": 25,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[8]",
+            "rows": 42,
+            "vertex_count": 42,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[9]",
+            "rows": 9,
+            "vertex_count": 9,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[10]",
+            "rows": 9,
+            "vertex_count": 9,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[11]",
+            "rows": 9,
+            "vertex_count": 9,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[12]",
+            "rows": 12,
+            "vertex_count": 12,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[13]",
+            "rows": 30,
+            "vertex_count": 30,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[14]",
+            "rows": 39,
+            "vertex_count": 39,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[15]",
+            "rows": 42,
+            "vertex_count": 42,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[16]",
+            "rows": 35,
+            "vertex_count": 35,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[17]",
+            "rows": 45,
+            "vertex_count": 45,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[18]",
+            "rows": 25,
+            "vertex_count": 25,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[19]",
+            "rows": 28,
+            "vertex_count": 28,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[20]",
+            "rows": 20,
+            "vertex_count": 20,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[21]",
+            "rows": 21,
+            "vertex_count": 21,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[22]",
+            "rows": 72,
+            "vertex_count": 72,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[23]",
+            "rows": 250,
+            "vertex_count": 250,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[24]",
+            "rows": 16,
+            "vertex_count": 16,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[25]",
+            "rows": 16,
+            "vertex_count": 16,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[26]",
+            "rows": 16,
+            "vertex_count": 16,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[27]",
+            "rows": 16,
+            "vertex_count": 16,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[28]",
+            "rows": 25,
+            "vertex_count": 25,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[29]",
+            "rows": 48,
+            "vertex_count": 48,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[30]",
+            "rows": 48,
+            "vertex_count": 48,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[31]",
+            "rows": 16,
+            "vertex_count": 16,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[32]",
+            "rows": 16,
+            "vertex_count": 16,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[33]",
+            "rows": 25,
+            "vertex_count": 25,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[34]",
+            "rows": 25,
+            "vertex_count": 25,
+            "bad_rows": 0,
+            "sum_min": 0.999999,
+            "sum_max": 1.000001
+          },
+          {
+            "table": "meshes[35]",
+            "rows": 15,
+            "vertex_count": 15,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          },
+          {
+            "table": "meshes[36]",
+            "rows": 9,
+            "vertex_count": 9,
+            "bad_rows": 0,
+            "sum_min": 1.0,
+            "sum_max": 1.0
+          }
+        ],
+        "examples": []
+      },
+      "notes": [
+        "每行 = 一个顶点的权重影响列表；未声明的骨骼表不校验引用，只校验权重和"
+      ]
+    },
+    {
+      "id": "motion_contract",
+      "title": "动作文件契约",
+      "status": "PASS",
+      "measured": {
+        "motions": 7,
+        "groups": [
+          "all",
+          "arm_swing",
+          "dance",
+          "full",
+          "head_sway",
+          "idle",
+          "leg_walk"
+        ],
+        "curves": 119,
+        "unknown_parameter_curves": 0
+      },
+      "threshold": {},
+      "failures": [],
+      "evidence": {
+        "files": [
+          "output/acceptance_inputs/visual_test_gen_20261215/player/motions/idle.motion3.json",
+          "output/acceptance_inputs/visual_test_gen_20261215/player/motions/head_sway.motion3.json",
+          "output/acceptance_inputs/visual_test_gen_20261215/player/motions/arm_swing.motion3.json",
+          "output/acceptance_inputs/visual_test_gen_20261215/player/motions/leg_walk.motion3.json",
+          "output/acceptance_inputs/visual_test_gen_20261215/player/motions/all.motion3.json",
+          "output/acceptance_inputs/visual_test_gen_20261215/player/motions/full.motion3.json",
+          "output/acceptance_inputs/visual_test_gen_20261215/player/motions/dance.motion3.json"
+        ],
+        "parameter_ranges": 18
+      },
+      "notes": [
+        "未知参数在播放器里不会产生可见动作，按失败处理"
+      ]
+    },
+    {
+      "id": "motion_loop",
+      "title": "循环动作首尾跳变",
+      "status": "PASS",
+      "measured": {
+        "looping_motions": 7,
+        "curves": 119,
+        "max_jump": 0.0,
+        "worst": [
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamAngleX",
+            "first": 0.0,
+            "last": -0.0,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          },
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamAngleY",
+            "first": 2.4,
+            "last": 2.4,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          },
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamAngleZ",
+            "first": 0.0,
+            "last": -0.0,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          },
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamArmForearmL",
+            "first": 1.46946,
+            "last": 1.46946,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          },
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamArmForearmR",
+            "first": -1.46946,
+            "last": -1.46946,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          },
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamArmL",
+            "first": 0.0,
+            "last": -0.0,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          },
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamArmR",
+            "first": 0.0,
+            "last": 0.0,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          },
+          {
+            "motion": "idle.motion3.json",
+            "curve": "ParamBodyAngleZ",
+            "first": 0.0,
+            "last": 0.0,
+            "delta": 0.0,
+            "normalized": 0.0,
+            "range_source": "model"
+          }
+        ]
+      },
+      "threshold": {
+        "loop_jump_max": 0.02
+      },
+      "failures": [],
+      "evidence": {},
+      "notes": [
+        "归一化使用模型参数区间；缺失时退化为动作观测区间，见 range_source"
+      ]
+    },
+    {
+      "id": "motion_switch",
+      "title": "动作切换无跳变",
+      "status": "PASS",
+      "measured": {
+        "motions": 7,
+        "pairs": 42,
+        "max_frame_jump": 0.05868,
+        "worst": [
+          {
+            "from": "idle",
+            "to": "head_sway",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05868,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.5
+          },
+          {
+            "from": "arm_swing",
+            "to": "head_sway",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05868,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.5
+          },
+          {
+            "from": "leg_walk",
+            "to": "head_sway",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05868,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.5
+          },
+          {
+            "from": "all",
+            "to": "head_sway",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05868,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.5
+          },
+          {
+            "from": "full",
+            "to": "head_sway",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05868,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.5
+          },
+          {
+            "from": "dance",
+            "to": "head_sway",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05868,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.55345
+          },
+          {
+            "from": "idle",
+            "to": "all",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05287,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.22042
+          },
+          {
+            "from": "idle",
+            "to": "full",
+            "curve": "ParamAngleZ",
+            "frame": 6,
+            "normalized": 0.05287,
+            "range_source": "model",
+            "raw_jump_without_crossfade": 0.33333
+          }
+        ],
+        "intra_motion_worst": []
+      },
+      "threshold": {
+        "switch_jump_max": 0.1,
+        "crossfade_seconds": 0.25,
+        "motion_fps": 60.0,
+        "switch_at_fraction": 1.0
+      },
+      "failures": [],
+      "evidence": {
+        "order": [
+          "idle",
+          "head_sway",
+          "arm_swing",
+          "leg_walk",
+          "all",
+          "full",
+          "dance"
+        ],
+        "crossfade_seconds": 0.25,
+        "fps": 60.0,
+        "switch_at_fraction": 1.0
+      },
+      "notes": [
+        "按播放器 updateMotion 的交叉淡化语义逐帧模拟；不是浏览器渲染实测"
+      ]
+    },
+    {
+      "id": "fps",
+      "title": "网页运动测试 FPS",
+      "status": "PASS",
+      "measured": {
+        "frames": 358,
+        "duration_ms": 6183.1,
+        "average_fps": 57.738,
+        "p50_frame_ms": 16.7,
+        "p95_frame_ms": 16.8,
+        "p99_frame_ms": 33.344,
+        "max_frame_ms": 50.0,
+        "jank_frames": 4,
+        "jank_ratio": 0.0112,
+        "worst_1s_fps": 56.0,
+        "non_increasing_intervals": 0,
+        "target_fps": 60.0
+      },
+      "threshold": {
+        "fps_min": 30.0,
+        "fps_p95_frame_ms": 50.0,
+        "jank_ratio_max": 0.1,
+        "target_fps": 60
+      },
+      "failures": [],
+      "evidence": {
+        "path": "docs/audit/evidence/20261219-sleeve-wave/fps_ai.json",
+        "summary_fps": null
+      },
+      "notes": [
+        "目标帧率来自日志 targetFps，缺省用配置 target_fps"
+      ]
+    }
+  ],
+  "evidence": {
+    "layer_set": {
+      "root": "output/visual_test_gen_20261215/layers_self_split",
+      "canvas": [
+        900,
+        1600
+      ],
+      "layers": [
+        "hair_back",
+        "hair_back_left",
+        "face",
+        "cheek",
+        "eyes_left",
+        "eyes_right",
+        "tear_left",
+        "tear_right",
+        "hair_front",
+        "nose",
+        "mouth_cavity",
+        "mouth",
+        "neck",
+        "clothes_top",
+        "clothes_top_L",
+        "clothes_top_R",
+        "waistband",
+        "collar",
+        "hand_L",
+        "hand_R",
+        "skirt_inner",
+        "clothes_bottom",
+        "thigh_L",
+        "calf_L",
+        "thigh_R",
+        "calf_R",
+        "sock_L",
+        "sock_R",
+        "boot_L",
+        "boot_R",
+        "boot_cuff_L",
+        "boot_cuff_R"
+      ],
+      "files": {
+        "hair_back": "output/visual_test_gen_20261215/layers_self_split/hair_back.png",
+        "hair_back_left": "output/visual_test_gen_20261215/layers_self_split/hair_back_left.png",
+        "face": "output/visual_test_gen_20261215/layers_self_split/face.png",
+        "cheek": "output/visual_test_gen_20261215/layers_self_split/cheek.png",
+        "eyes_left": "output/visual_test_gen_20261215/layers_self_split/eyes_left.png",
+        "eyes_right": "output/visual_test_gen_20261215/layers_self_split/eyes_right.png",
+        "tear_left": "output/visual_test_gen_20261215/layers_self_split/tear_left.png",
+        "tear_right": "output/visual_test_gen_20261215/layers_self_split/tear_right.png",
+        "hair_front": "output/visual_test_gen_20261215/layers_self_split/hair_front.png",
+        "nose": "output/visual_test_gen_20261215/layers_self_split/nose.png",
+        "mouth_cavity": "output/visual_test_gen_20261215/layers_self_split/mouth_cavity.png",
+        "mouth": "output/visual_test_gen_20261215/layers_self_split/mouth.png",
+        "neck": "output/visual_test_gen_20261215/layers_self_split/neck.png",
+        "clothes_top": "output/visual_test_gen_20261215/layers_self_split/clothes_top.png",
+        "clothes_top_L": "output/visual_test_gen_20261215/layers_self_split/clothes_top_L.png",
+        "clothes_top_R": "output/visual_test_gen_20261215/layers_self_split/clothes_top_R.png",
+        "waistband": "output/visual_test_gen_20261215/layers_self_split/waistband.png",
+        "collar": "output/visual_test_gen_20261215/layers_self_split/collar.png",
+        "hand_L": "output/visual_test_gen_20261215/layers_self_split/hand_L.png",
+        "hand_R": "output/visual_test_gen_20261215/layers_self_split/hand_R.png",
+        "skirt_inner": "output/visual_test_gen_20261215/layers_self_split/skirt_inner.png",
+        "clothes_bottom": "output/visual_test_gen_20261215/layers_self_split/clothes_bottom.png",
+        "thigh_L": "output/visual_test_gen_20261215/layers_self_split/thigh_L.png",
+        "calf_L": "output/visual_test_gen_20261215/layers_self_split/calf_L.png",
+        "thigh_R": "output/visual_test_gen_20261215/layers_self_split/thigh_R.png",
+        "calf_R": "output/visual_test_gen_20261215/layers_self_split/calf_R.png",
+        "sock_L": "output/visual_test_gen_20261215/layers_self_split/sock_L.png",
+        "sock_R": "output/visual_test_gen_20261215/layers_self_split/sock_R.png",
+        "boot_L": "output/visual_test_gen_20261215/layers_self_split/boot_L.png",
+        "boot_R": "output/visual_test_gen_20261215/layers_self_split/boot_R.png",
+        "boot_cuff_L": "output/visual_test_gen_20261215/layers_self_split/boot_cuff_L.png",
+        "boot_cuff_R": "output/visual_test_gen_20261215/layers_self_split/boot_cuff_R.png"
+      },
+      "order_source": "static",
+      "order_verified": true,
+      "warnings": [],
+      "manifest": "output/visual_test_gen_20261215/layers_self_split/layer_manifest.json"
+    },
+    "foreground": {
+      "path": "output/visual_test_gen_20261215/transparent.png",
+      "note": "轮廓来自 transparent.png，颜色源来自 original.png"
+    },
+    "rig": {
+      "path": "output/acceptance_inputs/visual_test_gen_20261215/rig.json",
+      "notes": [],
+      "kind": "json"
+    },
+    "motions": {
+      "count": 7,
+      "files": [
+        "output/acceptance_inputs/visual_test_gen_20261215/player/motions/idle.motion3.json",
+        "output/acceptance_inputs/visual_test_gen_20261215/player/motions/head_sway.motion3.json",
+        "output/acceptance_inputs/visual_test_gen_20261215/player/motions/arm_swing.motion3.json",
+        "output/acceptance_inputs/visual_test_gen_20261215/player/motions/leg_walk.motion3.json",
+        "output/acceptance_inputs/visual_test_gen_20261215/player/motions/all.motion3.json",
+        "output/acceptance_inputs/visual_test_gen_20261215/player/motions/full.motion3.json",
+        "output/acceptance_inputs/visual_test_gen_20261215/player/motions/dance.motion3.json"
+      ],
+      "notes": [],
+      "parameter_ranges": 18
+    },
+    "fps": {
+      "path": "docs/audit/evidence/20261219-sleeve-wave/fps_ai.json",
+      "notes": []
+    }
+  },
+  "limitations": [
+    "只验收静止姿态的像素关系、权重表、动作曲线和导出帧时间；不替代官方 Cubism Core 逐像素与宿主验收。",
+    "没有前景/源图时，归属率、泄漏、合成 XOR 为 BLOCKED；没有权重、动作或帧时间时对应检查为 BLOCKED，脚本不会默认 PASS。",
+    "rig.json 不是仓库既有格式：脚本兼容常见 bones/meshes/weights 布局；bindings.json 不含蒙皮权重，只能做结构检查。",
+    "重叠豁免依据 amodal/合成层/静止不可见层/manifest passed 关节；豁免项会逐条列出，仍可人工复核。",
+    "动作切换是曲线级模拟（按播放器 updateMotion 语义），不是浏览器逐帧渲染截图；FPS 只统计提供的日志。",
+    "阈值默认值是可解释的起点，可按项目规范用 --config 覆盖；更换阈值必须记录。",
+    "脚本不重新生成素材、不改分层算法、不修改仓库业务代码。"
+  ]
+}

@@ -354,8 +354,12 @@
     };
 
     // ---- 挥手 ----
+    // 只对"袖子独立成层"的素材启用（AI 立绘：capabilities.wave=true）。合成测试
+    // 素材的手臂是独立矩形、没有袖子可拆，75° 时肩部开口是真实可见的腋下开口
+    // （见 EXECUTION_LOG 2026-12-19），不启用 wave。
     const wave = VIDEO.wave;
-    if (t >= wave.start && t <= wave.end) {
+    const waveEnabled = !rig.capabilities || rig.capabilities.wave !== false;
+    if (waveEnabled && t >= wave.start && t <= wave.end) {
       let up;   // 0 = 静止，1 = 完全抬起；抬/放两段都用余弦缓动
       if (t < wave.raiseEnd) {
         up = 0.5 - 0.5 * Math.cos(Math.PI * (t - wave.start) / (wave.raiseEnd - wave.start));
@@ -560,10 +564,13 @@
    * 多留 1px 才让外扩真正有内容；源/目标用同一套坐标，1px 余量不会错位。
    */
   function cellSourceRect(img, xs, ys) {
-    const sx0 = Math.max(0, Math.floor(Math.min(xs[0], xs[1], xs[2])) - 1);
-    const sy0 = Math.max(0, Math.floor(Math.min(ys[0], ys[1], ys[2])) - 1);
-    const sx1 = Math.min(img.width, Math.ceil(Math.max(xs[0], xs[1], xs[2])) + 1);
-    const sy1 = Math.min(img.height, Math.ceil(Math.max(ys[0], ys[1], ys[2])) + 1);
+    // 取**全部**角点：四边形 4 个角（s00/s10/s11/s01）逐个参与包围盒；只取前
+    // 3 个点在斜交的自定义网格（袖子）上会漏掉第 4 个角，源矩形被截掉一块，
+    // 格边露出一条 1~2px 的透明缝/灰线。
+    const sx0 = Math.max(0, Math.floor(Math.min(...xs)) - 1);
+    const sy0 = Math.max(0, Math.floor(Math.min(...ys)) - 1);
+    const sx1 = Math.min(img.width, Math.ceil(Math.max(...xs)) + 1);
+    const sy1 = Math.min(img.height, Math.ceil(Math.max(...ys)) + 1);
     return [sx0, sy0, sx1, sy1];
   }
 
@@ -696,10 +703,15 @@
         const k00 = j * (cols + 1) + i;
         const k10 = k00 + 1;
         const k11 = k10 + cols + 1;
-        const u0 = us[k00];
-        const u1 = us[k10];
-        const v0 = vs[k00];
-        const v1 = vs[k11];
+        const k01 = k00 + cols + 1;
+        // 四个角各自的源坐标必须逐顶点取（不是"矩形四角"）：袖子这类自定义
+        // 网格的顶点行列是斜交的（沿袖窿切线对齐），用 (u0,v0)-(u1,v1) 矩形
+        // 会按错误对应关系贴图，静止姿态就把袖子画歪、露出袖口灰边。规则网格
+        // 下 us/vs 在行列方向线性，逐顶点取与旧写法完全等价。
+        const s00 = [us[k00], vs[k00]];
+        const s10 = [us[k10], vs[k10]];
+        const s11 = [us[k11], vs[k11]];
+        const s01 = [us[k01], vs[k01]];
         // 只有 4 个角仍是平行四边形时，才能用 (s00,s10,s01) 三点仿射一次画完：
         // 此时 d11 落在仿射映射内，内容覆盖与裁剪路径一致。LBS 跨权重带的格子会
         // 被拉成梯形，第 4 个角跑到仿射映射之外，那块就拿不到纹理，露出背景
@@ -707,10 +719,10 @@
         // 这种格子退回两个三角形各画一次：每个三角形都严格仿射，不会漏。
         const skew = Math.hypot(p0[0] + p2[0] - p1[0] - p3[0], p0[1] + p2[1] - p1[1] - p3[1]) / 2;
         if (skew * (state.renderScale || 1) > 0.2) {
-          drawTriangle(img, [u0, v0], [u1, v0], [u1, v1], p0, p1, p2);
-          drawTriangle(img, [u0, v0], [u1, v1], [u0, v1], p0, p2, p3);
+          drawTriangle(img, s00, s10, s11, p0, p1, p2);
+          drawTriangle(img, s00, s11, s01, p0, p2, p3);
         } else {
-          drawQuad(img, [u0, v0], [u1, v0], [u1, v1], [u0, v1], p0, p1, p2, p3);
+          drawQuad(img, s00, s10, s11, s01, p0, p1, p2, p3);
         }
 
         if (state.showGrid) {
@@ -1726,6 +1738,7 @@
         blinks: VIDEO.blinks,
         wave: VIDEO.wave,
         turn: VIDEO.turn,
+        capabilities: rig.capabilities || null,
         background: 'linear-gradient(#fbf7f3 → #f0f4fa → #e2eaf5)',
       },
       /** 渲染第 index 帧（0..frames-1），返回该帧姿态读数。 */
