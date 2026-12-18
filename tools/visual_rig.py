@@ -111,7 +111,7 @@ SPLIT = {
 #: 避免"文档写 0.5s、代码写 0.35s"这种漂移。
 DESIGN_SPEC: Dict[str, object] = {
     "container": {"duration_s": 12.0, "fps": 30, "switch_fade_s": 0.5},
-    "bone_count": 13,
+    "bone_count": 15,
     "root_level_rotation": {
         "bones": sorted(ROOT_LEVEL_BONES),
         "rule": "ArmRotation/LegRotation 是根级 rotation，不继承 BodySway；"
@@ -333,6 +333,14 @@ SEAM_REFINE_BONES = ("root", "thigh_L", "thigh_R",
                      # 补一圈 28px 网格，权重过渡才有顶点可落。
                      "neck", "shin_L", "shin_R")
 SEAM_CELL_PX = 28.0
+
+#: 手臂段网格边长（px）：抬臂 75° 时肘/肩位移场在格内的插值误差按 h² 增长，
+#: 实测 28px → 4.4px 的假缝、18px → 1px 以内；手臂层面积小，加密代价可控。
+ARM_CELL_PX = 18.0
+
+#: 关节附近网格的加密上限（px）：抬臂 75° 时肘部离转轴只有几十像素，位移场在格内的
+#: **线性插值误差**约为 (θ²/R)·h²/8。实测 28px 就够（肘缝 0.0px），再细只会拖 FPS，
+#: 所以手臂/胸颈都回到 SEAM_CELL_PX，不做单独加密。
 
 HIP_STRIP_PX = 0.0  # 实测无效（胯缝配对多数远离髋枢轴，带没盖住），见审计日志  # 实测开启只会让 hip_L 从 2.79 涨到 3.31（原因见审计日志）
 
@@ -1688,6 +1696,196 @@ def smooth_seam_weights(rig_layers: List[Dict[str, object]], radius: float = 60.
             "hip_rigid_strip_vertices": strip_stats}
 
 
+#: 肢体层里"离主体很远"的碎片：面积占比上限与最小间距（px）。
+#: 背景：AI 素材的 ``hand_l_upper`` 层除了手臂，还吃到 7 块贴着发丝的碎片
+#: （68~125px，在头发轮廓上）。静止看不出（被 hair_front 盖住），一抬臂整片
+#: 碎片跟着手臂飞走，肩缝直接从 0.67px 顶到 14.27px —— 那不是蒙皮撕裂，是
+#: **像素归属错**。碎片不该跟着肢体骨走，应交给覆盖该处的邻层骨骼。
+STRAY_AREA_RATIO = 0.08
+STRAY_MIN_GAP_PX = 0.8 * CELL_PX
+
+
+def split_stray_components(visible: np.ndarray, masks: Dict[str, np.ndarray],
+                           own_name: str, mid_x: float,
+                           own_key: Optional[str] = None,
+                           head_layers: Sequence[str] = ()) -> List[Tuple[np.ndarray, str]]:
+    """把肢体层里"离主体很远"的碎片剥出来，返回 [(碎片掩码, 邻层骨骼)]。
+
+    判据全是几何的：面积 < ``STRAY_AREA_RATIO`` × 本层、到主体最近距离
+    ≥ ``STRAY_MIN_GAP_PX``。邻层骨骼取"碎片质心处最近的另一层"的归属骨骼——
+    发丝旁的碎片交给头发层（head），裙摆旁的交给裙摆层（root），不猜语义。
+    """
+    import cv2
+
+    num, labels, stats, _centroids = cv2.connectedComponentsWithStats(
+        visible.astype(np.uint8), 8)
+    if num <= 2:
+        return []
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    main = 1 + int(np.argmax(areas))
+    main_area = int(areas.max())
+    main_mask = labels == main
+    others = np.zeros_like(visible)
+    for name, mask in masks.items():
+        if name != (own_key or own_name):
+            others |= mask
+    if not others.any():
+        return []
+    from scipy import ndimage
+
+    dist_main = ndimage.distance_transform_edt(~main_mask)
+    dist_other, inds = ndimage.distance_transform_edt(~others, return_indices=True)
+    out: List[Tuple[np.ndarray, str]] = []
+    for comp in range(1, num):
+        if comp == main:
+            continue
+        area = int(stats[comp, cv2.CC_STAT_AREA])
+        if area > STRAY_AREA_RATIO * max(1, main_area) or area < 24:
+            continue
+        comp_mask = labels == comp
+        if float(dist_main[comp_mask].min()) < STRAY_MIN_GAP_PX:
+            continue
+        # 碎片质心处最近的另一层 -> 骨骼
+        ys, xs = np.nonzero(comp_mask)
+        cy, cx = int(round(ys.mean())), int(round(xs.mean()))
+        ny, nx = int(inds[0][cy, cx]), int(inds[1][cy, cx])
+        if float(dist_other[cy, cx]) > 3.0 * CELL_PX:
+            continue
+        names = [n for n, m in masks.items() if m[ny, nx]]
+        if not names:
+            continue
+        # 贴着头发轮廓的碎片优先归给 head：这些像素本来就是发丝边缘，归到衬衫
+        # （最近的层是衣服）会把衬衫的包围盒撑大，网格变粗、肩缝反而变差。
+        head_mask = np.zeros_like(visible)
+        for n, m in masks.items():
+            if n in head_layers:
+                head_mask |= m
+        from scipy import ndimage as _nd
+        near_head = bool(_nd.binary_dilation(head_mask, iterations=12)[ys, xs].any())
+        own_cx = float(xs.mean())
+        bone, _parent = resolve_bone(names[0], own_cx, mid_x)
+        if near_head:
+            bone = "head"
+        out.append((comp_mask, bone))
+    return out
+
+
+#: 肘部"矫正权重带"：接缝两侧共用同一个几何权重场，缝上两行才可能相等。
+#:
+#: 诊断：仅靠跨层平滑时，上臂层在肘部带 chest .17、前臂层带 chest .06~.17，两行
+#: 的"跟臂份额"差 0.1，75° 抬臂在 100px 力臂上就是 10px 的开缝。
+#: 带内按到接缝的有符号距离线性混合（缝上 t=0.5，两层都是各半），带外一律不碰。
+CORRECTION_BAND_PX = 44.0
+
+#: 矫正带的作用半径（相对"肩到肘"的距离倍率），超出关节邻域不参与。
+CORRECTION_ZONE = 0.55
+
+
+def apply_correction_bands(rig_layers: List[Dict[str, object]], out_dir: Path,
+                           canvas: Tuple[int, int],
+                           pivots: Dict[str, Tuple[float, float]]) -> Dict[str, object]:
+    """在肘部铺"共享权重场"（见 ``CORRECTION_BAND_PX``）。
+
+    只改权重，不动像素、不动枢轴；带外一个顶点都不碰。
+
+    肩窝**不做**权重带：手臂是刚性肢体，把它靠近缝的一段拌到胸/肩骨上，上臂在
+    45°/75° 会明显变"橡皮管"（条带证据里能直接看到波浪边）。肩缝的成因是静止时
+    手臂画在躯干旁边、抬臂后手臂离开袖口，属于叠压关系的正常相对位移，不是撕裂；
+    实测内部空洞 0px、新增透明 0px。
+    """
+    from scipy.spatial import cKDTree
+
+    shape = (int(canvas[1]), int(canvas[0]))
+    bone_mask = _bone_union_masks(rig_layers, out_dir, shape)
+    # 带宽按画布长边缩放：44px 在 900×1600 上是"肘窝"，在 600×900 的合成素材上
+    # 已经盖住大半条前臂，静止姿态的 ±2° 臂摆会被放大成假缝。
+    band_scale = float(np.clip(max(canvas) / 1600.0, 0.55, 1.0))
+    band = CORRECTION_BAND_PX * band_scale
+    stats: Dict[str, object] = {"band_px": round(band, 1), "band_scale": round(band_scale, 3)}
+
+    def _joint_points(parent_mask: np.ndarray, child_mask: np.ndarray,
+                      pivot: Tuple[float, float], radius: float) -> np.ndarray:
+        """接缝像素集合：父/子掩码的接触点，只取关节半径内的。"""
+        import cv2
+
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        contact = (cv2.dilate(child_mask.astype(np.uint8), kernel).astype(bool)
+                   & parent_mask)
+        ys, xs = np.nonzero(contact)
+        if ys.size == 0:
+            return np.zeros((0, 2))
+        keep = np.hypot(xs - pivot[0], ys - pivot[1]) <= radius
+        return np.stack([xs[keep], ys[keep]], axis=1).astype(float)
+
+    for side in ("L", "R"):
+        upper = f"arm_upper_{side}"
+        fore = f"arm_forearm_{side}"
+        if upper not in bone_mask or fore not in bone_mask:
+            stats[f"elbow_{side}"] = {"absent": True}
+            continue
+        shoulder_p = pivots.get(upper)
+        elbow_p = pivots.get(fore)
+        if shoulder_p is None or elbow_p is None:
+            stats[f"elbow_{side}"] = {"absent": True}
+            continue
+        arm_len = max(1.0, math.hypot(elbow_p[0] - shoulder_p[0],
+                                      elbow_p[1] - shoulder_p[1]))
+        zone = CORRECTION_ZONE * arm_len
+        points = _joint_points(bone_mask[upper], bone_mask[fore], elbow_p, zone)
+        if len(points) == 0:
+            stats[f"elbow_{side}"] = {"joints": 0}
+            continue
+        tree = cKDTree(points)
+        touched = 0
+        max_shift = 0.0
+        for layer in rig_layers:
+            own = str(layer["assigned_bone"])
+            if own not in (upper, fore):
+                continue
+            sign = 1.0 if own == fore else -1.0
+            box = layer["box"]
+            cols, rows = int(layer["cols"]), int(layer["rows"])
+            x0, y0, x1, y1 = (float(v) for v in box)
+            names = list(layer["bones"])
+            weights = np.asarray(layer["weights"], dtype=float)
+            if weights.ndim != 2:
+                continue
+            extra = [k for k in (upper, fore) if k not in names]
+            if extra:
+                names = names + extra
+                weights = np.concatenate(
+                    [weights, np.zeros((weights.shape[0], len(extra)))], axis=1)
+            col = {k: i for i, k in enumerate(names)}
+            vi = 0
+            for j in range(rows + 1):
+                vy = y0 + (y1 - y0) * (j / rows)
+                for i in range(cols + 1):
+                    vx = x0 + (x1 - x0) * (i / cols)
+                    if math.hypot(vx - elbow_p[0], vy - elbow_p[1]) > zone:
+                        vi += 1
+                        continue
+                    dist, _idx = tree.query((vx, vy))
+                    if dist > 0.5 * band:
+                        vi += 1
+                        continue
+                    t = min(1.0, max(0.0, 0.5 + sign * float(dist) / band))
+                    row = {fore: t, upper: 1.0 - t}
+                    row = {k: v for k, v in row.items() if v > 1e-6}
+                    shift = max((abs(row.get(k, 0.0) - weights[vi, col[k]])
+                                 for k in set(row) | set(names)), default=0.0)
+                    max_shift = max(max_shift, shift)
+                    weights[vi, :] = 0.0
+                    for k, value in row.items():
+                        weights[vi, col[k]] = value
+                    touched += 1
+                    vi += 1
+            layer["bones"] = names
+            layer["weights"] = weights.tolist()
+        stats[f"elbow_{side}"] = {"joints": int(len(points)), "vertices": touched,
+                                  "max_weight_shift": round(max_shift, 4)}
+    return stats
+
+
 def build_rig(
     layers: Sequence[Dict[str, object]],
     canvas: Tuple[int, int],
@@ -1723,6 +1921,20 @@ def build_rig(
     joints = layout["joints"]
 
     rig_layers: List[Dict[str, object]] = []
+    pending_frag: Dict[str, np.ndarray] = {}
+    # 哪些源层最终会绑到 head（发/脸/五官）：碎片归位时用来判"贴着头发"
+    head_names = []
+    for name_p, mask_p in masks.items():
+        ys_p, xs_p = np.nonzero(mask_p)
+        if ys_p.size == 0:
+            continue
+        bone_p, _ = resolve_bone(name_p, float(xs_p.mean()), float(BASE_MID_X))
+        if bone_p == "head":
+            head_names.append(name_p)
+    # 合成图：碎片并层时要从这里取像素（碎片来自别的源层，宿主层 PNG 里没有）
+    composite_path = Path(out_dir) / "transparent.png"
+    composite = (Image.open(composite_path).convert("RGBA")
+                 if composite_path.is_file() else None)
     for layer in layers:
         name = str(layer.get("name") or "")
         path = Path(str(layer.get("path") or ""))
@@ -1739,6 +1951,45 @@ def build_rig(
             ys, xs = np.nonzero(visible)
             x_center = float(xs.mean())
             bone, parent = resolve_bone(name, x_center, mid_x)
+
+            def _emit(sub_name: str, mask: np.ndarray, sub_bone: str,
+                      sub_parent: Optional[str]) -> None:
+                src_img = image
+                """落盘一层；肢体段先剥掉"离主体很远"的碎片（见 split_stray_components）。
+
+                碎片在静止时被上层盖住、看不出来，一抬臂就整片跟着肢体飞走：
+                AI 素材的上臂层吃到 7 块发丝碎片，75° 时肩缝从 0.67px 顶到 14.27px。
+                """
+                if sub_bone.startswith(("arm_upper_", "arm_forearm_", "thigh_", "shin_")):
+                    strays = split_stray_components(mask, masks, sub_name, mid_x,
+                                                    own_key=name, head_layers=head_names)
+                    if strays:
+                        # 碎片**不单独成层**：多一个图层就多一轮 clip+drawImage，
+                        # 7 块碎片把浏览器实测从 59fps 拉到 38fps。并回同骨骼的宿主层
+                        # 即可——像素归属不变，绑定也正确，只是不再是一个独立图层。
+                        for frag, frag_bone in strays:
+                            pending_frag[frag_bone] = (pending_frag[frag_bone] | frag
+                                                       if frag_bone in pending_frag else frag)
+                        mask = mask & ~np.any(np.stack([m for m, _ in strays]), axis=0)
+                        if not mask.any():
+                            return
+                if sub_bone in pending_frag:
+                    frag_mask = pending_frag.pop(sub_bone)
+                    mask = mask | frag_mask
+                    # 碎片像素来自**它自己的源层**（上臂层），宿主层的 PNG 里没有这些
+                    # 像素。合并时把它们从合成图取过来，否则并层会把它们变成全透明。
+                    if composite is not None:
+                        arr = np.array(src_img.convert("RGBA"))
+                        comp = np.array(composite)
+                        arr[frag_mask] = comp[frag_mask]
+                        src_img = Image.fromarray(arr, "RGBA")
+                sub, box = _crop(src_img, mask)
+                fname = f"{len(rig_layers):03d}_{sub_name}.png"
+                sub.save(layer_dir / fname)
+                rig_layers.append(_layer_entry(
+                    mesher, fname, sub_name, box, sub_bone, sub_parent,
+                    weight_anchors, mask))
+
             # 跨关节的层（长袜、袖口、被并成一整条的手臂）按关节再切一刀：
             # 整层绑到小腿时，袜口那一段会跟着小腿转，而它底下的 thigh 层不转，
             # 关节处就会被拉开（实测跨过膝盖的长袜让 knee 裂缝到 2.1px）。
@@ -1776,19 +2027,9 @@ def build_rig(
                     if not mask.any():
                         continue
                     sub_bone = parent_bone if suffix == "_upper" else bone
-                    sub, box = _crop(image, mask)
-                    sub_name = f"{raw}{suffix}"
-                    fname = f"{len(rig_layers):03d}_{sub_name}.png"
-                    sub.save(layer_dir / fname)
-                    rig_layers.append(_layer_entry(
-                        mesher, fname, sub_name, box, sub_bone,
-                        PARENT.get(sub_bone), weight_anchors, mask))
+                    _emit(f"{raw}{suffix}", mask, sub_bone, PARENT.get(sub_bone))
                 continue
-            sub, box = _crop(image, visible)
-            fname = f"{len(rig_layers):03d}_{raw}.png"
-            sub.save(layer_dir / fname)
-            rig_layers.append(_layer_entry(
-                mesher, fname, name, box, bone, parent, weight_anchors, visible))
+            _emit(raw, visible, bone, parent)
             continue
 
         joint_key = spec.get("joint")
@@ -1813,11 +2054,22 @@ def build_rig(
                 bone, parent = resolve_bone(
                     f"{sub_name}", x_center, mid_x) if split_y is None else _split_bone(
                         raw, anat, suffix)
-                sub, box = _crop(image, mask)
+                sub, box = _crop(src_img, mask)
                 fname = f"{len(rig_layers):03d}_{sub_name}.png"
                 sub.save(layer_dir / fname)
                 rig_layers.append(_layer_entry(
                     mesher, fname, sub_name, box, bone, parent, weight_anchors, mask))
+
+    # 碎片没等到宿主骨骼的层（该骨骼在本素材里没有别的层）：单独落一层，别丢像素
+    for frag_bone, frag_mask in list(pending_frag.items()):
+        if not frag_mask.any() or composite is None:
+            continue
+        sub, box = _crop(composite, frag_mask)
+        fname = f"{len(rig_layers):03d}_frag_{frag_bone}.png"
+        sub.save(layer_dir / fname)
+        rig_layers.append(_layer_entry(mesher, fname, f"frag_{frag_bone}", box, frag_bone,
+                                       PARENT.get(frag_bone), weight_anchors, frag_mask))
+    pending_frag.clear()
 
     # ---- 手臂/腿的旋转中心夹回自己的网格（改语义，不改权重）----
     _assign_rotation_centers(layout["bones"], rig_layers)
@@ -1844,11 +2096,14 @@ def build_rig(
     smoothing = smooth_seam_weights(rig_layers, radius=smooth_radius,
                                    iterations=4, lam=0.6,
                                    pivots=bone_positions)
+    # ---- 肩窝/肘部矫正权重带（接缝两侧共用一个几何权重场）----
+    correction = apply_correction_bands(rig_layers, out_dir, canvas, bone_positions)
     # 定向 glue：按接缝口径的像素对做权重平均（见 _seam_vertex_pairs）
     seam_pairs = _seam_vertex_pairs(rig_layers, masks, canvas)
     glue_info = (glue_seam_strip(rig_layers, masks, canvas) if TARGETED_GLUE
                  else {"links": 0, "updated_last_pass": 0, "disabled": True})
     smoothing = {**smoothing, "seam_glue": glue_info,
+                 "correction_bands": correction,
                  "seam_pair_counts": {s["joint"]: len(s["pairs"]) for s in seam_pairs}}
     param_layer_map = {
         name: {**spec, "layers": _layer_targets(spec["prefixes"])}
@@ -2126,11 +2381,14 @@ def _pixel_displacement(layer: Dict[str, object], rest: np.ndarray, posed: np.nd
     i2 = i0 + cols + 2
     i3 = i0 + cols + 1
     # 三角形 1: (i0,i1,i2) 覆盖 u>=v；三角形 2: (i0,i2,i3) 覆盖 u<v
+    # 三角形 2 的重心坐标是 λ(i0)=1-v、λ(i2)=u、λ(i3)=v-u —— 早先把 i2/i3 的权重
+    # 写反了，`u<v` 的那半格子会把位移摊到对角点，旋转一大就凭空多出几 px 的缝
+    # （75° 抬臂时肘部实测 8px 全是这个假读数，与蒙皮无关）。
     upper = u >= v
     w0 = np.where(upper, 1.0 - u, 1.0 - v)
     w1 = np.where(upper, u - v, 0.0)
-    w2 = np.where(upper, v, v - u)
-    w3 = np.where(upper, 0.0, u)
+    w2 = np.where(upper, v, u)
+    w3 = np.where(upper, 0.0, v - u)
     out = np.zeros((len(xs), 2), dtype=float)
     for idx, w in ((i0, w0), (i1, w1), (i2, w2), (i3, w3)):
         sel = w > 0
@@ -2284,6 +2542,152 @@ def _bone_points(rig: Dict[str, object], mats: Dict[str, Sequence[float]]
     return out
 
 
+class SeamRuler:
+    """关节接缝尺子：相邻骨骼层的接触像素对 + 姿态下的法向开口。
+
+    抽成独立对象是因为它不止服务 ``evaluate_deformation``：单姿态探针（抬臂
+    0/45/75°）必须用**同一把尺子**量，否则"峰值肩缝 14.61px → 0.9px"这种前后
+    对比会因为换了量法而不可比。``evaluate_deformation`` 与
+    ``tools/probe_arm_pose.py`` 都走这一份实现。
+    """
+
+    def __init__(self, rig: Dict[str, object], canvas: Tuple[int, int],
+                 rig_dir: Path, max_pairs: int = 4000, seed: int = 7) -> None:
+        import cv2
+
+        self.shape = (int(canvas[1]), int(canvas[0]))
+        self.rig = rig
+        self.layers = rig["layers"]
+        identity = {b["name"]: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] for b in rig["bones"]}
+        self.rest_pts = [_layer_points(layer, identity) for layer in self.layers]
+
+        # ---- 骨骼 -> 层掩码（接缝配对用）
+        bone_mask: Dict[str, np.ndarray] = {}
+        for layer in self.layers:
+            src = Path(str(layer["src"]))
+            path = Path(rig_dir) / src
+            arr = np.array(Image.open(path).convert("RGBA"))
+            x0, y0 = int(layer["box"][0]), int(layer["box"][1])
+            full = np.zeros(self.shape, dtype=bool)
+            h = min(arr.shape[0], self.shape[0] - y0)
+            w = min(arr.shape[1], self.shape[1] - x0)
+            if h > 0 and w > 0:
+                full[y0:y0 + h, x0:x0 + w] = arr[:h, :w, 3] > 0
+            bone = str(layer["assigned_bone"])
+            bone_mask[bone] = bone_mask.get(bone, np.zeros(self.shape, dtype=bool)) | full
+
+        rng = np.random.default_rng(seed)
+        kernel = np.ones((3, 3), dtype=bool)
+        self.seams: List[Dict[str, object]] = []
+        for name, region, parent_bone, child_bone in SEAMS:
+            child = bone_mask.get(child_bone)
+            parent = bone_mask.get(parent_bone)
+            if child is None or parent is None:
+                self.seams.append({"joint": name, "region": region, "status": "absent"})
+                continue
+            contact = cv2.dilate(child.astype(np.uint8), kernel.astype(np.uint8)).astype(bool) & parent
+            ys, xs = np.nonzero(contact)
+            pairs: List[Tuple[int, int, int, int]] = []
+            for y, x in zip(ys.tolist(), xs.tolist()):
+                for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                    yy, xx = y + dy, x + dx
+                    if 0 <= yy < self.shape[0] and 0 <= xx < self.shape[1] and child[yy, xx]:
+                        pairs.append((yy, xx, y, x))
+                        break
+            if len(pairs) > max_pairs:
+                pick = rng.choice(len(pairs), max_pairs, replace=False)
+                pairs = [pairs[i] for i in pick]
+            self.seams.append({"joint": name, "region": region, "status": "ok",
+                               "pairs": pairs, "pair_count": len(pairs),
+                               "parent_bone": parent_bone, "child_bone": child_bone})
+
+        # 每个接缝像素属于哪一层（决定用哪张网格插值位移）。
+        # 关键：**按骨骼分别取层**，不能取"最上层"——手臂画在衬衫上面时，衬衫
+        # 那一侧像素的最上层是手臂层，两侧都用同一条手臂网格，缝宽恒等于 0，
+        # 肩缝就成了假读数（实测改前 L 肩 0.00px、右肩 2.63px，只是取层不同）。
+        pixel_layer = np.full(self.shape, -1, dtype=np.int32)
+        bone_pixel_layer: Dict[str, np.ndarray] = {}
+        # 同一骨骼可能有多层覆盖同一像素（例如从肢体层剥出来的碎片层，网格只有
+        # 2×2，却盖在关节接触带上）。取层时**按面积从大到小**，先写者优先：
+        # 否则碎片层的粗网格会给接缝位移插值出十几像素的假读数。
+        areas = []
+        for layer in self.layers:
+            box = layer["box"]
+            areas.append((float(box[2] - box[0]) * float(box[3] - box[1])))
+        order = sorted(range(len(self.layers)), key=lambda idx: -areas[idx])
+        for idx in order:
+            layer = self.layers[idx]
+            src = Path(str(layer["src"]))
+            path = Path(rig_dir) / src
+            arr = np.array(Image.open(path).convert("RGBA"))
+            x0, y0 = int(layer["box"][0]), int(layer["box"][1])
+            h = min(arr.shape[0], self.shape[0] - y0)
+            w = min(arr.shape[1], self.shape[1] - x0)
+            if h <= 0 or w <= 0:
+                continue
+            mask = arr[:h, :w, 3] > 0
+            sub = pixel_layer[y0:y0 + h, x0:x0 + w]
+            sub[mask & (sub < 0)] = idx
+            bone = str(layer["assigned_bone"])
+            per_bone = bone_pixel_layer.setdefault(bone, np.full(self.shape, -1, np.int32))
+            sub_bone = per_bone[y0:y0 + h, x0:x0 + w]
+            sub_bone[mask & (sub_bone < 0)] = idx
+        # 接缝像素按（子层, 父层）分组：同组一次向量化算完，避免逐像素调 numpy
+        self.pixel_layer = pixel_layer
+        self.bone_pixel_layer = bone_pixel_layer
+        for seam in self.seams:
+            if seam.get("status") != "ok":
+                continue
+            child_map = bone_pixel_layer.get(str(seam.get("child_bone")), None)
+            parent_map = bone_pixel_layer.get(str(seam.get("parent_bone")), None)
+            groups: Dict[Tuple[int, int], List[Tuple[int, int, int, int]]] = {}
+            for (cy, cx, py, px) in seam["pairs"]:
+                li_c = int(pixel_layer[cy, cx])
+                li_p = int(pixel_layer[py, px])
+                if child_map is not None:
+                    cand = int(child_map[cy, cx])
+                    if cand >= 0:
+                        li_c = cand
+                if parent_map is not None:
+                    cand = int(parent_map[py, px])
+                    if cand >= 0:
+                        li_p = cand
+                if li_c < 0 or li_p < 0:
+                    continue
+                groups.setdefault((li_c, li_p), []).append((cy, cx, py, px))
+            seam["groups"] = groups
+
+    def gaps(self, mats: Dict[str, Sequence[float]],
+             posed: Optional[List[np.ndarray]] = None) -> Dict[str, float]:
+        """给定骨骼矩阵，返回每个关节的**法向**接缝开口最大值（像素）。
+
+        只取法向分量：两块部件沿接缝切向滑动是正常的（大小腿转 3° 时，膝线
+        两侧本来就会横移几像素），那不是裂缝；真正会让画面破洞的是法向张开。
+        """
+        if posed is None:
+            posed = [_layer_points(layer, mats) for layer in self.layers]
+        result: Dict[str, float] = {}
+        for seam in self.seams:
+            if seam.get("status") != "ok":
+                continue
+            worst = 0.0
+            for (li_c, li_p), pairs in (seam.get("groups") or {}).items():
+                arr = np.asarray(pairs, dtype=np.int64)
+                cy, cx, py, px = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+                dc = _pixel_displacement(self.layers[li_c], self.rest_pts[li_c], posed[li_c], cy, cx)
+                dp = _pixel_displacement(self.layers[li_p], self.rest_pts[li_p], posed[li_p], py, px)
+                nx = (cx - px).astype(float)
+                ny = (cy - py).astype(float)
+                norm = np.hypot(nx, ny)
+                norm[norm < 1e-9] = 1.0
+                nx, ny = nx / norm, ny / norm
+                rel = (dc - dp)
+                opening = rel[:, 0] * nx + rel[:, 1] * ny
+                worst = max(worst, float(opening.max()))
+            result[seam["joint"]] = worst
+        return result
+
+
 def evaluate_deformation(
     rig: Dict[str, object],
     canvas: Tuple[int, int],
@@ -2311,13 +2715,13 @@ def evaluate_deformation(
 
     shape = (int(canvas[1]), int(canvas[0]))
     layers = rig["layers"]
-    identity = {b["name"]: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] for b in rig["bones"]}
-    rest_pts = []
+    # 接缝尺子（接触像素对 + 法向开口）与单姿态探针共用一份实现
+    ruler = SeamRuler(rig, canvas, rig_dir, seed=seed)
+    rest_pts = ruler.rest_pts
+    seams = ruler.seams
     rest_cov = np.zeros(shape, dtype=bool)
-    for layer in layers:
-        pts = _layer_points(layer, identity)
-        rest_pts.append(pts)
-        rest_cov |= _coverage(layer, pts, shape)
+    for idx, layer in enumerate(layers):
+        rest_cov |= _coverage(layer, rest_pts[idx], shape)
 
     # ---- 权重与绑定
     row_sums: List[float] = []
@@ -2338,59 +2742,7 @@ def evaluate_deformation(
           else rest_cov.copy())
     unbound = int((fg & ~rest_cov).sum())
 
-    # ---- 骨骼 -> 层掩码（接缝配对用）
-    bone_mask: Dict[str, np.ndarray] = {}
-    bone_layers: Dict[str, List[int]] = {}
-    for idx, layer in enumerate(layers):
-        src = Path(str(layer["src"]))
-        path = Path(rig_dir) / src
-        arr = np.array(Image.open(path).convert("RGBA"))
-        x0, y0 = int(layer["box"][0]), int(layer["box"][1])
-        full = np.zeros(shape, dtype=bool)
-        h = min(arr.shape[0], shape[0] - y0)
-        w = min(arr.shape[1], shape[1] - x0)
-        if h > 0 and w > 0:
-            full[y0:y0 + h, x0:x0 + w] = arr[:h, :w, 3] > 0
-        bone = str(layer["assigned_bone"])
-        bone_mask[bone] = bone_mask.get(bone, np.zeros(shape, dtype=bool)) | full
-        bone_layers.setdefault(bone, []).append(idx)
-
-    rng = np.random.default_rng(seed)
-    seams: List[Dict[str, object]] = []
-    kernel = np.ones((3, 3), dtype=bool)
-    for name, region, parent_bone, child_bone in SEAMS:
-        child = bone_mask.get(child_bone)
-        parent = bone_mask.get(parent_bone)
-        if child is None or parent is None:
-            seams.append({"joint": name, "region": region, "status": "absent"})
-            continue
-        contact = cv2.dilate(child.astype(np.uint8), kernel.astype(np.uint8)).astype(bool) & parent
-        ys, xs = np.nonzero(contact)
-        pairs: List[Tuple[int, int, int, int]] = []
-        for y, x in zip(ys.tolist(), xs.tolist()):
-            for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-                yy, xx = y + dy, x + dx
-                if 0 <= yy < shape[0] and 0 <= xx < shape[1] and child[yy, xx]:
-                    pairs.append((yy, xx, y, x))
-                    break
-        if len(pairs) > 4000:
-            pick = rng.choice(len(pairs), 4000, replace=False)
-            pairs = [pairs[i] for i in pick]
-        seams.append({"joint": name, "region": region, "status": "ok",
-                      "pairs": pairs, "pair_count": len(pairs)})
-
-    # 每个接缝像素属于哪一层（决定用哪张网格插值位移）
-    pixel_layer = np.full(shape, -1, dtype=np.int32)
-    for idx, layer in enumerate(layers):
-        src = Path(str(layer["src"]))
-        path = Path(rig_dir) / src
-        arr = np.array(Image.open(path).convert("RGBA"))
-        x0, y0 = int(layer["box"][0]), int(layer["box"][1])
-        h = min(arr.shape[0], shape[0] - y0)
-        w = min(arr.shape[1], shape[1] - x0)
-        if h > 0 and w > 0:
-            sub = pixel_layer[y0:y0 + h, x0:x0 + w]
-            sub[arr[:h, :w, 3] > 0] = idx
+    # ---- 骨骼 -> 层掩码 / 接缝配对 / 接缝像素归属：全部在 SeamRuler 里 ----
 
     duration = float((rig.get("container") or {}).get("duration_s") or 12.0)
     fps = float((rig.get("container") or {}).get("fps") or 30)
@@ -2402,45 +2754,9 @@ def evaluate_deformation(
         mats = _bone_matrices(rig, ch)
         return mats, [_layer_points(layer, mats) for layer in layers]
 
-    # 接缝像素按（子层, 父层）分组：同组一次向量化算完，避免逐像素调 numpy
-    for seam in seams:
-        if seam.get("status") != "ok":
-            continue
-        groups: Dict[Tuple[int, int], List[Tuple[int, int, int, int]]] = {}
-        for (cy, cx, py, px) in seam["pairs"]:
-            li_c, li_p = int(pixel_layer[cy, cx]), int(pixel_layer[py, px])
-            if li_c < 0 or li_p < 0:
-                continue
-            groups.setdefault((li_c, li_p), []).append((cy, cx, py, px))
-        seam["groups"] = groups
-
     def seam_gaps(mats, posed) -> Dict[str, float]:
-        """每个关节在给定姿态下**法向**接缝开口的最大值（像素）。
-
-        只取法向分量：两块部件沿接缝切向滑动是正常的（大小腿转 3° 时，膝线
-        两侧本来就会横移几像素），那不是裂缝；真正会让画面破洞的是法向张开。
-        早期版本直接比"两点距离"，把切向滑动记成 2.8px 的假裂缝。
-        """
-        result: Dict[str, float] = {}
-        for seam in seams:
-            if seam.get("status") != "ok":
-                continue
-            worst = 0.0
-            for (li_c, li_p), pairs in (seam.get("groups") or {}).items():
-                arr = np.asarray(pairs, dtype=np.int64)
-                cy, cx, py, px = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
-                dc = _pixel_displacement(layers[li_c], rest_pts[li_c], posed[li_c], cy, cx)
-                dp = _pixel_displacement(layers[li_p], rest_pts[li_p], posed[li_p], py, px)
-                nx = (cx - px).astype(float)
-                ny = (cy - py).astype(float)
-                norm = np.hypot(nx, ny)
-                norm[norm < 1e-9] = 1.0
-                nx, ny = nx / norm, ny / norm
-                rel = (dc - dp)
-                opening = rel[:, 0] * nx + rel[:, 1] * ny
-                worst = max(worst, float(opening.max()))
-            result[seam["joint"]] = worst
-        return result
+        """每个关节在给定姿态下**法向**接缝开口的最大值（像素），见 SeamRuler。"""
+        return ruler.gaps(mats, posed)
 
     gaps: Dict[str, List[float]] = {s["joint"]: [] for s in seams}
     new_transparent = 0

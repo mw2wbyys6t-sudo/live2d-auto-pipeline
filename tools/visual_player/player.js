@@ -176,20 +176,33 @@
   /** 录制规格（?video=1）。全部是常量：帧号 -> 画面，没有任何实时量。
    *
    *  * 画布 1080×1920（模型坐标 900×1600，等比 1.2 倍），30fps，共 300 帧 = 10.00s；
-   *  * 0–2s 待机、2–4s 挥手、4–10s 跳舞；
-   *  * 眨眼时刻固定，含一次 0.48s 间隔的连眨（2.30s / 2.78s）。
+   *  * 0–1.5s 待机 + 眨眼、1.5–4s 挥手、4–6.5s 转头（左→右）、6.5–10s 跳舞；
+   *  * 眨眼时刻固定：开头单眨 + 0.42s 后连眨；两次转头回正各补一次（要求"回正眨一次"）。
    */
   const VIDEO = {
     width: 1080,
     height: 1920,
     fps: 30,
     frames: 300,
-    segments: { idle: [0, 2], wave: [2, 4], dance: [4, 10] },
-    blinks: [0.55, 2.30, 2.78, 5.10, 7.20, 9.15],
-    // 挥手：抬臂 2.00–2.35s、前臂摆 2.35–3.55s、放下 3.55–3.95s。
-    // 前臂周期 0.48s × 1.2s = 2.5 个周期（要求 2–3 个），摆动 ±16°。
-    wave: { start: 2.0, raiseEnd: 2.35, swingEnd: 3.55, end: 3.95,
-            angle: 74, foreAmp: 16, period: 0.48 },
+    segments: { blink: [0, 1.5], wave: [1.5, 4.0], turn: [4.0, 6.5], dance: [6.5, 10.0] },
+    blinks: [0.55, 0.97, 3.05, 5.35, 6.60, 8.30, 9.40],
+    // 挥手：抬臂 1.50–1.85s、前臂摆 1.85–3.55s、放下 3.55–4.00s。
+    // 前臂周期 0.60s × 1.7s = 2.83 个周期（要求 2–3 个），摆动 ±16°。
+    wave: { start: 1.5, raiseEnd: 1.85, swingEnd: 3.55, end: 4.0,
+            angle: 74, foreAmp: 16, period: 0.60 },
+    // 转头：先左后右，各"转 0.55s → 停 0.35s → 回 0.55s"。
+    // 偏航 22°（要求 20–25°）。2D 里**不能靠整头平移**表达偏航：平移 22°≈30px 会把
+    // 颈缝直接拉开 30px。这里用"绕颈点滚转 0.30°/deg + 眼睛横向偏移 0.45px/deg"：
+    // 头部顶端横移约 20px（≈22° 的视觉位移），而下巴/颈接头几乎不动，颈缝才守得住。
+    // 颈部反向 35%、胸部跟随 10%；发层滞后 0.10s、眼睛先行 2 帧；回正末尾补一次眨眼。
+    turn: {
+      yaw: 22, rollPerDeg: 0.30, eyeDxPerDeg: 0.80,
+      neckShare: 0.35, chestShare: 0.10, hairLag: 0.10, eyeLead: 2 / 30,
+      actions: [
+        { dir: 1, start: 4.00, holdStart: 4.55, holdEnd: 4.95, end: 5.45 },
+        { dir: -1, start: 5.50, holdStart: 6.00, holdEnd: 6.30, end: 6.72 },
+      ],
+    },
   };
 
   function scheduleBlink(now) {
@@ -246,17 +259,17 @@
     return closure;
   }
 
-  /** 视频模式的基础姿态：0–2s 待机、2–4s 待机 + 挥手叠加、4–10s 跳舞。
+  /** 视频模式的基础姿态：0–1.5s 待机、1.5–4s 待机 + 挥手、4–6.5s 转头、6.5–10s 跳舞。
    *
-   * 4s 处按容器的 ``switch_fade_s`` 在**参数层**交叉淡入舞蹈；权重只由 t 决定，
+   * 6.5s 处按容器的 ``switch_fade_s`` 在**参数层**交叉淡入舞蹈；权重只由 t 决定，
    * 不读 performance.now()，所以同一帧号每次渲染都得到同一组参数。
    */
   function videoParams(rig, t) {
     const idle = paramsAt(rig, 'idle', t);
-    if (t < 4) return idle;
+    if (t < 6.5) return idle;
     const dance = paramsAt(rig, 'dance', t);
     const fade = (rig.container && rig.container.switch_fade_s) || 0.5;
-    const w = Math.min(1, (t - 4) / fade);
+    const w = Math.min(1, (t - 6.5) / fade);
     if (w >= 1) return dance;
     const out = Object.create(null);
     const names = new Set([...Object.keys(idle), ...Object.keys(dance)]);
@@ -266,38 +279,112 @@
     return out;
   }
 
+  /** 转头偏航角（度，正=向画面右转）在时刻 t 的值；不在动作区间就返回 0。
+   *
+   * 每段都是"缓入 → 停 → 缓出"（余弦），两端斜率为 0，起停不顿。
+   * 左右两次都由 ``VIDEO.turn.actions`` 描述，时间线一改全改。
+   */
+  function turnYawAt(t) {
+    const spec = VIDEO.turn;
+    let yaw = 0;
+    for (const a of spec.actions) {
+      if (t <= a.start || t >= a.end) continue;
+      let k;
+      if (t < a.holdStart) {
+        k = easeInOut((t - a.start) / (a.holdStart - a.start));
+      } else if (t <= a.holdEnd) {
+        k = 1;
+      } else {
+        k = 1 - easeInOut((t - a.holdEnd) / (a.end - a.holdEnd));
+      }
+      yaw += a.dir * spec.yaw * k;
+    }
+    return yaw;
+  }
+
+  /** 偏航 -> 头部滚转角（度）。 */
+  function turnRollDeg(yawDeg) {
+    return yawDeg * VIDEO.turn.rollPerDeg;
+  }
+
+  /** 头发/眼睛的**层内位移**（模型像素）：发层滞后、眼睛先行+横向偏移。
+   *
+   * 返回的是"该层该多平移多少"：头部骨骼已经按当前时刻转过，这里补差值。
+   *  * 眼睛：``eyeDxPerDeg × yaw(t+lead)`` —— 既给出"眼睛先转"，又给出转头后
+   *    五官相对脸皮的横向偏移（2D 里这是最有效的偏航线索）；
+   *  * 头发：``(yaw(t-lag) - yaw(t)) × roll × 力臂`` —— 发梢比头部晚 0.1s 到位，
+   *    到位置后差值为 0，不会留下错位的缝。前后发层用同一滞后量，避免两层互撕。
+   */
+  function turnLayerDX(layer, t, rig) {
+    const spec = VIDEO.turn;
+    const name = String(layer.name || '').toLowerCase();
+    const isEye = name.includes('eyelid') || name.includes('eyewhite')
+      || name.includes('irides') || name.includes('eye_') || name.startsWith('eye');
+    if (isEye) return turnYawAt(t + spec.eyeLead) * spec.eyeDxPerDeg;
+    if (!name.includes('hair')) return 0;
+    const head = (rig.bones || []).find((b) => b.name === 'head');
+    if (!head) return 0;
+    const pivot = head.rotation_center || head.pivot;
+    const cy = (layer.box[1] + layer.box[3]) / 2;
+    const lever = cy - pivot[1];          // 发层中心到颈点的纵向力臂
+    const dRoll = (turnYawAt(t - spec.hairLag) - turnYawAt(t)) * spec.rollPerDeg;
+    return dRoll * (Math.PI / 180) * lever;
+  }
+
   /** 挥手：在骨骼通道上叠加抬臂与前臂摆动。
    *
    * 不动 rig.json 的参数表（``ParamArmL`` 被夹在 ±6°，改它会影响既有动作与 13 项
    * 验收），而是直接给 ``arm_upper_*``/``arm_forearm_*`` 的 ``rot`` 加角度：
-   * 上臂绕肩抬到 74°（60–80° 区间），前臂在抬起后绕肘左右摆 ±16°，2.5 个周期，
+   * 上臂绕肩抬到 74°（60–80° 区间），前臂在抬起后绕肘左右摆 ±16°，2.8 个周期，
    * 最后原路放下。手腕没有独立骨骼，跟着前臂层一起摆。
    *
-   * 侧别：这版 rig 的 ``arm_upper_L`` 枢轴 x=533 > 中线 447，是**画面右侧**的手臂。
+   * 侧别：这版 rig 的 ``arm_upper_L`` 枢轴 x=600 > 中线 447，是**画面右侧**的手臂。
    */
   function videoChannels(rig, params, t) {
     const channels = channelsFrom(params, rig);
-    const wave = VIDEO.wave;
-    if (t < wave.start || t > wave.end) return channels;
-    let up;   // 0 = 静止，1 = 完全抬起；抬/放两段都用余弦缓动
-    if (t < wave.raiseEnd) {
-      up = 0.5 - 0.5 * Math.cos(Math.PI * (t - wave.start) / (wave.raiseEnd - wave.start));
-    } else if (t <= wave.swingEnd) {
-      up = 1;
-    } else {
-      up = 0.5 + 0.5 * Math.cos(Math.PI * (t - wave.swingEnd) / (wave.end - wave.swingEnd));
-    }
     const addRot = (bone, deg) => {
+      if (!hasBone(rig, bone) || !deg) return;
       const ch = channels[bone] || (channels[bone] = { rot: 0, tx: 0, ty: 0 });
       ch.rot += deg;
     };
-    addRot('arm_upper_L', -wave.angle * up);
-    // 前臂摆动只在完全抬起后开始；端点处 sin=0，与抬/放衔接处没有跳变
-    const swing = t > wave.raiseEnd && t <= wave.swingEnd
-      ? Math.sin(2 * Math.PI * (t - wave.raiseEnd) / wave.period) : 0;
-    addRot('arm_forearm_L', wave.foreAmp * up * swing);
-    // 头微微偏向挥手一侧，避免"只有一只手在动"的机械感
-    addRot('head', 2.0 * up);
+    const addTX = (bone, px) => {
+      if (!hasBone(rig, bone) || !px) return;
+      const ch = channels[bone] || (channels[bone] = { rot: 0, tx: 0, ty: 0 });
+      ch.tx += px;
+    };
+
+    // ---- 挥手 ----
+    const wave = VIDEO.wave;
+    if (t >= wave.start && t <= wave.end) {
+      let up;   // 0 = 静止，1 = 完全抬起；抬/放两段都用余弦缓动
+      if (t < wave.raiseEnd) {
+        up = 0.5 - 0.5 * Math.cos(Math.PI * (t - wave.start) / (wave.raiseEnd - wave.start));
+      } else if (t <= wave.swingEnd) {
+        up = 1;
+      } else {
+        up = 0.5 + 0.5 * Math.cos(Math.PI * (t - wave.swingEnd) / (wave.end - wave.swingEnd));
+      }
+      addRot('arm_upper_L', -wave.angle * up);
+      // 前臂摆动只在完全抬起后开始；端点处 sin=0，与抬/放衔接处没有跳变
+      const swing = t > wave.raiseEnd && t <= wave.swingEnd
+        ? Math.sin(2 * Math.PI * (t - wave.raiseEnd) / wave.period) : 0;
+      addRot('arm_forearm_L', wave.foreAmp * up * swing);
+      // 头微微偏向挥手一侧，避免"只有一只手在动"的机械感
+      addRot('head', 2.0 * up);
+    }
+
+    // ---- 转头 ----
+    const yaw = turnYawAt(t);
+    if (yaw) {
+      const spec = VIDEO.turn;
+      const roll = turnRollDeg(yaw);
+      const chestRoll = roll * spec.chestShare;      // 胸部跟随 10%
+      const neckRoll = -roll * spec.neckShare;       // 颈部反向 35%
+      addRot('chest', chestRoll);
+      addRot('neck', neckRoll);
+      // 头骨补回颈部/胸部带走的量：净滚转仍是 roll，头不会跟着脖子一起歪
+      addRot('head', roll - chestRoll - neckRoll);
+    }
     return channels;
   }
 
@@ -316,6 +403,7 @@
     params.ParamEyeClose = closure;
     const channels = videoChannels(rig, params, t);
     const mats = boneMatrices(rig, channels);
+    state.layerTurnDX = (layer) => turnLayerDX(layer, t, rig);
     drawScene(rig, mats, params, closure, transparent);
     state.lastParams = params;
     const round = (v) => Math.round(v * 1000) / 1000;
@@ -324,10 +412,18 @@
       closure: round(closure),
       arm_upper_deg: round((channels.arm_upper_L && channels.arm_upper_L.rot) || 0),
       arm_forearm_deg: round((channels.arm_forearm_L && channels.arm_forearm_L.rot) || 0),
+      turn_yaw_deg: round(turnYawAt(t)),
+      head_roll_deg: round(turnRollDeg(turnYawAt(t))),
+      neck_deg: round((channels.neck && channels.neck.rot) || 0),
+      chest_deg: round((channels.chest && channels.chest.rot) || 0),
     };
   }
 
   /** 正向运动学：父先子后，得到每根骨骼的 world 矩阵。 */
+  function hasBone(rig, name) {
+    return (rig.bones || []).some((b) => b.name === name);
+  }
+
   function boneMatrices(rig, channels) {
     const mats = Object.create(null);
     for (const bone of rig.bones) {
@@ -398,6 +494,54 @@
   const SEAM = 1.0;
   const seamGrow = () => SEAM / (state.renderScale || 1);
 
+  /** 把目标多边形沿**每条边的法向**外扩 grow 个模型像素（斜接外扩）。
+   *
+   * 之前是按质心做径向放大：顶点离质心越远、外扩方向偏离边法向越多，长边中点
+   * 实际只扩到 grow·cosθ。30px 见方的格子在抬臂时是细长梯形，长边中点只扩出
+   * 约 0.7 设备像素，盖不住 clip 抗锯齿的 ±0.5px 过渡带，前臂上就出现一条
+   * alpha≈244 的浅色竖线（实测 x=747 一列贯穿 100+ 行）。按法向斜接后每条边
+   * 都实扩 grow，缝才会真正被相邻格盖住。
+   *
+   * 斜接长度按 1/cos(半角) 放大，尖角处夹到 4 倍，避免退化三角形拉出长刺。
+   */
+  function offsetPolygon(pts, grow) {
+    const n = pts.length;
+    let area = 0;
+    for (let i = 0; i < n; i++) {
+      const p = pts[i];
+      const q = pts[(i + 1) % n];
+      area += p[0] * q[1] - q[0] * p[1];
+    }
+    const sign = area >= 0 ? 1 : -1;
+    const norms = [];
+    for (let i = 0; i < n; i++) {
+      const p = pts[i];
+      const q = pts[(i + 1) % n];
+      const dx = q[0] - p[0];
+      const dy = q[1] - p[1];
+      const len = Math.hypot(dx, dy) || 1;
+      norms.push([(sign * dy) / len, (-sign * dx) / len]);
+    }
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const prev = norms[(i - 1 + n) % n];
+      const next = norms[i];
+      let bx = prev[0] + next[0];
+      let by = prev[1] + next[1];
+      const bl = Math.hypot(bx, by);
+      if (bl < 1e-6) {
+        out[i] = [pts[i][0] + next[0] * grow, pts[i][1] + next[1] * grow];
+        continue;
+      }
+      bx /= bl;
+      by /= bl;
+      const cosHalf = Math.max(0.25, bx * next[0] + by * next[1]);
+      const k = grow / cosHalf;
+      out[i] = [pts[i][0] + bx * k, pts[i][1] + by * k];
+    }
+    return out;
+  }
+
   /** 把源图上的四边形 (s00,s10,s11,s01) 贴到目标四边形 (d00,d10,d11,d01)。
    *
    * 同一网格单元的上下两个三角形合成一个四边形：**一次 clip + 一次
@@ -406,6 +550,23 @@
    * 三点定出（与拆分时上三角的取法完全相同），d11 只参与裁剪路径，所以格与
    * 格的边界仍是真实形变后的顶点位置，不会因为合并而错位或撕裂。
    */
+  /** 一个单元要画的源矩形，四周各多留 1 个源像素。
+   *
+   * clip 已经按 ``SEAM`` 外扩，但 ``drawImage`` 只画这个源矩形：只用 floor/ceil
+   * 收边时，内容超出格边界最多 1px，而格边界落在设备像素中间（1080/900 缩放后
+   * 边界在 783.44 这种位置），该像素两侧各只有约 56% 覆盖，合成后 alpha≈202，
+   * 前臂上就是一条 4% 透白的竖线（实测 x=783/819/868 三列贯穿上百行，把 SEAM
+   * 从 1 加到 20 都不变——因为多出来的 clip 区域没有内容可画）。
+   * 多留 1px 才让外扩真正有内容；源/目标用同一套坐标，1px 余量不会错位。
+   */
+  function cellSourceRect(img, xs, ys) {
+    const sx0 = Math.max(0, Math.floor(Math.min(xs[0], xs[1], xs[2])) - 1);
+    const sy0 = Math.max(0, Math.floor(Math.min(ys[0], ys[1], ys[2])) - 1);
+    const sx1 = Math.min(img.width, Math.ceil(Math.max(xs[0], xs[1], xs[2])) + 1);
+    const sy1 = Math.min(img.height, Math.ceil(Math.max(ys[0], ys[1], ys[2])) + 1);
+    return [sx0, sy0, sx1, sy1];
+  }
+
   /** 显式三角形贴图（ribbon 网格用）：源三角形 → 目标三角形，一次 clip + 一次 drawImage。 */
   function drawTriangle(img, s0, s1, s2, d0, d1, d2) {
     const den = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
@@ -416,18 +577,7 @@
     const d = ((d2[1] - d0[1]) * (s1[0] - s0[0]) - (d1[1] - d0[1]) * (s2[0] - s0[0])) / den;
     const e = d0[0] - a * s0[0] - c * s0[1];
     const f = d0[1] - b * s0[0] - d * s0[1];
-    const cx = (d0[0] + d1[0] + d2[0]) / 3;
-    const cy = (d0[1] + d1[1] + d2[1]) / 3;
-    const grow = (px, py) => {
-      const vx = px - cx;
-      const vy = py - cy;
-      const len = Math.hypot(vx, vy) || 1;
-      const k = (len + seamGrow()) / len;
-      return [cx + vx * k, cy + vy * k];
-    };
-    const q0 = grow(d0[0], d0[1]);
-    const q1 = grow(d1[0], d1[1]);
-    const q2 = grow(d2[0], d2[1]);
+    const [q0, q1, q2] = offsetPolygon([d0, d1, d2], seamGrow());
     const rs = state.renderScale || 1;
     ctx.save();
     ctx.beginPath();
@@ -438,10 +588,8 @@
     ctx.clip();
     const ofs = state.offset || [0, 0];
     ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs + ofs[0], f * rs + ofs[1]);
-    const sx0 = Math.max(0, Math.floor(Math.min(s0[0], s1[0], s2[0])));
-    const sy0 = Math.max(0, Math.floor(Math.min(s0[1], s1[1], s2[1])));
-    const sx1 = Math.min(img.width, Math.ceil(Math.max(s0[0], s1[0], s2[0])));
-    const sy1 = Math.min(img.height, Math.ceil(Math.max(s0[1], s1[1], s2[1])));
+    const [sx0, sy0, sx1, sy1] = cellSourceRect(
+      img, [s0[0], s1[0], s2[0]], [s0[1], s1[1], s2[1]]);
     if (sx1 > sx0 && sy1 > sy0) {
       ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0, sx0, sy0, sx1 - sx0, sy1 - sy0);
     }
@@ -458,20 +606,8 @@
     const e = d00[0] - a * s00[0] - c * s00[1];
     const f = d00[1] - b * s00[0] - d * s00[1];
 
-    // 目标四边形沿质心外扩，避免相邻单元之间出现 1px 透明缝
-    const cx = (d00[0] + d10[0] + d11[0] + d01[0]) / 4;
-    const cy = (d00[1] + d10[1] + d11[1] + d01[1]) / 4;
-    const grow = (p) => {
-      const vx = p[0] - cx;
-      const vy = p[1] - cy;
-      const len = Math.hypot(vx, vy) || 1;
-      const k = (len + seamGrow()) / len;
-      return [cx + vx * k, cy + vy * k];
-    };
-    const q0 = grow(d00);
-    const q1 = grow(d10);
-    const q2 = grow(d11);
-    const q3 = grow(d01);
+    // 目标四边形沿四条边的法向外扩，避免相邻单元之间出现 1px 透明缝
+    const [q0, q1, q2, q3] = offsetPolygon([d00, d10, d11, d01], seamGrow());
     const rs = state.renderScale || 1;
 
     ctx.save();
@@ -488,20 +624,23 @@
     ctx.setTransform(a * rs, b * rs, c * rs, d * rs, e * rs + ofs[0], f * rs + ofs[1]);
     // 只画该单元对应的源矩形：整幅 drawImage 再裁剪会让每帧对 900×1600 的
     // 图做上百次全图采样（实测 AI 素材因此掉到 34fps）。
-    const sx0 = Math.max(0, Math.floor(Math.min(s00[0], s10[0], s11[0], s01[0])));
-    const sy0 = Math.max(0, Math.floor(Math.min(s00[1], s10[1], s11[1], s01[1])));
-    const sx1 = Math.min(img.width, Math.ceil(Math.max(s00[0], s10[0], s11[0], s01[0])));
-    const sy1 = Math.min(img.height, Math.ceil(Math.max(s00[1], s10[1], s11[1], s01[1])));
+    const [sx0, sy0, sx1, sy1] = cellSourceRect(
+      img, [s00[0], s10[0], s11[0], s01[0]], [s00[1], s10[1], s11[1], s01[1]]);
     if (sx1 > sx0 && sy1 > sy0) {
       ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0, sx0, sy0, sx1 - sx0, sy1 - sy0);
     }
     ctx.restore();
   }
 
-  function drawLayer(layer, mats, params) {
+  function drawLayer(layer, mats, params, turnDX) {
     const img = state.images.get(layer.src);
     if (!img || !img.complete) return;
     const pts = deformLayer(layer, mats);
+    if (turnDX) {
+      // 转头是 2D 近似：偏航表现为横向位移。发层滞后、眼睛先行都只是"同一张网格
+      // 再多平移几像素"，所以在蒙皮之后统一加，不污染骨骼矩阵与权重。
+      for (let p = 0; p < pts.length; p++) pts[p][0] += turnDX;
+    }
     const cols = layer.cols;
     const rows = layer.rows;
     const bx = layer.box[0];
@@ -1375,7 +1514,7 @@
     const eyeAnchor = eyePatchAnchor(rig);
     for (const layer of rig.layers) {
       if (state.visible.get(layer.name) === false) continue;
-      drawLayer(layer, mats, params);
+      drawLayer(layer, mats, params, state.layerTurnDX ? state.layerTurnDX(layer) : 0);
       // 眼睑补丁要盖在**最后一只眼层之后、刘海之前**。眼层本身照常画：补丁的遮罩
       // 就是"眼层画到的像素"，半闭时露出的下半只眼仍然是眼层画的那只眼。
       if (closure > 0.02 && eyeAnchor === layer.name) drawEyelids(rig, mats, closure);
@@ -1586,6 +1725,7 @@
         segments: VIDEO.segments,
         blinks: VIDEO.blinks,
         wave: VIDEO.wave,
+        turn: VIDEO.turn,
         background: 'linear-gradient(#fbf7f3 → #f0f4fa → #e2eaf5)',
       },
       /** 渲染第 index 帧（0..frames-1），返回该帧姿态读数。 */
@@ -1596,6 +1736,80 @@
       },
       /** 当前帧两只眼的设备像素矩形，供验收脚本统计眼区像素。 */
       eyeRects() { return state.eyeRects || []; },
+      /** 固定姿态渲染（证据条带用）：channels 是 ``{bone: {rot,tx,ty}}``。
+       *
+       * 只给验收/证据脚本调用：把姿态钉死，画面与 frame 号无关，方便 0/45/75°
+       * 三张图逐像素对比。基线 rig（15 骨）与新版 rig（17 骨）都能用同一段代码。
+       */
+      renderPose(channels, transparent) {
+        const rig = state.rig;
+        const params = paramsAt(rig, 'idle', 0);
+        const closure = 0;
+        params.ParamEyeClose = closure;
+        const merged = channelsFrom(params, rig);
+        for (const bone of Object.keys(channels || {})) {
+          const ch = merged[bone] || (merged[bone] = { rot: 0, tx: 0, ty: 0 });
+          ch.rot += (channels[bone].rot || 0);
+          ch.tx += (channels[bone].tx || 0);
+          ch.ty += (channels[bone].ty || 0);
+        }
+        const mats = boneMatrices(rig, merged);
+        state.layerTurnDX = null;
+        drawScene(rig, mats, params, closure, transparent);
+        return { channels: Object.keys(channels || {}) };
+      },
+      /** 转头读数：给定偏航角（度）时头/颈/胸的通道与发层、眼层的层内位移。 */
+      turnReadout(yawDeg, speedDegPerS) {
+        const spec = VIDEO.turn;
+        const speed = speedDegPerS === undefined ? 40 : speedDegPerS;
+        const roll = turnRollDeg(yawDeg);
+        const chestRoll = roll * spec.chestShare;
+        const neckRoll = -roll * spec.neckShare;
+        return {
+          yaw_deg: yawDeg,
+          head_roll_deg: Math.round(roll * 1000) / 1000,
+          neck_deg: Math.round(neckRoll * 1000) / 1000,
+          chest_deg: Math.round(chestRoll * 1000) / 1000,
+          head_deg: Math.round((roll - chestRoll - neckRoll) * 1000) / 1000,
+          eye_dx_px: Math.round(yawDeg * spec.eyeDxPerDeg * 1000) / 1000,
+          hair_lag_deg: Math.round(speed * spec.hairLag * 1000) / 1000,
+        };
+      },
+      /** 直接把画面钉在某个转头姿态（偏航角，度），供条带/验收用。 */
+      renderTurn(yawDeg, transparent) {
+        const rig = state.rig;
+        const params = paramsAt(rig, 'idle', 0);
+        params.ParamEyeClose = 0;
+        const channels = channelsFrom(params, rig);
+        const spec = VIDEO.turn;
+        const roll = turnRollDeg(yawDeg);
+        const chestRoll = roll * spec.chestShare;
+        const neckRoll = -roll * spec.neckShare;
+        const ch = (bone) => channels[bone] || (channels[bone] = { rot: 0, tx: 0, ty: 0 });
+        ch('chest').rot += chestRoll;
+        ch('neck').rot += neckRoll;
+        ch('head').rot += roll - chestRoll - neckRoll;
+        const mats = boneMatrices(rig, channels);
+        // 钉姿态时发层的滞后按"中段角速度"折算（40°/s × 0.1s = 4°），
+        // 取滞后的瞬时值，方便逐像素比对接缝。
+        const lagDeg = 40 * spec.hairLag;
+        state.layerTurnDX = (layer) => {
+          const name = String(layer.name || '').toLowerCase();
+          if (name.includes('eyelid') || name.includes('eyewhite')
+              || name.includes('irides') || name.includes('eye_') || name.startsWith('eye')) {
+            return yawDeg * spec.eyeDxPerDeg;
+          }
+          if (!name.includes('hair')) return 0;
+          const head = rig.bones.find((b) => b.name === 'head');
+          const pivot = head.rotation_center || head.pivot;
+          const lever = (layer.box[1] + layer.box[3]) / 2 - pivot[1];
+          return -lagDeg * (Math.PI / 180) * lever;
+        };
+        drawScene(rig, mats, params, 0, transparent);
+        return { yaw_deg: yawDeg, head_roll_deg: Math.round(roll * 1000) / 1000,
+                 chest_deg: chestRoll, neck_deg: neckRoll, hair_lag_deg: lagDeg,
+                 eye_dx_px: yawDeg * spec.eyeDxPerDeg };
+      },
       /** 眼区合成图的分类点阵（验收/调试用：看眼白、虹膜、睫毛、皮肤各在哪）。 */
       eyeCompositeAscii(i) {
         const built = buildEyelids(state.rig);
