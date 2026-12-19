@@ -523,7 +523,8 @@ def with_body_follow(axes, shapes, vertices, parameters_by_id,
                 key_value=float(len(merged)),
                 vertices=[_blend(point[0], point[1], bx, by, cos_b, sin_b,
                                  weights[i] if i < len(weights) else 1.0)
-                          for i, point in enumerate(shape.vertices)]))
+                          for i, point in enumerate(shape.vertices)],
+                opacity=shape.opacity))
     return tuple(list(axes) + [(BODY_FOLLOW_PARAM, body_keys)]), merged
 
 
@@ -609,34 +610,54 @@ def head_assembly_span(meshes: Dict[str, Dict[str, Any]],
     return (hi[0] - lo[0], hi[1] - lo[1])
 
 
+_HEAD_HAIR_BONES = frozenset({
+    "Hair_Back", "Hair_Front", "Hair_Side_L", "Hair_Side_R", "Hair_Top",
+})
+
+
 def head_assembly_bottom(meshes: Dict[str, Dict[str, Any]],
                          standard_bones: Dict[str, Dict],
-                         bone_positions: Dict[str, Any]) -> Optional[float]:
-    """头总成顶点的最大模型 y（头下缘），入选判据与 :func:`head_assembly_span` 同源。"""
+                         bone_positions: Dict[str, Any],
+                         exclude_hair: bool = True) -> Optional[float]:
+    """头总成下缘（颈胸过渡带 boundary_y）的模型 y。
+
+    默认排除 ``Hair_Back`` / ``Hair_Side_*`` / ``Hair_Front`` / ``Hair_Top``
+    等头发骨骼：长发下缘常常垂到肩部甚至腰部以下，若纳入头下缘会让
+    ``boundary_y >= band_bottom_y``，导致 ``NeckBand`` 全域权重归零、转头时
+    下颌与脖子撕开横向裂缝。若非头发核心头骨没有命中任何网格，则回退到完整
+    ``_head_assembly``。
+    """
     joint = (bone_positions or {}).get("Head")
     if joint is None:
         return None
-    assembly = _head_assembly(standard_bones)
-    bottom = None
-    for mesh in meshes.values():
-        skin = mesh.get("weights") or {}
-        bone_names = skin.get("bone_names") or []
-        per_vertex = skin.get("weights")
-        vertices = mesh.get("vertices")
-        if not bone_names or per_vertex is None or vertices is None or len(vertices) == 0:
+    full_assembly = _head_assembly(standard_bones)
+    candidates = ([full_assembly - _HEAD_HAIR_BONES, full_assembly]
+                  if exclude_hair else [full_assembly])
+    for assembly in candidates:
+        if not assembly:
             continue
-        indices = [i for i, b in enumerate(bone_names) if b in assembly]
-        if not indices or _peak_influence(per_vertex, indices) <= _MIN_INFLUENCE:
-            continue
-        width = float(mesh.get("width") or 0)
-        height = float(mesh.get("height") or 0)
-        if width <= 0 or height <= 0:
-            continue
-        ys = [to_model_xy(float(v[0]), float(v[1]), width, height)[1]
-              for v in vertices]
-        mesh_bottom = max(ys)
-        bottom = mesh_bottom if bottom is None else max(bottom, mesh_bottom)
-    return bottom
+        bottom = None
+        for mesh in meshes.values():
+            skin = mesh.get("weights") or {}
+            bone_names = skin.get("bone_names") or []
+            per_vertex = skin.get("weights")
+            vertices = mesh.get("vertices")
+            if not bone_names or per_vertex is None or vertices is None or len(vertices) == 0:
+                continue
+            indices = [i for i, b in enumerate(bone_names) if b in assembly]
+            if not indices or _peak_influence(per_vertex, indices) <= _MIN_INFLUENCE:
+                continue
+            width = float(mesh.get("width") or 0)
+            height = float(mesh.get("height") or 0)
+            if width <= 0 or height <= 0:
+                continue
+            ys = [to_model_xy(float(v[0]), float(v[1]), width, height)[1]
+                  for v in vertices]
+            mesh_bottom = max(ys)
+            bottom = mesh_bottom if bottom is None else max(bottom, mesh_bottom)
+        if bottom is not None:
+            return bottom
+    return None
 
 
 def _peak_influence(per_vertex, indices) -> float:
@@ -710,6 +731,18 @@ def _member_rect(members: List[MeshSpec]) -> tuple:
     x0, y0, x1, y1 = _all_rect(members)
     margin_x = max((x1 - x0) * 0.05, 1e-3)
     margin_y = max((y1 - y0) * 0.05, 1e-3)
+    return x0 - margin_x, y0 - margin_y, x1 + margin_x, y1 + margin_y
+
+
+def _tight_rest_rect(members: List[MeshSpec], margin: float = 0.05) -> tuple:
+    """Tight bounding rect around members' **rest** vertices only plus small margin.
+
+    Avoids the 4x–32x deformer bloat caused by ``_all_rect`` sweeping baked
+    ``ParamBodyAngleZ`` waist-pivot arcs into local facial/limb warp lattices.
+    """
+    x0, y0, x1, y1 = _rest_rect(members)
+    margin_x = max((x1 - x0) * margin, 1.0)
+    margin_y = max((y1 - y0) * margin, 1.0)
     return x0 - margin_x, y0 - margin_y, x1 + margin_x, y1 + margin_y
 
 
@@ -915,10 +948,10 @@ def _profile_parameter_ids(entry: Dict[str, Any]) -> List[str]:
     return [single] if single else []
 
 
-#: 张嘴时下沿最多向下拉多少（相对网格自身高度）。嘴在多数立绘里只是一条 2~4 像素的
-#: 墨线，没有"张开"的现成画稿，能做的只是把这条线按比例撑开：1.0 时几乎看不出，
-#: 3 以上会把线拉成一条粗黑带。2.5 是两者之间的取值。
-MOUTH_OPEN_STRETCH = 2.5
+#: 张嘴时嘴线自身的轻柔下移/微拉幅度。闭合微笑线只有 2~4px 高，旧值 2.5
+#: 会把一条细黑线拉成模糊灰条；现在开口内容由 ``mouth_cavity``（暖深腔体 +
+#: 上牙 + 舌头）承担，嘴线只需轻柔微张配合口内层展开。
+MOUTH_OPEN_STRETCH = 0.25
 #: 口型（笑/撇嘴）把两端抬起或压下的幅度，相对网格高度。
 MOUTH_FORM_BOW = 0.8
 #: 嘴横向缩放幅度（``ParamMouthSize`` ±1 时整体宽度的 ±35%）。
@@ -1030,19 +1063,13 @@ def _mouth_deform(points, rect, mesh_rect, values, options):
 
 
 def _eye_deform(points, rect, mesh_rect, values, options):
-    """睁闭眼：把眼球**向上收拢**到睫毛线上。
-
-    闭眼不是"眼球缩小"，而是"上眼皮落下来盖住眼球"。所以压缩的轴心取眼睛
-    轮廓的**上沿**（不是纵向中心）：眼球整体向上收进睫毛线里，看上去就是眼皮
-    盖下来了。收拢后露出来的是画在眼球**下面**的闭眼图（脸层肤色 + 原画上睫毛，
-    见 ``LayerComposer._synthesize_eyelid``）。
-
-    用纵向中心收拢（原来的做法）会把眼球压成一条横在眼睛中间的线，像眯眼。
-    """
+    """睁闭眼：把眼球向下收拢到闭眼睫毛弧线高度（0.62），模拟上眼皮自然合下。"""
     top = float(mesh_rect[1])
+    bottom = float(mesh_rect[3])
+    anchor = top + (bottom - top) * 0.62
     openness = min(1.0, max(0.0, 1.0 + values.get("open", 0.0)))
     scale = EYE_CLOSED_SCALE + (1.0 - EYE_CLOSED_SCALE) * openness
-    return [(x, top + (y - top) * scale) for x, y in points]
+    return [(x, anchor + (y - anchor) * scale) for x, y in points]
 
 
 def _brow_deform(points, rect, mesh_rect, values, options):
@@ -1172,9 +1199,9 @@ def _lift_deform(points, rect, mesh_rect, values, options):
     return [(x, y + dy) for x, y in points]
 
 
-#: 前臂参数满幅时，手腕附近的最大局部旋转角。只是平滑 warp 的经验上限，
-#: 不是硬切 rotation 的接缝安全角度，也不随父矩形宽高缩放。
-ELBOW_BEND_MAX_DEGREES = 25.0
+#: 前臂参数满幅时（ParamArmLB/RB = ±135），手腕附近的局部旋转角（1 单位 = 1°）。
+#: 配合肘部紧窄过渡带，±90° 时可实现利落的真人 90° 内弯，不再像整条香蕉弯曲。
+ELBOW_BEND_MAX_DEGREES = 135.0
 
 
 def _smoothstep(value: float) -> float:
@@ -1184,13 +1211,11 @@ def _smoothstep(value: float) -> float:
 
 
 def _elbow_bend_deform(points, rect, mesh_rect, values, options):
-    """绕固定肘点的连续前臂弯曲场。
+    """绕固定肘点的紧窄过渡刚性前臂弯曲场。
 
-    ``t=smoothstep((y-pivot_y)/(bottom-pivot_y))``；肘点及以上 ``t=0``，
-    末端角度最大。每个点使用随 y 连续变化的角度绕肘旋转，因此不是独立
-    刚体前臂，也不会在肘线产生线性权重折点。调用方必须保证 pivot 与 points
-    处于同一坐标系；生产构建在 options 中提供由图像坐标换算出的
-    ``elbow_pivot_model``，直接调用本函数时则使用 ``elbow_pivot``。
+    过渡带收窄到肘点下方 ``max(8.0, forearm_span * 0.14)``：肘点及以上 ``t=0``
+    不带动上臂，过渡带内用 C1 smoothstep 柔滑衔接防止撕裂，过渡带以下全部
+    ``t=1`` 绕肘点刚性旋转 —— 因此拨到 ``±90°`` 时小臂真正完成干净的 90° 弯折。
     """
     pivot = options.get("elbow_pivot_model") or options.get("elbow_pivot")
     if pivot is None:
@@ -1198,11 +1223,12 @@ def _elbow_bend_deform(points, rect, mesh_rect, values, options):
     px, py = float(pivot[0]), float(pivot[1])
     bottom = float(mesh_rect[3])
     forearm_span = max(1e-6, bottom - py)
+    transition = max(8.0, forearm_span * 0.14)
     bend = float(values.get("bend", 0.0))
     max_angle = math.radians(ELBOW_BEND_MAX_DEGREES)
     out = []
     for x, y in points:
-        depth = (float(y) - py) / forearm_span
+        depth = (float(y) - py) / transition
         weight = _smoothstep(depth)
         angle = max_angle * bend * weight
         if angle == 0.0:
@@ -1249,10 +1275,26 @@ def _elbow_aligned_rect(rect: tuple, pivot_y: float, n_rows: int) -> tuple:
 
 
 def _mouth_cavity_deform(points, rect, mesh_rect, values, options):
-    """口内：上沿钉住、向下张得比嘴唇更深，于是从唇下露出一条腔体。"""
+    """口内：上沿钉住并随张嘴参数展开。
+
+    * 闭合微笑线合成的张嘴口内层（``rest_opacity <= 0.01``）：``open=0.0`` 时保持
+      **满幅静止网格**（``scale_y = 1.0``，此时网格 opacity=0 不可见），确保 Cubism
+      Core 与 ``bindings.json`` 取 ``grids[0]`` 作为静止参照框时完整罩住 100% 顶点，
+      不再塌缩成 1.5px；在 ``open=0.08..1.0`` 间从 ``0.18`` 线性展开到 ``1.0``。
+    * 原画已张口腐蚀出的口内层（``rest_opacity > 0.01``）：保持既有拉伸口径。
+    """
     top = float(mesh_rect[1])
-    stretch = 1.0 + MOUTH_CAVITY_STRETCH * max(0.0, values.get("open", 0.0))
-    return [(x, top + (y - top) * stretch) for x, y in points]
+    openness = max(0.0, min(1.0, float(values.get("open", 0.0))))
+    if float(options.get("rest_opacity", 1.0)) <= 0.01:
+        if openness <= 0.0:
+            scale_y = 1.0
+        elif openness <= 0.08:
+            scale_y = 0.18
+        else:
+            scale_y = 0.18 + 0.82 * ((openness - 0.08) / 0.92)
+    else:
+        scale_y = 1.0 + MOUTH_CAVITY_STRETCH * openness
+    return [(x, top + (y - top) * scale_y) for x, y in points]
 
 
 def _apply_head(points, values, options):
@@ -1353,7 +1395,12 @@ def neck_band_weight(y: float, boundary_y: float, band_bottom_y: float,
     if span <= 1e-6:
         return 0.0
     vertical = min(1.0, max(0.0, (float(band_bottom_y) - float(y)) / span))
-    if vertical <= 0.0 or x is None or axis_x is None or half_span_x is None:
+    if vertical <= 0.0:
+        return 0.0
+    # 升余弦纵向衰减：两端一阶导为 0，在三角形分片线性 warp 点阵下
+    # 可避免 chin / collar 交界处的折点尖角与撕裂。
+    vertical = 0.5 - 0.5 * math.cos(math.pi * vertical)
+    if x is None or axis_x is None or half_span_x is None:
         return vertical
     return vertical * neck_band_side_weight(x, axis_x, half_span_x, core_span_x)
 
@@ -1501,15 +1548,33 @@ OPACITY_KEYFORM_LAYERS: Dict[str, tuple] = {
 
 def _opacity_keyforms(name: str,
                       params_by_id: Dict[str, ParameterSpec],
-                      vertices: List[List[float]]):
+                      vertices: List[List[float]],
+                      layer_opacity: Optional[Dict[str, float]] = None):
     """该层的不透明度键形 ``(axes, shapes)``；不是淡入层或参数缺失时返回 None。
 
     键形顶点与静止顶点完全相同 —— 只有 opacity 变。``shapes`` 按展平序排列，
     **第一个轴步长为 1**（与网格多轴键形同一定论，见
     :func:`_band_indices`）。多轴的不透明度取各轴归一化值的最大值（见
     ``OPACITY_KEYFORM_LAYERS`` 的说明）。
+
+    对于闭合微笑线合成的 ``mouth_cavity``（``layer_opacity["mouth_cavity"] <= 0.01``），
+    按 ``ParamMouthOpenY = (0.0, 0.12, 1.0)`` 生成 ``(0.0, 1.0, 1.0)`` 淡入键形：
+    静止时完全隐去不破坏原画，张嘴刚开始就清晰显露腔体/牙齿/舌头。
     """
-    axes = OPACITY_KEYFORM_LAYERS.get(_norm(name))
+    norm_name = _norm(name)
+    if norm_name == "mouth_cavity" and layer_opacity and float(layer_opacity.get(name, layer_opacity.get(norm_name, 1.0))) <= 0.01:
+        param = params_by_id.get("ParamMouthOpenY")
+        if param is None:
+            return None
+        keys = (0.0, 0.12, 1.0)
+        opacities = (0.0, 1.0, 1.0)
+        shapes = tuple(
+            KeyformShape(float(idx), vertices, opacity=op)
+            for idx, op in enumerate(opacities)
+        )
+        return (("ParamMouthOpenY", keys),), shapes
+
+    axes = OPACITY_KEYFORM_LAYERS.get(norm_name)
     if not axes:
         return None
     resolved = []
@@ -1554,7 +1619,15 @@ def _profile_grids(profile: str,
     params = [parameters_by_id.get(pid) for pid in param_ids]
     if any(p is None for p in params):
         return (), []
-    axes = tuple((pid, tuple(_key_times(p))) for pid, p in zip(param_ids, params))
+    axes_list = []
+    for pid, p in zip(param_ids, params):
+        keys = list(_key_times(p))
+        if (profile == "mouth_cavity"
+                and float(options.get("rest_opacity", 1.0)) <= 0.01
+                and 0.0 in keys and 1.0 in keys and 0.08 not in keys):
+            keys = sorted(set(keys + [0.08]))
+        axes_list.append((pid, tuple(keys)))
+    axes = tuple(axes_list)
     base = _lattice(rect, n_cols, n_rows)
     grids: List[DeformerGrid] = []
     for index, combination in enumerate(_band_indices([len(k) for _pid, k in axes])):
@@ -1788,7 +1861,8 @@ def build_deformers(specs: List[MeshSpec],
                     parameters_by_id: Dict[str, ParameterSpec] | None = None,
                     bone_positions: Dict[str, Any] | None = None,
                     head_span: Optional[tuple] = None,
-                    head_bottom: Optional[float] = None) -> tuple:
+                    head_bottom: Optional[float] = None,
+                    layer_opacity: Optional[Dict[str, float]] = None) -> tuple:
     """把管线的 warp / rotation 变形器编成规格，并把成员网格就地挂上（改写 specs）。
 
     返回 ``(变形器规格, 未编译说明, 静态变形器名)``。一个网格只能挂一个变形器。
@@ -1835,19 +1909,14 @@ def build_deformers(specs: List[MeshSpec],
         if dtype == "warp":
             n_rows = max(2, int(entry.get("grid_rows") or 2))
             n_cols = max(2, int(entry.get("grid_cols") or 2))
-            # 矩形按**子孙**的成员算，不只是直接成员：见
-            # :func:`rect_covering_descendants`（#72 的产物侧修法 —— 画留在父级网格
-            # 之内，Core / 自研播放器 / 离线尺子才读同一个数）。没有 warp 子孙时
-            # 这份并集就是 members 本身，今天的根级产物一个字节都不变。
             covering = rect_covering_descendants(
                 name, members_by_name, parents)
-            rect = _member_rect(covering)
-            # 成员网格**静止姿态**的并集范围（不含键形摆动）。形变量要按它算，
-            # 否则嘴/眼会被含键形的外包框放大好几倍（见 _open_down_grids）。
-            # 肩链是唯一例外：肘 rotation 拆走小臂后，抬落幅度与倾摆尺度仍须
-            # 按子孙并集计算，保持拆分前整条肩臂的手感。其他 profile 不许跟着
-            # 扩大，否则 HeadRig / BodySway 的既有形变会被整体改掉。
             profile = str(entry.get("profile") or "")
+            # 使用成员及合法子孙的**静止包围盒**并留极小边距，避免 _all_rect 把
+            # 躯干腰部轴心烘焙出来的 ParamBodyAngleZ 大弧线扫进眉/眼/嘴/臂等局部
+            # 变形器造成 4x~32x 虚胖。
+            margin = 0.04 if profile in {"head_xy", "head", "torso"} else 0.06
+            rect = _tight_rest_rect(covering, margin=margin)
             if profile in {"lift", "lift_lean"}:
                 mesh_rect = _rest_rect(covering)
             else:
@@ -1857,6 +1926,14 @@ def build_deformers(specs: List[MeshSpec],
                 # 自适应分割数：长发/宽发束按自身尺寸补足控制点，作者表的值是下限。
                 n_rows, n_cols = adaptive_hair_grid(mesh_rect, n_rows, n_cols)
             options = dict(entry)
+            if profile == "mouth_cavity" and layer_opacity is not None:
+                cav_op = layer_opacity.get("mouth_cavity")
+                if cav_op is None:
+                    cav_op = next(
+                        (layer_opacity.get(m.mesh_id) for m in members if m.mesh_id in layer_opacity),
+                        1.0,
+                    )
+                options["rest_opacity"] = float(cav_op)
             missing_elbow_pivot = False
             if profile in BODY_LEAN_PROFILES and body_rect is not None:
                 options["body_rect"] = body_rect
@@ -1968,6 +2045,9 @@ def build_deformers(specs: List[MeshSpec],
                         options["band_core_half_x"] = float(entry["core_span"])
                     options["band_bottom_y"] = _snap_band_bottom(
                         band_rect[3], rect, n_rows)
+                    if (options["boundary_y"] >= options["band_bottom_y"] - 1e-3
+                            and float(band_rect[1]) < options["band_bottom_y"] - 1e-3):
+                        options["boundary_y"] = float(band_rect[1])
                 axes, grids = _profile_grids(
                     profile, param_ids, rect, n_cols, n_rows, mesh_rect,
                     parameters_by_id or {}, options)
@@ -2503,6 +2583,27 @@ def build_rig_spec(
         head_available=head_field_available(bone_positions, head_span,
                                            params_by_id))
 
+    try:
+        from core.segment_engine.composer import LayerComposer
+
+        _order_index = {
+            part: idx for idx, part in enumerate(LayerComposer.STANDARD_LAYER_ORDER)
+        }
+
+        def _mesh_order_key(item):
+            name = item[0]
+            if name in _order_index:
+                return (_order_index[name], 0, name)
+            if name == "clothes_top_neck" and "clothes_top" in _order_index:
+                return (_order_index["clothes_top"], -1, name)
+            return (len(_order_index), 0, name)
+
+        # Avoid scrambling when an external caller supplies completely custom names
+        if any(name in _order_index for name in meshes):
+            meshes = dict(sorted(meshes.items(), key=_mesh_order_key))
+    except Exception:
+        pass
+
     for order, (name, mesh) in enumerate(meshes.items()):
         width = float(mesh.get("width") or 0)
         height = float(mesh.get("height") or 0)
@@ -2536,7 +2637,9 @@ def build_rig_spec(
 
         # 淡入层（腮红 / 眼泪）优先：它们只有不透明度变化，且必须是**独立网格**，
         # 否则会跟眼球追踪/头部键形抢同一条键形带（一个网格只能挂一条）。
-        opacity_spec = (_opacity_keyforms(name, params_by_id, vertices)
+        layer_opacity = builder_result.get("layer_opacity") or {}
+        opacity_spec = (_opacity_keyforms(name, params_by_id, vertices,
+                                          layer_opacity=layer_opacity)
                         if MESH_KEYFORMS_ENABLED else None)
         if opacity_spec is not None:
             opacity_axes, opacity_shapes = opacity_spec
@@ -2686,7 +2789,8 @@ def build_rig_spec(
     deformer_specs, uncompiled, static = build_deformers(
         specs, list(deformer_entries), width, height,
         parameters_by_id=params_by_id, bone_positions=bone_positions,
-        head_span=head_span, head_bottom=head_bottom)
+        head_span=head_span, head_bottom=head_bottom,
+        layer_opacity=builder_result.get("layer_opacity") or {})
     # 已由 ElbowBend warp 驱动的小臂/袖口/手不能再叠一层 ParamArmLB/RB
     # 网格旋转键形；否则同一参数会被施加两次。必须在 build_deformers 写入
     # mesh.deformer_id 之后按实际落地的成员清理，其他骨骼/头部路径不变。

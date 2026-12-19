@@ -221,8 +221,14 @@ class LayerComposer:
         # 若随后眼白/瞳孔拆分失败，导出的就是这两个带大写后缀的名字。
         "eye_white_L", "eye_white_R",
         "eyewhite_left", "eyewhite_right", "irides_left", "irides_right",
-        "eyelash_left", "eyelash_right", "eye_left", "eye_right",
-        "eye_iris_left", "eye_iris_right", "eye_white_left", "eye_white_right",
+        "eyelash_left", "eyelash_right", "eyelash_L", "eyelash_R",
+        "eyelash_upper_L", "eyelash_upper_R", "eyelash_lower_L", "eyelash_lower_R",
+        "eye_left", "eye_right",
+        "eye_iris_left", "eye_iris_right", "eye_iris_L", "eye_iris_R",
+        "eye_white_left", "eye_white_right",
+        # 瞳孔与高光天然面积远小于 0.05% 画布，且已从虹膜中扣除；丢弃会在眼球中心打出白洞。
+        "eye_pupil_L", "eye_pupil_R", "eye_pupil_left", "eye_pupil_right",
+        "eye_highlight_L", "eye_highlight_R", "eye_highlight_left", "eye_highlight_right",
     )
 
     RIG_REQUIRED_PARTS = frozenset({
@@ -559,6 +565,7 @@ class LayerComposer:
             completed = False
             completed_pixels = 0
             completion_method: Optional[str] = None
+            completion_info: Optional[Dict[str, Any]] = None
             if attempts_completion and occluded_mask.any():
                 try:
                     completed_layer = self.amodal.complete(
@@ -576,6 +583,8 @@ class LayerComposer:
                     completed = True
                     completed_pixels = int((union & ~mask).sum())
                     completion_method = getattr(self.amodal, "last_method", None) or "unknown"
+                    raw_info = getattr(self.amodal, "last_completion_info", None)
+                    completion_info = dict(raw_info) if isinstance(raw_info, dict) else None
                 except Exception as exc:
                     log.warning(f"Amodal completion failed for '{part}': {exc}")
                     completion_rejected = f"amodal 补画失败: {exc}"
@@ -624,6 +633,7 @@ class LayerComposer:
                     self.amodal.COMPLETION_CONFIDENCE.get(completion_method, 0.0)
                     if completion_method else None
                 ),
+                **({"completion_info": completion_info} if completion_info is not None else {}),
                 # 拆分降级证据：部件无法按语义安全拆分时，原因原文随层写出。
                 "split_warnings": list(split_degraded.get(part, [])),
                 "split_limited": bool(split_degraded.get(part)),
@@ -794,7 +804,9 @@ class LayerComposer:
             if present:
                 cavity = self._synthesize_mouth_cavity(layers, present, h, w)
                 if cavity is not None:
-                    self._store_layer(layers, dest, self.MOUTH_CAVITY_NAME, cavity)
+                    cavity_rest = float(getattr(self, "_last_cavity_rest_opacity", 0.0))
+                    self._store_layer(layers, dest, self.MOUTH_CAVITY_NAME, cavity,
+                                      rest_opacity=cavity_rest)
                     made.append(self.MOUTH_CAVITY_NAME)
 
         # ---- 静止时不可见的两类表情层（靠不透明度键形淡入）----
@@ -1011,23 +1023,42 @@ class LayerComposer:
         if not lash.any():
             return None
 
-        # 皮肤：脸层在眼区已被 inpaint 成肤色，直接搬过来；脸层透明的地方
-        # （眼区在脸层是有洞的）用眼睛下方脸颊的肤色补上。
+        # 皮肤：使用眼睛下方脸颊真实肤色铺底，顶部加轻微柔和眼窝阴影
         skin = self._skin_color_below(face, y1)
         if skin is None:
             return None
-        region_face = face[y0:y1 + 1, x0:x1 + 1]
-        body = region_face[..., :3].astype(np.int16).copy()
-        hole = region_face[..., 3] != 255
-        body[hole] = skin.astype(np.int16)
+        sh = y1 - y0 + 1
+        sw = x1 - x0 + 1
+        body = np.broadcast_to(skin.astype(np.int16), (sh, sw, 3)).copy()
+        crease_h = max(2, sh // 5)
+        body[:crease_h] = np.clip(body[:crease_h] - 10, 0, 255)
 
         lid = np.zeros((h, w, 4), dtype=np.uint8)
         region = lid[y0:y1 + 1, x0:x1 + 1]
         region[..., :3] = np.clip(body, 0, 255).astype(np.uint8)
         region[..., 3] = np.where(solid[y0:y1 + 1, x0:x1 + 1], 255, 0)
-        # 睫毛线：原样保留眼球层的像素（静止时与眼球层逐字节相同）。
+
+        # 闭眼时只留一条干净柔和的闭合睫毛弧线（不再叠加顶部旧睫毛，避免出现双线空心椭圆）
+        local_solid = solid[y0:y1 + 1, x0:x1 + 1]
         local_lash = lash[y0:y1 + 1, x0:x1 + 1]
-        region[local_lash] = eye[y0:y1 + 1, x0:x1 + 1][local_lash]
+        lash_color = (
+            np.median(eye[y0:y1 + 1, x0:x1 + 1][local_lash, :3], axis=0).astype(np.uint8)
+            if local_lash.any()
+            else np.array([45, 34, 38], dtype=np.uint8)
+        )
+        stroke_h = max(2, min(4, sh // 6))
+        for lx in range(sw):
+            col = np.nonzero(local_solid[:, lx])[0]
+            if col.size == 0:
+                continue
+            t = (lx - (sw - 1) / 2.0) / max(1.0, (sw - 1) / 2.0)
+            # 中段略低于两端，呈自然温柔闭眼曲线，与 _eye_deform 锚点 0.62 对齐
+            arc_y = int(round(col.min() + (col.max() - col.min()) * (0.62 - 0.16 * (t * t))))
+            for dy in range(stroke_h):
+                py = arc_y + dy
+                if 0 <= py < sh and local_solid[py, lx]:
+                    region[py, lx, :3] = lash_color
+                    region[py, lx, 3] = 255
         return lid
 
     def _skin_color_below(self, face: Optional[np.ndarray], eye_bottom: int
@@ -1050,13 +1081,15 @@ class LayerComposer:
     def _synthesize_mouth_cavity(self, layers: Dict[str, Dict],
                                  sources: List[str], h: int,
                                  w: int) -> Optional[np.ndarray]:
-        """按嘴唇**内侧**生成口内层：几何比嘴唇小一圈，静止时被嘴唇盖住。
+        """按嘴唇位置生成合规口内层（深暖腔体 + 上排牙齿 + 舌头）。
 
-        旧实现直接把嘴唇整块 alpha 复制过去，导致 mouth_cavity 与 mouth 的
-        bbox、像素数完全相同（实测 161×134 / 13,129 两者一致）——分层列表里
-        出现两条同尺寸图层，张开时整片嘴唇都会变成口腔色。改为内缩区域；
-        缩不出足够面积就不生成，宁可没有口内层，也不留一层的复制品。
+        * 若原画是**已张开的嘴**，取内缩区域并标 ``rest_opacity=1.0``，静止帧逐像素不变。
+        * 若原画是**闭合微笑线**（腐蚀不出足够内部），按嘴线宽度与上沿合成一个标准的
+          D 形/杏仁形张嘴口内层（暖深红内壁、上沿象牙白齿列、下沿珊瑚粉舌头、柔和唇边），
+          并标 ``rest_opacity=0.0`` —— 静止时完全隐藏、张嘴参数抬升时淡入并纵向展开，
+          避免把 3px 细黑线直接拉成灰色竖条。
         """
+        self._last_cavity_rest_opacity = 0.0
         mouth = self._alpha_over([self._layer_array(layers, n) for n in sources], h, w)
         if mouth is None:
             return None
@@ -1067,17 +1100,91 @@ class LayerComposer:
         interior = self._erode_mask(mask, 2)
         if interior.sum() < max(8, int(area * 0.12)):
             interior = self._erode_mask(mask, 1)
-        if interior.sum() < max(8, int(area * 0.08)):
-            # 嘴太细（闭口的一条线）时没有可信的「内部」，不生成重复层。
+        if interior.sum() >= max(8, int(area * 0.08)):
+            line = np.median(mouth[mask][:, :3], axis=0).astype(np.float32)
+            # 墨线多为近黑：往暖红抬，得到"口腔内侧"而不是第二条黑线。
+            warm = np.array([140.0, 56.0, 56.0], dtype=np.float32)
+            ratio = min(1.0, max(0.0, float(self.MOUTH_CAVITY_WARMTH)))
+            colour = np.clip(line * (1.0 - ratio) + warm * ratio, 0, 255).astype(np.uint8)
+            cavity = np.zeros((h, w, 4), dtype=np.uint8)
+            cavity[interior, :3] = colour
+            cavity[interior, 3] = 255
+            self._last_cavity_rest_opacity = 1.0
+            return cavity
+
+        # 闭合细线 -> 合成标准张嘴口内层（静止隐藏，随 ParamMouthOpenY 展开与淡入）
+        ys, xs = np.nonzero(mask)
+        mx0, mx1 = int(xs.min()), int(xs.max())
+        my0, my1 = int(ys.min()), int(ys.max())
+        mw = max(1, mx1 - mx0 + 1)
+        cx = (mx0 + mx1) / 2.0
+        cw = max(16, int(round(mw * 0.88)))
+        ch = max(14, int(round(mw * 0.62)))
+        cy_top = max(0, int(round((my0 + my1) / 2.0)))
+        x0 = max(0, int(round(cx - cw / 2.0)))
+        x1 = min(w, int(round(cx + cw / 2.0)) + 1)
+        y0 = max(0, cy_top)
+        y1 = min(h, cy_top + ch)
+        if x1 <= x0 + 4 or y1 <= y0 + 4:
             return None
-        line = np.median(mouth[mask][:, :3], axis=0).astype(np.float32)
-        # 墨线多为近黑：往暖红抬，得到"口腔内侧"而不是第二条黑线。
-        warm = np.array([140.0, 56.0, 56.0], dtype=np.float32)
-        ratio = min(1.0, max(0.0, float(self.MOUTH_CAVITY_WARMTH)))
-        colour = np.clip(line * (1.0 - ratio) + warm * ratio, 0, 255).astype(np.uint8)
+
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        rx = max(1.0, (x1 - x0) / 2.0)
+        ry = max(1.0, float(y1 - y0))
+        nx = (xx - cx) / rx
+        ny = (yy - y0) / ry  # 0 = 上唇沿, 1 = 下巴侧下缘
+        # D 形上平下圆轮廓：上缘轻微平直，下方饱满圆弧
+        half_width_at_y = np.where(
+            ny < 0.22,
+            0.88 + 0.12 * (ny / 0.22),
+            np.sqrt(np.clip(1.0 - ((ny - 0.22) / 0.78) ** 2, 0.0, 1.0)),
+        )
+        # 柔和上拱，避免上沿像生硬直切刀口
+        top_edge = 0.06 * (nx * nx)
+        dist_out = np.maximum(np.abs(nx) - half_width_at_y, top_edge - ny)
+        inside = (ny >= top_edge) & (ny <= 1.0) & (np.abs(nx) <= half_width_at_y)
+        if not inside.any():
+            return None
+
+        region = np.zeros((y1 - y0, x1 - x0, 4), dtype=np.uint8)
+        # 内壁深暖酒红 -> 底部略亮一点增加纵深
+        wall_r = np.clip(92.0 + 18.0 * ny, 0, 255)
+        wall_g = np.clip(26.0 + 10.0 * ny, 0, 255)
+        wall_b = np.clip(38.0 + 12.0 * ny, 0, 255)
+        region[..., 0] = wall_r.astype(np.uint8)
+        region[..., 1] = wall_g.astype(np.uint8)
+        region[..., 2] = wall_b.astype(np.uint8)
+
+        # 上排牙齿：上沿柔和象牙白弧带（内缩避免压到唇角描边）
+        teeth = inside & (ny >= 0.08) & (ny <= 0.30 - 0.04 * (nx * nx)) & (np.abs(nx) <= 0.80)
+        region[teeth, 0] = 248
+        region[teeth, 1] = 244
+        region[teeth, 2] = 242
+
+        # 舌头：下沿向上拱起的珊瑚粉椭圆形（带顶部轻柔高光）
+        tongue_norm = (nx / 0.68) ** 2 + ((ny - 1.02) / 0.46) ** 2
+        tongue = inside & (tongue_norm <= 1.0)
+        tongue_hi = tongue & (tongue_norm >= 0.45) & (ny <= 0.80)
+        region[tongue, 0] = 224
+        region[tongue, 1] = 114
+        region[tongue, 2] = 126
+        region[tongue_hi, 0] = 238
+        region[tongue_hi, 1] = 144
+        region[tongue_hi, 2] = 152
+
+        # 柔和唇边描线（距轮廓 0~1px 处压成暖褐红）
+        rim = inside & ((np.abs(nx) >= half_width_at_y - 0.10) | (ny <= top_edge + 0.07) | (ny >= 0.90))
+        region[rim, 0] = 136
+        region[rim, 1] = 56
+        region[rim, 2] = 62
+
+        # 边缘 1px 抗锯齿透明度
+        aa = np.clip((0.02 - dist_out) / 0.08, 0.0, 1.0)
+        region[..., 3] = np.where(inside, np.clip(aa * 255.0, 210, 255), 0).astype(np.uint8)
+
         cavity = np.zeros((h, w, 4), dtype=np.uint8)
-        cavity[interior, :3] = colour
-        cavity[interior, 3] = 255
+        cavity[y0:y1, x0:x1] = region
+        self._last_cavity_rest_opacity = 0.0
         return cavity
 
     @staticmethod

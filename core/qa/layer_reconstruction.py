@@ -35,9 +35,21 @@ def verify_reconstruction(layers: Mapping[str, Any], source: np.ndarray) -> Dict
     if reconstructed is None:
         reconstructed = np.zeros_like(source_array)
     delta = np.abs(reconstructed.astype(np.int16) - source_array.astype(np.int16))
+    fg_mask = source_array[..., 3] > 0
+    if fg_mask.any():
+        fg_delta = delta[fg_mask]
+        fg_mae = float(fg_delta.mean())
+        fg_max_error = int(fg_delta.max(initial=0))
+    else:
+        fg_mae = 0.0
+        fg_max_error = 0
+    max_error = int(delta.max(initial=0))
     return {
         "mae": float(delta.mean()),
-        "max_error": int(delta.max(initial=0)),
+        "max_error": max_error,
+        "fg_mae": fg_mae,
+        "fg_max_error": fg_max_error,
+        "exact_match": max_error == 0,
         "included_layers": len(included),
         "excluded_layers": excluded,
     }

@@ -1,5 +1,15 @@
 # 项目问题清单
 
+## 2026-12-19 分层与绑定缺陷修复进展（分支 `dev/20261219`）
+
+- **已修复（待 Cubism Core / 宿主复验，B）**：`NeckBand` 被 `head_assembly_bottom()` 纳入长发骨骼（`Hair_Back` 等）导致 `boundary_y >= band_bottom_y` 全域冻结的问题已修复（实测 `demo_input.png` `NeckBand` 最大位移 `0.00 → 77.69 px`；纯净角色 `43.96 px`）；`SkirtHemSway` 已绑定 `skirt_hem_L/R`；`EyeBlink_L/R` 与 `LAYER_BONE_MAP` 补齐 `eye_pupil_*`/`eye_highlight_*`/`tear_*`（实测 41 网格 **`UNBOUND: []`**）；新增无缝循环 `dance` 动作。
+- **已修复（A，浏览器渲染实证）**：`build_rig_spec()` 已按 `STANDARD_LAYER_ORDER` 规范排序 `draw_order`（修复此前字母序导致 `clothes_top` 盖手臂、`hair_back` 盖脸、`neck` 盖领口的严重渲染缺陷）；`composer.FACE_FEATURE_PARTS` 补齐 `eye_pupil_*`/`eye_highlight_*`/`eyelash_*` 消除左眼瞳孔白洞；`AmodalCompleter._prefer_interior_known()` 排除暗描边像素避免棕色/深蓝描边渗入遮挡区。
+- **已修复（A，单测通过）**：`AUD-013` 在 `core/psd/creator.py` 补 `psd._background_color = None`，`psd-tools 1.28.0` 下 `core/psd/test_edited_psd.py` 精确通过（`topil()`/`composite()` 均为 `[0, 128, 255, 200]`）。
+- **已修复（代码与单测 A，学习式补全仍 D）**：`AUD-004` 中 Laplace 调和填充已改标 `"laplace_harmonic"`（保留 `"diffusion"` 字典兼容），补齐 `last_completion_info` 真实边界色差指标（`boundary_rgb_mae`）与 `is_learned` 标记；`pix2gestalt` 仍为占位桩。
+- **已修复（Python 重编译 A，前端/Go 1.26 构建与 Core 验收 B）**：新增 `live2d_builder/exporter/bindings_recompile.py`、`POST /api/rig-editor/recompile` 及前端 `RigEditorPanel`「重编译 `.moc3`」按钮（并修复 `AUD-012` 播放器零纹理静默成功）。实测 `character.bindings.json` 逆向编译 `.moc3` 与原产物同为 `313,408` 字节。
+- **诚实限制（未掩盖）**：无 GPU / 无自研分层权重时，`semantic_hsv_fallback` 仍会在腿/臂旁残留极细棕色轮廓线；闭眼合成眼睑略浅、闭口立绘无绘制口腔内壁；Go `1.26` 测试、`web` `tsc`/构建与 Windows `live2d-py` 官方 Cubism Core 宿主导入仍待对应环境复验。
+- **保留未改**：Go `POST /api/segment` 保持未登记自研模型硬阻断策略；`SemanticSegmenter("auto")` 已优先探测 `models/custom/` 槽位。
+
 ## 2026-12-13 桌面交付未决项
 
 - 旧桌面端接受固定端口上任意 TCP 响应的问题已改为独立进程和身份探针。仅托管模式使用新认证。旧 localhost 存储未自动迁移。端口冲突会阻止启动。旧 WebView 的草稿、动画、记忆和偏好仍依赖本地存储，保存端口不能代替文件级恢复。
@@ -19,6 +29,20 @@
 - AUD-005 C。静态 PNG 几何检查已接入 quality_ready，缺源图轮廓时漏底子项未知。动态头颈裂缝仍待验证。下方为历史复现。
 - P5/P6 C。手工绑定预览版本移除 Moc，需要重新编译后交付。ZIP 校验 PNG、MOC3 基本结构及动作引用，历史包回读通过，宿主仍待验。时间轴支持单独导出与模型 ZIP 内注册 Studio 动作组。
 - P7–P11 C。已实现窗口顶部停靠、跟随和跳跃，脚部定位、桌面宿主及多屏未验。人格与记忆按角色本地保存，聊天页主动问候复用流式对话服务，真实生成待验。音频分析采用音量示意，未完成本地识别和真实模型逐帧同步。任务仅列最近 100 条生成，资源查询仅覆盖作品、模型和角色。
+
+## 2026-12-19 Round 3 分层净化、紧凑变形器与真人关节修复（dev/20261219）
+
+- **已修复并完成 Linux 实测与 Chromium 回读（A）**：
+  - `semantic.py`：剥离贴近肢体的 2px 细描边归还 `arms`/`hands`/`legs`，消除裙侧/裙下悬空棕丝（`clothes_bottom` 下界 `1002 → 764`）。
+  - `amodal.py`：`_prefer_interior_known` 腐蚀 1–2px 去除抗锯齿白/褐晕并过滤深色部件的极亮离群像素。
+  - `composer.py` + `moc3_pipeline.py`：闭合微笑线合成合规 D 形 `mouth_cavity`（酒红腔体 + 象牙白上牙 + 珊瑚粉舌头，`rest_opacity=0.0`，`open=0` 满幅静止框、`0.08..1.0` 展开淡入）；闭眼睑改用纯肤色底 + 单条闭合睫毛弧（`_eye_deform` 对齐 0.62 锚点，消除双线空心椭圆）；修复 `with_body_follow` 漏传 `opacity=shape.opacity` 缺陷（此前侧倾时 `cheek`/`tear_*`/`mouth_cavity` 会闪现为 `1.0`）。
+  - `moc3_pipeline.py`：`_tight_rest_rect` 替换 `_member_rect` 去除 `ParamBodyAngleZ` 弧线虚胖，全量变形器面积比降至 `1.17×–1.73×`（眉 `32× → 1.50×`、眼 `9.3× → 1.25×`、嘴 `10.6× → 1.49×`、肩 `10× → 1.25×`、头 `14.9× → 1.17×`）。
+  - `pipeline.py` + `deformers.py` + `parameters.py` + `motion3.py`：按图层包围盒推导肩/肘/髋/膝/踝解剖学枢轴并防止 `sock_*` 覆盖 `Calf_*`；手臂放宽至 `±160°`、肘部 `±135°`（紧窄过渡带实现刚性 90° 内弯）、髋 `±90°`、膝 `±120°`；新增 `cheer`/`flex_90` 并升级 `wave`/`walk`/`dance`（9 组 / 108 曲线）。
+  - 验证：`pytest` `67 passed, 4 subtests passed`、`score_layering --selftest` 9/9、PSD `41 层 / top_alpha_zero=True`、`bindings_recompile` `307,840 B`、Chromium `demo_v5_*` 无报错。
+- **诚实剩余边界（B/C，未解决）**：
+  - 无 GPU / 无 `models/custom` 或 `sam2_gd` / `pix2gestalt` 权重，复杂背景与叠层服饰仍受限于 `semantic_hsv_fallback`；短袖仍随 `clothes_top` 固定，±145° 高举时上臂根部与袖口存在轻微分缝。
+  - `ParamMouthForm` 微笑弯弧在大张口时会轻微触及上牙上缘；`dance` 大幅抬腿暂未做裙摆动态碰撞避让。
+  - 无 Go 1.26.0 工具链与 Windows `live2d-py`/Cubism Core 5.0.0/VTube Studio 环境，`runtime_ready=False`，正式宿主验收待 Windows 复测。
 
 ## 审计范围与证据
 

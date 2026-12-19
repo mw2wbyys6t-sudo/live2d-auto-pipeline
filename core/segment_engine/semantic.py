@@ -137,14 +137,17 @@ class SemanticSegmenter:
     def _resolve_backend(self, model_type: str) -> str:
         """``auto`` 优先选择能产出「部位级」掩码的后端。
 
-        顺序：sam2_gd（GroundingDINO 先识别部件、SAM2 再分割，部位级学习
-        分割）→ 旧 SAM（一次输出多个实例掩码，可细分为头发/眼睛/嘴等部位）
-        → isnet（只给单个前景掩码，部件靠颜色启发式拆分，方法名如实标注）。
-        sam2_gd 只做廉价可用性探针（依赖存在 + 权重已缓存），构造时不加载
-        模型；探针不过就显式回退并记日志，绝不静默假装跑过 sam2_gd。
+        顺序：custom（用户登记在 models/custom 的自研统一分层模型）→
+        sam2_gd（GroundingDINO 先识别部件、SAM2 再分割，部位级学习分割）→
+        旧 SAM（一次输出多个实例掩码，可细分为头发/眼睛/嘴等部位）→
+        isnet（只给单个前景掩码，部件靠颜色启发式拆分，方法名如实标注）。
+        只做廉价可用性探针（依赖存在 + 权重已缓存），构造时不加载模型。
         """
         if model_type != "auto":
             return model_type
+        if self._custom_segmentation_available():
+            log.info("auto 后端命中已登记的自研统一分层模型（models/custom）")
+            return "custom"
         if self._sam2_gd_available():
             log.info("auto 后端命中 sam2_gd（GroundingDINO + SAM2）")
             return "sam2_gd"
@@ -159,6 +162,20 @@ class SemanticSegmenter:
             "auto 回退 isnet 前景门控路径（部件边界为颜色启发式）"
         )
         return "isnet"
+
+    @staticmethod
+    def _custom_segmentation_available() -> bool:
+        """Cheap manifest probe for a user-registered custom segmentation model."""
+        try:
+            from core.custom_model.manifest import (
+                TASK_SEGMENTATION,
+                discover,
+                resolve_roots,
+            )
+
+            return any(m.task == TASK_SEGMENTATION for m in discover(resolve_roots()))
+        except Exception:
+            return False
 
     @staticmethod
     def _sam2_gd_available() -> bool:
@@ -1419,6 +1436,62 @@ class SemanticSegmenter:
         if legwear_top is not None:
             legwear = clothes_bottom & (yy >= legwear_top)
             clothes_bottom = clothes_bottom & (yy < legwear_top)
+
+        # 将贴着手臂/手/腿的细描边（并非衣服主体）归还给对应肢体：
+        # 否则 `clothes = non_skin & ~hair` 会把大腿与手臂两侧 2px 棕色轮廓线
+        # 整个吞进 clothes_bottom / clothes_top，摆裙或挥手时就会甩出两条悬浮黑丝。
+        if HAS_CV2:
+            open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            near_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+            for cloth_name, cloth_mask in (("clothes_bottom", clothes_bottom), ("clothes_top", clothes_top)):
+                if not cloth_mask.any():
+                    continue
+                core = cv2.morphologyEx(cloth_mask.astype(np.uint8), cv2.MORPH_OPEN, open_k).astype(bool)
+                thin = cloth_mask & ~core
+                if not thin.any():
+                    continue
+                # 细条中若贴近某肢体、且不与厚核心大面积相连，直接归还该肢体（零像素丢失）
+                core_near = cv2.dilate(core.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))).astype(bool)
+                detached_thin = thin & ~core_near
+                if not detached_thin.any():
+                    continue
+                reassigned = np.zeros_like(detached_thin)
+                for limb_mask in (legs, hands, arms):
+                    if not limb_mask.any():
+                        continue
+                    # 沿着肢体轮廓反复膨胀吸附整条连续细描边（最多 4px，不越界到主体）
+                    limb_halo = cv2.dilate(limb_mask.astype(np.uint8), near_k).astype(bool)
+                    take = detached_thin & limb_halo & ~reassigned
+                    if take.any():
+                        limb_mask |= take
+                        reassigned |= take
+                # 若仍有完全远离躯干与肢体的孤立细丝（如原图旁挂线），保留在原层外由 _despeckle 清理
+                if cloth_name == "clothes_bottom":
+                    clothes_bottom = clothes_bottom & ~reassigned
+                    # 对残余紧贴核心边缘但延伸很长的单根 2px 腿边线，做细长枝蔓剥离
+                    skirt_core = cv2.morphologyEx(clothes_bottom.astype(np.uint8), cv2.MORPH_OPEN, open_k).astype(bool)
+                    stray = clothes_bottom & ~skirt_core
+                    if stray.any() and legs.any():
+                        # 腿的顶端以下不可能再出现裙摆主布料；将低于核心底缘 4px 的细线全部移交给腿部
+                        core_ys = np.where(skirt_core.any(axis=1))[0]
+                        if core_ys.size:
+                            below_skirt = stray & (yy > int(core_ys.max()) + 4)
+                            legs |= below_skirt
+                            clothes_bottom &= ~below_skirt
+                        # 裙侧 2px 细线若贴近手臂同样归还手臂
+                        if arms.any():
+                            arm_halo = cv2.dilate(arms.astype(np.uint8), near_k).astype(bool)
+                            side_stray = stray & arm_halo & (yy < int(core_ys.max()) if core_ys.size else True)
+                            arms |= side_stray
+                            clothes_bottom &= ~side_stray
+                else:
+                    clothes_top = clothes_top & ~reassigned
+                    if arms.any():
+                        top_core = cv2.morphologyEx(clothes_top.astype(np.uint8), cv2.MORPH_OPEN, open_k).astype(bool)
+                        arm_halo = cv2.dilate(arms.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))).astype(bool)
+                        side_arm_ink = (clothes_top & ~top_core) & arm_halo
+                        arms |= side_arm_ink
+                        clothes_top &= ~side_arm_ink
 
         # 结构性图层去碎点：抗锯齿在发丝/描线边缘留下的大量 1~3 像素孤立点
         # 本身没有语义，却会让图层在 Live2D 里出现游离小点，也会让碎片化检查

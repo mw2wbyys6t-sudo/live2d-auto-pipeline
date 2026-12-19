@@ -414,6 +414,7 @@ export class Live2DPlayer {
     const preview = model3.PreviewLayers;
     if (preview && preview.length > 0) {
       const ordered = [...preview].sort((a, b) => (a.Z ?? 0) - (b.Z ?? 0));
+      const failedLayers: string[] = [];
       for (let i = 0; i < ordered.length; i++) {
         const layer = ordered[i];
         const texUrl = layer.Texture.startsWith('http')
@@ -437,15 +438,28 @@ export class Live2DPlayer {
           this.root.addChild(entry.mesh);
           this.layers.push(entry);
         } catch (err) {
+          failedLayers.push(layer.Name);
           // eslint-disable-next-line no-console
           console.warn(`Failed to load preview layer ${layer.Name}:`, err);
         }
+      }
+      if (this.layers.length === 0) {
+        throw new Error(
+          `全部 ${ordered.length} 个预览图层贴图加载失败：${failedLayers.slice(0, 5).join(', ')}`,
+        );
+      }
+      if (failedLayers.length > 0) {
+        // eslint-disable-next-line no-console
+        console.warn(
+          `部分预览图层加载失败（${failedLayers.length}/${ordered.length}）：${failedLayers.join(', ')}`,
+        );
       }
       this._fitLayers();
       return;
     }
 
     const textures = model3.FileReferences.Textures || [];
+    const failedTextures: string[] = [];
     for (let i = 0; i < textures.length; i++) {
       const texUrl = textures[i].startsWith('http')
         ? textures[i]
@@ -459,9 +473,21 @@ export class Live2DPlayer {
         this.root.addChild(entry.mesh);
         this.layers.push(entry);
       } catch (err) {
+        failedTextures.push(textures[i]);
         // eslint-disable-next-line no-console
         console.warn(`Failed to load texture ${texUrl}:`, err);
       }
+    }
+    if (textures.length > 0 && this.layers.length === 0) {
+      throw new Error(
+        `全部 ${textures.length} 张模型图集贴图加载失败：${failedTextures.slice(0, 5).join(', ')}`,
+      );
+    }
+    if (failedTextures.length > 0) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `部分模型图集加载失败（${failedTextures.length}/${textures.length}）：${failedTextures.join(', ')}`,
+      );
     }
 
     this._fitLayers();

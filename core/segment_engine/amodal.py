@@ -53,11 +53,12 @@ class AmodalCompleter:
     DIFFUSION_MAX_ITERS = 512
     DIFFUSION_TOL = 0.05
 
-    #: 各补画方法的基线可信度。按方法而非像素内容打分，单调、可解释：
-    #: 学习式补画最可信；扩散在平涂上有边界约束；Telea 小洞可用；
-    #: 最近邻兜底只保证不漏底。
+    #: 各补画方法的静态先验（非像素内容质量评分）：
+    #: 学习式补画理论最高；Laplace 调和填充（旧键名 diffusion）在平涂上有边界约束；
+    #: Telea 适合小洞；最近邻兜底只保证不漏底。实际边界连续性见 last_completion_info。
     COMPLETION_CONFIDENCE = {
         "pix2gestalt": 0.90,
+        "laplace_harmonic": 0.40,
         "diffusion": 0.40,
         "telea": 0.60,
         "simple_fill": 0.30,
@@ -77,6 +78,8 @@ class AmodalCompleter:
         #: 最近一次 :meth:`complete` 实际使用的补画方法（供 composer 记入
         #: manifest；``None`` 表示还没调用过）。
         self.last_method: Optional[str] = None
+        #: 最近一次 :meth:`complete` 的结构化证据（方法、先验、填充面积、边界色差）。
+        self.last_completion_info: Optional[dict] = None
         log.debug(f"AmodalCompleter ready (cv2={HAS_CV2}, torch={HAS_TORCH}, device={self.device})")
 
     @staticmethod
@@ -129,15 +132,25 @@ class AmodalCompleter:
         if not occ.any():
             log.debug("complete: no occluded pixels; returning image unchanged")
             self.last_method = "none"
+            self.last_completion_info = {
+                "method": "none",
+                "method_prior": self.COMPLETION_CONFIDENCE["none"],
+                "is_learned": False,
+                "filled_pixels": 0,
+                "visible_pixels": int(vis.sum()),
+                "boundary_rgb_mae": 0.0,
+                "quality_note": "无遮挡区域需要补全",
+            }
             return image
 
         target_pixels = vis | occ
         # 本层可见像素之外的区域一律视为待补：原图在遮挡区显示的是前排层的
         # 颜色，若只把 occ 标成待补，inpaint 会拿前排衣服色当已知色渗进来。
         known = vis & ~occ
+        fill_known = self._prefer_interior_known(arr[:, :, :3], known)
         rgb = arr[:, :, :3].copy()
 
-        unknown = (~known).astype(np.uint8) * 255
+        unknown = (~fill_known).astype(np.uint8) * 255
 
         filled: Optional[np.ndarray] = None
 
@@ -151,8 +164,8 @@ class AmodalCompleter:
         except Exception as exc:  # pragma: no cover - model/runtime
             log.warning(f"pix2gestalt inpainting failed ({exc}); trying cv2")
 
-        # 2) OpenCV Telea inpainting on RGB
-        if filled is None and HAS_CV2 and known.any():
+        # 2) OpenCV Laplace harmonic / Telea inpainting on RGB
+        if filled is None and HAS_CV2 and fill_known.any():
             try:
                 # 裁到目标包围盒再补：unknown 现在覆盖整张画布，全图 Telea
                 # 会把几十万像素都推进 marching heap。已知像素全部在框内，
@@ -165,25 +178,114 @@ class AmodalCompleter:
                 sub_unknown = np.ascontiguousarray(unknown[y0:y1, x0:x1])
                 if int((sub_unknown > 0).sum()) >= self.LARGE_HOLE_PIXELS:
                     rgb[y0:y1, x0:x1] = self._diffusion_fill(sub, sub_unknown > 0)
-                    self.last_method = "diffusion"
+                    self.last_method = "laplace_harmonic"
                 else:
                     rgb[y0:y1, x0:x1] = self._inpaint_cv2(sub, sub_unknown)
                     self.last_method = "telea"
             except Exception as exc:
                 log.warning(f"OpenCV inpainting failed ({exc}); using simple fill")
-                rgb = self._simple_fill(rgb, occ, known=known)
+                rgb = self._simple_fill(rgb, occ, known=fill_known)
                 self.last_method = "simple_fill"
         elif filled is None:
-            rgb = self._simple_fill(rgb, occ, known=known)
+            rgb = self._simple_fill(rgb, occ, known=fill_known)
             self.last_method = "simple_fill"
 
-        # Composite: keep original visible pixels, take filled for occluded
+        # Composite: keep original visible pixels bit-exact, take filled for occluded
         out_rgb = arr[:, :, :3].copy()
         out_rgb[occ] = rgb[occ]
 
         out_alpha = np.where(target_pixels, 255, 0).astype(np.uint8)
+        boundary_mae = self._boundary_rgb_mae(out_rgb, known, occ)
+        method = self.last_method or "unknown"
+        is_learned = method == "pix2gestalt"
+        self.last_completion_info = {
+            "method": method,
+            "method_prior": self.COMPLETION_CONFIDENCE.get(method, 0.0),
+            "is_learned": is_learned,
+            "filled_pixels": int(occ.sum()),
+            "visible_pixels": int(known.sum()),
+            "boundary_rgb_mae": boundary_mae,
+            "quality_note": (
+                "学习式遮挡补全推理"
+                if is_learned
+                else f"确定性经典填充（{method}），非学习式扩散模型语义重建"
+            ),
+        }
         out = np.dstack([out_rgb, out_alpha])
         return Image.fromarray(out, "RGBA")
+
+    @staticmethod
+    def _prefer_interior_known(rgb: np.ndarray, known: np.ndarray, ink_luma: float = 95.0) -> np.ndarray:
+        """Exclude dark ink outline pixels and anti-aliased occluder fringes from amodal seeds.
+
+        Lineart borders sit right along part silhouettes; treating them as Dirichlet boundary
+        seeds floods brown/black ink across occluded white shirts, skin, or bright hair.
+        Similarly, 1-2px boundary fringes along an occluder (e.g. white shirt AA pixels next
+        to blue hair, or brown arm outline next to a white shirt) bleed glowing halos into
+        the occluded zone. Eroding seeds inward and rejecting extreme pale outliers on
+        darker colored parts keeps fills clean while preserving visible pixels bit-exact.
+        """
+        if not known.any():
+            return known
+        cand = known
+        if HAS_CV2 and int(known.sum()) >= 64:
+            k3 = np.ones((3, 3), dtype=np.uint8)
+            min_keep = max(32, int(0.35 * int(known.sum())))
+            er2 = cv2.erode(known.astype(np.uint8), k3, iterations=2).astype(bool)
+            if int(er2.sum()) >= min_keep:
+                cand = er2
+            else:
+                er1 = cv2.erode(known.astype(np.uint8), k3, iterations=1).astype(bool)
+                if int(er1.sum()) >= min_keep:
+                    cand = er1
+        luma = (
+            0.299 * rgb[..., 0].astype(np.float32)
+            + 0.587 * rgb[..., 1].astype(np.float32)
+            + 0.114 * rgb[..., 2].astype(np.float32)
+        )
+        interior = cand & (luma >= ink_luma)
+        if int(interior.sum()) >= max(16, int(0.25 * int(cand.sum()))):
+            cand = interior
+        # Reject extreme pale fringe outliers (e.g. white shirt/background halo leaking
+        # into blue/colored hair) when the part's own body is clearly darker.
+        vals = luma[cand]
+        if vals.size >= 32:
+            med_luma = float(np.median(vals))
+            if med_luma < 185.0:
+                hi_cap = min(240.0, med_luma + 65.0)
+                no_halo = cand & (luma <= hi_cap)
+                if int(no_halo.sum()) >= max(24, int(0.35 * int(cand.sum()))):
+                    cand = no_halo
+        return cand if cand.any() else known
+
+    @staticmethod
+    def _boundary_rgb_mae(
+        rgb: np.ndarray,
+        known: np.ndarray,
+        occ: np.ndarray,
+    ) -> Optional[float]:
+        """Compute mean abs RGB jump across the 1px seam between known and filled pixels."""
+        if not known.any() or not occ.any():
+            return None
+        diffs = []
+        # Horizontal seam neighbors
+        m_lr = known[:, :-1] & occ[:, 1:]
+        if m_lr.any():
+            diffs.append(np.abs(rgb[:, :-1][m_lr].astype(np.float32) - rgb[:, 1:][m_lr].astype(np.float32)))
+        m_rl = occ[:, :-1] & known[:, 1:]
+        if m_rl.any():
+            diffs.append(np.abs(rgb[:, :-1][m_rl].astype(np.float32) - rgb[:, 1:][m_rl].astype(np.float32)))
+        # Vertical seam neighbors
+        m_tb = known[:-1, :] & occ[1:, :]
+        if m_tb.any():
+            diffs.append(np.abs(rgb[:-1, :][m_tb].astype(np.float32) - rgb[1:, :][m_tb].astype(np.float32)))
+        m_bt = occ[:-1, :] & known[1:, :]
+        if m_bt.any():
+            diffs.append(np.abs(rgb[:-1, :][m_bt].astype(np.float32) - rgb[1:, :][m_bt].astype(np.float32)))
+        if not diffs:
+            return None
+        all_d = np.concatenate(diffs, axis=0)
+        return round(float(all_d.mean()), 3)
 
     # --------------------------------------------------------------- internal
 

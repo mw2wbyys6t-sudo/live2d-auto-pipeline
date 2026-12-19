@@ -89,3 +89,47 @@ func TestRigEditorRejectsCycleAndBadGeometry(t *testing.T) {
 		}
 	}
 }
+
+func TestRigEditorRecompileEndToEnd(t *testing.T) {
+	py := os.Getenv("LIVE2D_TEST_PYTHON")
+	if py == "" {
+		t.Skip("set LIVE2D_TEST_PYTHON to run real Python .moc3 recompile test")
+	}
+	scriptsDir := filepath.Clean(filepath.Join("..", ".."))
+	root := t.TempDir()
+	dir := filepath.Join(root, "model")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"Version":3,"FileReferences":{"Bindings":"model.bindings.json","Textures":["texture.png"],"Moc":"old.moc3"}}`
+	binding := json.RawMessage(`{"version":1,"canvas":{"width":100,"height":100,"pixelsPerUnit":100},"parameters":[{"id":"ParamAngleX","min":-30,"max":30,"default":0}],"meshes":[{"id":"face","part":"face","vertices":[10,10,90,10,50,90],"uvs":[0,0,1,0,0.5,1],"indices":[0,1,2],"drawOrder":100,"opacity":1,"texture":0,"deformer":""}],"deformers":[]}`)
+	if err := os.WriteFile(filepath.Join(dir, "model.model3.json"), []byte(manifest), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "model.bindings.json"), binding, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "texture.png"), []byte("texture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewRigEditorService(root)
+	saved, err := svc.Save("/output/model/model.model3.json", binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.Recompile(t.Context(), saved.SourceURL, py, scriptsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Success || res.Moc3Bytes < 64 {
+		t.Fatalf("unexpected recompile result: %+v", res)
+	}
+	mocPath := filepath.Join(root, filepath.FromSlash(res.Moc3URL[len("/output/"):]))
+	data, err := os.ReadFile(mocPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data[:4]) != "MOC3" {
+		t.Fatalf("invalid MOC3 header: %q", string(data[:4]))
+	}
+}

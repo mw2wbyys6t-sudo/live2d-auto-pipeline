@@ -11,7 +11,7 @@ import (
 )
 
 // RegisterRigEditorRoutes mounts below the existing authenticated /api group.
-func RegisterRigEditorRoutes(api *gin.RouterGroup, svc *services.RigEditorService) {
+func RegisterRigEditorRoutes(api *gin.RouterGroup, svc *services.RigEditorService, pythonPathAndScripts ...string) {
 	respond := func(c *gin.Context, state *services.RigEditorState, err error) {
 		if err != nil {
 			status := http.StatusInternalServerError
@@ -42,5 +42,34 @@ func RegisterRigEditorRoutes(api *gin.RouterGroup, svc *services.RigEditorServic
 		}
 		state, err := svc.Save(req.SourceURL, req.Document)
 		respond(c, state, err)
+	})
+	api.POST("/rig-editor/recompile", func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+		var req struct {
+			SourceURL string `json:"source_url"`
+		}
+		if c.ShouldBindJSON(&req) != nil || req.SourceURL == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "重编译请求无效"})
+			return
+		}
+		pyPath, scriptsDir := "", ""
+		if len(pythonPathAndScripts) >= 1 {
+			pyPath = pythonPathAndScripts[0]
+		}
+		if len(pythonPathAndScripts) >= 2 {
+			scriptsDir = pythonPathAndScripts[1]
+		}
+		result, err := svc.Recompile(c.Request.Context(), req.SourceURL, pyPath, scriptsDir)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, services.ErrRigEditorInvalid) {
+				status = http.StatusBadRequest
+			} else if errors.Is(err, os.ErrNotExist) {
+				status = http.StatusNotFound
+			}
+			c.JSON(status, gin.H{"success": false, "error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
 	})
 }

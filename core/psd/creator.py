@@ -203,6 +203,9 @@ class PSDCreator:
         try:
             psd = self._PSDImage.new(mode='RGBA', size=(w, h))
             psd._merged_alpha = True
+            # psd-tools 1.28+ defaults _background_color to 0.0, which forces _update_preview()
+            # to flatten the saved preview alpha to 255 even when _merged_alpha is True.
+            psd._background_color = None
 
             # PSD layer order is back-to-front; frompil appends to its parent.
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)

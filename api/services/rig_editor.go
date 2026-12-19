@@ -1,6 +1,8 @@
 package services
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -16,6 +19,21 @@ import (
 )
 
 var ErrRigEditorInvalid = errors.New("手工编辑数据或模型路径无效")
+
+type RigRecompileResult struct {
+	Success                bool   `json:"success"`
+	SourceURL              string `json:"source_url"`
+	ModelURL               string `json:"model_url"`
+	Version                string `json:"version"`
+	Moc3URL                string `json:"moc3_url"`
+	Moc3Bytes              int    `json:"moc3_bytes"`
+	MeshCount              int    `json:"mesh_count"`
+	DeformerCount          int    `json:"deformer_count"`
+	ParameterCount         int    `json:"parameter_count"`
+	OfficialCoreConsistent *bool  `json:"official_core_consistent"`
+	RuntimeReady           bool   `json:"runtime_ready"`
+	Blocker                string `json:"blocker,omitempty"`
+}
 
 type RigEditorState struct {
 	SourceURL   string          `json:"source_url"`
@@ -229,6 +247,112 @@ func (s *RigEditorService) Save(url string, doc json.RawMessage) (*RigEditorStat
 		return nil, err
 	}
 	return state, nil
+}
+
+// Recompile compiles the latest saved rig-editor.bindings.json for sourceURL into a binary .moc3
+// and updates the versioned model3.json with honest Cubism Core verification status.
+func (s *RigEditorService) Recompile(ctx context.Context, url string, pythonPath string, scriptsDir string) (*RigRecompileResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	source, id, err := s.source(url)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(s.root, "rig-editor", id)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() > entries[j].Name() })
+	var versionDir, versionName, modelURL string
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		statePath := filepath.Join(dir, entry.Name(), "rig-editor-state.json")
+		raw, e := os.ReadFile(statePath)
+		if e != nil {
+			continue
+		}
+		var state RigEditorState
+		if json.Unmarshal(raw, &state) != nil {
+			continue
+		}
+		versionDir = filepath.Join(dir, entry.Name())
+		versionName = entry.Name()
+		modelURL = state.ModelURL
+		break
+	}
+	if versionDir == "" {
+		return nil, os.ErrNotExist
+	}
+	bindingsPath := filepath.Join(versionDir, "rig-editor.bindings.json")
+	if _, err := os.Stat(bindingsPath); err != nil {
+		return nil, err
+	}
+	baseName := strings.TrimSuffix(filepath.Base(source), ".model3.json")
+	if baseName == "" {
+		baseName = "character"
+	}
+	mocName := baseName + ".moc3"
+	mocPath := filepath.Join(versionDir, mocName)
+	model3Path := filepath.Join(versionDir, filepath.Base(source))
+
+	if pythonPath == "" {
+		pythonPath = "python3"
+	}
+	cmd := exec.CommandContext(ctx, pythonPath, "-B", "-m", "live2d_builder.exporter.bindings_recompile",
+		"--bindings", bindingsPath,
+		"--out", mocPath,
+		"--model3", model3Path,
+	)
+	if scriptsDir != "" {
+		cmd.Dir = scriptsDir
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		tail := strings.TrimSpace(stderr.String())
+		if tail == "" {
+			tail = strings.TrimSpace(stdout.String())
+		}
+		if len(tail) > 500 {
+			tail = tail[len(tail)-500:]
+		}
+		return nil, fmt.Errorf("重编译 .moc3 失败: %w (%s)", err, tail)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) == 0 || lines[len(lines)-1] == "" {
+		return nil, errors.New("重编译 .moc3 未返回结果 JSON")
+	}
+	var pyOut struct {
+		Success                bool   `json:"success"`
+		Moc3Bytes              int    `json:"moc3_bytes"`
+		MeshCount              int    `json:"mesh_count"`
+		DeformerCount          int    `json:"deformer_count"`
+		ParameterCount         int    `json:"parameter_count"`
+		OfficialCoreConsistent *bool  `json:"official_core_consistent"`
+		RuntimeReady           bool   `json:"runtime_ready"`
+		Blocker                string `json:"blocker"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &pyOut); err != nil {
+		return nil, fmt.Errorf("解析重编译结果失败: %w", err)
+	}
+	return &RigRecompileResult{
+		Success:                pyOut.Success,
+		SourceURL:              url,
+		ModelURL:               modelURL,
+		Version:                versionName,
+		Moc3URL:                "/output/rig-editor/" + id + "/" + versionName + "/" + mocName,
+		Moc3Bytes:              pyOut.Moc3Bytes,
+		MeshCount:              pyOut.MeshCount,
+		DeformerCount:          pyOut.DeformerCount,
+		ParameterCount:         pyOut.ParameterCount,
+		OfficialCoreConsistent: pyOut.OfficialCoreConsistent,
+		RuntimeReady:           pyOut.RuntimeReady,
+		Blocker:                pyOut.Blocker,
+	}, nil
 }
 func validateRigDocument(raw json.RawMessage) error {
 	var doc struct {

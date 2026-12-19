@@ -25,9 +25,9 @@ STANDARD_PARAMETERS: List[Dict[str, Any]] = [
     {"id": "ParamAngleY",      "name": "Angle Y",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["head", "hair_front"]},
     {"id": "ParamAngleZ",      "name": "Angle Z",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["head", "hair_front", "hair_back"]},
     # --- Body rotation ---
-    {"id": "ParamBodyAngleX",  "name": "Body Angle X","min": -10.0, "max": 10.0, "default": 0.0, "groups": ["body", "clothes"]},
-    {"id": "ParamBodyAngleY",  "name": "Body Angle Y","min": -10.0, "max": 10.0, "default": 0.0, "groups": ["body", "clothes"]},
-    {"id": "ParamBodyAngleZ",  "name": "Body Angle Z","min": -10.0, "max": 10.0, "default": 0.0, "groups": ["body", "clothes"]},
+    {"id": "ParamBodyAngleX",  "name": "Body Angle X","min": -15.0, "max": 15.0, "default": 0.0, "groups": ["body", "clothes"]},
+    {"id": "ParamBodyAngleY",  "name": "Body Angle Y","min": -15.0, "max": 15.0, "default": 0.0, "groups": ["body", "clothes"]},
+    {"id": "ParamBodyAngleZ",  "name": "Body Angle Z","min": -20.0, "max": 20.0, "default": 0.0, "groups": ["body", "clothes"]},
     # --- Eye open / blink ---
     {"id": "ParamEyeLOpen",    "name": "Eye L Open",  "min": 0.0,   "max": 1.0,  "default": 1.0, "groups": ["eyes"]},
     {"id": "ParamEyeROpen",    "name": "Eye R Open",  "min": 0.0,   "max": 1.0,  "default": 1.0, "groups": ["eyes"]},
@@ -83,28 +83,18 @@ STANDARD_PARAMETERS: List[Dict[str, Any]] = [
     {"id": "ParamShoulderL",   "name": "Shoulder L",  "min": -1.0,  "max": 1.0,  "default": 0.0, "groups": ["body"]},
     {"id": "ParamShoulderR",   "name": "Shoulder R",  "min": -1.0,  "max": 1.0,  "default": 0.0, "groups": ["body"]},
     # 手臂四参数（上臂 A / 前臂 B，左右各一），与官方标准参数同名同量纲。
-    #
-    # 为什么必须在这里声明：ROTATION_KEYFORM_PARAMS 已经按
-    # ArmBack_L/R、ForearmBack_L/R 写好了手臂的转动绑定，但
-    # _driving_rotation_parameter 是「先查 parameters_by_id 再绑定」——
-    # 参数没进标准表时查不到 spec，手臂变形器就永远绑不上参数，
-    # 拆出来的 arm_upper / arm_lower 图层全程静态（v0.10.11 实测：
-    # model3.json 里只有 ParamShoulderL/R，没有这四个）。
-    # 量纲：_DEGREES_PER_UNIT = 1，即 1 单位 = 1 度，与 ParamAngleZ 一致。
-    {"id": "ParamArmLA",       "name": "Arm L A",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["body", "arms"]},
-    {"id": "ParamArmLB",       "name": "Arm L B",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["body", "arms"]},
-    {"id": "ParamArmRA",       "name": "Arm R A",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["body", "arms"]},
-    {"id": "ParamArmRB",       "name": "Arm R B",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["body", "arms"]},
-    # 腿部四参数（大腿 A / 小腿 B，左右各一）。官方标准参数表里没有腿部转动，
-    # 这两对是本仓库的命名约定，量纲与手臂一致（1 单位 = 1 度）。
-    #
-    # 与手臂同一个坑：LegRotation_L/R、LegLowerRotation_L/R 的枢轴分别是
-    # Leg_L/R（髋）与 Calf_L/R（膝），绑定阶段同样「先查参数表再绑」——
-    # 参数不在这里声明，腿即使拆成独立图层也永远是静态的。
-    {"id": "ParamLegLA",       "name": "Leg L A",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["lower", "legs"]},
-    {"id": "ParamLegLB",       "name": "Leg L B",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["lower", "legs"]},
-    {"id": "ParamLegRA",       "name": "Leg R A",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["lower", "legs"]},
-    {"id": "ParamLegRB",       "name": "Leg R B",     "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["lower", "legs"]},
+    # 放宽到真人活动范围：上臂 ±160° 支持高举过头，前臂 ±135° 支持内弯 90°+。
+    # 量纲：_DEGREES_PER_UNIT = 1，即 1 单位 = 1 度。
+    {"id": "ParamArmLA",       "name": "Arm L A",     "min": -160.0, "max": 160.0, "default": 0.0, "groups": ["body", "arms"]},
+    {"id": "ParamArmLB",       "name": "Arm L B",     "min": -135.0, "max": 135.0, "default": 0.0, "groups": ["body", "arms"]},
+    {"id": "ParamArmRA",       "name": "Arm R A",     "min": -160.0, "max": 160.0, "default": 0.0, "groups": ["body", "arms"]},
+    {"id": "ParamArmRB",       "name": "Arm R B",     "min": -135.0, "max": 135.0, "default": 0.0, "groups": ["body", "arms"]},
+    # 腿部四参数（大腿 A / 小腿 B，左右各一），量纲 1 单位 = 1 度：
+    # 髋 ±90° 支持踢腿/迈步，膝 ±120° 支持深度屈膝。
+    {"id": "ParamLegLA",       "name": "Leg L A",     "min": -90.0,  "max": 90.0,  "default": 0.0, "groups": ["lower", "legs"]},
+    {"id": "ParamLegLB",       "name": "Leg L B",     "min": -120.0, "max": 120.0, "default": 0.0, "groups": ["lower", "legs"]},
+    {"id": "ParamLegRA",       "name": "Leg R A",     "min": -90.0,  "max": 90.0,  "default": 0.0, "groups": ["lower", "legs"]},
+    {"id": "ParamLegRB",       "name": "Leg R B",     "min": -120.0, "max": 120.0, "default": 0.0, "groups": ["lower", "legs"]},
 ]
 
 

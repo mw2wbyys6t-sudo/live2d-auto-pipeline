@@ -219,11 +219,12 @@ class Live2DBuilder:
         self._joints = dict(joints) if isinstance(joints, dict) else {}
         self._elbow_states = resolve_elbow_joints(
             self._joints, available_layers=layers.keys())
-        self._joint_positions = {
+        self._joint_positions = self._anatomical_joint_positions(layers)
+        self._joint_positions.update({
             f"ForearmBack_{side}": state["pivot"]
             for side, state in self._elbow_states.items()
             if state["enabled"] and state["pivot"] is not None
-        }
+        })
 
         # Step 1: Meshes
         log.step(1, self.TOTAL_STEPS, "Generating meshes")
@@ -560,6 +561,101 @@ class Live2DBuilder:
         util = layout["counts"]["utilisation"] * 100
         log.info(f"UV layout: {npages} page(s), utilisation {util:.1f}%")
         return result["uvs"]
+
+    @staticmethod
+    def _bbox_of(image: Image.Image) -> Optional[Tuple[float, float, float, float]]:
+        arr = np.asarray(image.convert("RGBA"))
+        ys, xs = np.nonzero(arr[..., 3] > 16)
+        if xs.size == 0:
+            return None
+        return float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
+
+    @classmethod
+    def _anatomical_joint_positions(
+        cls,
+        layers: Dict[str, Image.Image],
+    ) -> Dict[str, Tuple[float, float]]:
+        """Derive anatomical limb joint pivots from layer alpha bboxes.
+
+        Replaces layer-centroid fallbacks (which put shoulders mid-bicep, hips
+        mid-thigh, and knees at the ankle when sock_* overwrote Calf_*).
+        Manifest-verified elbow pivots are merged *after* this call so explicit
+        evidence always wins.
+        """
+        boxes: Dict[str, Tuple[float, float, float, float]] = {}
+        for name, img in layers.items():
+            box = cls._bbox_of(img)
+            if box is not None:
+                boxes[name] = box
+
+        def _first(*names: str) -> Optional[Tuple[float, float, float, float]]:
+            for n in names:
+                if n in boxes:
+                    return boxes[n]
+            return None
+
+        mid_box = _first("clothes_top", "torso", "face", "neck")
+        if mid_box is not None:
+            mid_x = (mid_box[0] + mid_box[2]) / 2.0
+        elif boxes:
+            mid_x = (
+                min(b[0] for b in boxes.values()) + max(b[2] for b in boxes.values())
+            ) / 2.0
+        else:
+            return {}
+
+        out: Dict[str, Tuple[float, float]] = {}
+        for side in ("L", "R"):
+            upper_arm = _first(f"arm_upper_{side}", f"arm_{side}")
+            lower_arm = _first(f"arm_lower_{side}", f"forearm_{side}")
+            if upper_arm is not None:
+                x0, y0, x1, y1 = upper_arm
+                aw = max(1.0, x1 - x0)
+                ah = max(1.0, y1 - y0)
+                cx = (x0 + x1) / 2.0
+                # Inner shoulder edge closest to torso midline
+                sx = (x0 + 0.25 * aw) if cx >= mid_x else (x1 - 0.25 * aw)
+                sy = y0 + 0.12 * ah
+                out[f"ArmBack_{side}"] = (sx, sy)
+
+            if upper_arm is not None and lower_arm is not None:
+                ux0, _uy0, ux1, uy1 = upper_arm
+                lx0, ly0, lx1, _ly1 = lower_arm
+                # Seam center where upper arm meets forearm
+                ex = ((ux0 + ux1) / 2.0 + (lx0 + lx1) / 2.0) / 2.0
+                ey = (uy1 + ly0) / 2.0
+                # Clamp slightly toward the closer edge if bboxes overlap or gap slightly
+                out[f"ForearmBack_{side}"] = (ex, ey)
+            elif lower_arm is not None:
+                lx0, ly0, lx1, ly1 = lower_arm
+                out[f"ForearmBack_{side}"] = ((lx0 + lx1) / 2.0, ly0 + 0.08 * (ly1 - ly0))
+
+            thigh = _first(f"thigh_{side}", f"leg_upper_{side}", f"leg_{side}")
+            calf = _first(f"calf_{side}", f"leg_lower_{side}")
+            sock = _first(f"sock_{side}", f"stocking_{side}", f"boot_{side}", f"shoes_{side}", f"foot_{side}")
+            if thigh is not None:
+                tx0, ty0, tx1, ty1 = thigh
+                out[f"Leg_{side}"] = ((tx0 + tx1) / 2.0, ty0 + 0.08 * max(1.0, ty1 - ty0))
+
+            if thigh is not None and calf is not None:
+                tx0, _ty0, tx1, ty1 = thigh
+                cx0, cy0, cx1, _cy1 = calf
+                out[f"Calf_{side}"] = (
+                    ((tx0 + tx1) / 2.0 + (cx0 + cx1) / 2.0) / 2.0,
+                    (ty1 + cy0) / 2.0,
+                )
+            elif calf is not None:
+                cx0, cy0, cx1, cy1 = calf
+                out[f"Calf_{side}"] = ((cx0 + cx1) / 2.0, cy0 + 0.08 * max(1.0, cy1 - cy0))
+
+            if calf is not None:
+                cx0, _cy0, cx1, cy1 = calf
+                out[f"Foot_{side}"] = ((cx0 + cx1) / 2.0, cy1)
+            elif sock is not None:
+                sx0, sy0, sx1, sy1 = sock
+                out[f"Foot_{side}"] = ((sx0 + sx1) / 2.0, sy0 + 0.10 * max(1.0, sy1 - sy0))
+
+        return out
 
     @staticmethod
     def _elbow_joint_positions(

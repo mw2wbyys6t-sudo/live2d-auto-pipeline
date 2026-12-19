@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { usePreviewRuntime } from '../lib/preview-runtime';
-import { editVertex, historyPush, historyRedo, historyUndo, removeDeformer, rigEditorRequest, saveKeyShape, setParent } from '../lib/rig-editor';
-import type { RigHistory, RigEditorState } from '../lib/rig-editor';
+import { editVertex, historyPush, historyRedo, historyUndo, removeDeformer, rigEditorRecompile, rigEditorRequest, saveKeyShape, setParent } from '../lib/rig-editor';
+import type { RigHistory, RigEditorState, RigRecompileResult } from '../lib/rig-editor';
 import type { BindingsDocument } from '../lib/live2d-bindings';
 import RigEditorPreview from './rig-editor-preview';
 
@@ -20,6 +20,7 @@ export default function RigEditorPanel() {
  const [busy,setBusy]=useState(false);
  const [error,setError]=useState('');
  const [dirty,setDirty]=useState(false);
+ const [recompiled,setRecompiled]=useState<RigRecompileResult|null>(null);
  const doc=history?.present;
  const mesh=doc?.meshes.find(m=>m.id===meshID);
  const deformer=doc?.deformers.find(d=>d.id===deformerID);
@@ -28,18 +29,20 @@ export default function RigEditorPanel() {
  const attempt=(fn:()=>void)=>{try{setError('');fn();}catch(e){setError(e instanceof Error?e.message:'编辑失败');}};
  const commit=(next:BindingsDocument)=>{setHistory(h=>h?historyPush(h,next):h);setDirty(true);};
  const mutate=(fn:(next:BindingsDocument)=>void)=>{if(!doc)return;attempt(()=>{const next=structuredClone(doc);fn(next);commit(next);});};
- const load=async()=>{setBusy(true);setError('');try{let source=sourceRef.current;const selected=rt.modelUrl?.split('?')[0]||'';if(selected.startsWith('/output/rig-editor/')){const response=await fetch(selected);if(!response.ok)throw Error('手工版本清单读取失败');const manifest=await response.json();source=manifest.RigEditor?.source||source;}const state=await rigEditorRequest(source);sourceRef.current=state.source_url;setSaved(state);setHistory({past:[],present:state.document,future:[]});setMeshID(state.document.meshes[0]?.id||'');setDeformerID(state.document.deformers[0]?.id||'');setParameter(state.document.parameters[0]?.id||'');setKeyIndex(-1);setVertex(0);setDirty(false);}catch(e){setError(e instanceof Error?e.message:'加载失败');}finally{setBusy(false);}};
- const save=async()=>{if(!doc || !saved)return;setBusy(true);setError('');try{const state=await rigEditorRequest(saved.source_url,doc);setSaved(state);setDirty(false);rt.setManualModelUrl(state.model_url);}catch(e){setError(e instanceof Error?e.message:'保存失败');}finally{setBusy(false);}};
+ const load=async()=>{setBusy(true);setError('');setRecompiled(null);try{let source=sourceRef.current;const selected=rt.modelUrl?.split('?')[0]||'';if(selected.startsWith('/output/rig-editor/')){const response=await fetch(selected);if(!response.ok)throw Error('手工版本清单读取失败');const manifest=await response.json();source=manifest.RigEditor?.source||source;}const state=await rigEditorRequest(source);sourceRef.current=state.source_url;setSaved(state);setHistory({past:[],present:state.document,future:[]});setMeshID(state.document.meshes[0]?.id||'');setDeformerID(state.document.deformers[0]?.id||'');setParameter(state.document.parameters[0]?.id||'');setKeyIndex(-1);setVertex(0);setDirty(false);}catch(e){setError(e instanceof Error?e.message:'加载失败');}finally{setBusy(false);}};
+ const save=async()=>{if(!doc || !saved)return;setBusy(true);setError('');setRecompiled(null);try{const state=await rigEditorRequest(saved.source_url,doc);setSaved(state);setDirty(false);rt.setManualModelUrl(state.model_url);}catch(e){setError(e instanceof Error?e.message:'保存失败');}finally{setBusy(false);}};
+ const recompile=async()=>{if(!saved?.source_url)return;setBusy(true);setError('');try{let src=saved.source_url;if(dirty && doc){const st=await rigEditorRequest(src,doc);setSaved(st);setDirty(false);rt.setManualModelUrl(st.model_url);src=st.source_url;}const result=await rigEditorRecompile(src);setRecompiled(result);rt.setManualModelUrl(`${result.model_url}?v=${Date.now()}`);}catch(e){setError(e instanceof Error?e.message:'.moc3 重编译失败');}finally{setBusy(false);}};
  const number=(label:string,value:number,onChange:(value:number)=>void)=><label className="block">{label}<input aria-label={label} className="field" type="number" step="0.1" value={value} onChange={e=>{if(e.target.value!=='' && Number.isFinite(e.target.valueAsNumber))attempt(()=>onChange(e.target.valueAsNumber));}} /></label>;
  const changeVertex=(axis:0|1,value:number)=>{if(!doc || !mesh || !selectedVertices)return;if(keyIndex<0){commit(editVertex(doc,meshID,vertex,axis===0?value:selectedVertices[vertex*2],axis===1?value:selectedVertices[vertex*2+1]));}else mutate(next=>{next.meshes.find(m=>m.id===meshID)!.keyforms!.vertices[keyIndex][vertex*2+axis]=value;});};
  return <section className="space-y-2 text-xs" aria-label="手工建模编辑器">
   <h3 className="section-label">手工网格与变形器</h3>
-  <p>编辑保存在独立模型版本。保存后应用到当前预览，自动绑定不覆盖此版本。moc3 需另行重新编译。</p>
+  <p>编辑保存在独立模型版本。保存后应用到当前预览，自动绑定不覆盖此版本，可一键重新编译为 .moc3。</p>
   <button className="btn-ghost" disabled={busy || !rt.modelUrl} onClick={()=>void load()}>读取手工版本 / 开始编辑</button>
   {error&&<p role="alert" className="text-red-600">{error}</p>}
   {doc && mesh && <>
-   <div className="flex gap-2"><button disabled={!history?.past.length} onClick={()=>{setHistory(h=>h?historyUndo(h):h);setDirty(true);}}>撤销</button><button disabled={!history?.future.length} onClick={()=>{setHistory(h=>h?historyRedo(h):h);setDirty(true);}}>重做</button><button disabled={busy} onClick={()=>void save()}>保存并应用{dirty?' *':''}</button></div>
+   <div className="flex flex-wrap gap-2"><button disabled={!history?.past.length} onClick={()=>{setHistory(h=>h?historyUndo(h):h);setDirty(true);}}>撤销</button><button disabled={!history?.future.length} onClick={()=>{setHistory(h=>h?historyRedo(h):h);setDirty(true);}}>重做</button><button disabled={busy} onClick={()=>void save()}>保存并应用{dirty?' *':''}</button><button className="btn-ghost" disabled={busy || !saved?.source_url} onClick={()=>void recompile()}>重编译 .moc3</button></div>
    <p>{saved?.version?`独立版本 ${saved.version}`:'尚未保存独立版本'}</p>
+   {recompiled&&<p className={recompiled.runtime_ready?'text-emerald-600':'text-amber-600'}>{`已生成 ${recompiled.moc3_bytes.toLocaleString()} 字节 .moc3（${recompiled.mesh_count} 网格 / ${recompiled.deformer_count} 变形器）`}{recompiled.runtime_ready?'，已通过 Cubism Core 一致性校验':`；运行时待验：${recompiled.blocker||'未运行官方内核验收'}`}</p>}
    <RigEditorPreview document={doc} modelURL={saved?.model_url||sourceRef.current} params={rt.params} />
    <label className="block">网格<select aria-label="网格" className="field" value={meshID} onChange={e=>{setMeshID(e.target.value);setVertex(0);setKeyIndex(-1);}}>{doc.meshes.map(m=><option key={m.id}>{m.id}</option>)}</select></label>
    <label className="block">编辑形状<select className="field" value={keyIndex} onChange={e=>setKeyIndex(Number(e.target.value))}><option value={-1}>基础形状</option>{mesh.keyforms?.vertices.map((_,i)=><option key={i} value={i}>已有关键形状 {i}</option>)}</select></label>

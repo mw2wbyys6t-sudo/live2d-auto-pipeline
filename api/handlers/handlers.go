@@ -48,7 +48,12 @@ type Handler struct {
 }
 
 func (h *Handler) RegisterRigRoutes(api *gin.RouterGroup) {
-	RegisterRigEditorRoutes(api, services.NewRigEditorService(h.cfg.Output.BaseDir))
+	RegisterRigEditorRoutes(
+		api,
+		services.NewRigEditorService(h.cfg.Output.BaseDir),
+		h.cfg.Python.Executable,
+		h.cfg.Python.ScriptsDir,
+	)
 }
 
 func NewHandler(cfg *config.Config, imageGenerator *services.ImageGenerator, cache *services.RequestCache) *Handler {

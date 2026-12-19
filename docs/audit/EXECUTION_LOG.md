@@ -1,5 +1,37 @@
 # 审计执行日志
 
+## 2026-12-19 · 分层与绑定核心缺陷修复（分支 `dev/20261219`）
+
+- 环境：Linux x86_64、Python 3.12.16（隔离虚拟环境 `.venv-verify`：`numpy 2.5.5`、`opencv-python-headless 5.1.0`、`scipy`、`scikit-learn`、`psd-tools 1.28.0`、`pytest 9.2.0`、`fastapi`、`httpx`）、预装 Go `1.24.3`（因 `api/go.mod` 要求 `1.26.0`，本机仅完成 `gofmt` 检查，未执行 Go 编译/单测；Windows `live2d-py` 官方 Cubism Core 不可用）。
+- **头颈接缝 `NeckBand` 根因修复（`live2d_builder/exporter/moc3_pipeline.py`）**：
+  - 根因复现：`docs/assets/demo_input.png` 经 `SemanticSegmenter(model_type="isnet")` 分层（35 层）并建骨后，`face` 模型 y 为 `[-351.0, -258.0]`，`neck` 为 `[-269.0, -224.0]`，而 `hair_back` 为 `[-311.0, +27.0]`。旧 `head_assembly_bottom()` 将长发骨骼纳入计算，导致 `boundary_y >= band_bottom_y`、`NeckBand` 全域权重归零（27 张键形网格最大位移 **`0.00 px`**，而 `HeadRig` 为 **`61.60 px`**）。
+  - 修复：`head_assembly_bottom()` 默认排除头发骨骼（`exclude_hair=True`，无核心头骨时回退完整集合）；`neck_band_weight()` 纵向改为两端一阶导为 0 的升余弦衰减；`build_deformers()` 中若 `boundary_y >= band_bottom_y` 则钳制回 `neck` 上缘。
+  - 实测前后对比（同批 35 层重跑）：`NeckBand` 最大位移 **`0.00 px → 77.69 px`**。
+- **裙摆未绑定修复与 `dance` 动作补齐**：
+  - `live2d_builder/bones/deformers.py`：`SkirtHemSway` 补充 `skirt_hem_L`、`skirt_hem_R` 与 `target_keywords=SKIRT_HEM_KEYWORDS`，消除了 `['skirt_hem_L']` 未挂变形器告警（编译变形器 `22 → 23`，挂接网格 `35 → 36`）。
+  - `live2d_builder/motion/motion3.py`：新增无缝循环 `dance` 动作；同样例导出动作由 `6` 组增至 `7` 组 / `74` 条曲线（`idle`、`nod`、`look`、`talk`、`wave`、`walk`、`dance`）。
+- **AUD-004 遮挡补全诚实标注与边界色差指标（`core/segment_engine/amodal.py`、`composer.py`）**：
+  - 大洞 Laplace 调和填充由误导性 `"diffusion"` 改为 `"laplace_harmonic"`（保留 `COMPLETION_CONFIDENCE["diffusion"]` 兼容旧读取）；新增 `last_completion_info`（`method`、`method_prior`、`is_learned`、`filled_pixels`、`visible_pixels`、`boundary_rgb_mae`、`quality_note`），并在 `composer.py` 随层透传 `completion_info`。
+- **无损合成校验与自研模型槽位（`core/qa/layer_reconstruction.py`、`core/segment_engine/semantic.py`）**：
+  - `verify_reconstruction()` 新增 `fg_mae`、`fg_max_error`、`exact_match`；`SemanticSegmenter._resolve_backend("auto")` 优先探测 `models/custom/` 中已登记的 `segmentation` 自研模型；保留 Go `POST /api/segment` 2026-12-13 硬阻断策略不变。
+- **手工绑定编辑重编译 `.moc3`（`live2d_builder/exporter/bindings_recompile.py`、`api/services/rig_editor.go`、`api/handlers/rig_editor.go`、`api/handlers/handlers.go`）**：
+  - 新增 `bindings.json`（v1）→ `RigSpec` → `compile_static_rig()` 二进制 `.moc3` 逆向重编译模块与 `POST /api/rig-editor/recompile` 路由（使用 `exec.CommandContext` 传 argv，无字符串拼接；缺 `live2d-py` 时如实输出 `runtime_ready: false` 与具体 `blocker`）。
+  - 实测：`fixed_run/model/character.bindings.json` 重编译生成 `character_recompiled.moc3`，大小 **`238,144` 字节**，与原 `character.moc3`（`238,144` 字节）完全一致，头 `MOC3`，含 `36` 网格 / `23` 变形器 / `46` 参数。
+- **回归验证（第一轮）**：
+  - `.venv-verify/bin/python -B -m pytest -q live2d_builder/test_layering_rigging_fixes.py core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py core/segment_engine/test_api_segment_gate.py scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py` → 退出码 `0`（**56 passed, 4 subtests passed**）。
+  - `.venv-verify/bin/python -B tools/score_layering.py --selftest` → 退出码 `0`（**9/9 通过**）。
+  - `gofmt -l api/services/rig_editor.go api/handlers/rig_editor.go api/handlers/handlers.go` → 退出码 `0`（无格式差异）。
+- **第二轮彻底修复与浏览器实测验收（同分支 `dev/20261219`）**：
+  - **AUD-013 修复（`core/psd/creator.py`）**：`psd-tools 1.28.0` 下 `PSDImage.new()` 默认 `_background_color=0.0`，导致 `_update_preview()` 把预览 alpha 压平为 `255`。在 `psd._merged_alpha = True` 后增加 `psd._background_color = None`，`core/psd/test_edited_psd.py` 恢复通过（`topil()` 与 `composite()` 均精确返回 `[0, 128, 255, 200]`）。
+  - **左眼瞳孔白洞修复（`core/segment_engine/composer.py`）**：将 `eye_pupil_L/R`、`eye_pupil_left/right`、`eye_highlight_*`、`eyelash_*` 加入 `FACE_FEATURE_PARTS`，避免低于 `MIN_LAYER_AREA_RATIO`（`0.05%`）被误删导致虹膜挖洞。
+  - **眼部/泪痕绑定补齐（`live2d_builder/bones/deformers.py`）**：`LAYER_BONE_MAP` 补齐 `tear_left/right → Eye_L/R`、`eye_pupil_*`/`eye_highlight_* → Eyeball_L/R`；`EyeBlink_L/R` 纳入 `eye_pupil_*`、`eye_highlight_*`、`eyelash_*`。clean 角色实测 **`UNBOUND: []`（41/41 网格全挂接，24 变形器）**。
+  - **核心渲染层序缺陷修复（`live2d_builder/exporter/moc3_pipeline.py`）**：发现 `build_rig_spec()` 直接按输入字典顺序（目录加载时为字母序）赋 `draw_order`，导致 `clothes_top` 盖手臂、`hair_back` 盖脸、`neck` 盖领口。现改为在 `enumerate` 前按 `LayerComposer.STANDARD_LAYER_ORDER` 规范排序（`clothes_top_neck` 紧贴 `clothes_top` 前），实测顺序 `hair_back(0) < face(2) < eyelid_left(4) < eyewhite_left(6) < irides_left(8) < eye_pupil_L(10) < hair_front(13) < mouth(17) < neck(18) < clothes_top(20) < collar(22) < arm_upper_L(25) < arm_lower_L(26) < hand_L(29) < clothes_bottom(32)`。
+  - **补全描边渗色修复（`core/segment_engine/amodal.py`）**：新增 `_prefer_interior_known()`，在足够内部像素存在时剔除暗色描边（`luma < 95`）作为扩散/Telea 边界条件，避免棕色/深蓝描边渗入衬衫与皮肤。
+  - **前端播放器与一键重编译 UI（`web/lib/live2d-player.ts`、`web/lib/rig-editor.ts`、`web/components/rig-editor-panel.tsx`）**：修复 `AUD-012`（`PreviewLayers`/图集加载 0 层时明确抛错，部分失败记录日志）；新增 `rigEditorRecompile()` 与「重编译 `.moc3`」按钮及诚实验收状态展示；补充 `api/services/rig_editor_test.go::TestRigEditorRecompileEndToEnd`。
+  - **回归验证（第二轮）**：全量 Python `pytest`（含 `core/psd/test_edited_psd.py` 与新增回归）→ 退出码 `0`（**62 passed, 4 subtests passed**）；`tools/score_layering.py --selftest` → **9/9 通过**；`gofmt` 无差异。
+  - **浏览器实测演示（Playwright Chromium）**：生成无文字标注纯净立绘（`clean_live2d_demo_char` `832×1248`），实跑全管线产出 `40` 层、`41` 网格、`24` 变形器、`7` 组动作 / `77` 条曲线、`28` 表情、`7.77 MB` PSD（`success=True`）、`313,408` 字节 `.moc3` 与同尺寸重编译 `.moc3`；前景区域与原图 RGB 逐像素一致率 **`99.74%`（`MAE=0.069`）**，全部非隐藏层合成与 `composite_preview.png` **`MAE=0.00`**。构建自包含交互 HTML `live2d_demo_preview.html`（`936,682` 字节）并在无头 Chromium 核验 `Rest` / `Blink` / `AngleX +30° (NeckBand)` / `Wave` / `Dance` / `Talk` 六姿态与重建对比页，**`CONSOLE/PAGE ERRORS: []`**。
+  - **视觉诚实边界**：① `semantic_hsv_fallback` 仍会在腿/臂旁残留极细棕色轮廓丝线（需自研权重或 `sam2_gd` 根治）；② 闭眼合成眼睑色略浅、闭口原画缺少口腔内壁绘制；③ 本机缺少 Go `1.26.0`、`web/node_modules` 与 Windows `live2d-py` 官方 Cubism Core 图形会话，故 Go 单测、`tsc`/Next 构建与官方宿主导入仍保持 **B/C**。
+
 ## 2026-12-13 · v0.10.12 正式版发布
 
 - 发布 `v0.10.12`，标签指向 `72d75e4`，安装包 `Pygmalion.Studio_0.10.12_x64-setup.exe` 300,618,479 字节，SHA-256 `97fbceb0…89426`，已上传 `SHA256SUMS.txt`，`/releases/latest` 回读为 v0.10.12。
@@ -434,3 +466,16 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 命令与退出码 | python -m pytest core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py -v → 14 passed，退出码 0；python -m pytest core -q → 16 passed，退出码 0 |
 | 保留归属 | runner.py 的 git 状态仅为行尾差异，semantic.py 既有未提交 diff（orphan_assign/underlay 透传）未触碰；api/ Go 桥与缺权重/推理失败回退策略未改动 |
 | 待验证 | 真实权重端到端（本机无权重）、宿主 workflow 失败传播表现 |
+
+## 2026-12-19 · Round 3 分层净化、紧凑变形器、合规口内层与真人活动范围（分支 dev/20261219）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux x86_64、`.venv-verify/` Python 3.12.16（pytest 9.2.0、numpy 2.5.5、opencv-python-headless 5.1.0、psd-tools 1.28.0）、系统 Playwright + Chromium；无 GPU、`live2d-py`、Cubism Core、`models/custom` 权重或 Go 1.26.0（容器为 1.24.3） |
+| 改动文件 | `core/segment_engine/semantic.py`（形态学剥离贴近肢体的 2px 细描边归还 `arms`/`hands`/`legs`，消除裙侧/裙下悬空棕丝）、`core/segment_engine/amodal.py`（`_prefer_interior_known` 向内腐蚀 1–2px 去除抗锯齿白/褐晕并过滤深色部件的极亮离群种子）、`core/segment_engine/composer.py`（`_synthesize_eyelid` 纯肤色底 + 单条闭合睫毛弧线；`_synthesize_mouth_cavity` 闭合微笑线合成 D 形暖酒红腔体 + 象牙白上牙 + 珊瑚粉舌头 + 柔和唇边，`rest_opacity=0.0`）、`live2d_builder/blendshapes/parameters.py`（`ParamBodyAngleX/Y` ±15°、`ParamBodyAngleZ` ±20°、`ParamArmLA/RA` ±160°、`ParamArmLB/RB` ±135°、`ParamLegLA/RA` ±90°、`ParamLegLB/RB` ±120°）、`live2d_builder/bones/deformers.py`（`get_bone_positions` 保护主骨骼不被 `sock_*`/`boot_*`/`cuff_*`/`hand_*` 等次级层质心覆盖，修复膝枢轴误落脚踝）、`live2d_builder/pipeline.py`（新增 `_anatomical_joint_positions` 按图层包围盒推导肩/肘/髋/膝/踝解剖学枢轴，仍由 manifest 显式肘点优先覆盖）、`live2d_builder/exporter/moc3_pipeline.py`（新增 `_tight_rest_rect` 消除 `ParamBodyAngleZ` 弧线造成的 4×–32× 虚胖；`MOUTH_OPEN_STRETCH=0.25`；`_eye_deform` 锚定 0.62 高度与闭合睫毛弧对齐；`_mouth_cavity_deform` + `_profile_grids` 在 `open=0` 保留满幅静止框、`0.08..1.0` 展开；`_opacity_keyforms` 支持 `mouth_cavity` `(0.0,0.12,1.0)->(0.0,1.0,1.0)` 淡入；**修复 `with_body_follow` 漏传 `opacity=shape.opacity` 导致侧倾时腮红/眼泪/口内闪现**；`ELBOW_BEND_MAX_DEGREES=135.0` 并收窄 `_elbow_bend_deform` 过渡带为 `max(8.0, span*0.14)` 支持刚性 90° 内弯）、`live2d_builder/motion/motion3.py`（升级 `wave`/`walk`/`dance`，新增循环 `cheer`/`flex_90`）、`live2d_builder/test_layering_rigging_fixes.py`（新增 5 项 Round 3 回归测试） |
+| 测试命令与退出码 | `.venv-verify/bin/python -B -m pytest -q live2d_builder/ core/psd/test_edited_psd.py core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py core/segment_engine/test_api_segment_gate.py scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py` → 退出 0，`67 passed, 4 subtests passed`；`.venv-verify/bin/python -B tools/score_layering.py --selftest` → 退出 0，9/9 通过 |
+| 实跑产物（`clean_demo_v5`，输入 `clean_live2d_demo_char_1797653846531.jpg`，832×1248） | 41 层（含 `mouth_cavity`、`eyelid_left/right`、`cheek`、`tear_left/right`），`arm_L` 肘缝 `passed`（`overlap=10px`），`clothes_bottom` 范围由 `y=530..1002` 收敛至 `y=531..764`；`model3.json` / `physics3.json` / 28 表情校验通过；42 网格 / 25 变形器（18 warp + 7 rotation）/ `UNBOUND=[]`；9 组真实动作 / 108 条曲线（`idle`/`nod`/`look`/`talk`/`wave`/`walk`/`cheer`/`flex_90`/`dance`）；PSD `character.psd` `8,182,846 B`、`layers=41`、`top_alpha_zero=True`；`bindings_recompile` 产出 `307,840 B` `.moc3`（`success=True`，`runtime_ready=False`，因缺 `live2d-py`） |
+| 变形器收紧实测（v3 → v4/v5，相对成员+合法子孙静止包围盒面积比） | `BrowMove_L`: `31.26× → 1.50×`；`BrowMove_R`: `32.52× → 1.49×`；`HeadRig`: `14.91× → 1.17×`；`MouthOpen`: `10.60× → 1.49×`；`MouthCavity`: 满幅静止框 `29.1×19.04`（`1.25×` 级）；`ShoulderLift_L/R`: `10.00×/10.30× → 1.25×/1.25×`；`EyeBlink_L/R`: `9.21×/9.38× → 1.25×/1.25×`；`BodySway`: `7.82× → 1.17×`；`SkirtHemSway`: `4.36× → 1.25×`；`ElbowBend_L/R`: `2.69× → 1.73×/1.60×` |
+| 解剖学关节点实测 | `ArmRotation_L=[517.0, 457.7]`、`ArmRotation_R=[315.0, 456.5]`、`LegRotation_L=[469.0, 759.8]`、`LegLowerRotation_L=[467.5, 883.5]`（原脚踝 `1118.3`）、`LegRotation_R=[361.0, 755.0]`、`LegLowerRotation_R=[363.0, 880.5]` |
+| 浏览器实时演示回读 | `live2d_demo_preview.html`（`1,004,180 B`，修复 demo `sampleWarpGrid` 越界夹取为与 Cubism Core 5.0.0 一致的线性外推，消除 `dance` 竖直裁切墙）；Playwright Chromium 截图 `demo_v5_contact_sheet.png`、`demo_v5_full_ui.png`、`demo_v5_face_def_zoom.png`，`CONSOLE/PAGE ERRORS: []`。人工目视确认：单弧闭眼、D 形口内（腔体/上牙/舌头）、`cheer` ±144° 高举、`flex_90` 90° 刚性内弯、`dance` 屈膝且无裁切墙、无裙边悬空棕丝、紧致变形器与红点枢轴准确 |
+| 证据等级与剩余边界 | 代码与 Linux 产物/浏览器回读为 A；完整宿主（Windows `live2d-py`/Cubism Core 5.0.0/VTube Studio）、Go 1.26 测试与复杂服饰自研权重仍为 B/C（未验证）：白底 `semantic_hsv_fallback` 下短袖仍随 `clothes_top` 固定，±145° 高举时上臂与袖口略有分离；`ParamMouthForm` 微笑弧在大张口时会轻微擦到上牙上缘；`dance` 大幅抬腿未做裙摆动态碰撞避让 |

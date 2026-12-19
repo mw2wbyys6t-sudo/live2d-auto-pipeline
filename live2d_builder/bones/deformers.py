@@ -168,6 +168,16 @@ class BoneHierarchy:
         "face_base": "Face",
         "face_blush": "Face",
         "cheek": "Face",
+        "tear_left": "Eye_L",
+        "tear_right": "Eye_R",
+        "eye_pupil_l": "Eyeball_L",
+        "eye_pupil_r": "Eyeball_R",
+        "eye_pupil_left": "Eyeball_L",
+        "eye_pupil_right": "Eyeball_R",
+        "eye_highlight_l": "Eyeball_L",
+        "eye_highlight_r": "Eyeball_R",
+        "eye_highlight_left": "Eyeball_L",
+        "eye_highlight_right": "Eyeball_R",
         "face_detail": "Face",
         "eyewear": "Face",
         "ear": "Ear_L",
@@ -596,12 +606,21 @@ class BoneHierarchy:
         positions = dict(self._proportion_positions())
         span = self._centroid_span(centroids)
         measured: set = set()
+        _secondary_bone_layers = (
+            "sock_", "stocking_", "boot_", "shoes_", "foot_", "cuff_", "hand_", "palm_",
+        )
+        primary_measured: set = set()
         for layer_name, (cx, cy) in (centroids or {}).items():
             norm = self._normalise(layer_name)
             bone, _reason = self.resolve_bone(norm, (cx, cy), span)
             if bone in positions:
+                is_secondary = norm.startswith(_secondary_bone_layers)
+                if is_secondary and bone in primary_measured:
+                    continue
                 positions[bone] = (float(cx), float(cy))
                 measured.add(bone)
+                if not is_secondary:
+                    primary_measured.add(bone)
 
         # 结构骨骼没有自己的图层：从已测量到的子骨骼推，保证枢轴落在角色身上
         if "Head" not in measured:
@@ -1281,7 +1300,8 @@ class DeformerHierarchy:
          "rows": 3, "cols": 3,
          "type": "warp", "profile": "skirt_sway",
          "parameters": ["ParamSkirtHemSwing"],
-         "targets": ["skirt_hem", "hem", "frill_hem"]},
+         "targets": ["skirt_hem", "skirt_hem_L", "skirt_hem_R", "hem", "frill_hem"],
+         "target_keywords": SKIRT_HEM_KEYWORDS},
         # 头饰/飘带：挂在头部外沿的碎件，头一转就甩，晚于头发回正。
         {"name": "AccessorySwing", "parent": "Head", "under": "HeadRig",
          "rows": 2, "cols": 2,
@@ -1337,12 +1357,18 @@ class DeformerHierarchy:
          "type": "warp", "profile": "eye",
          "parameters": ["ParamEyeLOpen"],
          "targets": ["eyewhite_left", "irides_left", "eyelash_left",
+                     "eyelash_L", "eyelash_upper_L", "eyelash_lower_L",
+                     "eye_pupil_L", "eye_pupil_left",
+                     "eye_highlight_L", "eye_highlight_left",
                      "eyes_left", "eye_left"]},
         {"name": "EyeBlink_R", "parent": "Eye_R", "under": "HeadRig",
          "rows": 4, "cols": 4,
          "type": "warp", "profile": "eye",
          "parameters": ["ParamEyeROpen"],
          "targets": ["eyewhite_right", "irides_right", "eyelash_right",
+                     "eyelash_R", "eyelash_upper_R", "eyelash_lower_R",
+                     "eye_pupil_R", "eye_pupil_right",
+                     "eye_highlight_R", "eye_highlight_right",
                      "eyes_right", "eye_right"]},
         {"name": "BrowMove_L", "parent": "Brow_L", "under": "HeadRig",
          "rows": 2, "cols": 3,
