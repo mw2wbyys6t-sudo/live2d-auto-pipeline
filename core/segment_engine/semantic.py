@@ -1456,7 +1456,7 @@ class SemanticSegmenter:
                 if not detached_thin.any():
                     continue
                 reassigned = np.zeros_like(detached_thin)
-                for limb_mask in (legs, hands, arms):
+                for limb_mask in (legs, arms, hands):
                     if not limb_mask.any():
                         continue
                     # 沿着肢体轮廓反复膨胀吸附整条连续细描边（最多 4px，不越界到主体）
@@ -1506,6 +1506,29 @@ class SemanticSegmenter:
         face = self._despeckle(face, speck, relative)
         neck = self._despeckle(neck, speck, relative)
         clothes_top = self._despeckle(clothes_top, speck, relative)
+        if clothes_top.any():
+            ct_n, ct_lbl, ct_stats, _ = cv2.connectedComponentsWithStats(
+                clothes_top.astype(np.uint8), connectivity=8
+            )
+            if ct_n > 2:
+                ct_areas = ct_stats[1:, cv2.CC_STAT_AREA]
+                main_id = int(np.argmax(ct_areas)) + 1
+                main_area = int(ct_areas[main_id - 1])
+                main_near = cv2.dilate(
+                    (ct_lbl == main_id).astype(np.uint8),
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                ).astype(bool)
+                for cid in range(1, ct_n):
+                    if cid == main_id:
+                        continue
+                    c_area = int(ct_stats[cid, cv2.CC_STAT_AREA])
+                    if c_area >= max(256, int(0.05 * main_area)):
+                        continue
+                    comp = ct_lbl == cid
+                    if (comp & main_near).any():
+                        continue
+                    if (np.median(rgb[comp], axis=0) >= 225.0).all():
+                        clothes_top &= ~comp
         clothes_bottom = self._despeckle(clothes_bottom, speck, relative)
         arms = self._despeckle(arms, speck, relative)
         hands = self._despeckle(hands, speck, relative)

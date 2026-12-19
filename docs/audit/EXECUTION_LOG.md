@@ -1,5 +1,40 @@
 # 审计执行日志
 
+## 2026-12-19 · Round 6 消除前臂中段多余假关节（分支 `dev/20261219`）
+
+- 触发问题：用户指出手臂多出一个本不应该可活动的关节。经标尺与放大图（`diag_arm_ruler.png`、`diag_arm_bend_v8.png`）定位：短袖遮住上臂肩头后，`split_limb_segments` 按裸露高度 `50%` 硬切导致切缝与 `ForearmRotation_*` 落到 **`y = 560`**（前臂中段），而真实肘部位于 `y ≈ 495–505`；同时斜向小臂包围盒均值把 `ForearmRotation_R` 横向拉偏至 `x=277`。
+- 核心改动：`core/segment_engine/part_split.py`（`split_limb_segments` 结合 `clothes_top` 肩线 `ct_top + 0.22 * ct_h` 按 `0.46` 比例定位真实肘部并保底回退）、`live2d_builder/pipeline.py`（`_band_center_x` 按接缝带 alpha 像素中位数定肘/膝枢轴 `x`）、`live2d_builder/test_layering_rigging_fixes.py`（新增 `test_elbow_split_uses_clothes_top_shoulder_and_seam_band_pivot_x`）、以及预览页 `live2d_demo_preview.html`（同步修正滑块标签 `ForearmRotation_L/R`）。
+- 实测结果（`clean_demo_v9`）：
+  - 枢轴位置：`ForearmRotation_R` `[277.0, 560.0] → [299.0, 495.0]`、`ForearmRotation_L` `[554.0, 560.0] → [531.0, 494.0]`；`arm_upper <-> arm_lower` 重叠 `838 / 812 px`，`clothes_top <-> arm_upper` 重叠 `977 / 978 px`。
+  - 产物：`.moc3` **`184,448 B`**（重编译 `184,448 B`），PSD **`8,172,130 B`**（`41` 层 / `top_alpha_zero=True`）。
+  - 浏览器（Playwright Chromium）：`diag_arm_bend_v9.png`、`diag_arm_joints_v9.png`，**`CONSOLE/PAGE ERRORS: []`**；红点精确落在袖口与肘红晕处，前臂保持刚直无多余弯折。
+  - 自动化回归：`.venv-verify/bin/python -B -m pytest -q live2d_builder/ core/psd/test_edited_psd.py core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py core/segment_engine/test_api_segment_gate.py scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py && .venv-verify/bin/python -B tools/score_layering.py --selftest && git diff --check` → 退出码 **`0`**（**`73 passed, 4 subtests passed`**，selftest **9/9**）。
+- 演示 GIF 归档：`docs/assets/live2d_demo_v9_full.gif`（`360×494`、`362` 帧、`80 ms/帧`、`~29.0 s`、无限循环、`6,109,813 B`，SHA-256 `6334ca7c55f1501d9b728298a63f599b5bf09d4676ccedbda151b73f9e1c8534`），录制自 `clean_demo_v9` 实时预览（9 组动作含平滑过渡与二阶弹簧阻尼物理）。
+- 边界说明：短袖仍随 `clothes_top` 刚性移动；无 Go `1.26.0` 与 Windows `live2d-py` 官方 Cubism Core 5.0.0（`runtime_ready=False`）。
+
+## 2026-12-19 · Round 5 整体自然度调优（分支 `dev/20261219`）
+
+- 触发问题：用户反馈整体表现仍不够自然。通过渲染 `diag_filmstrip_v7.png`（7 组动作 × 5 帧）与 `diag_faces_v7.png`（8 种面部表情）复现出 4 处根因：`idle` 未配置 `ParamArm*`/`ParamLeg*` 导致回退 `0.20` 狂甩手臂与踢腿、`walk`/`cheer`/`dance` 交叉劈叉与 O 型屈膝及折线生硬、`mouth_cavity` 上沿与闭合嘴线双线重叠压齿、预览页缺少角速度驱动物理滞后。
+- 核心改动：`live2d_builder/motion/motion3.py`（补齐待机小幅度配置、`smoothstep` 缓入缓出、重标定全部 8 组关键帧动作）、`core/segment_engine/composer.py`（`mouth_cavity` 贴合微笑上唇并去重复上缘描线）、`live2d_builder/exporter/moc3_pipeline.py`（`MOUTH_OPEN_STRETCH=0.08`、`MOUTH_FORM_BOW=1.15`）、`live2d_builder/test_layering_rigging_fixes.py`（新增 `test_natural_motion_idle_easing_and_grounded_proportions`）、以及演示页 `live2d_demo_preview.html`（二阶弹簧阻尼次级物理 + `setPose` 默认重置）。
+- 实测结果（`clean_demo_v8`）：
+  - `idle` 实测区间：`ParamArmLA/RA [-2.11°, +3.52°]`、`ParamArmLB/RB [-1.77°, +2.03°]`、`ParamLegLA/RA [-0.72°, +0.72°]`、`ParamLegLB/RB [-0.96°, +0.95°]`、`ParamMouthOpenY [0.0, 0.0]`、`ParamBodyAngleZ [-0.80°, +0.78°]`。
+  - `walk` 实测区间：`ParamLegLA [-6.28°, +6.28°]`、`ParamLegRA [-5.39°, +5.39°]`、`ParamLegLB/RB [-7.66°, +7.66°]`、`ParamBodyAngleZ [-2.19°, +2.19°]`。
+  - 产物：`9` 组 / `130` 曲线，`.moc3` **`184,384 B`**（重编译 `184,384 B`），PSD **`8,170,446 B`**（`41` 层 / `top_alpha_zero=True`）。
+  - 浏览器（Playwright Chromium）：`diag_filmstrip_v8.png`、`diag_faces_v8.png`，**`CONSOLE/PAGE ERRORS: []`**；`idle`/`walk`/`wave`/`cheer`/`flex_90`/`dance`/`talk` 自然柔和、站姿稳固。
+  - 自动化回归：`.venv-verify/bin/python -B -m pytest -q live2d_builder/ core/psd/test_edited_psd.py core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py core/segment_engine/test_api_segment_gate.py scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py && .venv-verify/bin/python -B tools/score_layering.py --selftest && git diff --check` → 退出码 **`0`**（**`72 passed, 4 subtests passed`**，selftest **9/9**）。
+- 边界说明：极限 `AngleX=-25°` 下左肩领口/后发交界有轻微蓝色阶梯；无 Go `1.26.0` 与 Windows `live2d-py` 官方 Cubism Core 5.0.0（`runtime_ready=False`）。
+
+## 2026-12-19 · Round 4 四肢关节断裂/分离根治与刚体前臂旋转（分支 `dev/20261219`）
+
+- 触发问题：用户反馈运动过程中腿部与手臂关节损坏甚至直接分离。经 `diag_joints_v5.png` 量化复现并确认 5 处根因：`ParamBodyAngleZ` 预先烘进四肢网格顶点导致枢轴与顶点错位 ~100px、切缝 `0px` 硬切无重叠垫片、`ArmRotation_*` 误挂根级配合 `lift_lean`、`STANDARD_LAYER_ORDER` 上臂/大腿遮挡关系颠倒、`ElbowBend` 3 键形线性插值在 `±90°` 弦长坍缩压扁手腕（外加 `hand_R` 描边污染及 `clothes_top` `1056px` 悬浮纯白背景孤岛）。
+- 核心改动：`live2d_builder/bones/deformers.py`、`live2d_builder/exporter/moc3_pipeline.py`（新增根级 `BodyRotationZ`、`TRUNK_MAX_CHAIN_DEPTH=6`、`ShoulderLift_*` 改纯 `lift`、晋升 `ForearmRotation_L/R` 并设 `≥6px` 重叠门禁）、`core/segment_engine/composer.py`（重排 `STANDARD_LAYER_ORDER`、新增 `synthesize_limb_joint_caps` 含 `skirt_hem_L/R` 与 `waistband` 覆盖及亮肤色采样）、`core/segment_engine/semantic.py`（细线顺序改 `(legs, arms, hands)`、剔除 `clothes_top` 小型纯白背景孤岛）、`live2d_builder/pipeline.py`（重叠圆球下肘/膝枢轴锚定球心）、`live2d_builder/test_layering_rigging_fixes.py`（更新 `draw_order` 断言并新增 4 项 Round 4 回归）。
+- 实测产物与验收（`clean_demo_v7`）：
+  - 分层重叠与连续性：`clothes_top<->arm_upper_L/R = 689/701 px`、`arm_upper<->arm_lower = 723/702 px`、`arm_lower<->cuff = 586/587 px`、`skirt_inner<->thigh_L/R = 2000/2430 px`、`thigh<->calf = 1576/1515 px`、`calf<->sock = 823/821 px`；`clothes_top`/`thigh_L/R`/`calf_L/R`/`arm_upper_L/R` 全部 **`empty_rows=0`**；`clothes_top` 悬浮 `1056px` 白孤岛已清除；与 `v5` 静止合成前景 RGB 一致率 `99.37%`（差异仅来源于剔除的白孤岛）。
+  - 模型与重编译：`.moc3` **`184,384 B`**（`v5` `307,840 B`），`42` 网格 / `26` 变形器 / `9` 组动作 / `108` 曲线，全部四肢网格 `axes=None`；`bindings_recompile` 输出 `184,384 B`（`success=True`）；PSD **`8,170,370 B`**，`41` 层，`top_alpha_zero=True`。
+  - 浏览器验收（Playwright Chromium）：`live2d_demo_preview.html`（`775,236 B`）渲染 `diag_joints_v7.png`、`demo_v7_contact_sheet.png`、`diag_zoom_v7.png`，**`CONSOLE/PAGE ERRORS: []`**；`Dance`/`Cheer`/`Flex 90`/`Wave`/`Extreme Combined` 全部零断骨、零白楔缺口、零手腕压扁。
+  - 自动化回归：`.venv-verify/bin/python -B -m pytest -q live2d_builder/ core/psd/test_edited_psd.py core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py core/segment_engine/test_api_segment_gate.py scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py && .venv-verify/bin/python -B tools/score_layering.py --selftest && git diff --check` → 退出码 **`0`**（**`71 passed, 4 subtests passed`**，selftest **9/9**）。
+- 边界说明：无 GPU / 无 `models/custom` 权重 / 无 Go `1.26.0` / 无 Windows `live2d-py` 官方 Cubism Core 5.0.0（`runtime_ready=False`），宿主验收待 Windows 复测。
+
 ## 2026-12-19 · 分层与绑定核心缺陷修复（分支 `dev/20261219`）
 
 - 环境：Linux x86_64、Python 3.12.16（隔离虚拟环境 `.venv-verify`：`numpy 2.5.5`、`opencv-python-headless 5.1.0`、`scipy`、`scikit-learn`、`psd-tools 1.28.0`、`pytest 9.2.0`、`fastapi`、`httpx`）、预装 Go `1.24.3`（因 `api/go.mod` 要求 `1.26.0`，本机仅完成 `gofmt` 检查，未执行 Go 编译/单测；Windows `live2d-py` 官方 Cubism Core 不可用）。

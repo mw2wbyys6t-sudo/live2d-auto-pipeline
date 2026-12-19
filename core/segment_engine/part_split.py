@@ -1210,21 +1210,28 @@ def split_limb_segments(
     part_masks: Dict[str, np.ndarray],
     joint_records: Optional[Dict[str, Dict]] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
-    """把 ``arm_L`` / ``arm_R`` 在肘部（高度中点）拆成上臂与小臂。
+    """把 ``arm_L`` / ``arm_R`` 在肘部拆成上臂与小臂。
 
-    摆臂时上臂跟着肩膀走、小臂再叠一层惯性，两段共用一块网格只能二选一。
-    手臂太矮、两段面积过小或找不到合法肘点时不拆，原层原样保留。
-
-    ``joint_records`` 是可选的诊断输出：只有实际拆出上下两层的手臂才写入
-    记录；几何扫描 rejected 时仍保留 δ=0 的两层及失败原因，供后续稳定化
-    复核和 manifest 审计。没有合法肘点时保留整臂且不产生子层记录；直接
-    调用 ``plan_elbow_overlap`` 仍可取得 ``elbow_pivot_unavailable`` 诊断。
+    若 ``clothes_top`` 盖住上臂肩头（如短袖），裸露手臂的 ``top`` 其实是袖口
+    而非肩关节 —— 继续按裸露高度 50% 硬切会把肘关节下移到前臂中段，形成
+    「肘部僵直、前臂中段弯折」的多余假关节。此时按上衣肩线
+    （``ct_top + 0.22 * ct_h``）到腕底的 ``0.46`` 比例估计真实肘点，并校验两段
+    连贯与最小面积，不满足时回退到旧中点切法。
     """
     # 局部导入避免 part_split ↔ segment_engine 包初始化之间的循环依赖。
     from core.segment_engine.joint_seam import elbow_pivot, plan_elbow_overlap
 
     result: Dict[str, np.ndarray] = {}
     warnings: List[str] = []
+
+    shirt_top: Optional[int] = None
+    shirt_h = 0
+    ct_raw = part_masks.get("clothes_top")
+    if ct_raw is not None:
+        ct_rows = np.flatnonzero(np.asarray(ct_raw, dtype=bool).any(axis=1))
+        if ct_rows.size > 0:
+            shirt_top = int(ct_rows.min())
+            shirt_h = max(1, int(ct_rows.max()) - shirt_top + 1)
 
     for name, mask in part_masks.items():
         key = str(name)
@@ -1246,7 +1253,28 @@ def split_limb_segments(
             result[key] = mask
             continue
         top, bottom = int(rows.min()), int(rows.max())
-        cut_y = top + (bottom - top + 1) // 2
+        exposed_h = bottom - top + 1
+        cut_y = top + exposed_h // 2
+
+        if shirt_top is not None and shirt_top < top - int(round(0.08 * shirt_h)):
+            shoulder_y = shirt_top + 0.22 * shirt_h
+            elbow_est = int(round(shoulder_y + 0.46 * (bottom - shoulder_y)))
+            min_cut = top + max(18, int(round(exposed_h * 0.22)))
+            elbow_est = max(min_cut, min(cut_y, elbow_est))
+            if elbow_est != cut_y:
+                cand_u = np.zeros(source.shape, dtype=bool)
+                cand_l = np.zeros(source.shape, dtype=bool)
+                cand_u[top:elbow_est, :] = source[top:elbow_est, :]
+                cand_l[elbow_est:bottom + 1, :] = source[elbow_est:bottom + 1, :]
+                minimum = max(ARM_SEGMENT_MIN_PX, int(int(source.sum()) * ARM_SEGMENT_MIN_RATIO))
+                if (
+                    int(cand_u.sum()) >= minimum
+                    and int(cand_l.sum()) >= minimum
+                    and _is_coherent(cand_u)
+                    and _is_coherent(cand_l)
+                ):
+                    upper, lower, cut_y = cand_u, cand_l, elbow_est
+
         pivot_info = elbow_pivot(source, cut_y)
         if pivot_info is None:
             # 没有合法肘点就不产生子层或关节记录，原始整臂继续走肩臂绑定。

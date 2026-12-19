@@ -951,9 +951,9 @@ def _profile_parameter_ids(entry: Dict[str, Any]) -> List[str]:
 #: 张嘴时嘴线自身的轻柔下移/微拉幅度。闭合微笑线只有 2~4px 高，旧值 2.5
 #: 会把一条细黑线拉成模糊灰条；现在开口内容由 ``mouth_cavity``（暖深腔体 +
 #: 上牙 + 舌头）承担，嘴线只需轻柔微张配合口内层展开。
-MOUTH_OPEN_STRETCH = 0.25
+MOUTH_OPEN_STRETCH = 0.08
 #: 口型（笑/撇嘴）把两端抬起或压下的幅度，相对网格高度。
-MOUTH_FORM_BOW = 0.8
+MOUTH_FORM_BOW = 1.15
 #: 嘴横向缩放幅度（``ParamMouthSize`` ±1 时整体宽度的 ±35%）。
 MOUTH_SIZE_SCALE = 0.35
 
@@ -1703,15 +1703,11 @@ def resolve_deformer_parents(entries: List[Dict]) -> Dict[str, str]:
             if _edge_is_acyclic(name, raw)}
 
 
-#: 编译侧的**链深上限**。Task 1.5 只用官方 Core 量到深度 3 的恒等链静止与键形继承
-#: （``tests/unit/test_deformer_parent_chain.py``、
-#: ``tests/unit/test_moc3_deformers.py::test_third_level_is_normalized_by_the_level_directly_above_it``），
-#: 4 已经留了一级余量。这条守卫的存在理由不是「怕递归太慢」，而是：以前编译侧
-#: 完全没有上限（``resolve_deformer_parents`` 无界走、``deformer_space_map.entry``
-#: 只防环），只有离线尺子与探针各自限在 ``guard < 32`` —— 于是「作者多写一级」和
-#: 「尺子还不认」之间没有任何一处会拦。超过上限的那一级**退回无父级并留痕**，
-#: 而不是让未验证过的深度静默进产物。
-TRUNK_MAX_CHAIN_DEPTH = 4
+#: 编译侧的**链深上限**。引入根级 ``BodyRotationZ`` 后，完整合法链为：
+#: ``BodyRotationZ(1) → BodySway(2) → HeadRotationZ(3) → HeadRig(4) → 表情(5)`` 与
+#: ``BodyRotationZ(1) → BodySway(2) → ArmRotation_*(3) → ShoulderLift_*(4) → ForearmRotation_*(5)``，
+#: 留 1 级余量取 6。超过上限的那一级仍退回无父级并留痕。
+TRUNK_MAX_CHAIN_DEPTH = 6
 
 
 def deformer_chain_depth(name: str, parents: Dict[str, str]) -> int:
@@ -1852,6 +1848,49 @@ def head_field_available(bone_positions: Dict[str, Any],
     if bone_positions.get("Head") is None:
         return False
     return all(parameters_by_id.get(pid) is not None for pid in angle_ids)
+
+
+BODY_ROTATION_DEFORMER = "BodyRotationZ"
+
+
+def body_rotation_available(bone_positions: Dict[str, Any],
+                            parameters_by_id: Dict[str, ParameterSpec]) -> bool:
+    """根级 ``BodyRotationZ`` 能否绑上 ``ParamBodyAngleZ``（需 ``Body`` 枢轴与参数同时存在）。"""
+    return (
+        bone_positions.get("Body") is not None
+        and parameters_by_id.get(BODY_FOLLOW_PARAM) is not None
+    )
+
+
+def body_rotation_covered_ids(entries: List[Dict],
+                              mesh_ids: Iterable[str],
+                              available: bool) -> Set[str]:
+    """已被根级 ``BodyRotationZ``（或其合法子孙）接住 ``ParamBodyAngleZ`` 的网格 id。
+
+    挂在 ``BodyRotationZ`` 下的网格不再将 ``ParamBodyAngleZ`` 烘进自身顶点键形，
+    从而确保 ``LegRotation_*`` / ``LegLowerRotation_*`` / ``ArmRotation_*`` /
+    ``ElbowBend_*`` 在**本地静止坐标系**内绕真实关节枢轴旋转，再统一随身体侧倾，
+    避免枢轴与顶点错开上百像素造成断骨分离。
+    """
+    if not available:
+        return set()
+    declared = {str(e.get("name") or "") for e in entries} - {""}
+    if BODY_ROTATION_DEFORMER not in declared:
+        return set()
+    parents, _notes = legal_deformer_parents(entries)
+    children: Dict[str, List[str]] = {}
+    for child, under in parents.items():
+        children.setdefault(under, []).append(child)
+    covered_defs: Set[str] = set()
+    stack = [BODY_ROTATION_DEFORMER]
+    while stack:
+        cur = stack.pop()
+        if cur in covered_defs:
+            continue
+        covered_defs.add(cur)
+        stack.extend(children.get(cur, []))
+    membership = resolve_membership(entries, mesh_ids)
+    return {mid for mid, owner in membership.items() if owner in covered_defs}
 
 
 def build_deformers(specs: List[MeshSpec],
@@ -2582,6 +2621,9 @@ def build_rig_spec(
         deformer_entries, meshes.keys(),
         head_available=head_field_available(bone_positions, head_span,
                                            params_by_id))
+    body_rot_covered = body_rotation_covered_ids(
+        deformer_entries, meshes.keys(),
+        available=body_rotation_available(bone_positions, params_by_id))
 
     try:
         from core.segment_engine.composer import LayerComposer
@@ -2635,19 +2677,17 @@ def build_rig_spec(
         triangles = ensure_front_facing(
             vertices, [[int(a), int(b), int(c)] for a, b, c in mesh["indices"]])
 
-        # 淡入层（腮红 / 眼泪）优先：它们只有不透明度变化，且必须是**独立网格**，
-        # 否则会跟眼球追踪/头部键形抢同一条键形带（一个网格只能挂一条）。
+        # 淡入层（腮红 / 眼泪 / 合成口内）优先：它们只有不透明度变化。
         layer_opacity = builder_result.get("layer_opacity") or {}
         opacity_spec = (_opacity_keyforms(name, params_by_id, vertices,
                                           layer_opacity=layer_opacity)
                         if MESH_KEYFORMS_ENABLED else None)
         if opacity_spec is not None:
             opacity_axes, opacity_shapes = opacity_spec
-            # 淡入层画在脸上/眼角，躯干侧倾时它必须和头一起走，否则静止贴合的
-            # 腮红会在倾身时相对脸滑开。
-            opacity_axes, opacity_shapes = with_body_follow(
-                opacity_axes, opacity_shapes, vertices, params_by_id,
-                bone_positions, width, height)
+            if name not in body_rot_covered:
+                opacity_axes, opacity_shapes = with_body_follow(
+                    opacity_axes, opacity_shapes, vertices, params_by_id,
+                    bone_positions, width, height)
             opacity_driven.append(
                 f"{name}={'×'.join(pid for pid, _keys in opacity_axes)}")
             specs.append(MeshSpec(
@@ -2664,34 +2704,31 @@ def build_rig_spec(
 
         if MESH_KEYFORMS_ENABLED:
             eye_axes, eye_shapes = eye_track_keyforms(mesh, vertices, params_by_id)
-            # 眼球带也要跟身体：一个网格只能挂一条带，只给头部带加身体轴的话
-            # 眼皮跟着走、眼球留在原地 —— 实测 10° 侧倾时眼球相对眼皮滑 64px。
-            eye_axes, eye_shapes = with_body_follow(
-                eye_axes, eye_shapes, vertices, params_by_id,
-                bone_positions, width, height)
+            if name not in body_rot_covered:
+                eye_axes, eye_shapes = with_body_follow(
+                    eye_axes, eye_shapes, vertices, params_by_id,
+                    bone_positions, width, height)
             head_axes, head_shapes, head_weights = head_angle_keyforms(
                 mesh, vertices, params_by_id, standard_bones,
                 bone_positions, width, height, head_span=head_span)
             if name in covered:
-                # 头的三轴由 HeadRig（或其 warp 子级）送到 —— 这里必须**不再**烘一份，
-                # 否则转头被施加两次（挂上父级却不撤烘焙 = 画面比现状更差）。
-                # 上面那次调用只为拿 ``head_weights``：身体跟随的权重必须和头形变的
-                # 权重同源，否则半权重顶点会比邻居家多跑一截。
-                # 眼球跟踪带（``eye_axes``）与不透明度带**保留** —— 那是本来就该相对
-                # 父级动的局部表情，不在「重复拟合」的那一份里。
-                head_axes, head_shapes = body_follow_band(
-                    vertices, params_by_id, bone_positions, width, height,
-                    weights=head_weights)
-                # 旋转带也必须一起撤：``head_axes`` 空了以后 rotation_keyforms 会把
-                # 同一颗头降级成单轴 Z 逐顶点键形，那同样是第二次侧转。
+                if name not in body_rot_covered:
+                    head_axes, head_shapes = body_follow_band(
+                        vertices, params_by_id, bone_positions, width, height,
+                        weights=head_weights)
+                else:
+                    head_axes, head_shapes = (), ()
                 pid, shapes, candidates = "", [], []
             else:
-                head_axes, head_shapes = with_body_follow(
-                    head_axes, head_shapes, vertices, params_by_id,
-                    bone_positions, width, height, weights=head_weights)
+                if name not in body_rot_covered:
+                    head_axes, head_shapes = with_body_follow(
+                        head_axes, head_shapes, vertices, params_by_id,
+                        bone_positions, width, height, weights=head_weights)
                 pid, shapes, candidates = rotation_keyforms(
                     mesh, params_by_id, bone_positions, standard_bones,
                     width, height)
+                if name in body_rot_covered and pid == BODY_FOLLOW_PARAM:
+                    pid, shapes, candidates = "", [], []
         else:
             # 见 MESH_KEYFORMS_ENABLED 的说明：网格键形会让内核在加载阶段崩溃。
             eye_axes = eye_shapes = head_axes = head_shapes = ()
@@ -2791,19 +2828,23 @@ def build_rig_spec(
         parameters_by_id=params_by_id, bone_positions=bone_positions,
         head_span=head_span, head_bottom=head_bottom,
         layer_opacity=builder_result.get("layer_opacity") or {})
-    # 已由 ElbowBend warp 驱动的小臂/袖口/手不能再叠一层 ParamArmLB/RB
-    # 网格旋转键形；否则同一参数会被施加两次。必须在 build_deformers 写入
-    # mesh.deformer_id 之后按实际落地的成员清理，其他骨骼/头部路径不变。
+    # 已由 ElbowBend warp 或 ForearmRotation rotation 驱动的小臂/袖口/手
+    # 不能再叠一层 ParamArmLB/RB 网格旋转键形；否则同一参数会被施加两次。
     elbow_bound = {
         mesh.mesh_id: side
         for deformer in deformer_specs
-        if isinstance(deformer, WarpDeformerSpec)
-        and deformer.deformer_id.startswith("ElbowBend_")
-        and deformer.axes
+        if (
+            (isinstance(deformer, WarpDeformerSpec)
+             and deformer.deformer_id.startswith("ElbowBend_")
+             and deformer.axes
+             and any(pid in _ELBOW_DUPLICATE_AXES.get(deformer.deformer_id.rsplit("_", 1)[-1], frozenset())
+                     for pid, _keys in deformer.axes_spec))
+            or (isinstance(deformer, RotationDeformerSpec)
+                and deformer.deformer_id.startswith("ForearmRotation_")
+                and deformer.parameter_id in _ELBOW_DUPLICATE_AXES.get(deformer.deformer_id.rsplit("_", 1)[-1], frozenset()))
+        )
         for side in (deformer.deformer_id.rsplit("_", 1)[-1],)
         if side in _ELBOW_DUPLICATE_AXES
-        and any(pid in _ELBOW_DUPLICATE_AXES[side]
-                for pid, _keys in deformer.axes_spec)
         for mesh in specs
         if mesh.deformer_id == deformer.deformer_id
     }

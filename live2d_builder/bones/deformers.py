@@ -1255,7 +1255,7 @@ class DeformerHierarchy:
         # 会倾摆而脖子不动，衣服就像从脖子上滑走。实测（singer，
         # ``ParamBodyAngleY = 10``）领子横移 26.03px、上身衣服 14.67px，脖子 **0px**。
         # 脖子的 ``ParamBodyAngleZ`` 键形带不受影响 —— 键形带与变形器是两层。
-        {"name": "BodySway",       "parent": "Torso", "rows": 3, "cols": 2,
+        {"name": "BodySway",       "parent": "Torso", "under": "BodyRotationZ", "rows": 3, "cols": 2,
          "type": "warp", "profile": "torso",
          "parameters": ["ParamBodyAngleX", "ParamBodyAngleY",
                         "ParamBodySway", "ParamBreath"],
@@ -1407,89 +1407,55 @@ class DeformerHierarchy:
         # 肩窝处就会错开（实测 ``ParamBodyAngleY = 10`` 时上身衣服横移 14.67px、
         # 手臂 0px）。
         {"name": "ShoulderLift_L", "parent": "ArmBack_L", "rows": 2, "cols": 2,
-         "type": "warp", "profile": "lift_lean", "under": "ArmRotation_L",
-         "parameters": ["ParamShoulderL", "ParamBodyAngleX", "ParamBodyAngleY",
-                        "ParamBodySway", "ParamBreath"],
+         "type": "warp", "profile": "lift", "under": "ArmRotation_L",
+         "parameters": ["ParamShoulderL"],
          # 肘 warp 可用时，build() 按侧排除小臂/袖口/手；否则全部留在肩 warp。
          "targets": _sided_layer_targets(_ELBOW_UPPER_BASES, "L") + [
              "arm_L", "arm_left", "sleeve_L", "sleeve_left"] +
              _sided_layer_targets(
                  _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "L")},
         {"name": "ShoulderLift_R", "parent": "ArmBack_R", "rows": 2, "cols": 2,
-         "type": "warp", "profile": "lift_lean", "under": "ArmRotation_R",
-         "parameters": ["ParamShoulderR", "ParamBodyAngleX", "ParamBodyAngleY",
-                        "ParamBodySway", "ParamBreath"],
+         "type": "warp", "profile": "lift", "under": "ArmRotation_R",
+         "parameters": ["ParamShoulderR"],
          "targets": _sided_layer_targets(_ELBOW_UPPER_BASES, "R") + [
              "arm_R", "arm_right", "sleeve_R", "sleeve_right"] +
              _sided_layer_targets(
                  _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "R")},
-        # 平滑肘 warp：肘点及以上权重为 0，越靠近手腕旋转越大。它直接拥有
-        # 小臂/袖口/手，不再创建独立的 ForearmRotation_*。是否落地由 build()
-        # 根据层归属与可确定的 pivot 决定，和硬缝 passed 诊断状态分开。
-        {"name": "ElbowBend_L", "parent": "ForearmBack_L",
-         "under": "ShoulderLift_L", "rows": 4, "cols": 2,
-         "type": "warp", "profile": "elbow_bend",
-         "parameters": ["ParamArmLB"], "joint_side": "L",
-         "targets": _sided_layer_targets(
-             _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "L")},
-        {"name": "ElbowBend_R", "parent": "ForearmBack_R",
-         "under": "ShoulderLift_R", "rows": 4, "cols": 2,
-         "type": "warp", "profile": "elbow_bend",
-         "parameters": ["ParamArmRB"], "joint_side": "R",
-         "targets": _sided_layer_targets(
-             _ELBOW_LOWER_BASES + _ELBOW_TERMINAL_BASES, "R")},
     ]
 
     # ---- rotation 变形器 ----
-    #
-    # 默认表里只有 HeadRotationZ。眼球跟随**不是** rotation 变形器：它由
-    # ``moc3_pipeline.eye_track_keyforms`` 用 ParamEyeBallX/Y 双轴网格键形实现。
-    # 曾经这里还留过 ``EyeTrack_L/R`` 两条"不落地"的定义（targets 写
-    # ``eyeball_l`` / ``eye_left``，而分层产出是 ``eyewhite_*`` / ``irides_*``），
-    # 它们在真实流水线里 0 个命中，于是每次构建都打一条「rotation 变形器未创建 2」，
-    # 看起来像缺件。规范已确认眼球不需要 rotation 变形器，两条定义删掉；
-    # 判定逻辑（``rotation_skipped``）保留，将来新增目标未命中时仍会如实告警。
-    #: 头部刚体侧倾：绕 Head 关节转 ParamAngleZ 的 rotation 定义。
-    #:
-    #: **已进默认表**。它没有直接成员网格（``allow_empty_targets``）：转的是整棵
-    #: HeadRig 子树。曾因「rotation 与 warp 不能互相嵌套」而撤下，那条结论是探针
-    #: 口径错误 —— 2026-11-10 用官方 Core 重测：warp 挂在 rotation 之下照常生效，
-    #: rotation 挂在 warp 之下只需按「父 warp 静止格 min 平移 + origin 用父 warp 的
-    #: (s,t)」写出，静止帧与 ±30° 都逐字节命中（``probe_head_rot_chain2.py``）。
+    # 根级躯干刚体侧倾：在**所有**子关节（肩/肘/髋/膝/头）转动完成之后统一绕腰部
+    # Body 枢轴旋转 ParamBodyAngleZ，彻底避免将 ParamBodyAngleZ 预先烘进子网格顶点
+    # 导致膝/髋/肘/肩枢轴与实际顶点位置错开上百像素、运动时直接断骨分离。
+    BODY_ROTATION: Dict = {
+        "name": "BodyRotationZ", "parent": "Body", "type": "rotation",
+        "pivot_bone": "Body", "allow_empty_targets": True, "targets": [],
+    }
     HEAD_ROTATION: Dict = {
         "name": "HeadRotationZ", "parent": "Head", "type": "rotation",
         "pivot_bone": "Head", "under": "BodySway",
         "allow_empty_targets": True, "targets": [],
     }
 
-    #: 手臂刚体转动：绕肩关节（ArmBack_*）转整条手臂链。
-    #:
-    #: 为什么做成**空成员的父级**：肩转要带动整个肩臂子树，不应与肩 warp 或
-    #: 肘 rotation 抢直接成员，所以挂在 ``ShoulderLift_*`` 上面当父级，靠
-    #: ``under`` 链旋转整棵子树。这正是 ``_cross_type_edge`` 注释里 2026-11-10
-    #: 用官方 Core 逐像素验收过的「rotation 父 = warp」边（静止帧与 ±30°
-    #: 都逐字节命中）。
-    #:
-    #: 参数绑定走 ``moc3_pipeline._driving_rotation_parameter``：枢轴 == ArmBack_*
-    #: → ``ParamArmLA/RA``。前臂 ``ParamArmLB/RB`` 由上面的 ElbowBend_* warp
-    #: 承担；无法确定平滑 warp 时，小臂/袖口/手仍留在肩 warp。
-    #:
-    #: ``requires_deformer``：手臂图层不存在时 ShoulderLift_* 不会建，这条空转的
-    #: rotation 也不该建 —— 否则 model3.json 里会多一个「有参数、拨了没画面」的滑块。
+    #: 手臂刚体转动：挂在 BodySway 之下，让手臂在自身转动后统一随躯干倾摆/呼吸移动，
+    #: 不再在 ShoulderLift 内部重复叠加并在 ±145° 时把位移向量转偏导致脱肩。
     ARM_ROTATION_L: Dict = {
         "name": "ArmRotation_L", "parent": "ArmBack_L", "type": "rotation",
-        "pivot_bone": "ArmBack_L", "allow_empty_targets": True, "targets": [],
+        "pivot_bone": "ArmBack_L", "under": "BodySway",
+        "allow_empty_targets": True, "targets": [],
         "requires_deformer": "ShoulderLift_L",
     }
     ARM_ROTATION_R: Dict = {
         "name": "ArmRotation_R", "parent": "ArmBack_R", "type": "rotation",
-        "pivot_bone": "ArmBack_R", "allow_empty_targets": True, "targets": [],
+        "pivot_bone": "ArmBack_R", "under": "BodySway",
+        "allow_empty_targets": True, "targets": [],
         "requires_deformer": "ShoulderLift_R",
     }
 
-    #: 历史硬切前臂 rotation 定义保留供诊断/旧测试参考，但**不进入默认表**。
-    #: 交付路径已改为 DEFAULT_WARP_DEFORMERS 中的 ElbowBend_*；不要把这两个
-    #: 条目重新加入 DEFAULT_ROTATION_DEFORMERS。
+    #: 前臂刚体转动：配合 ``synthesize_limb_joint_caps`` 补画的肘部圆球重叠垫片，
+    #: 用精确三角旋转取代 3 键形线性插值的 ``ElbowBend`` warp（后者在 90° 时弦长
+    #: 坍缩至约 0.49× 并压扁手腕）。当旧输入既无硬缝复核又无上下臂重叠时，仍退回
+    #: 由 ``ShoulderLift_*`` 整体接管以防撕裂。
     FOREARM_ROTATION_L: Dict = {
         "name": "ForearmRotation_L", "parent": "ForearmBack_L", "type": "rotation",
         "pivot_bone": "ForearmBack_L", "under": "ShoulderLift_L",
@@ -1507,29 +1473,23 @@ class DeformerHierarchy:
         "joint_side": "R",
     }
 
-    #: 腿部两节转动：髋（Leg_*）与膝（Calf_*）。
-    #:
-    #: 与手臂不同，腿部图层此前**不属于任何变形器**（默认表里没有任何 warp 抢
-    #: thigh/calf/sock/boot），所以这里可以直接带成员，不需要「空成员父级」那套：
-    #:   ``LegRotation_L``（髋）→ ``LegLowerRotation_L``（膝，under 髋）
-    #: 髋转时整条腿跟着走，膝转只动小腿及以下 —— 走路/屈膝这类动作才成立。
-    #:
-    #: 参数绑定同样靠枢轴命中：Leg_L → ``ParamLegLA``、Calf_L → ``ParamLegLB``。
+    #: 腿部两节转动：髋（Leg_*，挂在 BodyRotationZ 下随全身统一侧倾）与膝（Calf_*）。
     LEG_ROTATION_L: Dict = {
         "name": "LegRotation_L", "parent": "Leg_L", "type": "rotation",
-        "pivot_bone": "Leg_L", "targets": ["leg_upper_L", "thigh_L", "leg_L"],
+        "pivot_bone": "Leg_L", "under": "BodyRotationZ",
+        "targets": ["leg_upper_L", "thigh_L", "leg_L"],
     }
     LEG_LOWER_ROTATION_L: Dict = {
         "name": "LegLowerRotation_L", "parent": "Calf_L", "type": "rotation",
         "pivot_bone": "Calf_L", "under": "LegRotation_L",
         "targets": ["leg_lower_L", "calf_L", "sock_L", "stocking_L",
                     "boot_L", "boot_cuff_L", "shoes_L", "foot_L"],
-        # 靴口（裤脚/袜口与靴子的交界）跟着小腿转；按关键词兜底其它命名。
         "target_keywords": ("boot_cuff",),
     }
     LEG_ROTATION_R: Dict = {
         "name": "LegRotation_R", "parent": "Leg_R", "type": "rotation",
-        "pivot_bone": "Leg_R", "targets": ["leg_upper_R", "thigh_R", "leg_R"],
+        "pivot_bone": "Leg_R", "under": "BodyRotationZ",
+        "targets": ["leg_upper_R", "thigh_R", "leg_R"],
     }
     LEG_LOWER_ROTATION_R: Dict = {
         "name": "LegLowerRotation_R", "parent": "Calf_R", "type": "rotation",
@@ -1540,9 +1500,12 @@ class DeformerHierarchy:
     }
 
     DEFAULT_ROTATION_DEFORMERS: List[Dict] = [
+        BODY_ROTATION,
         HEAD_ROTATION,
         ARM_ROTATION_L,
         ARM_ROTATION_R,
+        FOREARM_ROTATION_L,
+        FOREARM_ROTATION_R,
         LEG_ROTATION_L,
         LEG_LOWER_ROTATION_L,
         LEG_ROTATION_R,
@@ -1715,6 +1678,59 @@ class DeformerHierarchy:
                         "没有有效 joint pivot，且无法从上下臂包围盒估计肘点", None)
             return True, source, "", pivot
 
+        def _elbow_bounds_overlap(side: str, record: Optional[Dict] = None) -> bool:
+            """True when upper and lower arm bounds overlap enough to hide a rigid rotation cap."""
+            upper_name = lower_name = ""
+            if isinstance(record, dict):
+                for field, role in (("upper_layer", "upper"), ("lower_layer", "lower")):
+                    value = record.get(field)
+                    if not isinstance(value, str) or not value.strip():
+                        continue
+                    norm = normalise_layer_name(value)
+                    original = original_by_norm.get(norm)
+                    if original and _elbow_target_role(norm, side) == role:
+                        if role == "upper":
+                            upper_name = original
+                        else:
+                            lower_name = original
+            candidates: Dict[str, List[Tuple[int, str]]] = {"upper": [], "lower": []}
+            for norm, original in original_by_norm.items():
+                role = _elbow_target_role(norm, side)
+                if role not in candidates:
+                    continue
+                base = norm.rsplit("_", 1)[0]
+                if role == "upper":
+                    priority = 0 if base in {"arm_upper", "upper_arm"} else 1
+                else:
+                    priority = 0 if base in {"arm_lower", "forearm"} else 1
+                candidates[role].append((priority, original))
+            if not upper_name and candidates["upper"]:
+                upper_name = sorted(candidates["upper"])[0][1]
+            if not lower_name and candidates["lower"]:
+                lower_name = sorted(candidates["lower"])[0][1]
+            if not upper_name or not lower_name:
+                return False
+            upper = _layer_rest_bounds(upper_name)
+            lower = _layer_rest_bounds(lower_name)
+            if upper is None or lower is None:
+                return False
+            ux0, uy0, ux1, uy1 = upper
+            lx0, ly0, lx1, ly1 = lower
+            return (min(uy1, ly1) - max(uy0, ly0)) >= 6.0 and (min(ux1, lx1) - max(ux0, lx0)) > 0.0
+
+        def _forearm_rotation_availability(spec: Dict) -> Tuple[bool, str, str]:
+            side = str(spec.get("joint_side") or "")
+            state = elbow_states.get(side) or {}
+            if state.get("hard_enabled"):
+                return True, "hard", ""
+            if state.get("warp_enabled") and _elbow_bounds_overlap(side, state.get("record")):
+                return True, "joint_cap_overlap", ""
+            return (
+                False,
+                str(state.get("hard_reason_code") or "elbow_pivot_unavailable"),
+                str(state.get("hard_reason") or "未通过肘部硬切复核且上下臂重叠不足"),
+            )
+
         warp_skipped: List[Dict] = []
 
         def _matched_targets(spec: Dict) -> List[str]:
@@ -1738,8 +1754,8 @@ class DeformerHierarchy:
                 warp_available = _warp_availability(spec)[0]
             for target in spec["targets"]:
                 norm = normalise_layer_name(target)
-                # 肩 warp 只在该侧平滑肘 warp 真正可创建时让出小臂末端；
-                # 未启用侧必须在这里接住它们，不能被另一侧或诊断状态影响。
+                # 肩 warp 在该侧平滑肘 warp 或带重叠圆球的前臂 rotation 可创建时
+                # 让出小臂末端；未启用侧必须在这里接住它们，防止腕口脱节。
                 if (spec["name"].startswith("ShoulderLift_")
                         and norm in available_norm):
                     side = spec["name"].rsplit("_", 1)[-1]
@@ -1749,7 +1765,14 @@ class DeformerHierarchy:
                             (item for item in self.DEFAULT_WARP_DEFORMERS
                              if item.get("profile") == "elbow_bend"
                              and str(item.get("joint_side")) == side), None)
-                        if elbow_spec is not None and _warp_availability(elbow_spec)[0]:
+                        forearm_rot_spec = next(
+                            (item for item in self.DEFAULT_ROTATION_DEFORMERS
+                             if str(item.get("joint_side")) == side
+                             and item.get("type") == "rotation"), None)
+                        if (
+                            (elbow_spec is not None and _warp_availability(elbow_spec)[0])
+                            or (forearm_rot_spec is not None and _forearm_rotation_availability(forearm_rot_spec)[0])
+                        ):
                             continue
                 if reserved_side and not warp_available:
                     continue
@@ -1817,18 +1840,17 @@ class DeformerHierarchy:
         rotation_skipped: List[Dict] = []
         for spec in self.DEFAULT_ROTATION_DEFORMERS:
             joint_side = str(spec.get("joint_side") or "")
-            if joint_side and not elbow_states[joint_side]["hard_enabled"]:
-                state = elbow_states[joint_side]
-                reason_code = state["hard_reason_code"]
-                detail = state["hard_reason"]
-                rotation_skipped.append({
-                    "name": spec["name"],
-                    "reason_code": reason_code,
-                    "reason": detail,
-                    "targets": list(spec["targets"]),
-                    "available_sample": sorted(available_norm)[:6],
-                })
-                continue
+            if joint_side:
+                rot_ok, reason_code, detail = _forearm_rotation_availability(spec)
+                if not rot_ok:
+                    rotation_skipped.append({
+                        "name": spec["name"],
+                        "reason_code": reason_code,
+                        "reason": detail,
+                        "targets": list(spec["targets"]),
+                        "available_sample": sorted(available_norm)[:6],
+                    })
+                    continue
             targets = _matched_targets(spec)
             # 空成员的父级 rotation 靠 under 链起作用：它要转的那棵子树没建出来时，
             # 建它只会得到一个「有参数、拨了没画面」的滑块，直接不建并留痕。

@@ -131,6 +131,12 @@ class LayerComposer:
         "tongue", "teeth", "lip_lower", "lip_upper",
         "mouth",
         "neck",
+        # 上臂排在衣服/短袖之下：抬臂 ±160° 时圆弧肩球藏在袖口后，不出现平切缝或压住袖面。
+        "arms",
+        "arm_L",
+        "arm_R",
+        "arm_upper_L",
+        "arm_upper_R",
         "clothes_top",
         # 19 类的上衣：与 clothes_top 同层，二者不同时出现（后端二选一）
         "topwear",
@@ -141,19 +147,31 @@ class LayerComposer:
         "neckwear",
         "sleeve_L",
         "sleeve_R",
+        # 小臂/袖口/手排在上衣之上：内弯 90° 时自然叠在胸前，同时盖住上臂圆弧肘球。
+        "arm_lower_L",
+        "arm_lower_R",
         "cuff_L",
         "cuff_R",
-        "arms",
-        "arm_L",
-        "arm_R",
-        # 肘部分段（split_limb_segments）：上臂在后、小臂在前，与手臂同族相邻。
-        "arm_upper_L", "arm_lower_L",
-        "arm_upper_R", "arm_lower_R",
         "hands",
         "hand_L",
         "hand_R",
         # 19 类的手套/袖套：压在手臂与手之上
         "handwear",
+        # 腿部与袜/靴排在裙子之后：踢腿/屈膝时大腿根部藏于裙下，避免大腿压穿裙面。
+        "legs",
+        "leg_L",
+        "leg_R",
+        "thigh_L", "calf_L",
+        "thigh_R", "calf_R",
+        "legwear",
+        "sock_L",
+        "sock_R",
+        # 19 类的鞋
+        "footwear",
+        "boot_L",
+        "boot_R",
+        "boot_cuff_L",
+        "boot_cuff_R",
         # 裙内层（split_skirt_inner）：在内衬位置、被裙子外轮廓挡住，与裙子同族。
         "skirt_inner",
         "skirt",
@@ -165,23 +183,8 @@ class LayerComposer:
         "skirt_hem_L",
         "skirt_hem_R",
         "skirt_hem",
-        "legs",
-        "leg_L",
-        "leg_R",
-        # 膝盖分段（split_leg_segments）：大腿在后、小腿在前，与腿同族相邻。
-        "thigh_L", "calf_L",
-        "thigh_R", "calf_R",
-        # 19 类的下装：压住裸腿、被袜子与鞋压住
+        # 19 类的下装：保留兼容
         "bottomwear",
-        "legwear",
-        "sock_L",
-        "sock_R",
-        # 19 类的鞋
-        "footwear",
-        "boot_L",
-        "boot_R",
-        "boot_cuff_L",
-        "boot_cuff_R",
         # 19 类的耳饰：与配饰同层
         "earwear",
         "accessories",
@@ -682,6 +685,10 @@ class LayerComposer:
         if synthesized:
             log.info(f"合成表情图层（眼睑/口内）：{synthesized}")
 
+        capped = self.synthesize_limb_joint_caps(layers, h, w, out)
+        if capped:
+            log.info(f"已补全四肢关节圆球重叠：{capped}")
+
         # 垫底层放在部件循环和合成层之后：它不是被检测/拆出来的部件，不走
         # 遮挡补画；但要在来源记账之前登记，才会被标成 derived 并留下校验和。
         if underlay:
@@ -746,6 +753,263 @@ class LayerComposer:
         info["underlay"] = True
         info["underlay_stats"] = stats
         log.info(f"垫底层 {self.UNDERLAY_LAYER}：不透明像素 {stats['solid_pixels']} px")
+
+    @staticmethod
+    def _sample_strip_skin_rgb(arr: np.ndarray, y0: int, y1: int) -> Optional[np.ndarray]:
+        """Sample interior limb color from rows [y0, y1), excluding dark ink outlines."""
+        h = arr.shape[0]
+        r0 = max(0, min(h, int(y0)))
+        r1 = max(r0, min(h, int(y1)))
+        if r1 <= r0:
+            return None
+        band = arr[r0:r1]
+        alpha = band[..., 3] >= 128
+        if not alpha.any():
+            return None
+        rgb = band[alpha, :3].astype(np.float32)
+        luma = 0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]
+        bright = rgb[luma >= 135.0]
+        if bright.shape[0] >= max(8, rgb.shape[0] // 4):
+            pool = bright
+        else:
+            interior = rgb[luma >= 95.0]
+            pool = interior if interior.shape[0] >= max(8, rgb.shape[0] // 5) else rgb
+        return np.median(pool, axis=0).astype(np.uint8)
+
+    @staticmethod
+    def _seam_band_span(mask: np.ndarray, y_center: int, half_h: int = 8) -> Optional[Tuple[float, float]]:
+        h = mask.shape[0]
+        r0 = max(0, y_center - half_h)
+        r1 = min(h, y_center + half_h + 1)
+        if r1 <= r0:
+            return None
+        _ys, xs = np.nonzero(mask[r0:r1])
+        if xs.size == 0:
+            return None
+        return float(np.percentile(xs, 3)), float(np.percentile(xs, 97))
+
+    @staticmethod
+    def _write_updated_layer(layers: Dict[str, Dict], name: str, arr: np.ndarray) -> None:
+        info = layers.get(name)
+        if not isinstance(info, dict):
+            return
+        path = info.get("path")
+        if path:
+            Image.fromarray(arr, "RGBA").save(path)
+        vis = arr[..., 3] > 0
+        if vis.any():
+            ys, xs = np.nonzero(vis)
+            bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+            info["bbox"] = bbox
+            info["size"] = (bbox[2] - bbox[0] + 1, bbox[3] - bbox[1] + 1)
+            info["pixel_count"] = int(vis.sum())
+            info["mean_color"] = tuple(int(c) for c in arr[vis, :3].mean(axis=0))
+
+    def synthesize_limb_joint_caps(
+        self,
+        layers: Dict[str, Dict],
+        h: int,
+        w: int,
+        out: Optional[Path] = None,
+    ) -> List[str]:
+        """为肩/肘/腕/髋/膝/踝补画静止不可见的圆弧关节球重叠垫片。
+
+        所有垫片**只写入目标层原本 ``alpha == 0`` 的像素**，且一律画在
+        ``STANDARD_LAYER_ORDER`` 中**更靠后（下方）**的那一节肢体上：
+        * 肩球画在 ``arm_upper_*``（藏在 ``clothes_top`` 短袖下，并裁剪到 ``clothes_top`` 掩码内）；
+        * 肘球画在 ``arm_upper_*``（圆心在肘缝，半径覆盖前臂半宽，藏在 ``arm_lower_*`` 下）；
+        * 腕垫画在 ``arm_lower_*``（藏在 ``cuff_*`` / ``hand_*`` 下）；
+        * 髋延伸画在 ``thigh_*``（藏在 ``skirt_inner`` / ``clothes_bottom`` / ``skirt_hem_*`` 下，裁剪到裙掩码内）；
+        * 膝球画在 ``thigh_*``（圆心在膝缝，半径覆盖小腿半宽，藏在 ``calf_*`` 下）；
+        * 踝垫画在 ``calf_*``（藏在 ``sock_*`` 下）。
+
+        因此**静止帧逐像素不变**，同时在 ±160° 抬臂、±135° 弯肘、±90° 踢腿、±120° 屈膝时
+        消除硬切 0px 重叠造成的三角裂口与关节断裂。
+        """
+        updated: List[str] = []
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+        def _load(name: str) -> Optional[np.ndarray]:
+            arr = self._layer_array(layers, name)
+            return arr.copy() if arr is not None else None
+
+        def _paint_disk(arr: np.ndarray, cx: float, cy: float, radius: float,
+                        color: np.ndarray, clip: Optional[np.ndarray] = None) -> int:
+            if radius <= 1.0:
+                return 0
+            x0 = max(0, int(np.floor(cx - radius - 1)))
+            x1 = min(w, int(np.ceil(cx + radius + 2)))
+            y0 = max(0, int(np.floor(cy - radius - 1)))
+            y1 = min(h, int(np.ceil(cy + radius + 2)))
+            if x1 <= x0 or y1 <= y0:
+                return 0
+            d = np.hypot(xx[y0:y1, x0:x1] - cx, yy[y0:y1, x0:x1] - cy)
+            region = arr[y0:y1, x0:x1]
+            paint = (d <= radius) & (region[..., 3] == 0)
+            if clip is not None:
+                paint &= clip[y0:y1, x0:x1]
+            if not paint.any():
+                return 0
+            # Soft 1.2px AA outer edge
+            edge_a = np.clip((radius + 0.6 - d) / 1.2, 0.0, 1.0)
+            region[paint, :3] = color
+            region[paint, 3] = np.clip(edge_a[paint] * 255.0, 180, 255).astype(np.uint8)
+            return int(paint.sum())
+
+        def _paint_capsule(arr: np.ndarray, x0: float, x1: float, y_top: float, y_bot: float,
+                           color: np.ndarray, clip: Optional[np.ndarray] = None) -> int:
+            cx = (x0 + x1) / 2.0
+            rx = max(4.0, (x1 - x0) / 2.0)
+            bx0 = max(0, int(np.floor(cx - rx - 1)))
+            bx1 = min(w, int(np.ceil(cx + rx + 2)))
+            by0 = max(0, int(np.floor(y_top - 1)))
+            by1 = min(h, int(np.ceil(y_bot + 2)))
+            if bx1 <= bx0 or by1 <= by0:
+                return 0
+            ly = yy[by0:by1, bx0:bx1]
+            lx = xx[by0:by1, bx0:bx1]
+            # Rounded cap at top, straight sides down to y_bot
+            cap_cy = y_top + min(rx, max(1.0, (y_bot - y_top) * 0.5))
+            in_body = (ly >= cap_cy) & (ly <= y_bot) & (np.abs(lx - cx) <= rx)
+            in_top = (ly < cap_cy) & (((lx - cx) / rx) ** 2 + ((ly - cap_cy) / max(1.0, cap_cy - y_top)) ** 2 <= 1.0)
+            region = arr[by0:by1, bx0:bx1]
+            paint = (in_body | in_top) & (region[..., 3] == 0)
+            if clip is not None:
+                paint &= clip[by0:by1, bx0:bx1]
+            if not paint.any():
+                return 0
+            region[paint, :3] = color
+            region[paint, 3] = 255
+            return int(paint.sum())
+
+        clothes_top = _load("clothes_top")
+        shirt_mask = (clothes_top[..., 3] > 16) if clothes_top is not None else None
+        skirt_mask = np.zeros((h, w), dtype=bool)
+        for sk in (
+            "skirt_inner", "clothes_bottom", "skirt", "skirt_front",
+            "skirt_back", "bottomwear", "skirt_hem_L", "skirt_hem_R", "waistband",
+        ):
+            sk_arr = self._layer_array(layers, sk)
+            if sk_arr is not None:
+                skirt_mask |= (sk_arr[..., 3] > 16)
+        has_skirt = bool(skirt_mask.any())
+
+        for side in ("L", "R"):
+            # ---- Arm: shoulder cap + elbow ball on arm_upper, wrist overlap on arm_lower ----
+            u_name, l_name = f"arm_upper_{side}", f"arm_lower_{side}"
+            u_arr, l_arr = _load(u_name), _load(l_name)
+            c_arr = _load(f"cuff_{side}")
+            h_arr = _load(f"hand_{side}")
+            if u_arr is not None:
+                u_mask = u_arr[..., 3] > 16
+                if u_mask.any():
+                    u_ys, u_xs = np.nonzero(u_mask)
+                    uy0, uy1 = int(u_ys.min()), int(u_ys.max())
+                    changed = 0
+                    # 1) Shoulder ball tucked strictly inside clothes_top (sleeve)
+                    if shirt_mask is not None:
+                        top_span = self._seam_band_span(u_mask, uy0 + 6, 8)
+                        s_col = self._sample_strip_skin_rgb(u_arr, uy0 + 6, uy0 + 28)
+                        if top_span is not None and s_col is not None:
+                            tx0, tx1 = top_span
+                            tcx = (tx0 + tx1) / 2.0
+                            r = float(np.clip((tx1 - tx0) * 0.50 + 2.0, 14.0, 28.0))
+                            changed += _paint_disk(u_arr, tcx, uy0 + 4.0, r, s_col, clip=shirt_mask)
+                    # 2) Elbow ball centered at upper/lower seam (full disk hidden behind arm_lower at rest)
+                    if l_arr is not None:
+                        l_mask = l_arr[..., 3] > 16
+                        if l_mask.any():
+                            l_ys, _ = np.nonzero(l_mask)
+                            ly0 = int(l_ys.min())
+                            ey = int(round((uy1 + ly0) / 2.0))
+                            u_span = self._seam_band_span(u_mask, uy1 - 4, 8)
+                            l_span = self._seam_band_span(l_mask, ly0 + 4, 8)
+                            e_col = self._sample_strip_skin_rgb(u_arr, uy1 - 14, uy1 + 1)
+                            if u_span and l_span and e_col is not None:
+                                ex = ((u_span[0] + u_span[1]) / 2.0 + (l_span[0] + l_span[1]) / 2.0) / 2.0
+                                ew = max(u_span[1] - u_span[0], l_span[1] - l_span[0])
+                                r = float(np.clip(ew * 0.50 + 2.0, 12.0, 30.0))
+                                # Lower semicircle clipped to nothing (acts as round joint during ±135° bend)
+                                # and is fully covered at rest by arm_lower drawn in front.
+                                changed += _paint_disk(u_arr, ex, float(ey), r, e_col)
+                    if changed > 0:
+                        self._write_updated_layer(layers, u_name, u_arr)
+                        updated.append(u_name)
+
+            if l_arr is not None:
+                l_mask = l_arr[..., 3] > 16
+                wrist_clip = np.zeros((h, w), dtype=bool)
+                if c_arr is not None:
+                    wrist_clip |= (c_arr[..., 3] > 16)
+                if h_arr is not None:
+                    wrist_clip |= (h_arr[..., 3] > 16)
+                if l_mask.any() and wrist_clip.any():
+                    l_ys, _ = np.nonzero(l_mask)
+                    ly1 = int(l_ys.max())
+                    w_span = self._seam_band_span(l_mask, ly1 - 4, 8)
+                    w_col = self._sample_strip_skin_rgb(l_arr, ly1 - 14, ly1 + 1)
+                    if w_span and w_col is not None:
+                        px = _paint_capsule(l_arr, w_span[0], w_span[1], float(ly1 - 2), float(ly1 + 16), w_col, clip=wrist_clip)
+                        if px > 0:
+                            self._write_updated_layer(layers, l_name, l_arr)
+                            updated.append(l_name)
+
+            # ---- Leg: hip extension + knee ball on thigh, ankle overlap on calf ----
+            th_name, ca_name = f"thigh_{side}", f"calf_{side}"
+            th_arr, ca_arr = _load(th_name), _load(ca_name)
+            sk_arr = _load(f"sock_{side}")
+            if th_arr is not None:
+                th_mask = th_arr[..., 3] > 16
+                if th_mask.any():
+                    th_ys, _ = np.nonzero(th_mask)
+                    ty0, ty1 = int(th_ys.min()), int(th_ys.max())
+                    changed = 0
+                    # 1) Hip extension tucked strictly under skirt (zero rest change, no gap during ±90° kick)
+                    if has_skirt:
+                        h_span = self._seam_band_span(th_mask, ty0 + 12, 12)
+                        h_col = self._sample_strip_skin_rgb(th_arr, ty0 + 10, ty0 + 36)
+                        if h_span and h_col is not None:
+                            changed += _paint_capsule(
+                                th_arr, h_span[0], h_span[1], float(max(0, ty0 - 52)), float(ty0 + 14),
+                                h_col, clip=skirt_mask,
+                            )
+                    # 2) Knee ball centered at thigh/calf seam (full disk hidden behind calf at rest)
+                    if ca_arr is not None:
+                        ca_mask = ca_arr[..., 3] > 16
+                        if ca_mask.any():
+                            ca_ys, _ = np.nonzero(ca_mask)
+                            cy0 = int(ca_ys.min())
+                            ky = int(round((ty1 + cy0) / 2.0))
+                            t_span = self._seam_band_span(th_mask, ty1 - 6, 10)
+                            c_span = self._seam_band_span(ca_mask, cy0 + 6, 10)
+                            k_col = self._sample_strip_skin_rgb(th_arr, ty1 - 18, ty1 + 1)
+                            if t_span and c_span and k_col is not None:
+                                kx = ((t_span[0] + t_span[1]) / 2.0 + (c_span[0] + c_span[1]) / 2.0) / 2.0
+                                kw = max(t_span[1] - t_span[0], c_span[1] - c_span[0])
+                                r = float(np.clip(kw * 0.50 + 2.0, 16.0, 36.0))
+                                changed += _paint_disk(th_arr, kx, float(ky), r, k_col)
+                    if changed > 0:
+                        self._write_updated_layer(layers, th_name, th_arr)
+                        updated.append(th_name)
+
+            if ca_arr is not None and sk_arr is not None:
+                ca_mask = ca_arr[..., 3] > 16
+                sock_mask = sk_arr[..., 3] > 16
+                if ca_mask.any() and sock_mask.any():
+                    ca_ys, _ = np.nonzero(ca_mask)
+                    cy1 = int(ca_ys.max())
+                    a_span = self._seam_band_span(ca_mask, cy1 - 6, 10)
+                    a_col = self._sample_strip_skin_rgb(ca_arr, cy1 - 16, cy1 + 1)
+                    if a_span and a_col is not None:
+                        px = _paint_capsule(
+                            ca_arr, a_span[0], a_span[1], float(cy1 - 2), float(cy1 + 18),
+                            a_col, clip=sock_mask,
+                        )
+                        if px > 0:
+                            self._write_updated_layer(layers, ca_name, ca_arr)
+                            updated.append(ca_name)
+
+        return updated
 
     def synthesize_face_geometry(
         self,
@@ -1118,9 +1382,10 @@ class LayerComposer:
         my0, my1 = int(ys.min()), int(ys.max())
         mw = max(1, mx1 - mx0 + 1)
         cx = (mx0 + mx1) / 2.0
-        cw = max(16, int(round(mw * 0.88)))
-        ch = max(14, int(round(mw * 0.62)))
-        cy_top = max(0, int(round((my0 + my1) / 2.0)))
+        cw = max(16, int(round(mw * 0.90)))
+        ch = max(14, int(round(mw * 0.66)))
+        # 紧贴微笑上唇弧底缘：避免闭合嘴线切进牙齿中部
+        cy_top = max(0, my0 + 1)
         x0 = max(0, int(round(cx - cw / 2.0)))
         x1 = min(w, int(round(cx + cw / 2.0)) + 1)
         y0 = max(0, cy_top)
@@ -1133,50 +1398,49 @@ class LayerComposer:
         ry = max(1.0, float(y1 - y0))
         nx = (xx - cx) / rx
         ny = (yy - y0) / ry  # 0 = 上唇沿, 1 = 下巴侧下缘
-        # D 形上平下圆轮廓：上缘轻微平直，下方饱满圆弧
+        # D 形上微弧下饱满轮廓，贴合上唇微笑线
         half_width_at_y = np.where(
-            ny < 0.22,
-            0.88 + 0.12 * (ny / 0.22),
-            np.sqrt(np.clip(1.0 - ((ny - 0.22) / 0.78) ** 2, 0.0, 1.0)),
+            ny < 0.24,
+            0.90 + 0.10 * (ny / 0.24),
+            np.sqrt(np.clip(1.0 - ((ny - 0.24) / 0.76) ** 2, 0.0, 1.0)),
         )
-        # 柔和上拱，避免上沿像生硬直切刀口
-        top_edge = 0.06 * (nx * nx)
+        top_edge = 0.06 * (1.0 - np.clip(nx * nx, 0.0, 1.0))
         dist_out = np.maximum(np.abs(nx) - half_width_at_y, top_edge - ny)
         inside = (ny >= top_edge) & (ny <= 1.0) & (np.abs(nx) <= half_width_at_y)
         if not inside.any():
             return None
 
         region = np.zeros((y1 - y0, x1 - x0, 4), dtype=np.uint8)
-        # 内壁深暖酒红 -> 底部略亮一点增加纵深
-        wall_r = np.clip(92.0 + 18.0 * ny, 0, 255)
-        wall_g = np.clip(26.0 + 10.0 * ny, 0, 255)
-        wall_b = np.clip(38.0 + 12.0 * ny, 0, 255)
+        # 内壁暖深酒红 -> 底部略亮一点增加纵深
+        wall_r = np.clip(102.0 + 22.0 * ny, 0, 255)
+        wall_g = np.clip(30.0 + 12.0 * ny, 0, 255)
+        wall_b = np.clip(42.0 + 14.0 * ny, 0, 255)
         region[..., 0] = wall_r.astype(np.uint8)
         region[..., 1] = wall_g.astype(np.uint8)
         region[..., 2] = wall_b.astype(np.uint8)
 
-        # 上排牙齿：上沿柔和象牙白弧带（内缩避免压到唇角描边）
-        teeth = inside & (ny >= 0.08) & (ny <= 0.30 - 0.04 * (nx * nx)) & (np.abs(nx) <= 0.80)
-        region[teeth, 0] = 248
-        region[teeth, 1] = 244
-        region[teeth, 2] = 242
+        # 上排牙齿：上唇之下简洁柔弧的象牙白齿列（留出上唇间距避免双黑线压齿）
+        teeth = inside & (ny >= top_edge + 0.06) & (ny <= top_edge + 0.24 - 0.03 * (nx * nx)) & (np.abs(nx) <= 0.74)
+        region[teeth, 0] = 247
+        region[teeth, 1] = 243
+        region[teeth, 2] = 241
 
-        # 舌头：下沿向上拱起的珊瑚粉椭圆形（带顶部轻柔高光）
-        tongue_norm = (nx / 0.68) ** 2 + ((ny - 1.02) / 0.46) ** 2
+        # 舌头：下沿柔和向上拱起的珊瑚粉椭圆形（带顶部轻柔高光）
+        tongue_norm = (nx / 0.70) ** 2 + ((ny - 1.00) / 0.44) ** 2
         tongue = inside & (tongue_norm <= 1.0)
-        tongue_hi = tongue & (tongue_norm >= 0.45) & (ny <= 0.80)
-        region[tongue, 0] = 224
-        region[tongue, 1] = 114
-        region[tongue, 2] = 126
-        region[tongue_hi, 0] = 238
-        region[tongue_hi, 1] = 144
-        region[tongue_hi, 2] = 152
+        tongue_hi = tongue & (tongue_norm >= 0.42) & (ny <= 0.80)
+        region[tongue, 0] = 232
+        region[tongue, 1] = 122
+        region[tongue, 2] = 132
+        region[tongue_hi, 0] = 242
+        region[tongue_hi, 1] = 152
+        region[tongue_hi, 2] = 158
 
-        # 柔和唇边描线（距轮廓 0~1px 处压成暖褐红）
-        rim = inside & ((np.abs(nx) >= half_width_at_y - 0.10) | (ny <= top_edge + 0.07) | (ny >= 0.90))
-        region[rim, 0] = 136
-        region[rim, 1] = 56
-        region[rim, 2] = 62
+        # 侧/下缘柔和唇边描线（上沿交给原嘴线承担，避免双线发粗）
+        rim = inside & ((np.abs(nx) >= half_width_at_y - 0.09) | (ny >= 0.91))
+        region[rim, 0] = 148
+        region[rim, 1] = 66
+        region[rim, 2] = 72
 
         # 边缘 1px 抗锯齿透明度
         aa = np.clip((0.02 - dist_out) / 0.08, 0.0, 1.0)

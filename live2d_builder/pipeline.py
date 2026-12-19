@@ -604,6 +604,22 @@ class Live2DBuilder:
         else:
             return {}
 
+        def _band_center_x(names: Tuple[str, ...], y_center: float, half_h: int = 8) -> Optional[float]:
+            for nm in names:
+                img = layers.get(nm)
+                if img is None:
+                    continue
+                arr = np.asarray(img.convert("RGBA"))
+                h = arr.shape[0]
+                r0 = max(0, int(round(y_center)) - half_h)
+                r1 = min(h, int(round(y_center)) + half_h + 1)
+                if r1 <= r0:
+                    continue
+                _ys, xs = np.nonzero(arr[r0:r1, :, 3] > 16)
+                if xs.size > 0:
+                    return float(np.median(xs))
+            return None
+
         out: Dict[str, Tuple[float, float]] = {}
         for side in ("L", "R"):
             upper_arm = _first(f"arm_upper_{side}", f"arm_{side}")
@@ -613,18 +629,20 @@ class Live2DBuilder:
                 aw = max(1.0, x1 - x0)
                 ah = max(1.0, y1 - y0)
                 cx = (x0 + x1) / 2.0
-                # Inner shoulder edge closest to torso midline
-                sx = (x0 + 0.25 * aw) if cx >= mid_x else (x1 - 0.25 * aw)
-                sy = y0 + 0.12 * ah
+                # Inner shoulder edge closest to torso midline, centered in shoulder ball
+                sx = (x0 + 0.30 * aw) if cx >= mid_x else (x1 - 0.30 * aw)
+                sy = y0 + 0.14 * ah
                 out[f"ArmBack_{side}"] = (sx, sy)
 
             if upper_arm is not None and lower_arm is not None:
                 ux0, _uy0, ux1, uy1 = upper_arm
                 lx0, ly0, lx1, _ly1 = lower_arm
-                # Seam center where upper arm meets forearm
-                ex = ((ux0 + ux1) / 2.0 + (lx0 + lx1) / 2.0) / 2.0
-                ey = (uy1 + ly0) / 2.0
-                # Clamp slightly toward the closer edge if bboxes overlap or gap slightly
+                # When arm_upper carries a semicircular elbow ball overlapping arm_lower,
+                # arm_lower's top edge is the exact ball center; otherwise take seam midpoint.
+                ey = ly0 if (uy1 - ly0) > 4.0 else (uy1 + ly0) / 2.0
+                ex = _band_center_x((f"arm_lower_{side}", f"forearm_{side}"), ey, 6)
+                if ex is None:
+                    ex = ((ux0 + ux1) / 2.0 + (lx0 + lx1) / 2.0) / 2.0
                 out[f"ForearmBack_{side}"] = (ex, ey)
             elif lower_arm is not None:
                 lx0, ly0, lx1, ly1 = lower_arm
@@ -635,15 +653,18 @@ class Live2DBuilder:
             sock = _first(f"sock_{side}", f"stocking_{side}", f"boot_{side}", f"shoes_{side}", f"foot_{side}")
             if thigh is not None:
                 tx0, ty0, tx1, ty1 = thigh
-                out[f"Leg_{side}"] = ((tx0 + tx1) / 2.0, ty0 + 0.08 * max(1.0, ty1 - ty0))
+                # Hip socket tucked inside upper thigh/hip extension under the skirt
+                out[f"Leg_{side}"] = ((tx0 + tx1) / 2.0, ty0 + 0.12 * max(1.0, ty1 - ty0))
 
             if thigh is not None and calf is not None:
                 tx0, _ty0, tx1, ty1 = thigh
                 cx0, cy0, cx1, _cy1 = calf
-                out[f"Calf_{side}"] = (
-                    ((tx0 + tx1) / 2.0 + (cx0 + cx1) / 2.0) / 2.0,
-                    (ty1 + cy0) / 2.0,
-                )
+                # When thigh carries a knee ball overlapping calf, calf's top edge is the ball center.
+                ky = cy0 if (ty1 - cy0) > 4.0 else (ty1 + cy0) / 2.0
+                kx = _band_center_x((f"calf_{side}", f"leg_lower_{side}"), ky, 8)
+                if kx is None:
+                    kx = ((tx0 + tx1) / 2.0 + (cx0 + cx1) / 2.0) / 2.0
+                out[f"Calf_{side}"] = (kx, ky)
             elif calf is not None:
                 cx0, cy0, cx1, cy1 = calf
                 out[f"Calf_{side}"] = ((cx0 + cx1) / 2.0, cy0 + 0.08 * max(1.0, cy1 - cy0))

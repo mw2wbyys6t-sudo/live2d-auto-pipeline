@@ -91,9 +91,9 @@
 1. **显式证据**：manifest / 关节点检测器验证通过的关节点（如 `ForearmBack_*` 肘接缝）；
 2. **解剖学包围盒推导**（[`Live2DBuilder._anatomical_joint_positions`](../live2d_builder/pipeline.py)）：
    - 肩 `ArmBack_*`：上臂包围盒**靠近躯干中轴线的内侧上缘**（`x_inner ± 25% w`，`y0 + 12% h`）；
-   - 肘 `ForearmBack_*`：上臂下沿与前臂上沿的接缝中点；
-   - 髋 `Leg_*`：大腿上沿中心（`y0 + 8% h`）；
-   - 膝 `Calf_*`：大腿下沿与小腿上沿的接缝中点；
+   - 肘 `ForearmBack_*`：若短袖遮盖肩头（`clothes_top` 顶缘高于裸露手臂上缘），切缝不得按裸露高度 50% 硬切（会下移至前臂中段形成假关节），而应按 `shoulder_y = ct_top + 0.22 * ct_h` 到腕底的 `0.46` 比例定位真实肘部；水平 `x` 必须取接缝带 alpha 像素中位数，禁止用斜向小臂整框均值。
+   - 髋 `Leg_*`：大腿上沿中心（`y0 + 8% h`，含髋垫片时 `12%`）；
+   - 膝 `Calf_*`：大腿下沿与小腿上沿的接缝中点（重叠圆球时锚定小腿顶缘，水平 `x` 取接缝带中位数）；
    - 踝 `Foot_*`：小腿下沿中心（缺小腿时取袜/鞋上沿 `10%` 处）。
 3. **主层质心兜底**：`BoneHierarchy.get_bone_positions` 必须保护主层骨骼，**禁止** `sock_*`、`stocking_*`、`boot_*`、`shoes_*`、`foot_*`、`cuff_*`、`hand_*`、`palm_*` 等次级层质心覆盖 `Calf_*`/`ForearmBack_*`/`ArmBack_*`/`Leg_*`（本轮实测曾因此把膝枢轴错置到脚踝 `y=1118`）。
 
@@ -109,12 +109,16 @@
 | `ParamBodyAngleX/Y` | `[-15, 15]` | 躯干俯仰与侧移 |
 | `ParamBodyAngleZ` | `[-20, 20]` | 躯干侧倾摇摆 |
 
-### 4.3 紧窄过渡刚性弯肘
-- 避免将前臂弯曲权重铺满 `100%` 前臂长度（会导致香蕉状软弯）。
-- 将过渡带收窄到肘点下方 `transition = max(8.0, forearm_span * 0.14)`，使用 C1 `smoothstep` 平滑衔接，过渡带以下全部 `weight = 1.0` 绕固定肘点刚性旋转（`ELBOW_BEND_MAX_DEGREES = 135.0`），并配合 `_elbow_aligned_rect` 将某一条均匀控制网格行精确对齐至 `elbow_pivot_y`，从而在 `±90°` 实现利落的直角内弯。
+### 4.3 根级侧倾、关节圆球垫片与刚体前臂旋转
+- **严禁将 `ParamBodyAngleZ` 预先烘进四肢网格顶点**：所有肢体旋转变形器必须位于根级 `BodyRotationZ` 之下（`BodyRotationZ → BodySway → ArmRotation_* → ShoulderLift_* → ForearmRotation_*` 与 `BodyRotationZ → LegRotation_* → LegLowerRotation_*`，`TRUNK_MAX_CHAIN_DEPTH = 6`）。否则身体侧倾 `18°` 时，子旋转枢轴仍停在旧静止点，会直接把小腿/前臂从父肢体撕开上百像素。
+- **肩/肘/髋/膝/腕/踝圆球重叠垫片（[`synthesize_limb_joint_caps`](../core/segment_engine/composer.py)）**：只写入**靠后（下方）**肢体节原本 `alpha == 0` 的像素（不破坏静止帧），并配合 `STANDARD_LAYER_ORDER`（`arm_upper_* < clothes_top < arm_lower_*`、`thigh_* < skirt_inner/clothes_bottom/skirt_hem_*`），使髋部延伸完整跨越裙边且全部四肢 `empty_rows = 0`。
+- **用刚体 `ForearmRotation_L/R` 取代 3 键形 `ElbowBend` warp**：3 键形线性插值 `[-135°, 0°, 135°]` 在 `±90°` 处线性弦长坍缩至约 `0.49×` 并压扁手腕；在具备肘部圆球重叠（`≥6px`）或通过硬缝复核时，优先启用精确三角旋转的 `ForearmRotation_L/R`（缺重叠旧输入自动退回 `ShoulderLift_*`）。备用路径 `_elbow_bend_deform` 仍保留紧窄过渡带（`max(8.0, forearm_span * 0.14)`）与 `_elbow_aligned_rect`。
+- **脱离衣体的纯白背景孤岛净化**：HSV 兜底需剔除 `clothes_top` 中与主衣体不相连、面积 `<5%` 且中位 RGB `≥225` 的背景孤岛，防止高举或摇摆时从袖旁甩出白色翼片。
 
-### 4.4 动作编排与物理隔离
-- 凡已由 `physics3.json` 接管的摆链参数（头发、裙摆、肩部弹性等）不重复写入 `motion3` 关键帧，防止双写打架。
+### 4.4 动作编排、缓入缓出与物理隔离
+- 凡已由 `physics3.json` 接管的摆链参数（头发、裙摆、肩部弹性等）不重复写入 `motion3` 关键帧，防止双写打架；预览播放器必须使用按角速度驱动的二阶弹簧阻尼物理产生滞后回弹，不得用僵硬的固定正弦波冒充物理。
+- **放宽关节行程后必须同步收窄待机与正面动作比例**：`_IDLE_AMPLITUDE_PREFIXES` 必须显式限定四肢（`ArmLA/RA ≈ 0.022`、`ArmLB/RB ≈ 0.015`、`Leg* ≈ 0.008`、`MouthOpenY = 0.0`），严禁回退默认 `0.20` 导致待机甩臂踢腿；正面视角 `walk`/`cheer`/`dance` 的髋/膝角度须收窄至平行自然步幅（`walk` `±6°–8°`、`cheer` `±3°–5°`），避免交叉劈叉与 O 型屈膝。
+- **缓入缓出插值**：`_frame_value` 使用三次 `smoothstep`（`u²(3 - 2u)`）采样至 30fps 线性 `Segments`，既消除极值速度突变又严格保持在 `[v0, v1]` 内不越界。
 - 所有循环动作（`idle`/`talk`/`walk`/`cheer`/`flex_90`/`dance`）必须严格满足 `track[0] == (0.0, v)` 且 `track[-1] == (1.0, v)`。
 - 动作曲线一律基于模型实际可驱动键形区间生成，禁止越界外推。
 
@@ -126,11 +130,11 @@
 
 | 层级 | 验收方法 | 本轮关键红线 |
 |---|---|---|
-| L1 静态图层 PNG | `verify_reconstruction` + 关键部件单层目视 | 静止非隐藏层合成 `MAE = 0.0`；无悬浮棕丝/白晕/蓝眼残影 |
+| L1 静态图层 PNG | `verify_reconstruction` + 关键部件单层目视 | 静止非隐藏层合成 `MAE = 0.0`；无悬浮棕丝/白晕/蓝眼残影；四肢 `empty_rows = 0` |
 | L2 PSD 工程文件 | `psd-tools` 回读尺寸、层数、逐层 RGBA 与 `topil()` 透明度 | `layers` 与清单一致；`top_alpha_zero == True` |
-| L3 `bindings.json` 绑定 | 结构体检脚本 | `UNBOUND == []`；变形器面积比 ≤ 1.8×；隐藏层跨轴 opacity 全 `0.0`；枢纽在真实关节 |
+| L3 `bindings.json` 绑定 | 结构体检脚本 | `UNBOUND == []`；变形器面积比 ≤ 1.8×；隐藏层跨轴 opacity 全 `0.0`；四肢网格无 `ParamBodyAngleZ` 烘焙 |
 | L4 `.moc3` 重编译 | `bindings_recompile` 逆向编译 | 文件头 `b"MOC3"`、字节数与网格/变形器数一致 |
-| L5 浏览器多姿态 | Playwright 暂停 `rAF` 逐姿态截图 + 人工目视 | 0 控制台/页面报错；联系表覆盖静止/闭眼/大张口/高举/90°弯肘/跳舞/变形器框 |
+| L5 浏览器多姿态 | Playwright 暂停 `rAF` 逐姿态截图 + 人工目视 | 0 控制台/页面报错；联系表覆盖静止/闭眼/大张口/高举/90°弯肘/跳舞/极限组合倾身踢腿 |
 | L6 宿主运行时 | Windows `live2d-py` / Cubism Core 5.0.0 / VTS | 必须独立复测；缺宿主环境时如实标 `runtime_ready=False` |
 
 ### 5.2 历史高频缺陷速查表（排障 Checklist）
@@ -143,11 +147,15 @@
 | 张嘴拉出一条灰竖带 | 把 3px 闭口微笑线纵向拉伸 `2.5×` | 合成 D 形口内层（牙+舌），`MOUTH_OPEN_STRETCH=0.25` |
 | `MouthCavity` 变形器塌缩成 `1.5px` | `open=0` 网格缩成 `0.08×`，污染 `grids[0]` 参照框 | `open=0` 保持 `1.0×`+`opacity=0`，`0.08..1.0` 展开 |
 | 侧倾时腮红/眼泪/口内突然闪现 | `with_body_follow` 漏传 `opacity=shape.opacity` | 复制键形时透传 `opacity` |
-| 裙边/下摆运动时甩出黑棕细线 | 启发式衣服掩码吞入肢体 2px 描边 | 形态学开运算剥离并无损归还肢体 |
+| 裙边/下摆运动时甩出黑棕细线 | 启发式衣服掩码吞入肢体 2px 描边 | 形态学开运算剥离并按 `(legs, arms, hands)` 无损归还 |
 | 后发/衬衫补全区出现白晕/褐翼 | 边界抗锯齿像素与暗墨线充当扩散种子 | 种子内缩 1–2px + 过滤暗线与极亮离群像素 |
 | 变形器框比部位大 10×–32× | `_all_rect` 扫入腰轴旋转弧 | 改为 `_tight_rest_rect`（静止包围盒 + 4%–6% 边距） |
 | 屈膝时从脚踝开始弯折 | `sock_*` 质心覆盖了 `Calf_*` | `_anatomical_joint_positions` 推导 + 次级层保护 |
 | 跳舞大幅倾头时脸被竖直切掉 | 播放器 `sampleWarpGrid` 把越界 `(u,v)` 夹到 `[0,1]` | 改为边界格线性外推（对齐 Cubism Core 5.0.0） |
+| 倾身踢腿时小腿/前臂从关节撕脱分离 | `ParamBodyAngleZ` 烘进四肢网格顶点 + `0px` 硬缝 + `lift_lean` 偏转 | 根级 `BodyRotationZ` 接管侧倾、纯 `lift`、关节圆球垫片、`arm_upper < clothes_top`、`thigh < skirt` |
+| 90° 弯肘时前臂缩短压扁、手腕扭曲 | `ElbowBend` 为 3 键形线性插值 `warp`（90° 弦长 `0.49×`） | 配合肘球重叠启用刚体 `ForearmRotation_L/R` |
+| 踢腿时裙摆下出现水平透明狭缝 | `hip_cap` 裁剪掩码漏掉 `skirt_hem_L/R` / `waistband` | 将派生裙边并入 `skirt_mask` 并核验 `empty_rows = 0` |
+| 高举手臂时袖外甩出白色尖翅 | HSV `clothes_top` 吞入发丝间纯白背景孤岛 | 剔除断开主衣体、面积 `<5%` 且中位 RGB `≥225` 的孤岛 |
 
 ---
 

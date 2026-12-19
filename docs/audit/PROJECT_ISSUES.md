@@ -44,6 +44,51 @@
   - `ParamMouthForm` 微笑弯弧在大张口时会轻微触及上牙上缘；`dance` 大幅抬腿暂未做裙摆动态碰撞避让。
   - 无 Go 1.26.0 工具链与 Windows `live2d-py`/Cubism Core 5.0.0/VTube Studio 环境，`runtime_ready=False`，正式宿主验收待 Windows 复测。
 
+## 2026-12-19 Round 4 四肢关节断裂/分离根治与刚体前臂旋转（dev/20261219）
+
+- **复现与根因（`diag_joints_v5.png`）**：
+  1. `ParamBodyAngleZ` 此前直接烘焙在所有四肢网格顶点键形中，先于 `LegRotation_*` / `LegLowerRotation_*` / `ArmRotation_*` 执行；在 `BodyAngleZ=18°` 下小腿枢轴停在旧静止膝点，直接把 `calf_L` 从 `thigh_L` 撕开约 `100px`。
+  2. 肩/肘/腕/髋/膝/踝切缝存在 `0px` 重叠（`+1px` 硬缝，`thigh` 与 `skirt_inner` 间距 `+15..20px`），运动必然裂口。
+  3. `ArmRotation_*` 误挂根级且 `ShoulderLift_*` 使用 `lift_lean`，躯干倾摆位移在手臂旋转空间内被转偏导致脱肩。
+  4. `STANDARD_LAYER_ORDER` 此前把 `arm_upper_*` 排在 `clothes_top` 前、把 `thigh_*` 排在 `clothes_bottom`/`skirt_inner` 前，抬腿与高举穿模。
+  5. `ElbowBend_*` 为 3 键形线性插值的 `warp` 变形器（`[-135°, 0°, 135°]`），在 `±90°` 处线性弦长坍缩至约 `0.49×` 压扁前臂与手腕；`semantic.py` 细线归还顺序误将 `hand_R` 污染至 `y=528`；HSV `clothes_top` 含 `1056px` 右袖外悬浮纯白背景孤岛。
+- **已修复并完成 Linux 实测与 Chromium 逐帧回读（A，宿主仍 B）**：
+  - `deformers.py` + `moc3_pipeline.py`：引入根级 `BodyRotationZ` 接管 `ParamBodyAngleZ`（`TRUNK_MAX_CHAIN_DEPTH=6`），`LegRotation_*` 挂 `BodyRotationZ`、`ArmRotation_*` 挂 `BodySway`、`ShoulderLift_*` 改为纯 `lift`；消除所有四肢网格上的 `ParamBodyAngleZ` 顶点烘焙（`.moc3` `307,840 B → 184,384 B`）。
+  - `composer.py` + `pipeline.py`：调整 `STANDARD_LAYER_ORDER`（`arm_upper_* < clothes_top < arm_lower_*`、`thigh_* < skirt_inner`）；新增 `synthesize_limb_joint_caps`（仅写目标层 `alpha==0`，保留现有不透明像素，含 `skirt_hem_L/R` 与 `waistband` 覆盖及亮肤色采样），实测所有四肢接缝重叠 `586–2430 px` 且全部四肢 `empty_rows=0`；`_anatomical_joint_positions` 在重叠圆球时将肘/膝枢轴锚定在下节顶缘（球心）。
+  - `deformers.py` + `moc3_pipeline.py`：将 `ForearmRotation_L/R` 晋升入 `DEFAULT_ROTATION_DEFORMERS` 替代压扁手腕的 `ElbowBend` warp（带 `hard_enabled` 或上下臂重叠 `≥6px` 门禁，旧 `0px` 输入安全退回 `ShoulderLift_*`）。
+  - `semantic.py`：交换细描边归还顺序为 `(legs, arms, hands)`（`hand_R y` 收敛至 `[674, 715]`）；剔除 `clothes_top` 中与主衣体断开的 `<5%` 纯白背景孤岛（`1056px`）。
+  - 验证：`pytest` 退出 `0`（**71 passed, 4 subtests passed**）、`score_layering --selftest` 9/9、`git diff --check` 退出 `0`；`clean_demo_v7` PSD `8,170,370 B`（`41` 层 / `top_alpha_zero=True`）、`bindings_recompile` `184,384 B` 与原 `.moc3` 一致；Chromium `diag_joints_v7.png` / `demo_v7_contact_sheet.png` / `diag_zoom_v7.png` 零报错，极端组合姿态（`BodyZ 18° + Hip 35°/-20° + Knee ±75° + Arm ±110°/±90°`）红点枢轴全部锁定关节中心、无断骨/白缺口/手腕压扁。
+- **诚实剩余边界（B/C）**：短袖仍随 `clothes_top` 刚性移动（未独立拆分 `sleeve_L/R`）；无 Go `1.26.0` 与 Windows `live2d-py` Cubism Core 5.0.0 宿主环境，`runtime_ready=False`。
+
+## 2026-12-19 Round 5 整体自然度调优（待机/动作曲线/口内贴合/次级物理，dev/20261219）
+
+- **复现与根因（`diag_filmstrip_v7.png` / `diag_faces_v7.png`）**：
+  1. `_IDLE_AMPLITUDE_PREFIXES` 漏配 `ParamArm*`/`ParamLeg*`/`ParamShoulder*`/`ParamMouthOpenY`，放宽关节行程后回退 `0.20` 导致待机狂甩手臂 `±32°`、踢腿 `±24°`。
+  2. `walk`/`cheer`/`dance` 仍沿用小行程时期的归一化比例（`walk` 出现 `±40°` 交叉劈叉、`cheer` 出现 O 型菱形屈膝、`dance` `BodyZ ±13°` 且踢腿离地），且 `_frame_value` 为生硬折线插值。
+  3. 合成 `mouth_cavity` 锚点过低且含重复上缘描线，配合 `MOUTH_OPEN_STRETCH=0.25` 导致张嘴时闭合嘴线切进上牙。
+  4. 预览页此前仅用固定 `Math.sin` 摆动发束/裙摆，且 `setPose` 未重置上一帧参数。
+- **已修复并完成 Linux 实测与 Chromium 胶片条/特写回读（A，宿主仍 B）**：
+  - `motion3.py`：显式收窄待机（`ArmLA/RA 0.022`、`ArmLB/RB 0.015`、`Leg* 0.008`、`MouthOpenY 0.0`），`_frame_value` 升级三次 `smoothstep` 缓入缓出，重标定 `nod`/`look`/`talk`/`wave`/`walk`/`cheer`/`flex_90`/`dance` 为正面视角自然幅度（`walk` 髋 `[-6.28°, +6.28°]`、膝 `±7.66°`、平行轻步；`cheer` 平行微晃无 O 型腿；`dance` 重心稳固 `BodyZ ±6.8°`）。
+  - `composer.py` + `moc3_pipeline.py`：`mouth_cavity` 上沿贴合闭合微笑弧（`my0+1`）并移除重复上缘描线、`MOUTH_OPEN_STRETCH` `0.25 → 0.08`、`MOUTH_FORM_BOW` `0.8 → 1.15`。
+  - `live2d_demo_preview.html`：升级为按头/躯干角速度驱动的二阶弹簧阻尼次级物理（发束、裙摆、下摆、躯干滞后回弹），并修复 `setPose` 默认重置。
+  - 验证：`pytest` 退出 `0`（**72 passed, 4 subtests passed**）、`score_layering --selftest` 9/9、`git diff --check` 退出 `0`；`clean_demo_v8`（`9` 组 / `130` 曲线，`.moc3` `184,384 B` == 重编译 `184,384 B`，PSD `8,170,446 B` / `top_alpha_zero=True`）；Chromium `diag_filmstrip_v8.png`、`diag_faces_v8.png` 零报错。
+- **诚实剩余边界（B/C）**：极限 `AngleX=-25° + AngleZ=-8°` 时左肩领口与后发交界仍存在轻微蓝色阶梯；`Big Open (1.0)` 大微笑时嘴角两处小弯点略高于齿列外角；短袖仍随 `clothes_top` 刚性移动；无 Go `1.26.0` 与 Windows `live2d-py` Cubism Core 5.0.0 宿主环境，`runtime_ready=False`。
+
+## 2026-12-19 Round 6 消除前臂中段多余假关节（肘部切缝与枢轴精准对齐，dev/20261219）
+
+- **复现与根因（`diag_arm_ruler.png` / `diag_arm_bend_v8.png`）**：
+  - `split_limb_segments` 此前按裸露手臂高度 `50%` 切分，忽略了短袖盖住的上臂肩头，导致真实肘部（`y ≈ 495–505`）保持僵直，而切缝与 `ForearmRotation_*` 枢轴下移约 `56–65px` 至 **`y = 560`**（前臂中段），形成“肘部不动、前臂中段多出一个可弯曲假关节”。
+  - `_anatomical_joint_positions` 此前按整个斜向小臂包围盒中心计算肘/膝 `x` 坐标，使 `ForearmRotation_R` 偏移至 `x=277`（偏离皮肤中心约 `22px`）。
+- **已修复并完成 Linux 实测与 Chromium 复核（A，宿主仍 B）**：
+  - `core/segment_engine/part_split.py`：在存在 `clothes_top` 且肩头高于裸露手臂上缘时，按 `shoulder_y = ct_top + 0.22 * ct_h` 到腕底的 `0.46` 比例定位真实肘部（校验连贯与面积下限，缺衣层回退中点）。
+  - `live2d_builder/pipeline.py`：新增 `_band_center_x`，按接缝带 alpha 像素中位数定肘/膝枢轴 `x`。
+  - 实测（`clean_demo_v9`）：`ForearmRotation_R` 由 `[277.0, 560.0]` → **`[299.0, 495.0]`**、`ForearmRotation_L` 由 `[554.0, 560.0]` → **`[531.0, 494.0]`**（精确命中画师肘红晕）；`arm_upper <-> arm_lower` 重叠 `838 / 812 px`、`clothes_top <-> arm_upper` 重叠 `977 / 978 px`；`.moc3` `184,448 B` == 重编译 `184,448 B`，PSD `8,172,130 B`（`41` 层 / `top_alpha_zero=True`）；Chromium `diag_arm_bend_v9.png` / `diag_arm_joints_v9.png` 零报错，前臂恢复完整刚直，仅在真实肘点弯折。
+  - 验证：`pytest` 退出 `0`（**`73 passed, 4 subtests passed`**，新增 `test_elbow_split_uses_clothes_top_shoulder_and_seam_band_pivot_x`）、`score_layering --selftest` **9/9**、`git diff --check` 退出 `0`。
+- **诚实剩余边界（B/C）**：`live2d_demo_preview.html` 滑块标签已同步修正为 `ForearmRotation_L/R`；短袖仍随 `clothes_top` 刚性移动；无 Go `1.26.0` 与 Windows `live2d-py` Cubism Core 5.0.0（`runtime_ready=False`）。
+
+
+
+
 ## 审计范围与证据
 
 审计日期为 2026-12-12，分支为 `audit/project-evolution-20261212`，提交基线为 `91757d78349f25a99227fa3b911f3e411d1b9a28`。行号对应本轮读取的工作树，包含既有未提交改动。
