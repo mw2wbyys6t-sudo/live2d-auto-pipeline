@@ -2,15 +2,17 @@
 """
 Pygmalion Studio - Semantic Segmentation Engine
 
-Segments an anime character image into the 18 standard Live2D parts using
-one of several backends (ISNet/anime-segmentation, SAM, or rembg), with
-graceful fallbacks to a HSV color-based heuristic when no learned model is
-available. Returns a dict mapping part name -> boolean mask.
+Segments an anime character image into the 17 standard Live2D parts using an
+ISNet/anime-segmentation foreground model plus colour heuristics, or the
+repo-owned edge/connected-component splitter
+(:mod:`core.segment_engine.self_split`), or rembg. No SAM / SAM2 /
+GroundingDINO backend exists any more: the product decision is that layering
+only uses KMeans + ISNet/own semantic-and-colour separation.
 
-The 18 standard parts (see :attr:`SemanticSegmenter.STANDARD_PARTS`):
+The standard parts (see :attr:`SemanticSegmenter.STANDARD_PARTS`):
     hair_back, hair_front, face, eyebrows, eyes_left, eyes_right, nose,
-    mouth, neck, clothes_top, clothes_bottom, arms, hands, legs,
-    accessories, plus background/skin/other as helpers.
+    mouth, neck, clothes_top, clothes_bottom, arms, hands, legs, legwear,
+    footwear, accessories.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from PIL import Image
 
 from core.logger import get_logger
 from core.segment_engine import face_detect, isnet_onnx
+from core.segment_engine.errors import ModelUnavailable
 from core.utils.image_utils import estimate_foreground_silhouette
 
 log = get_logger("segment.semantic")
@@ -60,15 +63,27 @@ class SemanticSegmenter:
             honoured verbatim — it never gets upgraded to a GPU.
         model_type: Backend selector:
             - ``"isnet"`` (default) — SkyTNT/anime-segmentation style ISNet
-            - ``"sam"`` — Segment Anything (supports anime-finetuned weights)
+              前景模型 + 颜色启发式部件拆分（``semantic_fg_gated_color``）
             - ``"rembg"`` — rembg/U2Net (fast, foreground only; parts derived
               from heuristics)
-            - ``"sam2_gd"`` — GroundingDINO (text -> boxes) + SAM2 (boxes ->
-              masks). Delegates to
-              :class:`core.segment_engine.sam2_gd.Sam2GroundingDinoSegmenter`
-              and raises ``ModelUnavailable`` instead of using the HSV
-              fallback below.
+            - ``"self_split"`` — 仓库自有的边缘/连通域/几何先验/颜色/前景组合
+              拆分（:mod:`core.segment_engine.self_split`），不需要任何外部权重
+            - ``"custom"`` / ``"custom:<name>"`` — 用户训练的分层模型，缺模型时
+              抛 :class:`core.segment_engine.errors.ModelUnavailable`
+
+        SAM2 + GroundingDINO（``sam2_gd``）与 See-through 的 ``l2d_sam_iter2``
+        后端已按产品决定移除；传入这两个名字会得到明确的 ``ValueError``，
+        而不是被静默当成颜色启发式——避免「以为在用别的算法」。
     """
+
+    #: 已移除的后端名 -> 替代建议。保留这个表只为让旧配置得到**明确报错**。
+    RETIRED_BACKENDS: Dict[str, str] = {
+        "sam2_gd": "isnet",
+        "sam2_groundingdino": "isnet",
+        "l2d_sam": "isnet",
+        "l2d_sam_iter2": "isnet",
+        "sam": "isnet",
+    }
 
     STANDARD_PARTS: List[str] = [
         "hair_back",
@@ -93,14 +108,17 @@ class SemanticSegmenter:
     ]
 
     # Mapping from rough semantic region (hair/skin/eyes/etc.) to Live2D
-    # parts. SAM/ISNet typically produce per-component masks that are then
-    # classified by position+color+shape into these names.
+    # parts. 前景/实例模型给的是逐连通域掩码，再按位置+颜色+形状分类成下列名字。
     PART_PRIORITY: List[str] = [
         "eyes_left", "eyes_right", "eyebrows", "nose", "mouth",
         "face", "hair_front", "hair_back", "neck",
         "hands", "arms", "clothes_top", "clothes_bottom", "legs",
         "accessories",
     ]
+
+    #: 后端推理抛 ``MemoryError`` 时的降采样重试比例（相对原图长边）。
+    #: 只在**模型已经加载**、推理阶段放不下时触发；缺权重仍走原有降级路径。
+    OOM_RETRY_SCALES: Tuple[float, ...] = (0.5, 0.25)
 
     def __init__(self, device: str = "auto", model_type: str = "isnet") -> None:
         #: 用户侧的原始请求（"auto" / "cpu" / "cuda"）。:meth:`_ort_providers`
@@ -132,35 +150,40 @@ class SemanticSegmenter:
         self._face_box: Optional[Tuple[int, int, int, int]] = None
         #: 模型加载时确定的前景来源（模型只加载一次，跨多次 segment 复用）
         self._fg_source = "none"
+        #: 最近一次运行的降级事实（模型缺失 / 推理异常 / 大图 OOM 重试）。
+        #: 形如 ``{"kind": "model_unavailable", "backend": "isnet", "detail": ...}``。
+        #: 与 ``_last_was_fallback`` 不同：那个只说「结果是不是颜色启发式」，
+        #: 这个说明**为什么**降级，供 workflow / manifest 如实记录。
+        self._last_degradation: Optional[Dict[str, Any]] = None
+        #: 自有拆分（``self_split``）最近一次的证据报告；其它后端保持 None。
+        self._self_split_report: Optional[Dict[str, Any]] = None
         log.info(f"SemanticSegmenter initialized (backend={self.model_type}, device={self.device})")
 
     def _resolve_backend(self, model_type: str) -> str:
-        """``auto`` 优先选择能产出「部位级」掩码的后端。
+        """解析后端名：``auto`` 固定走 ISNet；已移除的 SAM 系后端名显式报错。
 
-        顺序：custom（用户登记在 models/custom 的自研统一分层模型）→
-        sam2_gd（GroundingDINO 先识别部件、SAM2 再分割，部位级学习分割）→
-        旧 SAM（一次输出多个实例掩码，可细分为头发/眼睛/嘴等部位）→
-        isnet（只给单个前景掩码，部件靠颜色启发式拆分，方法名如实标注）。
-        只做廉价可用性探针（依赖存在 + 权重已缓存），构造时不加载模型。
+        默认路径只有「KMeans + ISNet/自有颜色与语义分层」：ISNet 给前景剪影，
+        部件由颜色启发式拆分（``semantic_fg_gated_color``）；ISNet 权重不在时
+        同一条路径退化为 ``semantic_hsv_fallback``（实测 35 层，含眼/嘴），比
+        自有的 ``self_split``（20 层、缺眼嘴）更完整，所以 ``auto`` 不切到
+        ``self_split``——它只在用户显式点名时使用。用户登记在 ``models/custom``
+        的自研统一分层模型存在时，``auto`` 优先探测并选中它。
+
+        Raises:
+            ValueError: 传入已移除的后端名（``sam2_gd`` / ``l2d_sam`` /
+                ``l2d_sam_iter2`` / ``sam``）。旧配置必须得到明确报错，不能
+                被静默当成颜色启发式跑完。
         """
+        if model_type in self.RETIRED_BACKENDS:
+            raise ValueError(
+                f"分层后端 {model_type!r} 已移除（不再使用 SAM/SAM2+GroundingDINO）。"
+                f"请改用 {self.RETIRED_BACKENDS[model_type]!r} / 'self_split' / "
+                f"'rembg' / 'custom'。")
         if model_type != "auto":
             return model_type
         if self._custom_segmentation_available():
             log.info("auto 后端命中已登记的自研统一分层模型（models/custom）")
             return "custom"
-        if self._sam2_gd_available():
-            log.info("auto 后端命中 sam2_gd（GroundingDINO + SAM2）")
-            return "sam2_gd"
-        if HAS_TORCH and self._find_sam_checkpoint() is not None:
-            try:
-                import segment_anything  # noqa: F401
-                return "sam"
-            except Exception:
-                pass
-        log.warning(
-            "sam2_gd 不可用（缺 torch/transformers 或权重未缓存），"
-            "auto 回退 isnet 前景门控路径（部件边界为颜色启发式）"
-        )
         return "isnet"
 
     @staticmethod
@@ -176,58 +199,6 @@ class SemanticSegmenter:
             return any(m.task == TASK_SEGMENTATION for m in discover(resolve_roots()))
         except Exception:
             return False
-
-    @staticmethod
-    def _sam2_gd_available() -> bool:
-        """sam2_gd 廉价可用性探针：torch + transformers + 本地权重缓存齐全。
-
-        只看存在性：不触发下载、不加载权重，构造期保持轻量。若探针通过但
-        实际加载仍失败，``Sam2GroundingDinoSegmenter.load()`` 会抛
-        ``ModelUnavailable`` 由上层如实报错。
-        """
-        if not HAS_TORCH:
-            return False
-        import importlib.util
-
-        if importlib.util.find_spec("transformers") is None:
-            return False
-        roots = []
-        hf_home = os.environ.get("HF_HOME")
-        if hf_home:
-            roots.append(Path(hf_home) / "hub")
-        roots.append(Path.home() / ".cache" / "huggingface" / "hub")
-
-        def _cached(repo_dir: str) -> bool:
-            for root in roots:
-                snaps = root / repo_dir / "snapshots"
-                if snaps.is_dir() and any(snaps.iterdir()):
-                    return True
-            return False
-
-        if not _cached("models--IDEA-Research--grounding-dino-tiny"):
-            return False
-        return _cached("models--facebook--sam2-hiera-small") or _cached(
-            "models--facebook--sam2-hiera-tiny"
-        )
-
-    def _find_sam_checkpoint(self) -> Optional[tuple]:
-        """定位可用的 SAM 权重，返回 ``(checkpoint_path, model_type)``。"""
-        import glob
-
-        patterns = [
-            ("~/.cache/huggingface/hub/models--anime-segmentation--sam-vit-huge-anime/snapshots/*/sam_vit_h_anime.pth", "vit_h"),
-            ("~/.cache/anime-segmentation/sam_vit_h_anime.pth", "vit_h"),
-            ("~/models/sam_vit_h_anime.pth", "vit_h"),
-        ]
-        for pat, mt in patterns:
-            m = glob.glob(os.path.expanduser(pat))
-            if m:
-                return m[0], mt
-        for alt, mt in (("sam_vit_b_01ec64.pth", "vit_b"), ("sam_vit_l_0b3195.pth", "vit_l")):
-            cand = os.path.expanduser(f"~/.cache/sam/{alt}")
-            if os.path.isfile(cand):
-                return cand, mt
-        return None
 
     @staticmethod
     def _resolve_device(device: str) -> str:
@@ -247,7 +218,6 @@ class SemanticSegmenter:
         """
         from core.custom_model.manifest import (TASK_SEGMENTATION, discover,
                                                 resolve_roots)
-        from core.segment_engine.sam2_gd import ModelUnavailable
 
         roots = resolve_roots()
         manifests = [m for m in discover(roots) if m.task == TASK_SEGMENTATION]
@@ -266,7 +236,6 @@ class SemanticSegmenter:
     def _segment_custom(self, image: Image.Image) -> Dict[str, np.ndarray]:
         """用 ``core.custom_model`` 契约跑用户训练的分层模型。"""
         from core.custom_model.runner import run as run_custom_model
-        from core.segment_engine.sam2_gd import ModelUnavailable
 
         manifest = self._resolve_custom_manifest()
         try:
@@ -313,22 +282,16 @@ class SemanticSegmenter:
             Only parts with non-empty masks are included.
 
         Raises:
-            core.segment_engine.sam2_gd.ModelUnavailable: for
-                ``model_type="sam2_gd"`` / ``"l2d_sam"`` / ``"l2d_sam_iter2"``
-                / ``"custom"`` / ``"custom:<name>"`` when the models cannot be
-                loaded. Those backends never degrade into the HSV fallback
-                below.
+            core.segment_engine.errors.ModelUnavailable: for
+                ``model_type="custom"`` / ``"custom:<name>"`` when the models
+                cannot be loaded. That backend never degrades into the colour
+                fallback below.
         """
         if self.model_type.startswith("custom"):
             return self._segment_custom(image)
 
-        if self.model_type == "sam2_gd":
-            from core.segment_engine.sam2_gd import Sam2GroundingDinoSegmenter
-            return Sam2GroundingDinoSegmenter(device=self.device).segment(image)
-
-        if self.model_type in ("l2d_sam", "l2d_sam_iter2"):
-            from core.segment_engine.l2d_sam import L2dSamSegmenter
-            return L2dSamSegmenter(device=self.device).segment(image)
+        if self.model_type == "self_split":
+            return self._segment_self_split(image)
 
         if image.mode != "RGBA":
             image = image.convert("RGBA")
@@ -340,21 +303,39 @@ class SemanticSegmenter:
         self._last_was_fallback = False
         self._last_was_fg_gated = False
         self._last_fg_synthesised = False
-        try:
-            if self.model_type == "isnet":
-                masks = self._segment_isnet(image)
-            elif self.model_type == "sam":
-                masks = self._segment_sam(image)
-            elif self.model_type == "rembg":
-                masks = self._segment_rembg(image)
-            else:
-                log.warning(f"Unknown model_type '{self.model_type}'; falling back")
-        except Exception as exc:
-            log.warning(f"Backend '{self.model_type}' failed: {exc}")
+        self._last_degradation = None
+        runner = self._backend_runner()
+        if runner is None:
+            log.warning(f"Unknown model_type '{self.model_type}'; falling back")
+            self._last_degradation = {
+                "kind": "unknown_backend",
+                "backend": self.model_type,
+                "detail": "未登记的后端名，按颜色启发式处理",
+            }
+        else:
+            try:
+                masks = self._run_backend_with_oom_retry(runner, image)
+            except MemoryError:
+                # 大图连降采样重试都放不下：不再悄悄用颜色启发式冒充分层，
+                # 让调用方拿到真实失败。降级事实已经写进 _last_degradation。
+                raise
+            except Exception as exc:
+                self._last_degradation = {
+                    "kind": "backend_error",
+                    "backend": self.model_type,
+                    "detail": f"{type(exc).__name__}: {exc}",
+                }
+                log.warning(f"Backend '{self.model_type}' failed: {exc}")
 
         if not masks:
             log.info("No learned masks produced; using HSV color fallback")
             self._last_was_fallback = True
+            if self._last_degradation is None:
+                self._last_degradation = {
+                    "kind": "no_masks",
+                    "backend": self.model_type,
+                    "detail": "后端没有产出任何掩码",
+                }
             return self._fallback_color_segment(image)
 
         if len(masks) == 1 and str(masks[0].get("label", "")) == "foreground":
@@ -385,6 +366,11 @@ class SemanticSegmenter:
             try:
                 parts = self._classify_masks_anime(masks, np.array(image.convert("RGB")))
             except Exception as exc:
+                self._last_degradation = {
+                    "kind": "classify_error",
+                    "backend": self.model_type,
+                    "detail": f"掩码分类失败: {type(exc).__name__}: {exc}",
+                }
                 log.warning(f"Mask classification failed ({exc}); using fallback")
                 self._last_was_fallback = True
                 return self._fallback_color_segment(image)
@@ -441,30 +427,10 @@ class SemanticSegmenter:
             ``layer_count``, ``k_clusters``, ``segmentation_mask``.
 
         Raises:
-            core.segment_engine.sam2_gd.ModelUnavailable: for
-                ``model_type="sam2_gd"`` / ``"l2d_sam"`` / ``"l2d_sam_iter2"``
-                when the models cannot be loaded.
+            core.segment_engine.errors.ModelUnavailable: for
+                ``model_type="custom"`` / ``"custom:<name>"`` when the models
+                cannot be loaded.
         """
-        if self.model_type == "sam2_gd":
-            from core.segment_engine.sam2_gd import Sam2GroundingDinoSegmenter
-            return Sam2GroundingDinoSegmenter(device=self.device).layer(
-                image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map,
-                spine_postprocess=spine_postprocess,
-                **({"skeleton_evidence": skeleton_evidence} if skeleton_evidence is not None else {}),
-                **({"orphan_assign": True} if orphan_assign else {}),
-                **({"underlay": True} if underlay else {}),
-            )
-
-        if self.model_type in ("l2d_sam", "l2d_sam_iter2"):
-            from core.segment_engine.l2d_sam import L2dSamSegmenter
-            return L2dSamSegmenter(device=self.device).layer(
-                image, output_dir=output_dir, label_layers=label_layers, depth_map=depth_map,
-                spine_postprocess=spine_postprocess,
-                **({"skeleton_evidence": skeleton_evidence} if skeleton_evidence is not None else {}),
-                **({"orphan_assign": True} if orphan_assign else {}),
-                **({"underlay": True} if underlay else {}),
-            )
-
         if image.mode != "RGBA":
             image = image.convert("RGBA")
 
@@ -481,6 +447,12 @@ class SemanticSegmenter:
         if self.model_type.startswith("custom"):
             # 用户训练的分层模型：如实标成独立方法，别和内置语义后端混为一谈。
             method = "custom_segmentation"
+        elif self.model_type == "self_split":
+            # 自有拆分只用了「边缘/连通域/几何/颜色」；前景剪影是不是学习式模型
+            # 给的决定了它能不能算「学习式前景门控后的颜色分层」，两者分开标注。
+            learned_fg = str(getattr(self, "_last_fg_source", "none")) in (
+                "onnx_local", "rembg", "anime_seg")
+            method = "self_split_fg_gated" if learned_fg else "self_split_color"
         elif getattr(self, "_last_was_fg_gated", False):
             # 部件仍来自颜色启发式，只是剪影由学习式前景掩码裁出，比纯 HSV
             # 回退准，但不是部件级学习分割——如实单独标注，不冒充 "semantic"。
@@ -502,6 +474,8 @@ class SemanticSegmenter:
                 "layer_count": 0,
                 "k_clusters": 0,
                 "segmentation_mask": None,
+                # 真实降级原因（模型缺失 / 推理异常 / OOM 重试 / 无掩码）。
+                "degradation": getattr(self, "_last_degradation", None),
             }
 
         # 2. Use LayerComposer to do amodal completion + ordered PNG export
@@ -585,6 +559,11 @@ class SemanticSegmenter:
             "guide_path": str(guide_path) if guide_path.exists() else None,
             # 眉毛是否适用于这份源素材的可复核证据（见 _eyebrow_evidence_of）。
             "eyebrow_evidence": getattr(self, "_eyebrow_evidence", None),
+            # 真实降级原因（模型缺失 / 推理异常 / OOM 重试 / 无掩码）。
+            "degradation": getattr(self, "_last_degradation", None),
+            # 自有拆分的证据（部件像素/连通域数/归属率/耗时/峰值内存）；其它
+            # 后端为 None。
+            "self_split": getattr(self, "_self_split_report", None),
         }
 
     def _direct_mask_export(
@@ -674,6 +653,7 @@ class SemanticSegmenter:
 
         # 1) 本地 ONNX 权重（桌面安装包内置）
         model_path = isnet_onnx.find_model()
+        load_errors: List[str] = []
         if model_path is not None:
             # GPU provider 在列表里 ≠ 建得起会话（无 DX12 设备、驱动异常、
             # GPU 被独占都会失败）。此时必须退回 CPU 继续用学出来的掩码，
@@ -694,6 +674,7 @@ class SemanticSegmenter:
                     return
                 except Exception as exc:
                     log.warning(f"ONNX load with {providers} failed: {exc}")
+                    load_errors.append(f"{providers[0] if providers else '?'}: {exc}")
         else:
             log.info(
                 "No local foreground model found; will try anime_segmentation package"
@@ -719,6 +700,18 @@ class SemanticSegmenter:
             "install the anime-segmentation package."
         )
         self._model = None
+        if model_path is not None and load_errors:
+            # 权重找到了却建不起会话（文件截断、Protobuf 损坏、算子不兼容）：
+            # 不能报成"未找到权重"，否则排查方向完全错。
+            detail = (f"本地权重 {model_path} 加载失败（{load_errors[0][:160]}），"
+                      f"anime_segmentation 包也不可用")
+        else:
+            detail = "未找到本地 ONNX 前景权重，anime_segmentation 包也不可用"
+        self._last_degradation = {
+            "kind": "model_unavailable",
+            "backend": "isnet",
+            "detail": detail,
+        }
 
     def _ort_providers(self) -> List[str]:
         """onnxruntime 执行提供方：``auto`` 优先 GPU（CUDA > DirectML），回落 CPU。
@@ -761,55 +754,102 @@ class SemanticSegmenter:
             return []
 
 
-    def _load_sam(self):
-        """Load a Segment Anything model, preferring anime-finetuned weights."""
-        if self._model_loaded:
-            return
-        self._model_loaded = True
-        if not HAS_TORCH:
-            log.warning("torch not installed; cannot load SAM")
-            return
-        try:  # pragma: no cover - heavy optional dep
-            from segment_anything import sam_model_registry, SamAutomaticMaskGenerator  # type: ignore
-            found = self._find_sam_checkpoint()
-            if found is None:
-                log.warning("No SAM checkpoint found; place one under ~/.cache/sam/ to enable SAM")
-                self._model = None
-                return
-            ckpt, model_type = found
-            sam = sam_model_registry[model_type](checkpoint=ckpt)
-            sam.to(device=self.device)
-            # CPU 上默认 points_per_side=32 会生成 1024 个提示点，单图耗时可达数分钟；
-            # 按设备自适应采样密度，兼顾耗时与部位召回。
-            is_cpu = str(self.device) == "cpu"
-            self._model = SamAutomaticMaskGenerator(
-                sam,
-                points_per_side=8 if is_cpu else 32,
-                pred_iou_thresh=0.80,
-                stability_score_thresh=0.85,
-                crop_n_layers=0,
-                min_mask_region_area=200,
-            )
-            log.success(f"Loaded SAM ({model_type}) from {ckpt} on {self.device}")
-        except ImportError:
-            log.warning("segment_anything not installed")
-            self._model = None
-        except Exception as exc:
-            log.warning(f"SAM load failed: {exc}")
-            self._model = None
-
     # -------------------------------------------------------- backend runners
 
+    def _backend_runner(self):
+        """当前 ``model_type`` 对应的推理函数；未登记返回 ``None``。"""
+        return {
+            "isnet": self._segment_isnet,
+            "rembg": self._segment_rembg,
+        }.get(self.model_type)
+
+    def _run_backend_with_oom_retry(self, runner, image: Image.Image) -> List[Dict]:
+        """跑后端；推理阶段 OOM 时按 ``OOM_RETRY_SCALES`` 降采样重试。
+
+        大图把后端推理撑爆时，以前 ``_segment_isnet`` 的 ``except Exception``
+        会把它当成「没有模型」，静默退回 HSV 颜色启发式 —— 用户拿到的是一套
+        坏分层，日志里只有一句 warning。这里改成有界重试：
+        * 重试成功：掩码按最近邻放大回原尺寸，``_last_degradation`` 如实记录
+          重试比例，调用方/清单能看出「这一版是半分辨率推出来的」；
+        * 全部重试仍 OOM：写下降级事实并**向上抛 MemoryError**，由调用方
+          决定失败，而不是用颜色启发式冒充学习式结果。
+        """
+        try:
+            return runner(image)
+        except MemoryError:
+            pass
+
+        last_exc: Optional[MemoryError] = None
+        for scale in self.OOM_RETRY_SCALES:
+            size = (max(1, int(round(image.width * scale))),
+                    max(1, int(round(image.height * scale))))
+            if size == image.size:
+                continue
+            try:
+                masks = runner(image.resize(size, Image.LANCZOS))
+                masks = self._resize_masks(masks, image.size)
+            except MemoryError as exc:
+                last_exc = exc
+                continue
+            self._last_degradation = {
+                "kind": "oom_retry",
+                "backend": self.model_type,
+                "scale": scale,
+                "detail": f"后端推理显存/内存不足，按 {scale:g} 倍降采样后重试并放大掩码",
+            }
+            log.warning(
+                f"Backend '{self.model_type}' ran out of memory; retried at "
+                f"{scale:g}x scale ({size[0]}x{size[1]}) and upscaled masks")
+            return masks
+
+        self._last_degradation = {
+            "kind": "oom",
+            "backend": self.model_type,
+            "detail": "后端推理内存不足，降采样重试仍失败",
+        }
+        raise last_exc or MemoryError(
+            f"backend '{self.model_type}' exhausted memory")
+
+    def _resize_masks(
+        self, masks: List[Dict], size: Tuple[int, int]
+    ) -> List[Dict]:
+        """把降采样后端产出的掩码放大回目标 ``(width, height)``。"""
+        width, height = int(size[0]), int(size[1])
+        out: List[Dict] = []
+        for mask in masks or []:
+            seg = mask.get("segmentation")
+            if seg is not None and np.asarray(seg).shape != (height, width):
+                mask = {**mask, "segmentation": self._resize_mask(
+                    np.asarray(seg), (width, height))}
+            out.append(mask)
+        return out
+
     def _segment_isnet(self, image: Image.Image) -> List[Dict]:
-        """Run the foreground/part segmentation model, returning SAM-style dicts."""
+        """跑前景/部位分割模型，返回统一结构的掩码 dict 列表。"""
         self._load_isnet()
         if self._model is None:
+            if self._last_degradation is None:
+                # 模型只在首次加载；后续调用走「已加载但为空」的缓存分支，
+                # 这里补回同一个降级原因，避免第二次调用变成含糊的 no_masks。
+                self._last_degradation = {
+                    "kind": "model_unavailable",
+                    "backend": "isnet",
+                    "detail": "没有可用的前景分割模型",
+                }
             return []
         model = self._model
 
         try:
             pred = model.predict(image)
+        except MemoryError:
+            # 交给 _run_backend_with_oom_retry 做有界降采样重试。
+            raise
         except Exception as exc:
+            self._last_degradation = {
+                "kind": "backend_error",
+                "backend": "isnet",
+                "detail": f"前景模型推理失败: {type(exc).__name__}: {exc}",
+            }
             log.warning(f"Foreground model predict failed: {exc}")
             return []
 
@@ -854,23 +894,14 @@ class SemanticSegmenter:
         )
         return np.array(pil) > 0
 
-    def _segment_sam(self, image: Image.Image) -> List[Dict]:
-        """Run SAM automatic mask generation."""
-        self._load_sam()
-        if self._model is None:
-            return []
-        rgb = np.array(image.convert("RGB"))
-        try:  # pragma: no cover - external
-            masks = self._model.generate(rgb)
-            # SAM masks already have: segmentation (bool HxW), bbox, area, etc.
-            return masks
-        except Exception as exc:
-            log.warning(f"SAM inference failed: {exc}")
-            return []
-
     def _segment_rembg(self, image: Image.Image) -> List[Dict]:
         """Run rembg foreground extraction (returns a single mask)."""
         if not HAS_REMBG:
+            self._last_degradation = {
+                "kind": "model_unavailable",
+                "backend": "rembg",
+                "detail": "未安装 rembg",
+            }
             return []
         try:  # pragma: no cover - optional
             cutout = rembg.remove(image)  # type: ignore[union-attr]
@@ -878,9 +909,51 @@ class SemanticSegmenter:
                 cutout = cutout.convert("RGBA")
             fg = (np.array(cutout)[:, :, 3] > 0).astype(bool)
             return [{"segmentation": fg, "label": "foreground"}] if fg.any() else []
+        except MemoryError:
+            raise
         except Exception as exc:
+            self._last_degradation = {
+                "kind": "backend_error",
+                "backend": "rembg",
+                "detail": f"rembg 推理失败: {type(exc).__name__}: {exc}",
+            }
             log.warning(f"rembg inference failed: {exc}")
             return []
+
+    def _segment_self_split(self, image: Image.Image) -> Dict[str, np.ndarray]:
+        """自有的边缘/连通域/几何先验/颜色拆分（无需任何外部权重）。
+
+        有 ISNet 权重时先跑前景模型当画布：自有拆分只在剪影内工作，背景的网格
+        /文字不会被算成部件；没有权重则由 :mod:`self_split` 自估剪影并在
+        ``report["foreground_source"]`` 里如实标注，方法名也随之降级为
+        ``self_split_color``。
+        """
+        from core.segment_engine.self_split import SelfSplitSegmenter
+
+        self._last_was_fallback = False
+        self._last_was_fg_gated = False
+        self._last_degradation = None
+
+        fg: Optional[np.ndarray] = None
+        try:
+            masks = self._segment_isnet(image)
+        except MemoryError:
+            masks = []
+        if len(masks) == 1 and str(masks[0].get("label", "")) == "foreground":
+            fg = np.asarray(masks[0]["segmentation"], dtype=bool)
+            self._last_fg_source = "onnx_local"
+
+        splitter = SelfSplitSegmenter()
+        parts, report = splitter.segment_detailed(image, fg=fg)
+        self._self_split_report = report
+        if fg is None:
+            self._last_fg_source = str(report.get("foreground_source", "none"))
+            self._last_was_fallback = True
+        log.info(
+            f"self_split: {report.get('part_count')} 个部件，"
+            f"归属率 {report.get('attribution_rate')}，"
+            f"{report.get('elapsed_s')}s，前景来源 {report.get('foreground_source')}")
+        return parts
 
     # -------------------------------------------------------- classification
 
@@ -889,7 +962,7 @@ class SemanticSegmenter:
         masks: List[Dict],
         image: np.ndarray,
     ) -> Dict[str, np.ndarray]:
-        """Classify raw SAM/ISNet masks into the 15 anime-part set.
+        """把原始实例掩码分类成 17 个标准部件。
 
         Uses position (centroid), color (mean HSV/RGB), shape (aspect, area),
         and simple geometric constraints. Left/right eyes and eyebrows are
@@ -2661,7 +2734,8 @@ if __name__ == "__main__":  # pragma: no cover
     import argparse
     parser = argparse.ArgumentParser(description="Live2D Semantic Segmentation")
     parser.add_argument("input", help="Input image path")
-    parser.add_argument("--model", default="auto", choices=["auto", "isnet", "sam", "rembg"])
+    parser.add_argument("--model", default="auto",
+                        choices=["auto", "isnet", "self_split", "rembg"])
     args = parser.parse_args()
     result = segment_image_file(args.input, model_type=args.model)
     print(f"Segmented {len(result)} parts:")

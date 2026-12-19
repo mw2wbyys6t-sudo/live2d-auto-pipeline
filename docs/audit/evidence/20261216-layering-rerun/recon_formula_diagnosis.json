@@ -1,0 +1,30 @@
+{
+  "finding": "旧校验脚本（/tmp/recon_check.py）用预乘累加直接与直通 RGB 比较，漏了除以合成 alpha；不是图层包问题",
+  "old_check": {
+    "max_rgb_diff": 231.561,
+    "bad_pixels": 12487,
+    "max_alpha_diff": 0.0,
+    "bad_pixels_alpha_range": [
+      11.0,
+      244.0
+    ],
+    "bad_pixels_with_alpha_255": 0,
+    "max_rgb_diff_on_opaque": 0.0
+  },
+  "correct_check": {
+    "layers_composited": 30,
+    "max_diff": 0,
+    "max_diff_rgb": 0,
+    "max_diff_alpha": 0,
+    "mismatched_pixels": 0,
+    "identical": true
+  },
+  "rerun_check": {
+    "max_diff": 0,
+    "max_diff_rgb": 0,
+    "max_diff_alpha": 0,
+    "mismatched_pixels": 0,
+    "identical": true,
+    "note": "从冻结 transparent.png（sha256 2125a999…）重跑 self_split，30 层与冻结包逐字节一致"
+  }
+}

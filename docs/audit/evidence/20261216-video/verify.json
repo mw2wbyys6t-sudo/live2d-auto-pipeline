@@ -1,0 +1,140 @@
+{
+  "mp4": "/workspace/live2d-auto-pipeline-fhfanse7/output/video/pygmalion_ai_v2_10s_1080x1920.mp4",
+  "decoded_frames": 300,
+  "mean_abs_diff_vs_png": {
+    "min": 1.173,
+    "max": 1.25,
+    "mean": 1.205
+  },
+  "frame_match": {
+    "0": {
+      "own": 1.188,
+      "min_other": 2.057,
+      "match": true
+    },
+    "60": {
+      "own": 1.195,
+      "min_other": 2.853,
+      "match": true
+    },
+    "120": {
+      "own": 1.195,
+      "min_other": 2.056,
+      "match": true
+    },
+    "180": {
+      "own": 1.194,
+      "min_other": 2.579,
+      "match": true
+    },
+    "240": {
+      "own": 1.192,
+      "min_other": 5.294,
+      "match": true
+    },
+    "299": {
+      "own": 1.25,
+      "min_other": 5.476,
+      "match": true
+    }
+  },
+  "all_frames_match": true,
+  "blinks": [
+    {
+      "frames": [
+        17,
+        23
+      ],
+      "start_s": 0.567,
+      "duration_ms": 233,
+      "peak": 1.0
+    },
+    {
+      "frames": [
+        70,
+        75
+      ],
+      "start_s": 2.333,
+      "duration_ms": 200,
+      "peak": 1.0
+    },
+    {
+      "frames": [
+        84,
+        90
+      ],
+      "start_s": 2.8,
+      "duration_ms": 233,
+      "peak": 1.0
+    },
+    {
+      "frames": [
+        154,
+        159
+      ],
+      "start_s": 5.133,
+      "duration_ms": 200,
+      "peak": 1.0
+    },
+    {
+      "frames": [
+        217,
+        222
+      ],
+      "start_s": 7.233,
+      "duration_ms": 200,
+      "peak": 1.0
+    },
+    {
+      "frames": [
+        275,
+        281
+      ],
+      "start_s": 9.167,
+      "duration_ms": 233,
+      "peak": 1.0
+    }
+  ],
+  "blink_count": 6,
+  "double_blink": true,
+  "wave": {
+    "frames": 40,
+    "arm_upper_deg": [
+      -76,
+      -75.09
+    ],
+    "forearm_deg": [
+      -18.33,
+      15.34
+    ],
+    "forearm_sign_changes": 4,
+    "forearm_period_s": 0.48,
+    "forearm_cycles_expected": 2.5
+  },
+  "dance": {
+    "sample_every_frames": 10,
+    "centroid_x": [
+      539.96,
+      535.04,
+      532.27,
+      533.1,
+      534.82,
+      537.43,
+      540.58,
+      543.59,
+      546.22,
+      548.0,
+      548.71,
+      548.59,
+      547.41,
+      545.69,
+      543.31,
+      540.85,
+      538.26,
+      535.66
+    ],
+    "centroid_x_range_px": 16.44
+  },
+  "console_errors": [],
+  "log_errors": []
+}

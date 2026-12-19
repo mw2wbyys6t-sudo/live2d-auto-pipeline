@@ -1,0 +1,112 @@
+{
+  "by_closure": {
+    "0.00": [
+      {
+        "near_white": 1030,
+        "sclera_white": 1030,
+        "warm_white": 0,
+        "iris_px": 747,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 747,
+        "changed_px": 0
+      },
+      {
+        "near_white": 905,
+        "sclera_white": 905,
+        "warm_white": 0,
+        "iris_px": 738,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 738,
+        "changed_px": 0
+      }
+    ],
+    "0.50": [
+      {
+        "near_white": 457,
+        "sclera_white": 445,
+        "warm_white": 12,
+        "iris_px": 506,
+        "iris_in_changed": 40,
+        "iris_outside_changed": 466,
+        "changed_px": 1732
+      },
+      {
+        "near_white": 448,
+        "sclera_white": 433,
+        "warm_white": 15,
+        "iris_px": 556,
+        "iris_in_changed": 75,
+        "iris_outside_changed": 481,
+        "changed_px": 1840
+      }
+    ],
+    "1.00": [
+      {
+        "near_white": 0,
+        "sclera_white": 0,
+        "warm_white": 0,
+        "iris_px": 0,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 0,
+        "changed_px": 2885
+      },
+      {
+        "near_white": 0,
+        "sclera_white": 0,
+        "warm_white": 0,
+        "iris_px": 0,
+        "iris_in_changed": 0,
+        "iris_outside_changed": 0,
+        "changed_px": 3079
+      }
+    ]
+  },
+  "outside_changed_px": 0,
+  "outside_max_diff": 0,
+  "console_errors": [],
+  "log_errors": [],
+  "eye_info": [
+    {
+      "box": [
+        257,
+        202,
+        293,
+        231
+      ],
+      "width": 36,
+      "height": 29,
+      "aperture_px": 1026,
+      "ink": [
+        31,
+        43,
+        75
+      ],
+      "skin": [
+        246,
+        214,
+        196
+      ]
+    },
+    {
+      "box": [
+        307,
+        201,
+        344,
+        232
+      ],
+      "width": 37,
+      "height": 31,
+      "aperture_px": 1107,
+      "ink": [
+        31,
+        42,
+        73
+      ],
+      "skin": [
+        246,
+        214,
+        196
+      ]
+    }
+  ]
+}

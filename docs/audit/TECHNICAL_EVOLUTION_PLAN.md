@@ -52,7 +52,7 @@ llm_bridge → 当前本地 Ollama 聊天能力
 | 模块 | 已有职责及证据 | 演进方式 |
 |---|---|---|
 | `core/workflow.py` | 工作流状态、分层与绑定衔接、PSD 及交付状态，`derive_deployment_status` 汇总阻塞原因 | 增加可选重建阶段信息，沿用状态与错误传递 |
-| `core/segment_engine/semantic.py`、`sam2_gd.py`、`l2d_sam.py` | 分割适配、部件掩码与检测证据 | 统一到可见掩码输入，保留原后端标识与选择语义 |
+| `core/segment_engine/semantic.py`、`self_split.py` | 分层后端适配（`auto`→`isnet` / `isnet` / `self_split` / `rembg` / `custom[:name]`）、部件掩码与自有拆分的证据报告 | 统一到可见掩码输入，保留后端标识与选择语义；SAM 系旧后端已删除，传旧名抛 `ValueError` |
 | `core/segment_engine/composer.py` | 透明图层、遮挡关系、补全调用、层序、深度接入 | 作为重建编排与输出消费位置，避免另建完整合成体系 |
 | `core/segment_engine/amodal.py` | 可见/遮挡掩码输入，Telea、Laplace 调和填充及 simple_fill 回退 | 用传统实现包装首个重建后端，继续输出真实使用的方法 |
 | `core/segment_engine/layer_manifest.py` | `confidence`、`occluded_by`、`completion_method`、`completion_confidence`、`depth` 等字段及 readiness | 增量关联新契约和来源信息，保持旧清单可读 |
@@ -64,8 +64,8 @@ llm_bridge → 当前本地 Ollama 聊天能力
 
 ### 2.3 需要明确的实现边界
 
-- `l2d_sam.py` 从 See-through 的 `common/modules/semanticsam.py` 导入 `SemanticSam` 并读取 `24yearsold/l2d_sam_iter2` 部位解析权重。这证明了部位分割适配，完整 See-through 隐藏区域生成链路仍需接入和验证。
-- `AmodalCompleter._pix2gestalt` 默认值为 `None`，`_inpaint_pix2gestalt` 是可注入 callable 的 stub。默认执行路径尚无真实 pix2gestalt 模型加载。
+- 原 `l2d_sam.py`（2026-12-15 已删除）曾从 See-through 的 `common/modules/semanticsam.py` 导入 `SemanticSam` 并读取 `24yearsold/l2d_sam_iter2` 部位解析权重。这证明了部位分割适配，但完整 See-through 隐藏区域生成链路从未接入；产品决定不再使用 SAM 系后端后，该适配已移除，只保留「按部位名解析图层」的设计参考。
+- 遮挡补全只有 Laplace 扩散、Telea、最近邻三条路径。pix2gestalt 适配（`_inpaint_pix2gestalt` 可注入 stub、`LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` / `LIVE2D_AMODAL_LEARNED` 开关）已按产品决定删除，**不再有学习式补全扩展点**。
 - 当前 `diffusion` 对应 `_diffusion_fill` 中的 Laplace 调和填充，通过局部平均迭代传播边界颜色。应在新报告中使用清晰展示名 `laplace_fill`，历史字段通过兼容映射保留。
 - 当前补全置信度包含按方法设定的常数。它可用于方法级启发提示，不能当作经过校准的逐图正确率。新契约必须说明分数来源。
 - 当前 Qwen 本地默认配置为 Ollama `qwen2.5:3b` 聊天。Qwen3、Qwen3-VL 和 Qwen-Image-Layered 均属于候选演进方向。
@@ -77,16 +77,16 @@ llm_bridge → 当前本地 Ollama 聊天能力
 
 | 候选 | 官方声明与许可 | 6GB / 8GB 判断 | 建议角色 |
 |---|---|---|---|
-| See-through | README 默认 bf16、1280 配置约需 12–16GB。NF4 加 group offload 约 8GB，bf16 加 blockswap 约 8GB。代码 Apache-2.0，`layerdifforg/seethroughv0.0.2_layerdiff3d` 与 Marigold 权重 OpenRAIL++，`24yearsold/l2d_sam_iter2` 权重 Apache-2.0 | 官方未保证 6GB。8GB 为特定配置参考，仍需核对型号、内核及 offload 行为 | 与现有部位分割结合的重建研究候选 |
+| See-through | README 默认 bf16、1280 配置约需 12–16GB。NF4 加 group offload 约 8GB，bf16 加 blockswap 约 8GB。代码 Apache-2.0，`layerdifforg/seethroughv0.0.2_layerdiff3d` 与 Marigold 权重 OpenRAIL++，`24yearsold/l2d_sam_iter2` 权重 Apache-2.0（该部位解析适配已随 `l2d_sam.py` 删除） | 官方未保证 6GB。8GB 为特定配置参考，仍需核对型号、内核及 offload 行为 | 独立研究候选，不作为分层后端 |
 | Qwen-Image-Layered | 模型卡 Apache-2.0，bf16 CUDA 示例推荐 640 分辨率，未公布官方最低显存。语义逐层控制存在局限 | 本机 6GB/8GB 均不能承诺可运行或达到可用速度 | 离线端到端分层生成对照，逐层映射单独评审 |
-| pix2gestalt | 代码与 `cvlab/pix2gestalt-weights` 权重均为 CC-BY-NC-4.0。独立 `run_pix2gestalt` 最低显存未知，演示配置约 22–28GB | 演示开销不能直接推出独立调用最低需求，6GB/8GB 可行性未知 | 仅作符合非商业条款的独立研究候选，商业默认链路不集成 |
+| pix2gestalt | 代码与 `cvlab/pix2gestalt-weights` 权重均为 CC-BY-NC-4.0。独立 `run_pix2gestalt` 最低显存未知，演示配置约 22–28GB | 演示开销不能直接推出独立调用最低需求，6GB/8GB 可行性未知 | 不进入产品链路（2026-12-15 决定不接，适配已删除），仅作独立非商业研究候选 |
 | Qwen3 | Apache-2.0，有 0.6B、1.7B 与 4B 小模型及官方 GGUF Q4_K_M，官方支持 CPU+GPU 混合执行 | 官方最低显存未给出，按量化、上下文、卸载层数实测 | 结构化规划、工具参数、结果解释 |
 | Qwen3-VL | 仓库与 2B/4B-Instruct Apache-2.0，要求 Transformers ≥4.57，未公布最低显存。有 FP8 权重 | FP8 权重存在无法证明 RTX 2060 可直接兼容对应推理路径。先验证 2B 单图预算 | 立绘结构理解、语义候选和复核提示 |
 
 官方来源如下，许可采用前需锁定具体 revision 并保存对应条款。
 
 - See-through 仓库、配置与许可说明。[官方仓库](https://github.com/shitagaki-lab/see-through)
-- See-through 分层生成权重与部位解析权重。[分层权重](https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d)、[部位解析权重](https://huggingface.co/24yearsold/l2d_sam_iter2)
+- See-through 分层生成权重与部位解析权重。[分层权重](https://huggingface.co/layerdifforg/seethroughv0.0.2_layerdiff3d)、[部位解析权重](https://huggingface.co/24yearsold/l2d_sam_iter2)（部位解析适配已随 `l2d_sam.py` 删除，仅作研究候选来源保留）
 - Qwen-Image-Layered 模型卡、许可、使用示例与局限。[官方模型卡](https://huggingface.co/Qwen/Qwen-Image-Layered)
 - pix2gestalt 官方实现与权重条款。[官方仓库](https://github.com/cvlab-columbia/pix2gestalt)、[官方权重](https://huggingface.co/cvlab/pix2gestalt-weights)
 - Qwen3 模型系列、量化与部署资料。[官方仓库](https://github.com/QwenLM/Qwen3)
@@ -254,7 +254,7 @@ RTX 2060 上的 bf16、FP8、量化库及 attention 内核兼容性需要逐项�
 | E3 | 加入 Qwen 结构规划 | 工具参数正确率和人工修正量是否改善 |
 | E4 | Qwen-Image-Layered 等端到端分层候选 | 整体语义分解及映射成本是否值得采用 |
 
-所有组合使用相同原图、画布、评价脚本及确定的 seed 清单。随机生成后端建议每图三个固定 seed，报告分布和最差结果，禁止仅展示最佳结果。第一轮可先单 seed 完成兼容试验，通过后再执行多 seed 比较。pix2gestalt 如开展研究，独立标记非商业实验范围。
+所有组合使用相同原图、画布、评价脚本及确定的 seed 清单。随机生成后端建议每图三个固定 seed，报告分布和最差结果，禁止仅展示最佳结果。第一轮可先单 seed 完成兼容试验，通过后再执行多 seed 比较。pix2gestalt 不在产品链路内（2026-12-15 决定不接，相关适配已删除）；若另立研究，需单独标记非商业范围与许可。
 
 ### 7.3 质量与数值指标
 

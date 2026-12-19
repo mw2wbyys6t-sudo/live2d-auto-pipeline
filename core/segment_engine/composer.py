@@ -48,8 +48,9 @@ class LayerComposer:
     UNDERLAY_LAYER = UNDERLAY_LAYER
 
     STANDARD_LAYER_ORDER: List[str] = [
-        # --- l2d_sam_iter2 的 19 类部位名 ---
-        # 这些名字来自 See-through 的部位解析模型，跟本表原有的语义名字并存。
+        # --- 19 类部位命名（历史兼容） ---
+        # 这些名字来自已移除的 See-through 部位解析后端；旧产物/外部 PSD 里仍可能
+        # 出现，所以顺序表继续登记，跟本表原有的语义名字并存。
         # 不列进来的名字会被 reorder_layers 按字母序追加到最后（=画在所有层之上），
         # 遮挡关系也会反过来，所以每个 19 类名都必须在正确位置显式出现。
         #
@@ -205,7 +206,7 @@ class LayerComposer:
     AMODAL_PARTS = {
         "hair_back", "hair_back_left", "hair_back_right", "hair_mid",
         "clothes_top", "clothes_inner", "neck", "face", "face_base",
-        # l2d_sam_iter2
+        # 19 类命名（历史兼容）
         "hair", "topwear", "bottomwear", "legwear", "neckwear",
     }
 
@@ -214,10 +215,17 @@ class LayerComposer:
     #: 实测：`face.png` 在 (308,155) 的像素与 `irides_left.png` 完全相同，
     #: 于是 ParamEyeLOpen=0 时眼睛确实被压扁了，脸层又把瞳孔原样露出来。
     FACE_PARTS = ("face", "face_base")
-
+    #: 眼内细节层的前缀与闭运算半径：这些层常被高光/睫毛/明暗线切成十几块，
+    #: 导出前做闭运算把缝封住（半径 3 = 7×7 椭圆核，实测眼皮 18 块 → 3 块）。
+    EYE_DETAIL_PARTS = ("eyelid", "eyewhite", "eye_white", "eye_iris", "eye_pupil",
+                        "irides", "eye")
+    EYE_DETAIL_CLOSE = 3
+    #: 头发同理：发丝明暗把一块头发切成几块（实测 hair_back_left 5 块/0.52 →
+    #: 闭 5px 后 2 块/1.00）。头发是大块，闭运算不会吃掉结构。
+    HAIR_DETAIL_CLOSE = 0
     #: 画在脸上的五官层。导出脸底层时这些区域的像素要被肤色补掉。
     #:
-    #: 19 类的 ``eyes`` 也要列上：l2d_sam_iter2 实测在同一张立绘上
+    #: 19 类命名的 ``eyes`` 也要列上：该后端（已移除）实测在同一张立绘上
     #: ``face ∩ eyes`` = 539px（占眼睛的 32%），不擦掉的话眨眼时脸上会留着一副
     #: 没被压扁的眼睛。
     FACE_FEATURE_PARTS = (
@@ -269,7 +277,7 @@ class LayerComposer:
     #: 但高饱和（实测 0.58），睫毛/眼线是暗的，两者照常擦掉。
     FEATURE_ERASE_HAIR_SAT = 0.20
 
-    #: SAM2 常沿绘画边界切成零交集硬接。补画必须先认出「紧贴在后排层前面的
+    #: 部件拆分常沿绘画边界切成零交集硬接。补画必须先认出「紧贴在后排层前面的
     #: 前排层」，否则遮挡检测要求输入已经重叠，AmodalCompleter 永远不会触发。
     #: 12px 覆盖常见抗锯齿/描边宽度，又不足以把相隔一整段肢体的层误判成遮挡。
     OCCLUSION_HARD_CUT_MARGIN = 12
@@ -506,6 +514,32 @@ class LayerComposer:
                 face_features |= np.asarray(m, dtype=bool)
         if face_features.any() and self.FEATURE_ERASE_MARGIN > 0:
             face_features = self._dilate(face_features, self.FEATURE_ERASE_MARGIN)
+        # 脸层必须**包住**五官：分割给出的脸掩码只是"可见皮肤"，描线/箔发压住的那几行
+        # 不在里面，于是五官层（amodal 之后还会往被遮方向长）跑到了脸外面
+        # （实测图像生成素材：眼层 bbox 从 378 起、脸从 392 起 → 质量门报
+        # eyes 0.00 落在 face 内）。把五官区并回脸掩码，配合下面的 _fill_holes 一起
+        # 兑现"脸层是完整皮肤底"的约定。
+        if face_features.any():
+            for _name in self.FACE_PARTS:
+                if _name in part_masks:
+                    part_masks[_name] = np.asarray(part_masks[_name], dtype=bool) | face_features
+
+        # 眼内细节层（眼皮/眼白/虹膜/瞳孔）会被高光、睫毛与明暗线切成十几块，
+        # 质量门按 fragmentation 记缺陷（实测生成素材：眼皮 18 块、最大块 0.33）。
+        # 闭运算把 ≤3px 的缝封住，再与**原始**角色剪影求交，避免长出轮廓。
+        silhouette = np.zeros((h, w), dtype=bool)
+        for _m in part_masks.values():
+            silhouette |= np.asarray(_m, dtype=bool)
+        for _name in list(part_masks):
+            head = _name.split("_")[0]
+            if head in self.EYE_DETAIL_PARTS:
+                radius = self.EYE_DETAIL_CLOSE
+            elif head in ("hair", "bangs") and self.HAIR_DETAIL_CLOSE > 0:
+                radius = self.HAIR_DETAIL_CLOSE
+            else:
+                continue
+            part_masks[_name] = self._close(
+                np.asarray(part_masks[_name], dtype=bool), radius) & silhouette
 
         layers: Dict[str, Dict] = {}
         for part, mask in part_masks.items():
@@ -513,6 +547,9 @@ class LayerComposer:
             if mask.shape != (h, w):
                 log.warning(f"Skipping part '{part}': mask shape {mask.shape} != image {(h, w)}")
                 continue
+            if part in self.FACE_PARTS:
+                # 脸层不许有洞：五官补切扣掉的像素在导出前补回来（见 _fill_holes）。
+                mask = self._fill_holes(mask)
             if not mask.any():
                 log.debug(f"Skipping empty part '{part}'")
                 continue
@@ -570,6 +607,7 @@ class LayerComposer:
             completed_pixels = 0
             completion_method: Optional[str] = None
             completion_info: Optional[Dict[str, Any]] = None
+            completion_evidence: Optional[Dict] = None
             if attempts_completion and occluded_mask.any():
                 try:
                     completed_layer = self.amodal.complete(
@@ -586,6 +624,7 @@ class LayerComposer:
                     completion_method = getattr(self.amodal, "last_method", None) or "unknown"
                     raw_info = getattr(self.amodal, "last_completion_info", None)
                     completion_info = dict(raw_info) if isinstance(raw_info, dict) else None
+                    completion_evidence = getattr(self.amodal, "last_evidence", None)
                 except Exception as exc:
                     log.warning(f"Amodal completion failed for '{part}': {exc}")
                     completion_rejected = f"amodal 补画失败: {exc}"
@@ -635,6 +674,35 @@ class LayerComposer:
                     if completion_method else None
                 ),
                 **({"completion_info": completion_info} if completion_info is not None else {}),
+                # 内容证据与上面的方法先验分开：先验是「这个方法一般多可信」，
+                # 这里记录「这一块补得怎么样」（边界连续性 + 调色板一致性）。
+                "completion_content_score": (
+                    completion_evidence.get("content_score")
+                    if completion_evidence else None
+                ),
+                "completion_boundary_score": (
+                    completion_evidence.get("boundary_score")
+                    if completion_evidence else None
+                ),
+                "completion_hole_pixels": (
+                    int(completion_evidence.get("hole_pixels", 0))
+                    if completion_evidence else None
+                ),
+                # 语义风险证据：邻域支撑（洞四周是不是本层像素）与纹理保持
+                # （补画有没有把纹理抹成平板）——这两项专门覆盖「局部连续但
+                # 语义错误」的补画；semantic_flags 是机器可读的失分原因。
+                "completion_support_score": (
+                    completion_evidence.get("support_score")
+                    if completion_evidence else None
+                ),
+                "completion_texture_score": (
+                    completion_evidence.get("texture_score")
+                    if completion_evidence else None
+                ),
+                "completion_semantic_flags": (
+                    list(completion_evidence.get("semantic_flags") or [])
+                    if completion_evidence else []
+                ),
                 # 拆分降级证据：部件无法按语义安全拆分时，原因原文随层写出。
                 "split_warnings": list(split_degraded.get(part, [])),
                 "split_limited": bool(split_degraded.get(part)),
@@ -707,8 +775,8 @@ class LayerComposer:
         if underlay:
             self._add_underlay(layers, original_image, out)
 
-        # 来源记账：拆分/合成出来的层不能冒充检测结果。检测层由调用方（sam2_gd
-        # 的 parts_report）补 provenance/confidence；这里只负责把「相对输入新增」
+        # 来源记账：拆分/合成出来的层不能冒充检测结果。检测层由调用方（自定义
+        # 分层模型的 parts_report）补 provenance/confidence；这里只负责把「相对输入新增」
         # 的层标成 derived，并给每层留下可追溯的 source_mask。
         for part, info in layers.items():
             info.setdefault("source_mask", part)
@@ -1912,6 +1980,28 @@ class LayerComposer:
             )
             rgba[..., 3:4] = combined_alpha * 255
         return np.clip(np.rint(rgba), 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _fill_holes(mask: np.ndarray) -> np.ndarray:
+        """填掉掩码内部的洞（保留外轮廓的凹陷）。
+
+        脸层必须**整块覆盖**五官位置：``self_split`` 的五官补切会把眼/眉/嘴从
+        face 掩码里扣出去，于是导出后的 ``face.png`` 在这些位置是透明的——
+        在播放器里关掉眼睛层就直接透出背景（实测自生成素材：眼睛区域 face
+        alpha 只有 0.28、眼∩脸 = 0px）。文档里"脸层不挖洞"的约定必须在这里
+        兑现，而不是靠调用方记得不要扣像素。
+        """
+        try:
+            import cv2  # type: ignore
+        except ImportError:  # pragma: no cover
+            return mask
+        binary = mask.astype(np.uint8)
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return mask
+        filled = np.zeros_like(binary)
+        cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
+        return filled.astype(bool)
 
     @staticmethod
     def _dilate(mask: np.ndarray, radius: int) -> np.ndarray:

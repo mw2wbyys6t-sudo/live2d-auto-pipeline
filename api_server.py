@@ -251,7 +251,7 @@ class GenerateCharacterRequest(BaseModel):
     model: str = ""
     # 本地引擎的 LoRA 文件名（角色一致性）。留空 = 不注入。
     lora: str = ""
-    # 分层后端：留空 = auto（现网默认）。可点名 "sam2_gd" / "l2d_sam" /
+    # 分层后端：留空 = auto（现网默认）。可点名 "isnet" / "rembg" / "self_split" /
     # "custom" / "custom:<模型名>"；点名后端缺模型时按 ModelUnavailable 报错，
     # 不会静默降级成颜色启发式。
     segmentation_backend: str = ""
@@ -999,16 +999,9 @@ def _data_root() -> Path:
 
 # 可选重模型清单：与 Go services/model_download.go 的 optionalRegistry 保持一致。
 # 清单不一致的话，同一台机器上换后端会让自检页的可下载项列表变样。
-_OPTIONAL_COMPONENTS = [
-    {
-        "name": "sam2-hiera-small",
-        "url": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2_hiera_small.pt",
-        "rel_path": "sam2/sam2_hiera_small.pt",
-        "size_hint_mb": 178,
-        "note": "SAM2 语义分割（高精度分层，需另装 torch/torchvision）",
-        "requires_pkg": "torch,torchvision,transformers",
-    },
-]
+# 当前两侧清单都为空：重型学习式分层后端已移除，分层权重随包内置，没有需要
+# 额外下载的重模型。保留空清单（而不是删掉字段）是因为前端按数组渲染该区块。
+_OPTIONAL_COMPONENTS: List[Dict[str, Any]] = []
 
 
 def _optional_component_state(c: Dict[str, Any]) -> Dict[str, Any]:
@@ -1732,6 +1725,19 @@ def _validate_engine_request(req: "GenerateCharacterRequest") -> None:
     provider = (req.provider or "").strip()
     model = (req.model or "").strip()
     lora = (req.lora or "").strip()
+    # 分层后端：已移除的 SAM/SAM2 名字必须在边界拒绝。放行到工作流会在
+    # SemanticSegmenter 构造时抛 ValueError（变成 500），用户看到的是"服务器
+    # 出错"而不是"这个后端已移除"，与显式点名模型的语义不符。
+    backend = (getattr(req, "segmentation_backend", "") or "").strip()
+    if backend:
+        from core.segment_engine.semantic import SemanticSegmenter
+
+        base = backend.split(":", 1)[0].strip().lower()
+        allowed = {"auto", "isnet", "self_split", "rembg", "custom"}
+        if base not in allowed or base in SemanticSegmenter.RETIRED_BACKENDS:
+            raise ClientRequestError(
+                f"分层后端 '{backend}' 不可用（SAM/SAM2 后端已移除）；"
+                "可选：auto / isnet / self_split / rembg / custom[:模型名]")
     if not provider and not model and not lora:
         return  # 全部留空 = 旧行为，按优先级自动选择
 

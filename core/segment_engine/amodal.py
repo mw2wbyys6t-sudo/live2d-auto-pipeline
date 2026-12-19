@@ -4,14 +4,30 @@ Pygmalion Studio - Amodal Completion
 
 Fills in occluded regions (e.g. hair behind the face, clothes behind arms)
 so that extracted layers remain complete as standalone textures for Live2D
-rigging. Primary method is OpenCV inpainting; falls back to nearest-neighbor
-color fill if OpenCV is unavailable, and exposes a stub for a learned
-pix2gestalt-style model.
+rigging. Everything here is repo-owned: large holes use an isotropic diffusion
+(Laplace) fill, small holes use OpenCV Telea, and the last resort is a
+nearest-neighbour fill. There is deliberately **no** learned / pix2gestalt
+backend: the product decision is that occlusion completion stays on the
+diffusion/Telea + content-scoring route.
+
+``content_evidence`` scores each completion on six independent axes
+(boundary continuity, palette conformance, neighbour support, texture
+preservation, structure continuation, gradient/detail consistency). The last
+four exist specifically for the blind spot of purely local scores — a fill can
+be *locally* continuous yet semantically wrong (nearest-neighbour smearing
+turns a textured region into a flat plateau, cuts off line work at the hole
+edge, extrapolates a layer's colour across another part, or smooths away the
+line work / text that sits right next to the hole).
+
+The gradient axis is deliberately *not* just another weighted term: a weighted
+mean lets four healthy axes outvote one collapsed axis (measured: a fill with
+detail 0.06 still scored 0.78), so detail retention is applied as a necessary
+condition — the final score is capped by it.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 from PIL import Image
@@ -34,6 +50,22 @@ except ImportError:  # pragma: no cover
     HAS_TORCH = False
 
 
+def _plane_rate(lum: np.ndarray, mask: np.ndarray) -> float:
+    """区域内亮度对坐标做最小二乘平面拟合，返回斜率模长（灰度/像素）。
+
+    用来描述「阴影/渐变有多陡」：0 表示平涂，几以上表示强方向性明暗变化。
+    只作为诊断量记录，不参与评分（原因见 ``content_evidence`` 的说明）。
+    """
+    ys, xs = np.nonzero(mask)
+    if xs.size < 8:  # 少于 8 个像素的平面拟合没有意义
+        return 0.0
+    design = np.stack([
+        xs.astype(np.float64), ys.astype(np.float64), np.ones_like(xs, dtype=np.float64),
+    ], axis=1)
+    coef, *_ = np.linalg.lstsq(design, lum[mask].astype(np.float64), rcond=None)
+    return float(np.hypot(coef[0], coef[1]))
+
+
 class AmodalCompleter:
     """Complete occluded regions of character layers.
 
@@ -53,11 +85,11 @@ class AmodalCompleter:
     DIFFUSION_MAX_ITERS = 512
     DIFFUSION_TOL = 0.05
 
-    #: 各补画方法的静态先验（非像素内容质量评分）：
-    #: 学习式补画理论最高；Laplace 调和填充（旧键名 diffusion）在平涂上有边界约束；
-    #: Telea 适合小洞；最近邻兜底只保证不漏底。实际边界连续性见 last_completion_info。
+    #: 各补画方法的静态先验（非像素内容质量评分）：Laplace 调和填充（旧键名
+    #: diffusion）在平涂上有边界约束；Telea 适合小洞；最近邻兜底只保证不漏底。
+    #: 实际边界连续性见 last_completion_info；方法先验与内容证据（content_evidence）
+    #: 分开记录，两者不可互相替代。
     COMPLETION_CONFIDENCE = {
-        "pix2gestalt": 0.90,
         "laplace_harmonic": 0.40,
         "diffusion": 0.40,
         "telea": 0.60,
@@ -66,20 +98,50 @@ class AmodalCompleter:
         "unknown": 0.0,
     }
 
+    #: 边界色差达到这个 RGB 均值绝对差时，边界连续性记为 0。
+    BOUNDARY_TOLERANCE = 48.0
+    #: 调色板一致性的通道余量下限（可见区通道跨度很窄时也要留出抗锯齿余量）。
+    PALETTE_MARGIN = 16
+
+    #: 纹理保持分：补画区与可见区的颜色标准差之比，落在 [1/ratio, ratio]
+    #: 之外开始扣分。3 倍是标定得到的宽容度（±3 倍以内的纹理强弱都算合理）。
+    TEXTURE_RATIO_TOLERANCE = 3.0
+    #: 可见区标准差低于这个值时视为平涂，不做纹理判定（避免除零误伤）。
+    TEXTURE_FLAT_STD = 3.0
+
+    #: 梯度/细节一致性：洞外一圈灰度高频（``|L - σ2 高斯|``）的中位数区间。
+    #: 低于 ``FLOOR`` 视为平涂/软阴影，不要求补画带细节；达到 ``FULL`` 说明
+    #: 紧邻区域是线稿、文字、描边级结构，补画必须保留同量级细节，否则按比例
+    #: 扣分（中间线性过渡，避免阈值悬崖）。这两个值由
+    #: ``tools/calibrate_content_score.py`` 的实测分布定：demo 图上文字区域的
+    #: 环高频中位数 14~16，而可用样本里最高的线稿环境只有 7.9。
+    DETAIL_HF_FLOOR = 6.0
+    DETAIL_HF_FULL = 14.0
+    #: 补画区高频能量相对洞外环的期望比例（1.0 = 与周围同量级）。
+    DETAIL_TARGET_RATIO = 1.0
+    #: 近邻环宽度 = 洞跨度 × 该比例（下限 4px）。
+    DETAIL_RING_FRAC = 0.25
+    #: 细节保留度低于这个值时给出 ``detail_flattened`` 标签。
+    DETAIL_FLAG_BELOW = 0.5
+
     def __init__(self, device: str = "auto") -> None:
         """Initialize the completer.
 
         Args:
             device: Torch device string (``"auto"``, ``"cpu"``, ``"cuda"``).
-                Only meaningful for the learned pix2gestalt stub.
+                当前补画算法全部是 CPU 上的 OpenCV/NumPy 实现，参数保留只为
+                与调用方（composer/workflow）的接口一致。
         """
         self.device = self._resolve_device(device)
-        self._pix2gestalt = None  # lazily loaded
         #: 最近一次 :meth:`complete` 实际使用的补画方法（供 composer 记入
         #: manifest；``None`` 表示还没调用过）。
         self.last_method: Optional[str] = None
         #: 最近一次 :meth:`complete` 的结构化证据（方法、先验、填充面积、边界色差）。
         self.last_completion_info: Optional[dict] = None
+        #: 最近一次补画的**内容证据**：洞面积、边界连续性、调色板一致性与
+        #: 综合内容评分。与 ``COMPLETION_CONFIDENCE``（方法先验）分开记录：
+        #: 先验说明「这个方法一般多可信」，这里说明「这一块补得怎么样」。
+        self.last_evidence: Optional[Dict] = None
         log.debug(f"AmodalCompleter ready (cv2={HAS_CV2}, torch={HAS_TORCH}, device={self.device})")
 
     @staticmethod
@@ -129,6 +191,7 @@ class AmodalCompleter:
         if occ.shape != (h, w):
             raise ValueError(f"occluded_mask shape {occ.shape} != image shape {(h, w)}")
 
+        self.last_evidence = None
         # Nothing to fill
         if not occ.any():
             log.debug("complete: no occluded pixels; returning image unchanged")
@@ -142,6 +205,18 @@ class AmodalCompleter:
                 "boundary_rgb_mae": 0.0,
                 "quality_note": "无遮挡区域需要补全",
             }
+            self.last_evidence = {
+                "method": "none",
+                "hole_pixels": 0,
+                "visible_pixels": int(vis.sum()),
+                "boundary_score": None,
+                "palette_score": None,
+                "support_score": None,
+                "texture_score": None,
+                "edge_score": None,
+                "content_score": None,
+                "semantic_flags": [],
+            }
             return image
 
         target_pixels = vis | occ
@@ -152,21 +227,11 @@ class AmodalCompleter:
         rgb = arr[:, :, :3].copy()
 
         unknown = (~fill_known).astype(np.uint8) * 255
-
-        filled: Optional[np.ndarray] = None
-
-        # 1) Try pix2gestalt learned model if available
         self.last_method = "unknown"
-        try:
-            filled = self._inpaint_pix2gestalt(Image.fromarray(rgb, "RGB"), ~known)
-            if filled is not None:
-                rgb = np.array(filled.convert("RGB"))
-                self.last_method = "pix2gestalt"
-        except Exception as exc:  # pragma: no cover - model/runtime
-            log.warning(f"pix2gestalt inpainting failed ({exc}); trying cv2")
 
-        # 2) OpenCV Laplace harmonic / Telea inpainting on RGB
-        if filled is None and HAS_CV2 and fill_known.any():
+        # 补画只有三条自有路线：大洞扩散（调和填充）、小洞 Telea、无 cv2 时
+        # 最近邻兜底。没有任何学习式/外部补全后端。
+        if HAS_CV2 and fill_known.any():
             try:
                 # 裁到目标包围盒再补：unknown 现在覆盖整张画布，全图 Telea
                 # 会把几十万像素都推进 marching heap。已知像素全部在框内，
@@ -187,7 +252,7 @@ class AmodalCompleter:
                 log.warning(f"OpenCV inpainting failed ({exc}); using simple fill")
                 rgb = self._simple_fill(rgb, occ, known=fill_known)
                 self.last_method = "simple_fill"
-        elif filled is None:
+        else:
             rgb = self._simple_fill(rgb, occ, known=fill_known)
             self.last_method = "simple_fill"
 
@@ -215,6 +280,10 @@ class AmodalCompleter:
             ),
         }
         out = np.dstack([out_rgb, out_alpha])
+
+        evidence = self.content_evidence(rgb, vis, occ)
+        evidence["method"] = self.last_method
+        self.last_evidence = evidence
         return Image.fromarray(out, "RGBA")
 
     @staticmethod
@@ -290,6 +359,203 @@ class AmodalCompleter:
         all_d = np.concatenate(diffs, axis=0)
         return round(float(all_d.mean()), 3)
 
+    @classmethod
+    def content_evidence(
+        cls,
+        filled_rgb: np.ndarray,
+        visible_mask: np.ndarray,
+        occluded_mask: np.ndarray,
+    ) -> Dict:
+        """给「这一块补得怎么样」打分，与方法先验分开。
+
+        为什么需要：``COMPLETION_CONFIDENCE`` 只按方法名给固定分（扩散 0.4、
+        Telea 0.6……），同一方法在平涂小洞和复杂遮挡上得分完全一样，既不能
+        用于交付判断，也无法暴露补画失败。这里只看补画结果本身，六个轴：
+
+        * ``boundary_score``：洞内侧一圈每个像素与它紧邻可见像素的**平均色差**
+          （不是两圈均值之差——渐变、两色交界处均值天生差很多，真值补画也会
+          被误判）。补画的边界应该和四周衔接；色差越大越可能是错色/条纹。
+        * ``palette_score``：补出来的像素有多少落在可见区颜色范围（含余量）
+          之外。整块灰底、越界色渗出都会在这里掉分。
+        * ``support_score``：洞的相邻外圈里有多少像素**属于本层的可见像素**。
+          本层可见像素离洞很远时，补画实际上是在别的部件颜色上外推——这是
+          「局部连续但语义错误」的第一个来源（例如后排头发被脸压住，四周
+          全是皮肤色）。
+        * ``texture_score``：补画区与可见区的颜色标准差之比。最近邻/扩散把
+          纹理区抹成一块平板时该比值趋近 0，是这类语义错误的第二个来源。
+        * ``gradient_score``：梯度/细节一致性。取洞外**近邻一圈**的灰度高频
+          （``|L - σ2 高斯|``）中位数当参照：周围是线稿/文字级细节而补画区
+          几乎无高频时按比例扣分（``detail_hf_*`` 记录原始量）。这一项同时
+          作为**必要条件**给总分封顶——六个轴做加权平均时，一个塌到 0.06 的
+          细节分会被其余健康轴投成 0.78，封顶才能把它暴露出来。
+          ``shadow_trend_*`` 只记录洞外/洞内的线性亮度趋势（阴影方向），不参与
+          打分：标定时「洞内真值平涂、洞外强亮度趋势」的样本里，真值补画的
+          趋势比 0.05、错误补画是 0.73~1.43，任何"延续洞外趋势"的判据都会把
+          真值判错、把错误判对（数据见 ``docs/audit/EXECUTION_LOG.md``）。
+
+        ``semantic_flags`` 把上述失分点写成机器可读的标签，供清单/审计直接
+        引用，而不是让使用者去猜分数含义。
+
+        分数仍不等于「语义一定正确」——那需要带标注的真值评估；但它能把
+        「方法先验」和「本块内容证据」分开，并覆盖纯局部指标看不到的三类
+        语义错误。
+        """
+        vis = np.asarray(visible_mask, dtype=bool)
+        occ = np.asarray(occluded_mask, dtype=bool)
+        rgb = np.asarray(filled_rgb)
+        evidence: Dict = {
+            "hole_pixels": int(occ.sum()),
+            "visible_pixels": int(vis.sum()),
+            "boundary_score": None,
+            "palette_score": None,
+            "support_score": None,
+            "texture_score": None,
+            "edge_score": None,
+            "gradient_score": None,
+            "detail_hf_ring": None,
+            "detail_hf_fill": None,
+            "detail_gate": None,
+            "shadow_trend_ring": None,
+            "shadow_trend_fill": None,
+            "content_score": None,
+            "semantic_flags": [],
+        }
+        if not occ.any() or not vis.any():
+            return evidence
+
+        filled = rgb[occ].astype(np.float32)
+        known = rgb[vis].astype(np.float32)
+        if HAS_CV2:
+            kernel = np.ones((3, 3), np.uint8)
+            ring_in = cv2.dilate(vis.astype(np.uint8), kernel).astype(bool) & occ
+            if ring_in.any() and vis.any():
+                # 每个洞边像素只与它**紧邻**的可见像素比色差，而不是比两圈均值：
+                # 洞两侧本来就是不同颜色（渐变、两色交界）时，环均值天生差很多，
+                # 连"完美补画"都拿不到高分（标定时真值补画只有 0.798）。
+                vis_f = vis.astype(np.float32)
+                num = cv2.boxFilter(
+                    rgb.astype(np.float32) * vis_f[..., None], -1, (3, 3),
+                    normalize=False)
+                den = cv2.boxFilter(vis_f, -1, (3, 3), normalize=False)
+                ok = ring_in & (den > 0)
+                if ok.any():
+                    local = num[ok] / den[ok][:, None]
+                    # 取中位数而不是均值：真值补画在层内描线/阴影交界处也有少数
+                    # 像素色差很大，均值会被这些离群点拉低（标定时真值补画只能
+                    # 拿 0.73），中位数才反映"整圈是否衔接得上"。
+                    delta = float(np.median(np.abs(
+                        rgb[ok].astype(np.float32) - local).mean(axis=1)))
+                    evidence["boundary_score"] = round(
+                        max(0.0, 1.0 - delta / cls.BOUNDARY_TOLERANCE), 4)
+
+            # 邻域支撑：洞外一圈里属于本层可见像素的比例。低于一半说明补画
+            # 主要在被别的部件包围的空洞里外推颜色。
+            ring_out = cv2.dilate(occ.astype(np.uint8), kernel).astype(bool) & ~occ
+            if ring_out.any():
+                evidence["support_score"] = round(
+                    float((ring_out & vis).sum()) / float(ring_out.sum()), 4)
+
+            # 结构延续：洞外圈有描线/边的地方，洞里是否也有边接上。最近邻/平板
+            # 补画会把线整根截断——这是"局部连续但语义错误"的第三类证据。
+            gray = cv2.cvtColor(np.ascontiguousarray(rgb, dtype=np.uint8),
+                                cv2.COLOR_RGB2GRAY)
+            edge = cv2.Canny(gray, 40, 120) > 0
+            edge_ring = edge & ring_out
+            if int(edge_ring.sum()) >= 8:
+                big = np.ones((11, 11), np.uint8)
+                inner_near = cv2.dilate(
+                    edge_ring.astype(np.uint8), big).astype(bool) & occ & edge
+                continued = cv2.dilate(
+                    inner_near.astype(np.uint8), big).astype(bool) & edge_ring
+                evidence["edge_score"] = round(
+                    float(continued.sum()) / float(edge_ring.sum()), 4)
+
+            # 梯度/细节一致性：洞外**近邻一圈**的高频细节 vs 洞内补画的高频。
+            # 文字、描边、发丝级结构在洞里被平滑补画抹掉时，低频统计（调色板、
+            # 边界、支撑）全都正常，只有高频能量掉一个量级。环宽度取洞跨度的
+            # 1/4（下限 4px）：太窄会只框到描边的一侧，太宽会把无关结构算进来。
+            ys, xs = np.nonzero(occ)
+            span = int(max(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1))
+            wdt = max(4, int(span * cls.DETAIL_RING_FRAC))
+            ring_wide = cv2.dilate(
+                occ.astype(np.uint8), np.ones((2 * wdt + 1, 2 * wdt + 1), np.uint8)
+            ).astype(bool) & vis
+            if ring_wide.any():
+                lum = gray.astype(np.float32)
+                hf = np.abs(lum - cv2.GaussianBlur(lum, (0, 0), 2.0))
+                hf_ring = float(np.median(hf[ring_wide]))
+                hf_fill = float(np.median(hf[occ]))
+                ratio = min(1.0, hf_fill / max(1e-3, hf_ring * cls.DETAIL_TARGET_RATIO))
+                gate = min(1.0, max(0.0, (hf_ring - cls.DETAIL_HF_FLOOR)
+                                   / (cls.DETAIL_HF_FULL - cls.DETAIL_HF_FLOOR)))
+                evidence["detail_hf_ring"] = round(hf_ring, 2)
+                evidence["detail_hf_fill"] = round(hf_fill, 2)
+                evidence["detail_gate"] = round(gate, 3)
+                evidence["gradient_score"] = round(1.0 - gate * (1.0 - ratio), 4)
+                # 亮度趋势（阴影方向）只记录不评分，原因见 docstring。
+                evidence["shadow_trend_ring"] = round(_plane_rate(lum, ring_wide), 3)
+                evidence["shadow_trend_fill"] = round(_plane_rate(lum, occ), 3)
+
+        low = known.min(axis=0)
+        high = known.max(axis=0)
+        margin = np.maximum(cls.PALETTE_MARGIN, (high - low) * 0.15)
+        outside = ((filled < low - margin) | (filled > high + margin)).any(axis=1)
+        evidence["palette_score"] = round(1.0 - float(outside.mean()), 4)
+
+        # 纹理保持：补画区 vs 可见区的颜色离散度。可见区本身是平涂（std 很小）
+        # 时不做判定，避免把"平涂补平涂"误判成抹平。
+        known_std = float(np.linalg.norm(known.std(axis=0)))
+        fill_std = float(np.linalg.norm(filled.std(axis=0)))
+        if known_std < cls.TEXTURE_FLAT_STD:
+            evidence["texture_score"] = 1.0
+        else:
+            ratio = max(fill_std, 1e-3) / known_std
+            worst = cls.TEXTURE_RATIO_TOLERANCE
+            if ratio >= 1.0:
+                ratio = min(ratio, worst)
+                evidence["texture_score"] = round(
+                    max(0.0, 1.0 - np.log(ratio) / np.log(worst)), 4)
+            else:
+                evidence["texture_score"] = round(
+                    max(0.0, 1.0 - np.log(1.0 / max(ratio, 1.0 / worst)) / np.log(worst)), 4)
+
+        boundary = evidence["boundary_score"]
+        palette = evidence["palette_score"]
+        support = evidence["support_score"]
+        texture = evidence["texture_score"]
+        edge = evidence["edge_score"]
+        gradient = evidence["gradient_score"]
+        parts = [
+            (0.35, boundary), (0.25, palette), (0.15, support),
+            (0.10, texture), (0.15, edge),
+        ]
+        available = [(wgt, val) for wgt, val in parts if val is not None]
+        if available:
+            total_w = sum(wgt for wgt, _ in available)
+            score = sum(wgt * val for wgt, val in available) / total_w
+            # 细节保留是"必要条件"而不是可加权项：实测一个高频保留度 0.06 的
+            # 平滑补画在其余五轴上拿到 0.78（调色板 1.0、边界 0.69、支撑 0.82、
+            # 结构延续 1.0），加权平均根本压不下去。封顶后它直接反映在总分上。
+            if gradient is not None:
+                score = min(score, gradient)
+            evidence["content_score"] = round(score, 4)
+
+        flags = []
+        if boundary is not None and boundary < 0.5:
+            flags.append("boundary_discontinuity")
+        if palette < 0.5:
+            flags.append("palette_drift")
+        if support is not None and support < 0.5:
+            flags.append("extrapolated_support")
+        if texture is not None and texture < 0.5:
+            flags.append("texture_flattened")
+        if edge is not None and edge < 0.5:
+            flags.append("structure_not_continued")
+        if gradient is not None and gradient < cls.DETAIL_FLAG_BELOW:
+            flags.append("detail_flattened")
+        evidence["semantic_flags"] = flags
+        return evidence
+
     # --------------------------------------------------------------- internal
 
     def _diffusion_fill(
@@ -356,44 +622,6 @@ class AmodalCompleter:
         radius = max(3, min(15, int(round(min(image.shape[:2]) * 0.02))))
         result_bgr = cv2.inpaint(bgr, mask, radius, cv2.INPAINT_TELEA)
         return cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
-
-    def _inpaint_pix2gestalt(
-        self,
-        image: Image.Image,
-        occluded_mask: np.ndarray,
-    ) -> Optional[Image.Image]:
-        """Stub for a learned pix2gestalt-style amodal completion model.
-
-        This hook exists so that future integration of a generative inpainter
-        does not require changing call sites. It currently returns ``None``
-        (meaning "not available") unless a ``_pix2gestalt`` object has been
-        injected with a callable ``__call__(image, mask) -> Image``.
-
-        Args:
-            image: RGB source image.
-            occluded_mask: Boolean mask of pixels to fill.
-
-        Returns:
-            Filled RGB PIL Image or ``None`` if no model is available.
-        """
-        if self._pix2gestalt is None:
-            # Try to load gracefully
-            try:  # pragma: no cover - optional integration
-                import importlib  # noqa: F401 (placeholder for future model)
-                # from somemodule import Pix2Gestalt  # type: ignore
-                # self._pix2gestalt = Pix2Gestalt(device=self.device)
-            except Exception:
-                return None
-            if self._pix2gestalt is None:
-                return None
-
-        try:  # pragma: no cover - optional integration
-            mask_img = Image.fromarray((occluded_mask.astype(np.uint8) * 255), "L")
-            result = self._pix2gestalt(image, mask_img)  # type: ignore[misc]
-            return result.convert("RGB") if hasattr(result, "convert") else result
-        except Exception as exc:
-            log.warning(f"pix2gestalt call failed: {exc}")
-            return None
 
     def _simple_fill(
         self,

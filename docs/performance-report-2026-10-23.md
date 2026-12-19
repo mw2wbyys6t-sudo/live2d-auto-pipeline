@@ -162,9 +162,12 @@ goroutine = 8
 
 1. **分层走的是降级路径**。日志明确打印：
    `No foreground segmentation model available. Layering will fall back to HSV color heuristics`
-   —— 所以本文的分层耗时是 `semantic_hsv_fallback` 的，**不是** ISNet / SAM2 学习式分割的耗时。
+   —— 所以本文的分层耗时是 `semantic_hsv_fallback` 的，**不是** ISNet 学习式分割的耗时。
    有 ISNet 模型时分层会变慢（要多跑一次 ONNX 推理），但会产出更细的部位掩码。
-2. **没有 torch**，因此 `sam2_gd` 后端无法测量（它会直接抛 `ModelUnavailable`，这是有意的诚实设计）。
+2. **没有 torch**，因此本文写于当时的 `sam2_gd` 后端无法测量。该后端已于 2026-12-15
+   按产品决定移除（连同 `torch` / `transformers` / `segment-anything` 依赖），
+   现在分层后端只有 `auto`(→`isnet`) / `isnet` / `self_split` / `rembg` / `custom[:name]`；
+   传旧名字会抛 `ValueError("已移除")`。
 3. **3 核容器**，绝对耗时不能直接外推到 8 核台式机；**相对占比**比绝对值更有参考价值。
 
 ---
@@ -354,4 +357,8 @@ go run /tmp/execprobe.go
 
 - **前端运行时性能**（`web/` 的 LCP/CLS/INP）：需要浏览器与构建产物，本轮未做。
 - **Python 侧内存归因**：只测到进程级峰值 589.6 MB，未做逐对象剖析（可用 `tracemalloc` 补）。
-- **ISNet / SAM2 真实分层耗时**：缺模型与 torch，未测。这是本文最大的空白 —— 有模型后应重跑 2.1 节。
+- **ISNet 真实分层耗时**：本文当日缺模型，未测。这是本文最大的空白 —— 有模型后应重跑 2.1 节。
+  2026-12-15 另一台机器（CPU、Python 3.13、同一张 `demo_input.png` 600×900）补测：
+  `isnet` 36 个导出场次 5.6s / 进程峰值 1327MB；KMeans k=12 为 12 场次 2.57s / 372MB；
+  `self_split`（显式，ISNet 当前景）13 个部件 5.56s / 1350MB。跨机器数值不可直接对比，
+  只说明「有 ISNet 权重时默认路径的耗时量级」。

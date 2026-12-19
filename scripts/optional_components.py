@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Optional
 
 # 可选组件清单：全部为宽松许可；体积小的 ONNX 模型直接下载，
-# torch 系（SAM2）体积过大，仅给指引，不在这里硬拉。
+# torch 系深度学习栈体积过大，仅给指引，不在这里硬拉。
 MANIFEST: dict[str, "Component"] = {}
 
 

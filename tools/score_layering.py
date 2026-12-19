@@ -8,7 +8,7 @@ prints.
 
 Run:
     PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe tools/score_layering.py \
-        --layers Work/sam2-gd-cpu/layers [--foreground Work/.../optimized_x.png] \
+        --layers Work/isnet-run/layers [--foreground Work/.../optimized_x.png] \
         [--json out.json] [--selftest]
 
 Exit codes: 0 every check holds, 1 at least one violated, 2 nothing to score.

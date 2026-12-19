@@ -207,7 +207,7 @@ export default function HealthPage() {
           )}
         </div>
 
-        {/* 可选重模型按需下载（SAM2 等，断点续传 + 取消，落 %APPDATA%） */}
+        {/* 可选重模型按需下载（断点续传 + 取消，落 %APPDATA%；清单为空时不渲染） */}
         {models && models.length > 0 && (
           <div className="rounded-xl border border-black/[0.07] bg-ink-800/80 p-4 space-y-3">
             <p className="text-sm font-medium">可选增强模型（默认不下载）</p>

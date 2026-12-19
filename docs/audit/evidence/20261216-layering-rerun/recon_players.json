@@ -1,0 +1,26 @@
+[
+  {
+    "asset": "visual_test_20261215",
+    "layers": 38,
+    "max_rgb_diff": 0,
+    "max_alpha_diff": 0,
+    "mismatched_pixels": 0,
+    "foreground_pixels": 108550,
+    "coverage": 1.0,
+    "unbound_px": 0,
+    "extra_visible_px": 0,
+    "pass": true
+  },
+  {
+    "asset": "visual_test_gen_20261215",
+    "layers": 33,
+    "max_rgb_diff": 0,
+    "max_alpha_diff": 0,
+    "mismatched_pixels": 0,
+    "foreground_pixels": 240309,
+    "coverage": 1.0,
+    "unbound_px": 0,
+    "extra_visible_px": 0,
+    "pass": true
+  }
+]

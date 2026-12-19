@@ -447,12 +447,12 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.POST("/import/psd", h.ImportPSD)
 		api.POST("/import/pngs", h.ImportPNGs)
 
-		// 可选重模型（SAM2 等）按需下载：清单/状态、开始、取消（断点续传+SHA256）
+		// 可选重模型按需下载：清单/状态、开始、取消（断点续传+SHA256）
 		api.GET("/models/optional", h.ListOptionalModels)
 		api.POST("/models/optional/download", h.StartOptionalModel)
 		api.POST("/models/optional/cancel", h.CancelOptionalModel)
 
-		// 可选重型能力按需下载（SAM2/rembg/mediapipe/ASR/TTS/diffusion）
+		// 可选重型能力按需下载（rembg/mediapipe/ASR/TTS/diffusion）
 		api.GET("/capabilities", h.ListCapabilities)
 		api.POST("/capabilities/download", h.DownloadCapability)
 		api.GET("/capabilities/:group", h.CapabilityStatus)

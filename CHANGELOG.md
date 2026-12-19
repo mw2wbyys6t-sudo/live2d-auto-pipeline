@@ -2,7 +2,71 @@
 
 本项目遵循「语义化版本 + 诚实降级」原则：每个版本都明确标注**解决了什么致命问题**、**已知限制**、**如何回退**。
 
+> **历史条目阅读说明（2026-12-15）**：下方旧版本条目里出现的 `sam2_gd.py`、`l2d_sam.py`、
+> `tools/verify_sam2_gd.py`、`tools/tune_sam2_gd.py`、`capabilityPlans["sam2_gd"]`、
+> `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` 等，都是**当时**的实况记录；
+> 这些后端、工具与开关已按产品决定全部移除（见「未发布 · 2026-12-15」一节）。
+> 历史条目保留原文不重写，只为让当时的测量数字与决策背景可追溯。
+
 ---
+
+## 未发布 · 2026-12-15 分层后端收敛：移除 SAM/SAM2+GroundingDINO 与学习式补全
+
+> **产品决定**：分层不再使用 SAM/SAM2+GroundingDINO，也不接 pix2gestalt；
+> 只保留 KMeans + ISNet 前景 + 自有颜色/语义/边缘拆分，遮挡补全只走扩散/Telea/最近邻 + 内容评分。
+> 本节只写已经跑过的实测与已经删掉的入口。
+
+### 1. 移除的后端与工具
+
+- 删除 `core/segment_engine/sam2_gd.py`、`core/segment_engine/l2d_sam.py`。
+- `SemanticSegmenter` 现存后端：`auto`（固定解析为 `isnet`）/ `isnet` / `self_split` /
+  `rembg` / `custom[:name]`。向 `sam2_gd`、`sam2_groundingdino`、`sam`、`l2d_sam`、
+  `l2d_sam_iter2` 这些旧名字仍可传入，但会抛 `ValueError("…已移除…")` 并给出替代建议 ——
+  旧配置必须**明确报错**，不能被静默当成颜色启发式跑完。
+- 删除 `tools/verify_sam2_gd.py`、`tools/tune_sam2_gd.py`；
+  `scripts/download_models.py --model sam` 一并移除（现只剩 `rembg` / `isnet` / `clip` / `all`）。
+- Go 侧 `capabilityPlans` 与 `optionalRegistry` 的 SAM 项删除（`optionalRegistry` 现为空，
+  下载器机制本身保留）；`core/capabilities.py` 的 `sam2_gd` 能力组删除，
+  现有能力组为 `rembg` / `mediapipe` / `asr` / `tts` / `diffusion`。
+- `ModelUnavailable` 从被删的 `sam2_gd.py` 迁到 `core/segment_engine/errors.py`，
+  对外仍是同一个异常类（旧导入路径继续可用）。
+
+### 2. 新增：自有部件拆分 `self_split`
+
+`core/segment_engine/self_split.py`：灰度+饱和度双通道 Canny 边缘、前景内连通域、
+YuNet/肤色几何先验（头/眼带/下巴/腰线/中轴）、肤色/发色/浅色/墨线颜色统计、
+ISNet（或 alpha）前景掩码当画布。输出与 `segment()` 相同的「部件名 → 布尔掩码」，
+并附 `report`（逐部件像素数/连通域数/判定依据、前景归属率、重叠率、耗时、峰值内存）。
+
+**定位是显式可选，默认不启用**：`auto` 仍解析为 `isnet` —— 无权重时 `self_split` 的分层
+比 `semantic_hsv_fallback` 少（见下表），默认链路不该往更差的方向切。
+
+### 3. 遮挡补全：只保留非学习式路径
+
+- 删除 pix2gestalt 适配接口与 `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` /
+  `LIVE2D_AMODAL_LEARNED` 开关；补全只有扩散（Laplace 调和）、Telea、最近邻三条。
+- 内容评分在 boundary / palette / support / texture 四轴之外新增 **edge**（结构延续：
+  洞外圈有描线的地方洞里是否接得上），权重 0.35 / 0.25 / 0.15 / 0.10 / 0.15，
+  同时写 `structure_not_continued` 标签。标定入口新增 `tools/calibrate_content_score.py`。
+
+### 4. 实测对比（同一台机器，`docs/assets/demo_input.png` 600×900，CPU，Python 3.13）
+
+| 后端 | 方法论 | 原始部件 | 导出场次 | 耗时 | 进程峰值 RSS | 有嘴 | 有眼 | 有手 |
+|---|---|---|---|---|---|---|---|---|
+| 旧 SAM2 hiera-small + GroundingDINO tiny（已移除） | 文本提示+框+SAM2 | 42 | 42 | 194s | 2600MB | 否 | 是 | 是 |
+| isnet（默认） | ISNet 前景 + 颜色启发式 | — | 36 | 5.6s | 1327MB | 是 | 是 | 是 |
+| self_split（显式，ISNet 当前景） | 边缘+连通域+几何+颜色 | 13 | 31 | 5.56s | 1350MB | 否 | 是 | 是 |
+| self_split（无权重） | 同上，前景自估 | 12 | 20 | 3.57s | 565MB | 否 | 否 | 是 |
+| KMeans k=12 | 颜色聚类 | — | 12 | 2.57s | 372MB | 否 | 否 | 否 |
+
+`self_split` 的可见像素归属率 98.63%，13 个部件含脚/袜；但它缺嘴，且脸部连通域没有被描线
+断开时不会再分五官 —— 这就是默认仍是 `isnet` 的原因。
+
+### 5. 已知限制（与本节结论一致）
+
+- 分层质量仍是最大短板：`self_split` 不做学习式推理，分不清同色同类的相邻服装。
+- 默认 ISNet 路径的部件边界依赖颜色规则，遮挡与细碎部件仍会出错。
+- 移除 SAM2 后没有「学习式分层」能力组，应用内也没有对应下载项。
 
 ## 未发布 · 2026-12-12 审计首组修复
 
@@ -97,7 +161,8 @@
 
 ### 2. 分层元数据不再被后端重组丢掉
 
-`semantic.py` / `sam2_gd.py` / `l2d_sam.py` 三个后端在导出时手工重组字典，遮挡补全
+`semantic.py` / `sam2_gd.py` / `l2d_sam.py` 三个后端在导出时手工重组字典（后两者已于
+2026-12-15 按产品决定移除，本条为历史记录），遮挡补全
 （`completed_pixels` / `completion_method` / `completion_confidence`）、拆分降级
 （`split_warnings` / `split_limited`）、来源与置信度等字段被漏掉，质量证据到了 PSD
 阶段已经不存在。现在导出字典以 `**info` 打底，公共字段保持原有覆盖优先级。
@@ -145,7 +210,7 @@ AI 生成的人物」横幅因此不会出现。现在工作流在 metadata 标�
 | --- | --- | --- |
 | 眼部细分 | `core/segment_engine/part_split.py` | `split_eye_details` 用 `_side_suffix` 匹配虹膜/睫毛键，兼容 `_left/_right`；虹膜余量写回原键名；睫毛拆出 `eyelash_upper_*` / `eyelash_lower_*` |
 | 层序与眼睑 | `core/segment_engine/composer.py` | `EYELID_SOURCES` 纳入瞳孔/高光子层；`STANDARD_LAYER_ORDER` 补齐 `_L/_R` 后缀的虹膜、瞳孔、高光、睫毛层 |
-| 分层元数据 | `core/segment_engine/semantic.py`、`sam2_gd.py`、`l2d_sam.py` | 导出字典以 `**info` 打底，保留补全/降级/来源/置信度字段 |
+| 分层元数据 | `core/segment_engine/semantic.py`（当时还含已于 2026-12-15 移除的 `sam2_gd.py`、`l2d_sam.py`） | 导出字典以 `**info` 打底，保留补全/降级/来源/置信度字段 |
 | PSD 创建 | `core/psd/creator.py` | 校验 `draw_order` 唯一且完整；按连续组段创建分组，再按绘制顺序 `psd.insert(0, …)` 重排；空组保留在末尾 |
 | PSD 回读 | `core/psd/validator.py` | 直接比对「组段 + 组内叶层顺序」，移除按组权重重排的旧口径；新增根层非组、嵌套组、组可见性、组成员检查 |
 | 工作流契约 | `core/workflow.py` | 层序契约改为直接比较 PSD 叶层顺序与 `draw_order`，新增 `manifest_psd_draw_order_mismatch`；`steps.generate.local_placeholder` 透传 |
@@ -261,7 +326,7 @@ manifest 保持可读；beta.2 生成的作品不需要重新生成。
 转动则在更上层整体带过去。这条「rotation 父 = warp」的边 2026-11-10 已用官方 Core
 逐像素验收过（见 `moc3_pipeline._cross_type_edge`）。
 
-实测（`sam2_gd`，36 层，官方内核逐像素比对）：
+实测（当时的 `sam2_gd` 后端，36 层，官方内核逐像素比对；该后端已于 2026-12-15 移除）：
 
 ```
 bindings: ArmRotation_R rotation ['ParamArmRA']，ShoulderLift_R 的 parent = ArmRotation_R
@@ -340,7 +405,7 @@ FOSSA 的三个 status check 长期红叉，但根因是 **Free 计划 + 内置
 不会得到一份「名字叫 walk、画面只有躯干在晃」的假动作 —— 与 `motion3.py` 文件头
 「参数缺失的组直接跳过」的原则一致。
 
-实测（`sam2_gd`，36 层，同一张立绘）导出目录从 4 个动作变成 6 个：
+实测（当时的 `sam2_gd` 后端，36 层，同一张立绘；该后端已于 2026-12-15 移除）导出目录从 4 个动作变成 6 个：
 `idle / look / nod / talk / walk / wave`；死参数扫描从「46 个里动 24 个」变成
 **「46 个里动 30 个」**，新增可动的正是 `ParamEyeLOpen/ROpen`（探针修正后）
 与 `ParamLegLA/LB/RA/RB`（髋/膝绑定）。仍不动的 16 个全部是「本图没有那份画」：
@@ -1360,9 +1425,10 @@ CI 跑通主链路），那种产物仍必须自报身份。
   rembg 2.0.0 命中 **7 条**、requests 2.32.3 命中 **4 条**、torch 2.0.0 命中 **28 条**、
   transformers 4.30.0 命中 **50 条**。下限全部抬到修复版本（逐条见 `requirements.txt` 注释）。
 - **`transformers` 下限声明的是一个代码跑不起来的版本**：清单写 `transformers>=4.30.0`，
-  而 `core/segment_engine/sam2_gd.py` 明确按 **transformers 5.17.0** 验证
+  而当时的 `core/segment_engine/sam2_gd.py` 明确按 **transformers 5.17.0** 验证
   （`Sam2Model` / `GroundingDino` 走 `getattr(transformers, cls_name)`，4.x 里根本没有这些类）。
   下限抬到 `>=5.17.0` 后既消掉 50 条 CVE，也让声明与代码实际要求一致。
+  **2026-12-15 起该模块与整组 torch/transformers 已从基础清单移除**，本条保留为当时的依据记录。
 
 ### 🟡 支撑版本下限（已声明但从未被任何 CI 验证）
 
@@ -1437,16 +1503,19 @@ CI 跑通主链路），那种产物仍必须自报身份。
   `core/capabilities.py` 的模块文档明确写着「基础包只带零前提主链路所需的轻依赖；
   SAM2/torch、rembg、mediapipe…等重能力**不进包**，由应用内按需下载」，
   `api/services/capability_manager.go` 的 `capabilityPlans` 也已实现 `sam2_gd`
-  组的一键 pip 安装 —— 但清单里同时写着 `torch>=2.14.1`、`torchvision`、
+  组的一键 pip 安装（该组已于 2026-12-15 移除；本条为历史记录）—— 但清单里同时写着 `torch>=2.14.1`、`torchvision`、
   `transformers`、`segment-anything`、`huggingface-hub`，等于**两条路都走了一遍**。
 - **而且装了也用不上**：`core/segment_engine/semantic.py::_resolve_backend` 的 `auto`
   要满足「`HAS_TORCH` **且**找到 SAM 权重」才选 `sam`，而装配脚本只内置 ISNet 权重
   （`models/rembg/isnet-anime.onnx`），桌面端的 `auto` **恒走 `isnet`**。
   实测在无 torch 环境下 `_resolve_backend("auto") == "isnet"`，与有 torch 时行为一致。
+  **2026-12-15 起 `auto` 固定解析为 `isnet`**（SAM 系后端已移除），历史分支描述仅作记录。
 - **代价**：torch 的 win_amd64 wheel 约 119MB（PyPI 实测），解压进 site-packages
   约 400–500MB —— 占 1.4GB 安装包的三分之一左右，换不到任何默认功能。
 - **处置**：把这 5 个包移出 `requirements.desktop.txt`（清单 29 → 24 条），
-  改为应用内「能力」页按需下载。**桌面端默认链路零变化**（本来就是 isnet）。
+  改为应用内「能力」页按需下载（2026-12-15 起能力页只列
+  `rembg` / `mediapipe` / `asr` / `tts` / `diffusion`，torch 组已无对应下载项）。
+  **桌面端默认链路零变化**（本来就是 isnet）。
   同步修正三处互相打架的文档，并把 e2e 验收从「要求 torch 存在」改成
   「断言 torch **不**在包内」（`TORCH_ABSENT_OK`）—— 有它反而说明装配回退了。
 

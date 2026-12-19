@@ -36,6 +36,12 @@ try:
 except ImportError:  # pragma: no cover
     HAS_SCIPY = False
 
+try:
+    import cv2  # type: ignore
+    HAS_CV2 = True
+except ImportError:  # pragma: no cover
+    HAS_CV2 = False
+
 
 class KMeansLayerer:
     """K-means color clustering for Live2D layer separation (v6).
@@ -63,6 +69,61 @@ class KMeansLayerer:
         self.output_dir: Optional[Path] = Path(output_dir) if output_dir else None
 
     # ------------------------------------------------------------------ public
+
+    #: 碎点判据：同一簇内部连通块面积低于阈值即视为碎点，归还给最近的其它簇
+    #: 像素。绝对下限 8px；大图上按画面面积放大到约 0.004% 像素（600×900 时
+    #: 为 21px），避免 4K 立绘上几千个 20px 的噪点仍然各成一簇。
+    SPECK_MIN_AREA_ABS = 8
+    SPECK_MIN_AREA_RATIO = 0.00004
+
+    def _reassign_specks(self, label_map: np.ndarray) -> Tuple[np.ndarray, Dict]:
+        """把每个簇内部的小连通块归还给最近的其它簇像素。
+
+        只改**归属**，不改任何像素的颜色或 alpha：导出时图层像素直接取自源图，
+        所以合成结果逐位不变（有回归测试比对合成图）。返回值第二项是记账，
+        供日志/清单核对归还了多少像素。没有 cv2/scipy 时原样返回。
+        """
+        report: Dict = {"status": "skipped", "reason": "cv2_or_scipy_unavailable",
+                        "speck_pixels": 0, "threshold": 0}
+        if not (HAS_CV2 and HAS_SCIPY):
+            return label_map, report
+        h, w = label_map.shape
+        threshold = max(self.SPECK_MIN_AREA_ABS,
+                        int(self.SPECK_MIN_AREA_RATIO * h * w))
+        report["threshold"] = threshold
+        owned = label_map >= 0
+        if not owned.any():
+            report["reason"] = "no_owned_pixels"
+            return label_map, report
+
+        small = np.zeros((h, w), dtype=bool)
+        for label in np.unique(label_map[owned]):
+            member = (label_map == label).astype(np.uint8)
+            count, comp, stats, _ = cv2.connectedComponentsWithStats(
+                member, 8, cv2.CV_32S)
+            if count <= 2:
+                continue
+            keep = stats[:, cv2.CC_STAT_AREA] >= threshold
+            keep[0] = True  # 0 是「不属于该簇」的背景，不能算碎点
+            small |= (member > 0) & ~keep[comp]
+        report["speck_pixels"] = int(small.sum())
+        if report["speck_pixels"] == 0:
+            report["status"] = "no_specks"
+            return label_map, report
+
+        anchor = owned & ~small
+        if not anchor.any():
+            report["reason"] = "no_anchor_pixels"
+            return label_map, report
+        _, (iy, ix) = ndi.distance_transform_edt(~anchor, return_indices=True)
+        out = label_map.copy()
+        out[small] = label_map[iy[small], ix[small]]
+        report["status"] = "applied"
+        report.pop("reason", None)
+        log.info(
+            f"碎点归还：{report['speck_pixels']}px（阈值 {threshold}px）"
+            f"并入最近的其它簇像素，合成图不变")
+        return out, report
 
     def layer(
         self,
@@ -100,8 +161,11 @@ class KMeansLayerer:
         alpha = img_array[:, :, 3]
         opaque_mask = alpha > self.alpha_threshold
 
-        # Get opaque pixels for clustering
-        rgb_pixels = img_array[opaque_mask][:, :3].astype(np.float64)
+        # Get opaque pixels for clustering。保持 uint8：一张 16MP 立绘有
+        # 约 1200 万不透明像素，先转 float64 就是 288MB 的整幅副本；转成
+        # float64 只在采样/预测的当前分块里做（见 ``_sklearn_kmeans``），
+        # 峰值内存与图片面积解耦成「一块」的量级。
+        rgb_pixels = img_array[:, :, :3][opaque_mask]
 
         if len(rgb_pixels) == 0:
             log.warning("No opaque pixels found in image")
@@ -119,6 +183,14 @@ class KMeansLayerer:
         # Reconstruct label map
         label_map = np.full((h, w), -1, dtype=np.int32)
         label_map[opaque_mask] = labels_flat
+
+        # 碎点归还：K-means 是逐像素颜色聚类，抗锯齿/描线边缘会切出成千上万个
+        # 1~3px 的孤立同色块（实测 12 层 5944px 的一层里就有 2963 个连通块，
+        # 其中 1914 个只有 1 个像素）。这些碎点各自成层时在 Live2D 里是游离
+        # 小点，网格阶段还要给每个像素补一个三顶点微片——上一轮实测 12 层
+        # 10.68 万个三角形里约 9.8 万个来自这些补片。把碎点归还给最近的其它
+        # 簇像素：像素颜色随像素走，合成图逐位不变，只是换了个图层归属。
+        label_map, speck_report = self._reassign_specks(label_map)
 
         # Calculate cluster colors (centers)
         unique_labels = sorted(set(labels_flat.tolist()))
@@ -174,6 +246,7 @@ class KMeansLayerer:
             "guide_path": str(guide_path),
             "layer_count": len(exported_layers),
             "k_clusters": actual_k,
+            "speck_reassign": speck_report,
         }
 
     def layer_to_standard_parts(
@@ -276,8 +349,17 @@ class KMeansLayerer:
 
     # --------------------------------------------------------------- internal
 
+    #: ``predict`` 每次处理的像素数。``sklearn`` 的 ``predict`` 会按整块输入
+    #: 做 ``check_array``，大图上传入全部像素等于再复制一份整幅 float64 数据。
+    #: 分块后单块只占 ``PREDICT_CHUNK * 3 * 8`` 字节（默认约 6MB）。
+    PREDICT_CHUNK = 262_144
+
     def _sklearn_kmeans(self, pixels: np.ndarray, k: int) -> np.ndarray:
-        """Run sklearn KMeans clustering on an ``(N, 3)`` float64 array."""
+        """Run sklearn KMeans clustering on an ``(N, 3)`` array.
+
+        ``pixels`` 可以是 uint8（生产路径）或 float64（旧调用）；
+        拟合与预测都在局部转成 float64，标签与旧实现逐位一致。
+        """
         log.debug(f"Running sklearn KMeans with k={k}, n_pixels={len(pixels)}")
         max_pixels = 100_000
         if len(pixels) > max_pixels:
@@ -285,15 +367,22 @@ class KMeansLayerer:
             # 会采到不同子集，KMeans 标签随之变化 —— 表现为"链路跑通了，但
             # 每次产物不一样"，是最难排查的一类不稳定。
             indices = np.linspace(0, len(pixels) - 1, max_pixels).astype(np.int64)
-            sample_pixels = pixels[indices]
+            sample_pixels = np.asarray(pixels[indices], dtype=np.float64)
         else:
-            sample_pixels = pixels
+            sample_pixels = np.asarray(pixels, dtype=np.float64)
             indices = None
 
         kmeans = SKLearnKMeans(n_clusters=k, random_state=42, n_init=10, max_iter=100)
         kmeans.fit(sample_pixels)
-        labels = kmeans.predict(pixels) if indices is not None else kmeans.labels_
-        return labels.astype(np.int32)
+        if indices is None:
+            return kmeans.labels_.astype(np.int32)
+
+        labels = np.empty(len(pixels), dtype=np.int32)
+        for start in range(0, len(pixels), self.PREDICT_CHUNK):
+            chunk = np.asarray(
+                pixels[start:start + self.PREDICT_CHUNK], dtype=np.float64)
+            labels[start:start + len(chunk)] = kmeans.predict(chunk)
+        return labels
 
     def _simple_quantization(self, pixels: np.ndarray, k: int) -> np.ndarray:
         """Fallback color quantization when sklearn is not available."""

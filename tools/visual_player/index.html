@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pygmalion Studio · 分层 + 骨架 + 运动 测试页</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="player.css" />
+</head>
+<body>
+  <header>
+    <h1>分层 + 骨架绑定 + 运动 <span class="tag">可视化测试</span></h1>
+    <p class="hint">
+      素材与图层由 <code>tools/visual_test_pipeline.py</code> 生成：
+      自生成立绘 → <code>self_split</code> 分层 → 骨架权重 → 本页播放。
+    </p>
+  </header>
+
+  <main>
+    <section class="stage">
+      <div class="canvas-wrap" id="canvas-wrap">
+        <canvas id="stage" width="600" height="900"></canvas>
+        <div id="status" class="status">加载中…</div>
+      </div>
+      <div class="row">
+        <button id="play">暂停</button>
+        <button id="blink">眨眼</button>
+        <label class="field">动作
+          <select id="motion"></select>
+        </label>
+        <label class="field">速度
+          <input id="speed" type="range" min="0.2" max="2" step="0.05" value="1" />
+          <output id="speed-out">1.00×</output>
+        </label>
+        <label class="field">幅度
+          <input id="amp" type="range" min="0" max="2" step="0.05" value="1" />
+          <output id="amp-out">1.00×</output>
+        </label>
+      </div>
+      <div class="row">
+        <label class="check"><input id="skeleton" type="checkbox" checked /> 骨架叠加</label>
+        <label class="check"><input id="grid" type="checkbox" /> 形变网格</label>
+        <label class="check">背景
+          <select id="bg">
+            <option value="checker">棋盘格</option>
+            <option value="white">白底</option>
+            <option value="dark">深底</option>
+            <option value="original">原图（含背景）</option>
+          </select>
+        </label>
+        <button id="reset">重置视角</button>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <h2>图层（<span id="layer-count">0</span>）</h2>
+      <div class="row small">
+        <button data-layers="all">全部显示</button>
+        <button data-layers="none">全部隐藏</button>
+      </div>
+      <ul id="layers" class="layers"></ul>
+      <h2>骨架</h2>
+      <ul id="bones" class="bones"></ul>
+      <p class="note" id="note"></p>
+    </aside>
+  </main>
+
+  <script src="player.js"></script>
+</body>
+</html>

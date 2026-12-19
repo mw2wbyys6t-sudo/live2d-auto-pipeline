@@ -66,7 +66,7 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 | 3. 绑定 | 生成网格、骨骼、变形器与物理参数 | `live2d_builder/` |
 | 4. 交付 | 编译 moc3、生成 PSD、打包模型与预览 | `live2d_builder/exporter/`、`core/psd/` |
 
-分层后端可以替换：K-means 不依赖额外权重，立即可用；ISNet / SAM 语义分层需要模型权重，缺失时自动降级而不是中断整个流程。
+分层后端可以替换：K-means 不依赖额外权重，立即可用；默认的 ISNet 前景 + 颜色启发式需要 ISNet 权重，缺失时降级为颜色启发式（`semantic_hsv_fallback`）而不是中断整个流程；另有仓库自有的 `self_split`（Canny 边缘 + 连通域 + YuNet 几何先验 + 颜色 + 前景掩码）可在显式点名时使用。SAM/SAM2+GroundingDINO 后端已按产品决定移除，传入旧名字会直接得到 `ValueError`，不会被静默换成别的算法。
 
 ## 运行架构
 
@@ -84,7 +84,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 ## 核心功能
 
 - **AI 生图**：默认免费 Pollinations，也可配置 Seedream / 商汤 / OpenAI 兼容接口
-- **自动分层**：K-means 快速分层，或 SAM + ISNet 语义分层
+- **自动分层**：K-means 快速分层，或 ISNet 前景 + 颜色启发式的语义分层（可选自有 `self_split` 部件拆分）
 - **真实 Live2D 导出**：自研 moc3 编译器，输出 `.moc3` + 贴图 + `model3.json`
 - **单页工作台**：生成、分层、预览、导出在同一页完成
 - **模型库**：作品命名、分类、筛选，一个作品可保存多个模型
@@ -100,7 +100,7 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 | 桌面宿主托管 | 可用（自动启停核心、身份与版本校验、退出清理） |
 | 图层编辑与撤销 | 可用（图层顺序、显隐、透明度；像素笔刷历史未接入） |
 | 帮助中心 / 邮件反馈 | 可用（工作台内 `F1` 打开） |
-| 语义分层 | 需下载模型权重，否则自动退回 K-means |
+| 语义分层 | 需 ISNet 权重，缺失时降级为颜色启发式；K-means 无需权重 |
 | 内置语音示例 | 可离线播放（程序合成的原创音频，自然度有限） |
 | 面部捕捉 | 程序与模型齐备，摄像头实测待验证 |
 | LLM 对话 / 语音 | 需自备 API Key |
@@ -121,8 +121,8 @@ Pygmalion Studio.exe（Tauri / Rust 宿主）
 |---|---|---|
 | live2d-py | MIT（Python 包装层）<br>Cubism Core 为 Live2D 专有 | 用官方 Cubism Core 做逐像素验收；moc3 由本项目自行编译，不依赖 Cubism Editor 导出。随包内置的 Core 二进制不属于 MIT 范围，须遵守 Live2D Cubism SDK Release License |
 | pixi-live2d-display | MIT | 借鉴浏览器端 Live2D 播放方式；本项目播放器直接读 `bindings.json` 做逐顶点形变，减少对官方 SDK 的依赖 |
-| See-through / l2d_sam_iter2 | Apache-2.0 | 借鉴部位解析思路，作为可选分层后端；模型缺失时自动降级，不阻塞主链路 |
-| SAM 2 / GroundingDINO | Apache-2.0 | 作为语义分层后端；在其上补了 19 类部位到 52 层的映射、遮挡补全与质量评分 |
+| See-through | Apache-2.0 | 借鉴其「按部位名解析图层」的思路；`l2d_sam_iter2` 后端已于 2026-12-15 按产品决定移除，不再调用也不分发其权重 |
+| SAM 2 / GroundingDINO | Apache-2.0 | 曾作为语义分层后端，2026-12-15 按产品决定移除（代码与权重都不再随包、不再调用）；当时在其上做的 19 类部位到 52 层映射、遮挡补全与质量评分等自有部分保留 |
 | MediaPipe | Apache-2.0 | 借鉴面捕关键点方案；桌面版改用 Rust + YuNet / ONNX，用户无需安装 Python 或 MediaPipe |
 | rembg / ISNet | MIT / 见模型页 | 用于抠图与前景剪影；改为权重直连，避免与 DirectML 版 onnxruntime 冲突 |
 | ComfyUI / Stable Diffusion WebUI | GPL-3.0 / AGPL-3.0 | 仅作为可选本地生图后端，通过 HTTP 调用，不做代码链接 |
@@ -227,7 +227,7 @@ cd desktop && cargo test --lib
 | 提示端口被占用 | 多为已有一个实例在运行，检查托盘图标后重启 |
 | 提示缺少核心组件 | 安装目录不完整，重新运行安装包 |
 | 免费生图失败或很慢 | 免费服务有限流，换用其他引擎或稍后重试 |
-| 分层结果不理想 | 语义分层缺少权重时会退回 K-means，可在设置中配置本地模型 |
+| 分层结果不理想 | 缺 ISNet 权重时会降级为颜色启发式（`semantic_hsv_fallback`）；可在设置中配置本地模型，或显式改用 `self_split` / `kmeans` |
 | 想快速找到操作说明 | 工作台内按 `F1` 打开帮助中心 |
 
 ## 文档
@@ -251,7 +251,7 @@ cd desktop && cargo test --lib
 
 这个项目能跑起来，靠的不是我一个人。
 
-- 感谢 **live2d-py**、**pixi-live2d-display**、**See-through**、**SAM 2**、**GroundingDINO**、**MediaPipe**、**rembg / ISNet** 等开源项目与模型作者，你们的工作构成了这个项目的地基。
+- 感谢 **live2d-py**、**pixi-live2d-display**、**See-through**、**MediaPipe**、**rembg / ISNet** 等开源项目与模型作者，你们的工作构成了这个项目的地基。
 - 感谢 **ComfyUI**、**Stable Diffusion WebUI** 与各类生图模型社区，为本地生图提供了可选路径。
 - 感谢所有提交 issue、帮忙试装安装包、反馈模型效果的朋友；每一条反馈最后都变成了版本记录里的一行。
 - 也感谢每一个愿意用一句话描述自己角色的人 —— 这是这个项目存在的理由。
@@ -318,7 +318,7 @@ python -m core.cli generate "blue-haired catgirl, white background, anime cel sh
 | 3. Rig | Build meshes, bones, deformers and physics parameters | `live2d_builder/` |
 | 4. Deliver | Compile moc3, produce PSD, pack the model and preview | `live2d_builder/exporter/`, `core/psd/` |
 
-Layering backends are interchangeable: K-means needs no extra weights, while ISNet / SAM semantic layering requires model weights and degrades gracefully when they are missing.
+Layering backends are interchangeable: K-means needs no extra weights; the default ISNet foreground + colour heuristics needs the ISNet weights and degrades to colour heuristics (`semantic_hsv_fallback`) instead of stopping the pipeline when they are missing; the repo-owned `self_split` (Canny edges + connected components + YuNet geometric priors + colour + foreground mask) is available when explicitly selected. The SAM/SAM2+GroundingDINO backends were removed by product decision — passing an old name raises `ValueError` instead of silently switching to another algorithm.
 
 ## Runtime Architecture
 
@@ -336,7 +336,7 @@ During development the frontend and backend run separately (Next dev + Go). The 
 ## Core Features
 
 - **AI image generation**: free Pollinations by default; Seedream / SenseTime / OpenAI-compatible endpoints are configurable
-- **Automatic layering**: fast K-means layering, or SAM + ISNet semantic layering
+- **Automatic layering**: fast K-means layering, or ISNet foreground + colour-heuristic semantic layering (with the repo-owned `self_split` splitter as an option)
 - **Real Live2D export**: custom moc3 compiler producing `.moc3` + textures + `model3.json`
 - **Single-page workbench**: generate, layer, preview and export in one place
 - **Model library**: naming, categories and filtering; one work can hold several models
@@ -352,7 +352,7 @@ During development the frontend and backend run separately (Next dev + Go). The 
 | Desktop host supervision | Available (auto start/stop, identity and version checks, exit cleanup) |
 | Layer editing and undo | Available (order, visibility, opacity; pixel brush history not wired yet) |
 | Help centre / email feedback | Available (press `F1` in the workbench) |
-| Semantic layering | Requires model weights; falls back to K-means otherwise |
+| Semantic layering | Needs the ISNet weights; downgrades to colour heuristics when missing. K-means needs no weights |
 | Built-in voice sample | Plays offline (original synthesised audio, limited naturalness) |
 | Face capture | Code and models in place; camera verification pending |
 | LLM chat / voice | Bring your own API key |
@@ -373,8 +373,8 @@ This project builds on the Live2D and AI image open-source ecosystem. Compared w
 |---|---|---|
 | live2d-py | MIT (Python wrapper)<br>Cubism Core is proprietary | Official Cubism Core used for pixel-level acceptance; moc3 is compiled by this project instead of exported from Cubism Editor. The bundled Core binary is outside MIT and requires the Live2D Cubism SDK Release License |
 | pixi-live2d-display | MIT | Browser-side Live2D playback approach; this project's player reads `bindings.json` and deforms vertices directly, reducing reliance on the official SDK |
-| See-through / l2d_sam_iter2 | Apache-2.0 | Part-parsing ideas used as an optional layering backend; degrades automatically when weights are missing |
-| SAM 2 / GroundingDINO | Apache-2.0 | Semantic layering backend, extended with a 19-class to 52-layer mapping, occlusion fill and quality scoring |
+| See-through | Apache-2.0 | Part-parsing ideas (naming layers after body parts); the `l2d_sam_iter2` backend was removed by product decision on 2026-12-15 — neither called nor shipped |
+| SAM 2 / GroundingDINO | Apache-2.0 | Former semantic layering backend, removed by product decision on 2026-12-15 (code and weights no longer called or shipped); the repo-owned 19-class to 52-layer mapping, occlusion fill and quality scoring remain |
 | MediaPipe | Apache-2.0 | Face-tracking landmark approach; the desktop build uses Rust + YuNet / ONNX so users need no Python or MediaPipe |
 | rembg / ISNet | MIT / see model page | Matting and foreground silhouette; weights are loaded directly to avoid conflicts with the DirectML onnxruntime |
 | ComfyUI / Stable Diffusion WebUI | GPL-3.0 / AGPL-3.0 | Optional local generation backends called over HTTP, with no code linking |
@@ -504,7 +504,7 @@ The repository ships both GitHub Actions and CircleCI configurations covering Py
 
 This project does not run on one person alone.
 
-- Thanks to **live2d-py**, **pixi-live2d-display**, **See-through**, **SAM 2**, **GroundingDINO**, **MediaPipe**, **rembg / ISNet** and the model authors behind them — your work is the foundation of this project.
+- Thanks to **live2d-py**, **pixi-live2d-display**, **See-through**, **MediaPipe**, **rembg / ISNet** and the model authors behind them — your work is the foundation of this project.
 - Thanks to **ComfyUI**, **Stable Diffusion WebUI** and the generation-model communities for providing optional local paths.
 - Thanks to everyone who filed issues, test-installed the package or reported model quality; every piece of feedback ended up as a line in the version history.
 - And thanks to everyone willing to describe their own character in a single sentence — that is the reason this project exists.
@@ -574,7 +574,7 @@ python -m core.cli generate "青髪の猫耳少女、白背景、アニメ調セ
 | 3. リギング | メッシュ、ボーン、デフォーマ、物理パラメータを生成 | `live2d_builder/` |
 | 4. 納品 | moc3 のコンパイル、PSD 生成、モデルとプレビューの梱包 | `live2d_builder/exporter/`、`core/psd/` |
 
-レイヤー分割のバックエンドは差し替え可能です。K-means は追加の重みが不要ですぐ使え、ISNet / SAM のセマンティック分割はモデルの重みが必要で、無い場合は全体を止めずに自動で縮退します。
+レイヤー分割のバックエンドは差し替え可能です。K-means は追加の重みが不要ですぐ使えます。既定の ISNet 前景 + 色ヒューリスティックは ISNet の重みが必要で、無い場合は全体を止めずに色ヒューリスティック（`semantic_hsv_fallback`）へ縮退します。リポジトリ自前の `self_split`（Canny エッジ + 連結成分 + YuNet 幾何プライア + 色 + 前景マスク）は明示的に指定した場合のみ使います。SAM/SAM2+GroundingDINO バックエンドは製品判断で削除済みで、旧名を渡すと `ValueError` になります。
 
 ## 実行アーキテクチャ
 
@@ -592,7 +592,7 @@ Pygmalion Studio.exe（Tauri / Rust ホスト）
 ## 主な機能
 
 - **AI 画像生成**：既定は無料の Pollinations。Seedream / SenseTime / OpenAI 互換 API も設定可能
-- **自動レイヤー分割**：高速な K-means、または SAM + ISNet のセマンティック分割
+- **自動レイヤー分割**：高速な K-means、または ISNet 前景 + 色ヒューリスティックのセマンティック分割（自前の `self_split` も選択可）
 - **本物の Live2D 書き出し**：自作 moc3 コンパイラで `.moc3` + テクスチャ + `model3.json` を出力
 - **シングルページ作業台**：生成・レイヤー・プレビュー・書き出しを 1 画面で完結
 - **モデルライブラリ**：作品の命名、分類、絞り込み。1 作品に複数モデルを保存可能
@@ -608,7 +608,7 @@ Pygmalion Studio.exe（Tauri / Rust ホスト）
 | デスクトップホスト管理 | 利用可能（コアの自動起動と停止、同一性とバージョンの検証、終了時の整理） |
 | レイヤー編集と取り消し | 利用可能（順序、表示、不透明度。ピクセルブラシの履歴は未接続） |
 | ヘルプセンター / メールフィードバック | 利用可能（作業台で `F1`） |
-| セマンティック分割 | モデルの重みが必要。無い場合は K-means に自動で戻る |
+| セマンティック分割 | ISNet の重みが必要。無い場合は色ヒューリスティックへ縮退。K-means は重み不要 |
 | 内蔵音声サンプル | オフライン再生可（プログラム合成のオリジナル音声、自然さは限定的） |
 | 顔キャプチャ | プログラムとモデルは揃っているが、カメラでの実機検証は未完了 |
 | LLM 対話 / 音声 | API キーを自身で用意 |
@@ -629,8 +629,8 @@ Pygmalion Studio.exe（Tauri / Rust ホスト）
 |---|---|---|
 | live2d-py | MIT（Python ラッパー）<br>Cubism Core は Live2D の専有 | 公式 Cubism Core でピクセル単位の検証を実施。moc3 は Cubism Editor を使わず本プロジェクトでコンパイル。同梱の Core バイナリは MIT の対象外で、Live2D Cubism SDK Release License に従う必要があります |
 | pixi-live2d-display | MIT | ブラウザ側の Live2D 再生方法を参考。本プロジェクトのプレイヤーは `bindings.json` を直接読み頂点ごとに変形するため、公式 SDK への依存を減らしています |
-| See-through / l2d_sam_iter2 | Apache-2.0 | パーツ解析の考え方を参考に、任意のレイヤー分割バックエンドとして利用。重みが無い場合は自動で縮退し、主経路を止めません |
-| SAM 2 / GroundingDINO | Apache-2.0 | セマンティック分割のバックエンド。19 分類から 52 レイヤーへの対応付け、遮蔽補完、品質スコアを追加 |
+| See-through | Apache-2.0 | パーツ名でレイヤーを解析する考え方を参考。`l2d_sam_iter2` バックエンドは 2026-12-15 の製品判断で削除済み（呼び出しも重みの同梱もなし） |
+| SAM 2 / GroundingDINO | Apache-2.0 | かつてのセマンティック分割バックエンド。2026-12-15 の製品判断で削除（コードと重みは呼び出しも同梱もなし）。19 分類から 52 レイヤーへの対応付け、遮蔽補完、品質スコアなど自前部分は維持 |
 | MediaPipe | Apache-2.0 | 顔ランドマーク方式を参考。デスクトップ版は Rust + YuNet / ONNX に置き換え、Python や MediaPipe の導入が不要 |
 | rembg / ISNet | MIT / モデルページ参照 | 切り抜きと前景シルエットに使用。重みを直接読み込み、DirectML 版 onnxruntime との競合を回避 |
 | ComfyUI / Stable Diffusion WebUI | GPL-3.0 / AGPL-3.0 | 任意のローカル生成バックエンドとして HTTP 経由で呼び出し、コードリンクはしません |
@@ -760,7 +760,7 @@ cd desktop && cargo test --lib
 
 このプロジェクトは一人で動いているわけではありません。
 
-- **live2d-py**、**pixi-live2d-display**、**See-through**、**SAM 2**、**GroundingDINO**、**MediaPipe**、**rembg / ISNet** など、オープンソースプロジェクトとモデル作者の皆様に感謝します。あなた方の成果がこのプロジェクトの土台です。
+- **live2d-py**、**pixi-live2d-display**、**See-through**、**MediaPipe**、**rembg / ISNet** など、オープンソースプロジェクトとモデル作者の皆様に感謝します。あなた方の成果がこのプロジェクトの土台です。
 - **ComfyUI**、**Stable Diffusion WebUI**、各種生成モデルコミュニティに感謝します。ローカル生成の選択肢を提供してくれています。
 - issue を立ててくださった方、インストーラーの試用に協力してくださった方、モデルの品質を報告してくださった方に感謝します。フィードバックはすべてバージョン履歴の一行になりました。
 - そして、自分のキャラクターを一文で説明してくれるすべての方に感謝します。それがこのプロジェクトの存在理由です。

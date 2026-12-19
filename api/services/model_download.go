@@ -30,17 +30,11 @@ type OptionalComponent struct {
 }
 
 // optionalRegistry 重模型清单。URL 为官方源；哈希在发布前由构建脚本核实回填。
-var optionalRegistry = []OptionalComponent{
-	{
-		Name:        "sam2-hiera-small",
-		URL:         "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2_hiera_small.pt",
-		SHA256:      "",
-		RelPath:     "sam2/sam2_hiera_small.pt",
-		SizeHintMB:  178,
-		Note:        "SAM2 语义分割（高精度分层，需另装 torch/torchvision）",
-		RequiresPkg: "torch,torchvision,transformers",
-	},
-}
+//
+// 当前清单留空：重型学习式分层后端已移除，分层只走 ISNet / 自有颜色与语义
+// 启发式，权重随包内置，没有需要应用内额外下载的重模型。
+// 下载器机制（断点续传 / SHA256 / 取消，ADR-010）保留，将来加条目即可复用。
+var optionalRegistry = []OptionalComponent{}
 
 // DownloadState 单个组件的下载状态（前端轮询展示）。
 type DownloadState struct {

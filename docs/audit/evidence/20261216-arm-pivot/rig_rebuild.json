@@ -1,0 +1,146 @@
+{
+  "visual_test_20261215": [
+    {
+      "motion": "idle",
+      "rc": 0,
+      "layers": 38,
+      "split_identical": true,
+      "max_crack": 0.663,
+      "max_jitter": 0.051,
+      "coverage": 1.0,
+      "unbound": 0,
+      "row_sum": [
+        1.0,
+        1.0
+      ],
+      "new_transparent": 0,
+      "follow": {
+        "arm_upper_L": 0.0,
+        "arm_upper_R": 0.0,
+        "thigh_L": 0.0,
+        "thigh_R": 0.0
+      },
+      "passed": true,
+      "seams": {
+        "neck": 0.349,
+        "chest": null,
+        "waist": null,
+        "shoulder_L": 0.589,
+        "shoulder_R": 0.494,
+        "elbow_L": 0.663,
+        "elbow_R": 0.355,
+        "hip_L": 0.286,
+        "hip_R": 0.328,
+        "knee_L": 0.378,
+        "knee_R": 0.383
+      }
+    },
+    {
+      "motion": "dance",
+      "rc": 0,
+      "layers": 38,
+      "split_identical": true,
+      "max_crack": 0.918,
+      "max_jitter": 0.069,
+      "coverage": 1.0,
+      "unbound": 0,
+      "row_sum": [
+        1.0,
+        1.0
+      ],
+      "new_transparent": 0,
+      "follow": {
+        "arm_upper_L": 0.0,
+        "arm_upper_R": 0.0,
+        "thigh_L": 0.0,
+        "thigh_R": 0.0
+      },
+      "passed": true,
+      "seams": {
+        "neck": 0.432,
+        "chest": null,
+        "waist": null,
+        "shoulder_L": 0.918,
+        "shoulder_R": 0.712,
+        "elbow_L": 0.884,
+        "elbow_R": 0.484,
+        "hip_L": 0.53,
+        "hip_R": 0.464,
+        "knee_L": 0.728,
+        "knee_R": 0.707
+      }
+    }
+  ],
+  "visual_test_gen_20261215": [
+    {
+      "motion": "idle",
+      "rc": 0,
+      "layers": 33,
+      "split_identical": true,
+      "max_crack": 0.868,
+      "max_jitter": 0.049,
+      "coverage": 1.0,
+      "unbound": 0,
+      "row_sum": [
+        1.0,
+        1.0
+      ],
+      "new_transparent": 0,
+      "follow": {
+        "arm_upper_L": 0.0,
+        "arm_upper_R": 0.0,
+        "thigh_L": 0.0,
+        "thigh_R": 0.0
+      },
+      "passed": true,
+      "seams": {
+        "neck": 0.455,
+        "chest": null,
+        "waist": null,
+        "shoulder_L": 0.868,
+        "shoulder_R": 0.479,
+        "elbow_L": 0.05,
+        "elbow_R": 0.125,
+        "hip_L": 0.39,
+        "hip_R": 0.405,
+        "knee_L": 0.383,
+        "knee_R": 0.381
+      }
+    },
+    {
+      "motion": "dance",
+      "rc": 0,
+      "layers": 33,
+      "split_identical": true,
+      "max_crack": 0.967,
+      "max_jitter": 0.073,
+      "coverage": 1.0,
+      "unbound": 0,
+      "row_sum": [
+        1.0,
+        1.0
+      ],
+      "new_transparent": 0,
+      "follow": {
+        "arm_upper_L": 0.0,
+        "arm_upper_R": 0.0,
+        "thigh_L": 0.0,
+        "thigh_R": 0.0
+      },
+      "passed": true,
+      "seams": {
+        "neck": 0.904,
+        "chest": null,
+        "waist": null,
+        "shoulder_L": 0.967,
+        "shoulder_R": 0.583,
+        "elbow_L": 0.092,
+        "elbow_R": 0.139,
+        "hip_L": 0.859,
+        "hip_R": 0.951,
+        "knee_L": 0.806,
+        "knee_R": 0.774
+      }
+    }
+  ]
+}

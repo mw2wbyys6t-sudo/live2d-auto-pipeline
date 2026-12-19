@@ -166,6 +166,9 @@
 | AUD-012 | 播放器 | 全纹理失败仍返回 | P2 | 空画布无明确加载失败 | S，loadModel3 | 零层失败、部分降级提示 |
 | AUD-013 | PSD 合成 | composite alpha 合成差异，已修复并待宿主验收 | P1 | 回读merged图曾出现不透明alpha，背景比较易误判 | T，最新psd_audit_metrics.json | 强制merged alpha后复测逐层及merged透明度 |
 | AUD-014 | custom_model 接入层 | 单通道预处理广播越界、masks 通道索引静默、空部件静默放行，已修复 | P1 | 自定义分层模型契约失真或被 K-means 静默降级 | S/T，合成输入 14 项回归通过 | C=1 归一化裁通道、masks 清单校验+越界报错、过滤后空结果抛 ModelUnavailable |
+| AUD-015 | 网格三角化 | 多连通域被跨空隙桥接，已修复 | P1 | 透明区被大三角形覆盖、长宽比异常、权重跨空隙插值 | S/T，合成与真实图层对拍 | 按连通域补点、跨连通域三角形过滤 |
+| AUD-016 | 蒙皮权重 | 非有限顶点得到全 0 权重，已修复 | P1 | 顶点不属于任何骨骼却不报错 | S/T，NaN/Inf 与随机网格回归 | 非有限顶点退回 assigned=1，向量化保持契约 |
+| AUD-017 | 分层降级路径 | 推理 OOM 被当作无模型静默降级，已修复 | P1 | 大图得到坏分层且只留 warning | S/T，OOM 重试与失败传播回归 | 降采样有界重试、降级原因结构化留痕 |
 
 ## AUD-001 · P0 · PSD 创建失败被转换为成功
 
@@ -208,6 +211,11 @@
 ## AUD-004 · P1 · 学习式遮挡重建缺失且置信度未校准
 
 2026-12-19 Round 7 更新（C）：`core/segment_engine/layer_manifest.py` 已补齐 `LayerEntry.completion_info` 并在 `build_manifest()` / `to_dict()` 透传（含 `boundary_rgb_mae`、`is_learned`、`filled_pixels`、`quality_note`），`core/workflow.py` 记录 `amodal_completed_count` 与 `completion_info_count`（`test_manifest_preserves_completion_info` 通过）。`_inpaint_pix2gestalt` 学习式权重推理仍未接入（D）。
+
+2026-12-15 增量（二）：学习式接入点、开关与降级已落地。`AmodalCompleter.set_learned_backend(adapter)` 注入适配器，或 `LIVE2D_AMODAL_ADAPTER=pkg.module:factory`（工厂 `factory(device, checkpoint)`）+ `LIVE2D_PIX2GESTALT_CKPT`；`LIVE2D_AMODAL_LEARNED=off`/`learned_backend="off"` 关闭。不可用或推理失败一律返回 `None` 落回扩散/Telea，并把 `{configured, used, reason}` 写进 `last_evidence["learned_backend"]`（`disabled_by_config`/`adapter_not_configured`/`checkpoint_missing`/`adapter_import_failed`/`inference_failed`/`adapter_returned_none`）。回归 4 项在 `core/segment_engine/test_amodal_evidence.py`。内容评分阈值已标定为 0.45（见 AUD-019）。**真实 pix2gestalt 推理仍未做**：官方权重 `cvlab/pix2gestalt-weights` 为 CC-BY-NC-4.0（禁止商用）且不在许可清单内，按边界不下载/不入库/不改清单，需要许可决策后才能接真实权重。状态仍为 C（接口与降级 A，真实学习式重建 D）。
+
+2026-12-15 增量：方法先验与内容评分已分开。`AmodalCompleter.content_evidence` 记录洞面积、边界连续性、调色板一致性与综合内容评分（`last_evidence`），Composer 与 `layer_manifest` 分别写出 `completion_content_score`/`completion_boundary_score`/`completion_hole_pixels`，方法先验 `completion_confidence` 语义不变。内容评分只作证据与低分警告（阈值见 AUD-019），未改 `quality_ready` 口径。以下为原始记录。
+
 
 - 文件与函数为 `core/segment_engine/amodal.py:93` 的 `AmodalCompleter.complete`、第 190 行 `_diffusion_fill`、第 255 行 `_inpaint_pix2gestalt`。
 - 证据为第 274–283 行默认模型为空且加载仅占位，第 166–171 行选择 Laplace 或 Telea，第 197–200 行明确 Laplace 邻域均值算法，第 59–65 行为固定方法置信度。
@@ -350,6 +358,7 @@
 - force recomposite 的 RGB 差异应结合 alpha 与背景比较。逐层 RGBA 精确与合成图透明度各自单独验收，不以 RGB 单通道结果宣告透明合成通过。
 - 两层半透明小样 RGBA MAE=0。Photoshop/Cubism 宿主回读尚待验证。
 - psd-tools 1.21.0 的 `_merged_alpha` 为私有 API，存在版本兼容风险。
+- 2026-12-15 增量：环境侧 `psd-tools` 1.28.0 已从官方源装上（`mirrors.volces.com` 最高 1.18.0），仓库下限 `>=1.26.0` 无需修改。装上 1.28.0 后 `core/psd/test_edited_psd.py::test_edited_psd_roundtrip` 仍失败 `assert 255 == 0`，根因不是版本过低：psd-tools ≥1.26 的 `composite()` 默认返回文件里存好的**合并预览**（写入时 alpha 被压平成 255），`composite(force=True)` 才会按图层重新合成。测试改为 `force=True` 并补 alpha 0/128/200 与 RGB 断言，`pytest core/psd -q` → 2 passed。残留风险：合并预览的 alpha 压平来自 psd-tools 写入行为，图层数据与 Photoshop/Cubism 回读不受影响，但缩略图可能丢透明背景；本轮未改 `creator.py`，需要时另行评估。
 - 人工回滚仅反向 `core/psd/creator.py` 中新增的这一行，并复跑 PSD roundtrip；反向后会恢复原 merged alpha 行为，本轮未执行回滚。
 - 状态为已实现，库回读验证通过，宿主待测。证据等级 S、T。
 
@@ -361,3 +370,123 @@
 - 未触碰 `api/` Go 桥与既有未提交改动归属。
 - 验收为 `python -m pytest core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py -v` 14 项通过（含 C=3、BGR、多通道 masks、label_map 混合过滤回归），`python -m pytest core -q` 全量 16 通过，退出码 0。真实 ONNX 权重与宿主端到端仍待验证。
 - 状态为已实现待完整验证（B）。证据等级 S、T。
+
+## AUD-015 · P1 · 多连通域图层被跨空隙三角形桥接（已修复）
+
+- 文件与函数为 `live2d_builder/mesh/generator.py` 的 `MeshGenerator._contour_polylines`、`_subdivide_boundary`、`_build_delaunay`。
+- 证据：修复前 `_sample_contour` 把所有连通域的轮廓拉平成一个列表，`_subdivide_boundary` 把上一块末点接到下一块首点，沿空隙插出假顶点；Delaunay 再用这些顶点连出跨空隙三角形。两块 60×60 掩码实测空隙里多出 4 个顶点、12 条跨界三角形，透明区被覆盖 10912px，最大长宽比 48.4（阈值 20）。
+- 修复：轮廓按连通域分别返回并逐条补点；`_build_delaunay` 用 `cv2.connectedComponents` 给顶点标连通域，顶点分属不同连通域的三角形直接丢弃。
+- 验收：同输入透明区覆盖 10912→0px、最大长宽比 48.4→0.92、可见像素未覆盖仍为 0。真实样例 `docs/assets/layer_000.png` 透明区误覆盖 171425→64695px、最大长宽比 21529→16.61；`layer_008.png` 214409→3809px、1190→6.96。回归见 `live2d_builder/mesh/test_mesh_quality.py`。
+- 状态 A（限所列合成与三个真实图层样例）；真实角色整模与 Cubism 宿主视觉验收仍待补。证据等级 S、T。
+
+## AUD-016 · P1 · 非有限网格顶点得到全 0 蒙皮权重（已修复）
+
+- 文件与函数为 `live2d_builder/mesh/generator.py` 的 `MeshGenerator.compute_bone_weights`。
+- 证据：顶点坐标为 NaN/Inf 时距离为 NaN，倒数分配的总和被判为非法，整行权重保持 0，破坏「每行和为 1」契约且不报错。复现输入 `[[NaN,10],[5,5],[20,20]]` 修复前首行 `[0.0, 0.0]`。
+- 修复：距离与分配改为向量化计算，非有限顶点退回 assigned 骨骼独占（权重 1.0），其余语义（枢轴重合平均分配、父骨骼缺席）不变。
+- 验收：同输入首行 `[1.0, 0.0]`、所有行和为 1；400 顶点随机网格与旧逐顶点实现最大差 2.2e-16；5000 顶点耗时 0.0084s→0.0017s。回归见 `live2d_builder/bones/test_bone_weights.py`。
+- 状态 A（限权重函数契约与等价性）；真实导出与宿主变形验收另计。证据等级 S、T。
+
+## AUD-017 · P1 · 分层后端 OOM 被当作「无模型」静默降级（已修复）
+
+- 文件与函数为 `core/segment_engine/semantic.py` 的 `SemanticSegmenter.segment`、`_segment_isnet`、`_segment_sam`、`_segment_rembg`、`_run_backend_with_oom_retry`。
+- 证据：后端推理的 `except Exception` 把 `MemoryError` 一并吞掉并返回空掩码，随后静默走 HSV 颜色启发式；日志只有 warning，调用方与清单无法区分「缺权重」与「推理爆内存」。
+- 修复：`MemoryError` 单独传播，按 0.5/0.25 比例降采样重试并最近邻放大掩码；重试成功记录 `oom_retry` 与比例，全部失败抛出 `MemoryError`。缺权重、推理异常、无掩码、分类失败分别记录 `model_unavailable`/`backend_error`/`no_masks`/`classify_error`，`layer()` 返回值新增 `degradation`。
+- 验收：合成 64×48 输入首轮 OOM、半分辨率成功的用例得到原尺寸掩码与 `oom_retry`；始终 OOM 时抛 `MemoryError`；通用异常仍降级但保留原因。回归见 `core/segment_engine/test_semantic_degradation.py`。
+- 状态 A（限合成输入与接口契约）；真实大图与 GPU 显存耗尽场景待验。证据等级 S、T。
+
+## 2026-12-15 · 大图 K-means 峰值内存
+
+- 文件与函数为 `core/segment_engine/kmeans.py` 的 `KMeansLayerer.layer`、`_sklearn_kmeans`。
+- 变更：不透明像素保持 uint8，仅在采样与 `predict` 分块（`PREDICT_CHUNK=262144`）内转 float64；标签与旧全量实现逐位一致。
+- 验收：1500×2600（3.9MP）合成 RGBA、k=12，`tracemalloc` 峰值 171.7MB→93.0MB（-46%），层数同为 12，耗时 7.85s→7.68s；300k 像素标签与旧实现完全一致。回归见 `core/segment_engine/test_kmeans_memory.py`。
+- 状态 A（限该合成尺寸与内存口径）；16MP 真实立绘与宿主内存峰值待补。证据等级 S、T。
+
+## AUD-018 · P1 · KMeans 碎点导致网格碎片化与极端细长三角形（已修复）
+
+- 文件与函数为 `core/segment_engine/kmeans.py` 的 `KMeansLayerer.layer`/`_reassign_specks`，`live2d_builder/mesh/generator.py` 的 `complete_coverage`/`_patch_gaps`/`_fan_patch`/`_local_patch`/`_drop_needles`/`_split_slivers`/`_compact`。
+- 证据：K-means 逐像素聚类沿抗锯齿边切出大量 1~3px 孤立块（600×900 样例单层 5944px 有 2963 个连通块，其中 1914 个仅 1 像素）。每个碎点像素需要一个三顶点微片，12 层 106838 个三角形里约 9.8 万个是微片；最大长宽比 374.2（细线上实测 154px 长、0.01px 高的针状三角形，另一路复现到 2829）。
+- 修复：① 碎点归还——簇内面积 < max(8px, 0.004% 画布) 的连通块改归最近的其它簇像素（距离变换取最近锚点），只改归属、像素颜色与 alpha 不动，合成图逐位不变；② 缺口按连通块补——近凸块用凸包扇形、大凹陷块做局部 Delaunay、只有 1~2px 碎片才逐像素微片，补片压到已覆盖不透明像素时退回微片（避免重复绘制加重半透明边）；③ 针状三角形（高度 < 0.5px）剔除后补微片；④ 长宽比 > 30 且最长边 > 8px 的三角形做红绿细分（顶点落在原边上，覆盖并集不变，共享边两侧同时劈开，无 T 形接缝）；⑤ 压掉未引用顶点。
+- 验收（同一输入同一脚本，`git archive HEAD` 为改动前）：三角形 106838→37163（-65.2%）、顶点 304741→50719（-83.4%）、最大长宽比 374.2→29.93、长宽比 > 30 的三角形 21→0、可见像素未覆盖 0→0、透明区误覆盖 307489→304850px、合成图逐位一致（12 层，max diff 0）。耗时：冷启动波动 2.6~6.5s（分层）/8.6~12.2s（网格），预热对照碎点归还本身约 0.05~0.2s，网格总耗时与改动前同量级。
+- 回归：`live2d_builder/mesh/test_mesh_quality.py`（1px 细线、孤立 16×16 块扇形补、分离岛）、`core/segment_engine/test_kmeans_despeckle.py`（只改归属、合成逐位一致）。
+- 状态 A（限该真实样例与合成用例）；真实角色整模、Cubism 宿主变形验收另计。证据等级 S、T。
+
+## AUD-019 · P1 · 补全内容评分边界分算法有偏且阈值未标定（已修复）
+
+- 文件与函数为 `core/segment_engine/amodal.py` 的 `content_evidence`（边界分），`core/segment_engine/layer_manifest.py` 的 `CONTENT_SCORE_WARN_THRESHOLD`。
+- 证据：原边界分比较"洞内圈均值 vs 洞外圈均值"，渐变或两色交界处即使补画完全正确也差很多，标定集里真值补画只有 0.798 分；阈值 0.35 从未标定。
+- 修复：边界分改为每个洞边像素与其 3×3 紧邻可见像素比色差、取中位数（真值补画 0.860、Telea 0.853、未补 0.155、噪声 0.165），阈值按 298 个有真值样本标定为 0.45。
+- 标定数据：12 张真实图层（最大连通块挖 28/64px 方洞）× 6 种补画 + 3 类合成图 × 2 种洞大小 × 6 种补画；洞内 MAE ≤ 24 记可用、> 48 记错。0.45 时未补 54/54 与噪声 56/56 全部判低分；可用 118 个误报 5 个（4.2%）；错误 150 个漏报 38 个（25.3%），其中 25 个是最近邻填充（局部连续但语义错，纯局部指标识别不了，属已知边界）。剔除最近邻：错误 125 漏报 13（10.4%）、可用 96 误报 5（5.2%）。旧阈值 0.35 同集漏报 73/150。
+- 只写警告，不改 `quality_ready` 口径。回归 `test_content_score_threshold_is_calibrated`。
+- 状态 A（限标定集）；真实遮挡补全的语义正确性仍无标注样本，需人工评估。证据等级 S、T。
+
+## AUD-020 · P1 · 分层依赖 SAM2+GroundingDINO 与学习式遮挡补全（已按产品决定移除，自有方案接管）
+
+- 决策：分层不再使用 SAM/SAM2+GroundingDINO，也不接 pix2gestalt；默认只保留 KMeans + ISNet/自有颜色与语义分层，遮挡补全保留自有扩散/Telea + 内容评分。
+- 移除范围（代码入口，全部已删）：`core/segment_engine/sam2_gd.py`、`core/segment_engine/l2d_sam.py`；`SemanticSegmenter` 的 `sam2_gd`/`l2d_sam`/`l2d_sam_iter2`/`sam` 分支与 `_load_sam`/`_segment_sam`/`_find_sam_checkpoint`/`_sam2_gd_available`；`amodal.py` 的 pix2gestalt 适配（`set_learned_backend`/`LIVE2D_AMODAL_ADAPTER`/`LIVE2D_PIX2GESTALT_CKPT`/`LIVE2D_AMODAL_LEARNED`）；Go `capabilityPlans` 与 `optionalRegistry` 的 SAM 项（后者现为空清单，下载器机制保留）；`core/capabilities.py` 的 `sam2_gd` 能力组；`install_models.py`/`install.py`/`requirements*.txt` 的 torch/transformers/segment-anything 安装项（CLIP/扩散仍在用的行保留）；`scripts/build_portable.py` 的 HF 权重打包；`scripts/download_models.py --model sam`；`tools/tune_sam2_gd.py`、`tools/verify_sam2_gd.py`。
+- 误用防护：`ModelUnavailable` 迁到 `core/segment_engine/errors.py`；传入已退役后端名抛 `ValueError("…已移除…")`，不再静默跑颜色启发式。旧方法名（`sam2_groundingdino`/`l2d_sam*`）不再登记进 manifest 来源映射，按「纯颜色兜底」保守处理。API 边界（`_validate_engine_request`）对退役后端直接返回 400 并列出可用后端，避免落到工作流里变成 500。
+- 自有替代：新增 `core/segment_engine/self_split.py`（Canny 灰度+饱和度双通道边缘 → 前景内连通域 → YuNet 眼/嘴锚点的几何先验 → 肤色/发色/浅色/墨线四类颜色判据 → ISNet/alpha 前景画布；边缘带像素按最近邻归属补回）。后端名 `self_split`，方法名按前景来源分 `self_split_fg_gated` / `self_split_color`。
+- 对比实测（`docs/assets/demo_input.png` 600×900，CPU，Python 3.13，同一台机器）：旧 SAM2 hiera-small + GroundingDINO tiny = 42 部件 / 194.3s / 峰值 RSS 2589MB / 未检出嘴；isnet（默认，前景+颜色）= 36 层 / 5.6s / 1327MB / 有嘴有眼；self_split（ISNet 当前景）= 13 原始部件 → 31 层 / 5.56s / 1350MB / 归属率 98.63% / 有眼无嘴；self_split（无权重）= 12 部件 → 20 层 / 3.57s / 565MB；KMeans k=12 = 12 层 / 2.57s / 372MB。
+- 结论与取舍：`self_split` 比旧 SAM2 路径快 35 倍、峰值内存降 48%，但部件数少、缺嘴，且在无权重场景下不如既有 `semantic_hsv_fallback`（35 层、含眼嘴）完整，因此 `auto` 仍固定走 ISNet 路径，`self_split` 只作显式可选后端；这条取舍写进代码注释与运行说明。
+- 遮挡补全：`content_evidence` 由两轴扩到五轴（边界 / 调色板 / 邻域支撑 / 纹理保持 / 结构延续），并输出 `semantic_flags`（`extrapolated_support`、`texture_flattened`、`structure_not_continued`、`palette_drift`、`boundary_discontinuity`）；清单新增 `completion_support_score`/`completion_texture_score`/`completion_semantic_flags`，对语义风险单独写警告。
+- 标定（156 样本，可复现脚本 `tools/calibrate_content_score.py`）：阈值 0.45→**0.65**。0.65 时可用 92 个误报 0（0%）、错误 59 个漏报 12（20.3%）；同集 0.45 漏报 46/59（78%），0.72 起出现误报（2/92）。残留漏报是「洞内真值本身有渐变/阴影而补画给平滑过渡」——所有局部证据都自洽，属指标真实边界。
+- 回归：`core/segment_engine/test_self_split.py`（5 项）、`test_amodal_evidence.py`（8 项，含纹理抹平与邻域外推两项新用例）通过；主回归 88 passed + 4 subtests。
+- 状态 A（限上述样例与合成用例）；Windows/Cubism 宿主、真实角色整模与 4K 画布未验。证据等级 S、T。
+
+## AUD-024 · P1 · 分层在"自生成干净素材"上的四处判定错误 + 脸层挖洞（已修复，残留见状态）
+
+- 文件与函数：`core/segment_engine/self_split.py`（`_assign_part` 手臂/嘴/眉/鼻四处判据、`_Geometry.in_brow_band`）、`core/segment_engine/composer.py`（`_fill_holes`，`FACE_PARTS` 导出前调用）；新增 `tools/visual_test_assets.py`、`tools/visual_rig.py`、`tools/visual_test_pipeline.py`、`tools/visual_player/*`。
+- 发现方式：为"分层 + 骨骼绑定 + 运动"可视化测试自生成一张可分层立绘（15 个部件真值），用 `self_split` / `isnet`(HSV 兜底) / `kmeans` 跑通并逐层核对。
+- 四处判定错误（都在这套真值已知的素材上复现）：
+  1. **细长肤色块被判成手**（判据只有"面积小 + 偏离中线"）→ 38×80 的上臂被并进 `hands`（hands 11852px / arms 725px），绑定后手臂驱不动。补"纵向细长不算手"。
+  2. **彩色的嘴被判成鼻子**（嘴判据只认墨线）→ `mouth` 层缺失、嘴 213px 变 `nose`。放宽为"嘴带内 + 面积 < 脸框 2% + 暖色"。
+  3. **眉毛被并进眼睛**（眼带 ±0.75 眼间距 覆盖了眉带，且眉判据排在眼带之后）→ 眉毛层只剩眼线一行（27px、precision 0）。改为眉带（0.2~0.75 眼间距 + 横向细长）先判、眼带后退。
+  4. **发色块被判成鼻子** → 额头刘海横带被命名 `nose` 且在 face 之外，质量门直接报 `features_in_face`。补"发色块不判 nose"。
+- 脸层挖洞：五官补切把像素从 `face` 掩码扣掉，合成器导出后脸层在眼睛位置透明（实测眼区 face alpha 0.28、眼∩脸 0px），播放器关掉眼睛层会透出背景。合成器导出 `FACE_PARTS` 前补洞（`cv2` 外轮廓填充），兑现文档里"脸层 alpha 不挖洞"的约定。
+- 验收：自生成素材上 `self_split` **37 层 / 归属率 0.9877 / 泄漏 23px / 质量门缺陷 0**（alpha 前景与边框色自估两种输入都是 0 缺陷）；`x` 骨架 13 根、37 个形变层、拆层合成 **xor 0px**；播放器实测 60fps、骨架叠加与动作切换均生效。demo 立绘无回归（14 部件 / 归属率 0.9933 / 嘴 18px），arms/hands 分布由 17748/9164 变为 26245/667。
+- 状态：A（上述判据与补洞在本轮素材、demo 与 20 项单测上验证）；残留：眉毛 recall 仅 0.5（细条被描边障碍带削薄）、`isnet` 为 HSV 兜底掩码、KMeans 无部件语义、播放器未做 4K/细网格性能与美术签核。证据等级 S、T、H（H = 浏览器实测）。
+
+## AUD-023 · P1 · 眉毛提取缺证据链 + 4K 非等比画布锚点失效（已修复，残留见状态）
+
+- 文件与函数：`core/segment_engine/self_split.py` 的 `_carve_face_features`（眼白定眼顶、眉带重写）、新增 `_brow_candidate`（多证据判定）、`_box_skin_coverage` / `_head_band_anchors` / `_validate_anchors`（锚点复检与头部 ROI 回退）、`report["anchors"]`。
+- 起因：① 眉毛此前只按"眼顶以上一条带 + 暗块 + 宽高比"判定，demo 上要么不输出、要么输出 15~433px 的刘海碎片，与人工眉框质心差 4~24px；② 4K 非等比拉伸画布上 YuNet 框落到发丝（框内肤色 0.161、脸 12752px）、肤色启发式框落到躯干（脸高占角色 0.3106、neck 352416px / legs 436px），`degraded` 只能提示不能恢复。
+- 处理：
+  - 眉毛改为四项证据 + 成对性闸门：位置（同侧眼掩码的眼白最高行之上 0.06~0.55 个眼间距）、颜色（暗于肤色 12 灰度且与发色均值距离 > 30）、形状（高 ≤ 0.30 眼间距、宽 ≥ 1.2× 高）、与眼的相对几何；最后要求两侧都在、像素比 ≤ 2.5、总量 ≤ 双眼之和 × 0.6，否则整层不输出。同时修复"后侧眉毛覆盖前侧"的赋值 bug（改为累加）。
+  - 锚点复检：脸框内肤色占比 < 0.30 判为框没落在脸上，改用头部 ROI 候选（顶部 22%/30%/40% 带 → 带内肤色 → 占角色高度 2% 的竖直闭运算重新连通被拉长的描线 → 最大块），按「脸高占角色 6%~28% + 框内肤色 ≥ 0.30」验收；验收不过保留原框并让 `geometry.degraded=True` 如实上报。`report["anchors"]` 记录两个候选的框与覆盖率、取舍原因。
+- 验收数据：
+  - 眉毛（合成透明画布为真值口径，有/无 YuNet 两配置一致）：无刘海 180px、precision 1.0、recall 0.562、质心误差 0.0px；刘海在眉上方 276px、precision 0.652、recall 0.562、质心误差 2.1px；刘海压住眉 → 不输出眉毛层。demo 有刘海两配置都改为**不输出眉毛**（改动前 15/32px，对 isnet 眉与人工眉框 precision 均为 0、质心误差 11.6/14.8px）。
+  - 4K 等比画布：改动前后逐项一致（15 部件 / 归属率 1.0 / legs 130537~131428 / 1.7~2.3s / 712~759MB）。
+  - 4K 非等比拉伸（压力用例）：改动前 YuNet 框 (2205,38,2360,225)、face 12752px；肤色框 (1208,622,1588,1255)、`degraded=True`、neck 352416 / legs 436。改动后两配置统一走头部 ROI 框 (1665,258,2175,521)：16 部件、归属率 0.9971、脸高占比 0.1293、`degraded=False`、legs 360669 / face 60984 / eyes 6252+6036、2.92~3.12s / 758~779MB；与同画布 oracle（映射真实框 (1670,236,2186,481)：legs 363673 / face 66754 / eyes 5692+4989）量级一致。
+- 结论：眉毛从"阈值 + 尺寸上限"改为"位置/颜色/形状/相对几何 + 成对性"后，合成图上有可复核的 precision/recall/质心误差，demo 上不再把刘海当眉毛导出；isnet 眉仅 36px 且位于两眉之间的中央发丝，**不能当真值**，故真值口径改用合成透明画布。4K 非等比退化可在不改默认路由的前提下由锚点复检恢复，恢复失败仍有 `geometry.degraded` 提示。
+- 残留：① 拉伸画布 `mouth` 5972px（oracle 299px）偏大一个量级，拉伸后嘴带纳入下巴阴影；② ISNet 真实权重本机不可得，isnet 列全部是 HSV 兜底掩码；③ 仅一张立绘 + 合成图可对照，重度刘海遮脸的真实画稿未测；④ 无真实 4K 立绘，Windows/Cubism 宿主未跑。
+- 状态：B（眉毛多证据判定与成对性、锚点复检与头部 ROI 回退在上述样例/合成图/两种 4K 画布上已验证；真实 4K 立绘、真实画稿刘海与 isnet 权重路径为 C/D 缺口）。证据等级 S、T。
+
+## AUD-022 · P1 · 五官补切的锚点来源与 4K 语义退化（已定位并修复，眉毛为已知缺口）
+
+- 文件与函数：`scripts/download_models.py`（新增 `--model face`）、`core/segment_engine/face_detect.py`（`_plausible_against_fg`、搜索目录）、`core/segment_engine/self_split.py`（`_detect_anchors_scaled`、`geometry` 上报、眉毛合理性约束）。
+- 起因：① YuNet 权重本机缺失，五官补切只能吃肤色启发式锚点；② 上一轮 4K 实测 "neck 352392px / legs 436px" 被记为"大图内存/语义退化"，未做归因。
+- 处理：
+  - 按仓库既有登记（Apache-2.0）用 OpenCV Zoo 权重，哈希与 `scripts/windows/hashes.json` 的 `yunet-onnx` 一致；`--model face` 下载并校验，权重落 `assets/models/face`（已忽略、不入库），`default_search_dirs` 同步加入该目录。
+  - 4K 归因：退化来自**非等比拉伸的测试画布**（600×900 → 16:9，横向 6.4×、纵向 2.4×）叠加"无 YuNet 时肤色把头发脸连成一片"，不是 4K 本身。等比 4K 画布实测正常（16 部件 / 归属率 0.9913）。
+  - 尺度归一化定位（最长边 ≤1536 定位后还原）+ YuNet 假框校验（脸高 < 角色 6% 或框内前景 < 50% 则退回肤色）+ `geometry.degraded` 上报（脸高 > 角色 28% 时置真，提示改用 ISNet 前景或传 alpha）。
+  - 眉毛：眉带连通块大于同侧眼掩码 1.2 倍即判为刘海丢弃。
+- 验收数据（600×900 demo，isnet 掩码为同一对照口径）：YuNet 眼 180/227px、覆盖 0.373/0.370、精度 0.689/0.599、质心误差 5.3/5.9px；肤色 204/203px、覆盖 0.425/0.391、精度 0.691/0.709、误差 4.2/5.0px；嘴两者相同（18px、覆盖 1.0、误差 0.1px）；归属率均 0.9933。4K 等比：16 部件 / 0.9913 / 2.8s / 890MB；4K 拉伸 + 肤色：neck 352416 / legs 436 / `degraded=True`（已可被上层识别）。
+- 结论：YuNet 的关键点在这张动漫图上**不优于**肤色启发式（真人脸先验把眼间距估成 35.6，画面实际约 57），收益在鲁棒性与 4K 稳定性；默认顺序不变（YuNet 优先、肤色兜底）。
+- 残留：眉毛提取仍不可靠（isnet 眉仅 36px，两套锚点给出的眉片与它质心差 4~24px，YuNet 下因超尺寸上限直接不输出）；仅一张立绘、两种 4K 合成画布可对照；真人照片与真实 4K 立绘未测。→ 眉毛与 4K 拉伸画布的后续修复见 AUD-023。
+- 状态：B（尺度归一化、假框校验、几何退化上报、下载与哈希校验已验证；眉毛与真实 4K 立绘为 C/D 缺口）。证据等级 S、T。
+
+## AUD-021 · P1 · 自有拆分缺五官 / 前景归属率偏低 / 评分漏检 / 大图内存（已修复，残留见状态）
+
+- 文件与函数：`core/segment_engine/self_split.py` 的 `_carve_face_features`、`_drop_background_islands`、`_components`/`_merge_specks`/`_collect_parts`（内存）、`_resolve_foreground`；`core/segment_engine/amodal.py` 的 `content_evidence`（`gradient_score`）；`tools/calibrate_content_score.py`。
+- 起因（上一轮残留）：① self_split 无权重时缺眼缺嘴，有 ISNet 前景时有眼无嘴；② 无学习式前景时可见像素归属率 73.53%，26% 的"前景"是背景文字/浮标（整块落在 Canny 描线带里，既没被认领又拉低归属率）；③ 内容评分对「洞内渐变/阴影 + 平滑补画」漏报 12/59；④ 4K 画布未做压力测试。
+- 修复：
+  - 五官补切：以脸核心肤色为参照，在锚点椭圆/矩形内按「色差 > 38 或明度低于肤色 22」取证据，从 `face`/`nose` 扣除后归到 `eyes_left/eyes_right/eyebrows/mouth`；优先级「嘴 > 眉 > 眼」去重；证据不足（24/10/6px）不生成。
+  - 前景自估：连通域孤岛过滤（≥最大连通域 25%，或 ≥3% 且离主体 ≤ 对角线 2%，否则丢弃），`foreground_note` 记录背景色与保留/丢弃数量。
+  - 内容评分：新增 `gradient_score`（洞外近邻环高频为参照、6→14 线性门控），并作为必要条件给总分封顶；`shadow_trend_*` 只记录不评分（见边界）。
+  - 内存：连通域不再各持一张整幅掩码，改标签图 + bbox 切片 + `bincount` 统计，碎点合并走标签 LUT。
+- 验收（600×900 `docs/assets/demo_input.png`，同一台 CPU 机器）：
+  - 五官与归属率：无权重 12→15 部件（+眼 ×2/眉/嘴）、归属率 73.53%→99.33%、导出层 20→33、3.57s→3.71s、565MB→470MB；带 ISNet 前景 13→15 部件（+眉/嘴）、98.63%→99.69%、33 层。与 ISNet 前景对照 precision 0.738→0.951、IoU 0.594→0.720。
+  - 内容评分（156 样本，`tools/calibrate_content_score.py`）：阈值 0.65 时误报 0/92 不变、漏报 12→8（20.3%→13.6%）；0.55 时 23→19；`detail_flattened` 13 条全为错误样本，可用样本 `gradient_score` 最低 0.81。
+  - 4K（3840×2160）：KMeans 12 层 11.54s/851MB、isnet 25 层 43.56s/2982MB、self_split 25 层 46.29s/2170MB；4 层网格 11024 三角形 / 0.94s / 908MB。修复前该输入 **OOM kill（exit 137）**。
+- 指标边界（不可消除的部分，附数据）：层 10 洞 18 中洞外亮度趋势 7.26、洞内真值 0.05、错误补画 0.73~1.43，任何"延续洞外趋势"的判据都会反向判错，故阴影趋势不参与评分；层 3 最近邻填充 `hf_ratio` 0.85 与可用样本 0.03 区间重叠。合计 8 条漏报保留。
+- 状态：B（A 范围：上述样例与合成用例的五官补切、归属率、评分标定、4K 压测与内存；未验：Windows/Cubism 宿主、包内 YuNet 权重下的锚点精度、真实 4K 立绘、4K 部件语义退化——4K 下 neck 352392px vs legs 436px）。证据等级 S、T。

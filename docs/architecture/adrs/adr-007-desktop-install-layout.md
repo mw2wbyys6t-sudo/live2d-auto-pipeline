@@ -1,5 +1,7 @@
 # ADR-007：桌面安装布局 — Tauri resources + 外置 embeddable Python（非 sidecar）
 
+> 归档说明（2026-12-15）：本文中涉及 SAM/SAM2+GroundingDINO、l2d_sam_iter2、pix2gestalt 的方案已按产品决定废弃，分层与遮挡补全改走 KMeans + ISNet/自有颜色与边缘拆分、扩散/Telea 补画；本文保留为当时决策记录。
+
 > 状态：Accepted（2026-10-16，P0）。取代 deploy/installer/desktop.iss 的 Inno+CUDA venv 路线（正式标注废弃，见 ADR 末节）。
 > 关联：ADR-002 三栈架构；P-1 理解报告 §4.5、§8。
 

@@ -1,0 +1,155 @@
+{
+  "player_dir": "/workspace/live2d-auto-pipeline-fhfanse7/output/visual_test_20261215/player",
+  "canvas": [
+    600,
+    900
+  ],
+  "bones": 15,
+  "shoulder_share": 0.0,
+  "poses": {
+    "L": [
+      {
+        "angle_deg": 0.0,
+        "forearm_deg": 0.0,
+        "shoulder_gap_px": 0.0,
+        "elbow_gap_px": 0.0,
+        "shoulder_socket_gap_px": 0.0,
+        "armpit_open_px": 0.0,
+        "armpit_stretch_px": 0.0,
+        "armpit_pairs": 672
+      },
+      {
+        "angle_deg": 45.0,
+        "forearm_deg": 0.0,
+        "shoulder_gap_px": 33.62,
+        "elbow_gap_px": 1.338,
+        "shoulder_socket_gap_px": 7.923,
+        "armpit_open_px": 33.62,
+        "armpit_stretch_px": 33.785,
+        "armpit_pairs": 672
+      },
+      {
+        "angle_deg": 45.0,
+        "forearm_deg": 16.0,
+        "shoulder_gap_px": 32.869,
+        "elbow_gap_px": 1.977,
+        "shoulder_socket_gap_px": 8.403,
+        "armpit_open_px": 32.869,
+        "armpit_stretch_px": 33.219,
+        "armpit_pairs": 672
+      },
+      {
+        "angle_deg": 45.0,
+        "forearm_deg": -16.0,
+        "shoulder_gap_px": 34.756,
+        "elbow_gap_px": 1.437,
+        "shoulder_socket_gap_px": 7.654,
+        "armpit_open_px": 34.756,
+        "armpit_stretch_px": 34.821,
+        "armpit_pairs": 672
+      },
+      {
+        "angle_deg": 75.0,
+        "forearm_deg": 0.0,
+        "shoulder_gap_px": 50.268,
+        "elbow_gap_px": 1.749,
+        "shoulder_socket_gap_px": 12.006,
+        "armpit_open_px": 50.268,
+        "armpit_stretch_px": 53.688,
+        "armpit_pairs": 672
+      },
+      {
+        "angle_deg": 75.0,
+        "forearm_deg": 16.0,
+        "shoulder_gap_px": 48.867,
+        "elbow_gap_px": 2.396,
+        "shoulder_socket_gap_px": 11.886,
+        "armpit_open_px": 48.867,
+        "armpit_stretch_px": 52.714,
+        "armpit_pairs": 672
+      },
+      {
+        "angle_deg": 75.0,
+        "forearm_deg": -16.0,
+        "shoulder_gap_px": 51.87,
+        "elbow_gap_px": 1.978,
+        "shoulder_socket_gap_px": 12.373,
+        "armpit_open_px": 51.87,
+        "armpit_stretch_px": 55.024,
+        "armpit_pairs": 672
+      }
+    ],
+    "R": [
+      {
+        "angle_deg": 0.0,
+        "forearm_deg": 0.0,
+        "shoulder_gap_px": 0.0,
+        "elbow_gap_px": 0.0,
+        "shoulder_socket_gap_px": 0.0,
+        "armpit_open_px": 0.0,
+        "armpit_stretch_px": 0.0,
+        "armpit_pairs": 760
+      },
+      {
+        "angle_deg": 45.0,
+        "forearm_deg": 0.0,
+        "shoulder_gap_px": 33.907,
+        "elbow_gap_px": 15.319,
+        "shoulder_socket_gap_px": 3.913,
+        "armpit_open_px": 33.907,
+        "armpit_stretch_px": 34.342,
+        "armpit_pairs": 760
+      },
+      {
+        "angle_deg": 45.0,
+        "forearm_deg": 16.0,
+        "shoulder_gap_px": 35.069,
+        "elbow_gap_px": 15.854,
+        "shoulder_socket_gap_px": 3.913,
+        "armpit_open_px": 35.069,
+        "armpit_stretch_px": 35.4,
+        "armpit_pairs": 760
+      },
+      {
+        "angle_deg": 45.0,
+        "forearm_deg": -16.0,
+        "shoulder_gap_px": 32.963,
+        "elbow_gap_px": 14.883,
+        "shoulder_socket_gap_px": 3.913,
+        "armpit_open_px": 32.963,
+        "armpit_stretch_px": 33.571,
+        "armpit_pairs": 760
+      },
+      {
+        "angle_deg": 75.0,
+        "forearm_deg": 0.0,
+        "shoulder_gap_px": 49.822,
+        "elbow_gap_px": 21.913,
+        "shoulder_socket_gap_px": 6.588,
+        "armpit_open_px": 49.822,
+        "armpit_stretch_px": 54.564,
+        "armpit_pairs": 760
+      },
+      {
+        "angle_deg": 75.0,
+        "forearm_deg": 16.0,
+        "shoulder_gap_px": 51.144,
+        "elbow_gap_px": 22.177,
+        "shoulder_socket_gap_px": 6.588,
+        "armpit_open_px": 51.144,
+        "armpit_stretch_px": 55.806,
+        "armpit_pairs": 760
+      },
+      {
+        "angle_deg": 75.0,
+        "forearm_deg": -16.0,
+        "shoulder_gap_px": 48.542,
+        "elbow_gap_px": 21.809,
+        "shoulder_socket_gap_px": 6.588,
+        "armpit_open_px": 48.542,
+        "armpit_stretch_px": 53.532,
+        "armpit_pairs": 760
+      }
+    ]
+  }
+}

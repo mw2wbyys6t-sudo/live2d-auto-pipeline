@@ -1,0 +1,26 @@
+{
+  "consecutive_mean_abs_diff": {
+    "idle_0_1.3s": [
+      0.1,
+      0.42,
+      0.27
+    ],
+    "dance_4.7_9.3s": [
+      0.25,
+      0.88,
+      0.52
+    ]
+  },
+  "one_second_apart_mean_abs_diff": {
+    "idle": [
+      1.82,
+      3.86,
+      2.57
+    ],
+    "dance": [
+      3.71,
+      7.54,
+      5.38
+    ]
+  }
+}

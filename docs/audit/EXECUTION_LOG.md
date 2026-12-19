@@ -651,3 +651,1451 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 全量回归命令与退出码 | `go test ./...` → 0（4 包 ok）；`go vet ./...` → 0；Python 6 个业务测试文件 → 50 passed, 4 subtests，退出 0；TS 编译后 `node --test .ci-tests/lib/*.test.js` → 58 passed，退出 0；`npx tsc --noEmit` → 0；`npm run build` → 0；`git diff --check` → 0。 |
 | 浏览器巡检边界 | `/` `/characters` `/models` `/settings` `/help` `/tasks` `/resources` `/voice` `/pet` `/chat` `/health` 已巡检；未点击真实出图/连接测试、大模型下载与外部邮件，避免副作用。麦克风、浏览器剪贴板权限、Tauri 宿主接口属环境限制。 |
 | 工作树归属 | 修改文件：`core/psd/creator.py`、`web/components/workbench/{MenuBar,Toolbar,Workbench,stages/GenerateStage}.tsx`、`web/lib/{api-client,api-client-generation.test}.ts`、`web/lib/chat-page.test.mjs`、`web/pages/{chat,health}.tsx`、`web/package{,-lock}.json`、`docs/audit/*`。`web/next-env.d.ts` 的 dev 生成改动已还原。 |
+
+## 2026-12-15 · YuNet 真实关键点接入对比 + 4K 部件语义退化归因与修复
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | 同上一条（Linux、Python 3.13.5、`/tmp/venv-l2d`、CPU-only，无 Windows/Cubism 宿主）。新增 YuNet 权重：`scripts/download_models.py --model face` 下载到 `assets/models/face/`（`*.onnx` + `assets/models/` 已在 `.gitignore`，不入库） |
+| YuNet 许可与来源 | OpenCV Zoo `face_detection_yunet_2023mar.onnx`（仓库既有登记 `docs/project_understanding.md` 记为 Apache-2.0，桌面打包 `scripts/build_desktop_bundle.py` 本来就下载并校验它）。下载后 sha256 = `8f2383e4dd3c…52fa4`，与 `scripts/windows/hashes.json` 的 `yunet-onnx` **固定值一致**；未改动许可清单 |
+| 改动：下载入口 | `scripts/download_models.py` 新增 `--model face`：从 OpenCV Zoo 取权重、按 `hashes.json` 校验、哈希不符直接删文件；`face_detect.default_search_dirs` 增加 `assets/models`、`assets/models/face`，否则用仓库脚本下完权重仍然走肤色兜底 |
+| YuNet vs 肤色启发式（600×900 demo，部件完整性以 isnet 掩码为同一口径） | YuNet 脸框 (263,95,341,201)、眼带 y=136.8、间距 35.6；肤色启发式 (257,109,342,194)、y=142.2、间距 36.5。眼：YuNet 180/227px、覆盖 isnet 0.373/0.370、精度 0.689/0.599、质心误差 5.3/5.9px；肤色 204/203px、覆盖 0.425/0.391、精度 0.691/0.709、误差 4.2/5.0px。嘴：两者完全相同（18px、覆盖 1.0、精度 0.889、误差 0.1px）。归属率两者都 0.9933、15 部件（肤色）/14 部件（YuNet） |
+| 结论（YuNet） | 在这张动漫立绘上 YuNet 的真实 5 点关键点**没有**带来更好的五官补切：眼覆盖低 5~6 个百分点、质心误差高 1px 左右，原因是 YuNet 是真人脸模型，会把眼间距估小（35.6 vs 画面实际约 57）。YuNet 的价值在**定位鲁棒性**（肤色检测失败时仍能给出框）与 4K 下的稳定性，而不是这张图上的像素级精度。默认顺序（YuNet 优先、肤色兜底）保持不变 |
+| 改动：眉部合理性约束 | 眉带抓到的连通块若大于同侧眼掩码的 1.2 倍，判为刘海/发丝并丢弃（YuNet 锚点下抓到 433px 刘海，isnet 眉毛只有 36px）。结果：YuNet 下不再输出眉毛层（14 部件），肤色下保留 239px 眉片（与 isnet 眉质心差 4.4px、像素重叠 0） |
+| 4K 归因（关键更正） | 上一轮记录的「4K 退化：neck 352392px / legs 436px」**不是 4K 本身导致的**：那次输入是把 600×900 直接拉伸到 3840×2160（横向 6.4×、纵向 2.4×，画幅比例从 2:3 变 16:9），角色被人为压扁拉宽，肤色块把头发与脸连成一片，脸框涨到角色高度的 31%，按脸高推的颈/腰线全部错位。等比放置的 4K 画布（角色 1440×2160 居中）实测正常：16 部件、归属率 0.9913、legs 142925 / face 26613 / neck 不存在异常放大 |
+| 改动：尺度归一化定位 | `_detect_anchors_scaled`：最长边 > `GEOMETRY_MAX_SIDE`(1536) 时，把图与前景缩到该尺度做 YuNet/肤色定位，再把框与 5 点按比例还原（report 的 `face_source` 标 `*_scaled`）。4K 等比画布与 600×900 行为一致，检测成本也从全画幅降到 1/6.25 |
+| 改动：YuNet 假框校验 | `face_detect._plausible_against_fg`：脸高 < 角色高度 6%，或框内前景覆盖 < 0.5，就认为把背景纹理/发饰当成了脸，退回肤色启发式（4K 拉伸画布上 YuNet 会给出 155×189 的假框） |
+| 改动：几何健康度上报 | report 新增 `geometry = {body_height, face_height_ratio, degraded}`；`face_height_ratio > 0.28` 时 `degraded=True`，提示上层改用 ISNet 前景或传 alpha，而不是静默输出错层 |
+| 4K 实测（分段计时，进程峰值 RSS） | 3840×2160 等比画布：YuNet 锚点 16 部件 / 归属率 0.9913 / legs 142925 / face 26613 / 2.83s / 890MB；肤色锚点 16 部件 / 0.9913 / 2.64s / 1074MB。3840×2160 拉伸（压力用例）：YuNet 17 部件 / legs 407819 / neck 8063 / face 12752 / 2.65s / 1147MB；肤色 16 部件 / neck 352416 / legs 436 / `degraded=True` / 2.66s / 1180MB |
+| 测试 | `test_self_split.py` 9→12 项（几何退化标记、正常角色不误标、锚点尺度还原与关键点坐标）；`pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_*` 全绿；`go test -count=1 ./...` 全 ok；`web && npx tsc --noEmit` 退出 0 |
+| 未验证 / 残留 | ① 眉毛提取在本样例上仍不可靠（isnet 的眉只有 36px，两套锚点给出的眉片质心差 4~24px）；② 只有一张动漫立绘可对照，"YuNet 不优于肤色启发式"只在 600×900 的这张图上成立，真人照片/其他画风未测；③ 4K 只测了等比与拉伸两种合成画布，无真实 4K 立绘；④ Windows/Cubism 宿主仍未跑 |
+
+## 2026-12-15 · 自有方案收尾（五官补切 / 前景归属率 / 评分梯度维度 / 4K 压测）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5，`/tmp/venv-l2d`；numpy 2.5.3、opencv-python-headless 4.13.0、scikit-learn、pytest、onnxruntime 1.26.0、psd-tools 1.28.0；Go 1.26.0、Node 22；CPU-only，无 Windows/Cubism 宿主。前景权重用本机 `/tmp/l2d_models/rembg/isnet-anime.onnx`（不在仓库内）；本机 **没有** YuNet 权重，人脸定位实际走 `skin_heuristic`，报告里如实标注 |
+| 基线（改动前，600×900 `docs/assets/demo_input.png`） | 无权重 self_split：12 部件 / 20 层 / 3.57s / 565MB / 归属率 73.53% / 无眼无嘴；self_split+ISNet 前景：13 部件 / 31 层 / 5.56s / 1350MB / 98.63% / 有眼无嘴；isnet 默认：16 部件 / 36 层 / 2.17s / 1299MB |
+| 改动 1：五官补切 | `self_split._carve_face_features`：以脸核心肤色为参照，在锚点推出的椭圆/矩形区域里挑「色差 > 38 或明度低于肤色 22」的像素，按左右/器官归位后从 `face`/`nose` 扣掉（两宿主均可让位，因为脸内小连通域常被并进 nose）。优先级「嘴 > 眉 > 眼」去重，避免眼角重叠；证据不足（低于 24/10/6 px）宁可不切，不把皮肤切进眼睛 |
+| 改动 1 实测 | 无权重：12→15 部件（新增 `eyes_left`/`eyes_right`/`eyebrows`/`mouth`）、归属率 73.53%→**99.33%**、导出层 20→33、3.57s→3.71s、565MB→470MB；带 ISNet 前景：13→15 部件（新增 `eyebrows`/`mouth`）、归属率 98.63%→**99.69%**、33 层、5.04s、1346MB。逐部件像素：眼 204/229、眉 239、嘴 18（无权重）/ 眼 309/356、眉 424、嘴 18（含前景）；对照 isnet 的 眼 381/321、眉 43、嘴 16。重叠 0px |
+| 改动 2：无学习式前景归属率 | `_drop_background_islands`：按连通域只保留角色本体与同量级碎片（≥最大连通域 25%，或 ≥3% 且离主体 ≤ 对角线 2%），其余（标注文字、浮标、背景格子）丢弃；过滤后不足候选一半时放弃过滤，避免线稿图被清空。`foreground_note` 记录背景色、候选/保留像素、丢弃孤岛数 |
+| 改动 2 实测 | demo 图：候选前景 122288px → 94310px（丢弃 448 个孤岛，保留 0 个碎片），归属率 73.53%→**99.33%**；与 ISNet 前景对照 precision 0.738→**0.951**、IoU 0.594→0.720、recall 0.748（ISNet 的软边/发丝本来就比硬阈值宽）。背景格子/文字不再被任何部件认领 |
+| 改动 3：内容评分梯度/阴影维度 | `amodal.content_evidence` 新增 `gradient_score`：以洞外近邻环（洞跨度 1/4，≥4px）的灰度高频中位数为参照，环高频 6→14 线性门控、补画高频/环高频 < 1.0 按比例扣分；并作为**必要条件**给总分封顶（六轴加权平均会把 0.06 的细节分投成 0.78）。`detail_hf_ring/detail_hf_fill/detail_gate`、`shadow_trend_ring/shadow_trend_fill` 写入证据；低于 0.5 打 `detail_flattened` 标签 |
+| 改动 3 标定（`tools/calibrate_content_score.py`，156 样本，阈值 0.65） | 误报 0/92（保持 0，未提高）；漏报 12→**8**（20.3%→**13.6%**）。同集 0.55：23→19，0.60：18→16。可用样本 `gradient_score` 最低 0.81、中位 1.00；错误样本最低 0.03；`detail_flattened` 共 13 条，全部是错误样本 |
+| 改动 3 指标边界（数据） | ① 层 10 洞 18：洞外亮度线性趋势 7.26，洞内**真值**趋势 0.05、错误补画 0.73~1.43 —— 任何「延续洞外趋势」的判据都会把真值判错、把错误判对，因此 `shadow_trend_*` 只记录不评分；② 层 3 最近邻填充 `hf_ratio` 0.85（它把笔画碎片一起复制了），与可用样本最低 0.03 区间重叠，属局部指标的真实边界。这两类共 8 条漏报无法在不提高误报的前提下消除 |
+| 改动 4：4K 压测（3840×2160，demo 放大） | KMeans k=12：12 层 / 11.54s / 851MB；isnet：25 层 / 43.56s / 2982MB；self_split：25 层 / 46.29s / 2170MB / `degradation=model_unavailable`；4 层网格（face/arms/legs/hair_front）：2854/2075/7/6088 三角形、0.94s、908MB |
+| 改动 4 发现并修复 | 旧实现在 4K 上被 **OOM kill（exit 137）**：`_Comp` 每个连通域持有一张整幅布尔掩码（8.3MB × 449 ≈ 3.7GB）。改为「标签图 + bbox 切片 + bincount 统计」，碎点合并走标签 LUT（`remap`），`_collect_parts` 按 bbox 从标签图取块。600×900 上结果逐项一致（部件像素、归属率、重叠率全同），拆分 1.05s→**0.19s**、峰值 514MB→470MB；4K 从 OOM 变为 46.29s/2170MB 通过 |
+| 附带修正 | `self_split` 的 `face_source` 原来无条件写 `"yunet"`，即使 YuNet 未命中、退到肤色启发式也这么报；现在按 `anchors.source` 如实输出（本机 demo 显示 `skin_heuristic`） |
+| 测试 | `core/segment_engine/test_self_split.py` 5→9 项（背景文字孤岛不入前景、无描线时补切五官、无证据不凭空生成五官、1500×2200 大画布）；`test_amodal_evidence.py` 8→10 项（线稿环境被抹平由梯度维度拦下、平涂区不误伤）。主回归 `pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → 99 passed + 4 subtests，退出码 0；`api && go test -count=1 ./...` 全 ok；`web && npx tsc --noEmit` 退出码 0 |
+| 未验证 / 残留 | ① Windows/Cubism 宿主未跑；② 本机无 YuNet 权重，补切用的锚点是肤色启发式估计（约 10px 误差），包内带 YuNet 时的精度未测；③ 4K 输入是 demo 图放大，真实 4K 立绘未测，且 4K 下部件语义明显退化（neck 352392px vs legs 436px），几何先验按图幅比例推导在大画布上不稳；④ 内容评分仍有 8 条漏报属指标边界（如上） |
+
+## 2026-12-15 · 分层与网格绑定模块增量（分层后端 / 网格三角化 / 蒙皮权重）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5，临时 venv；numpy 2.5.3、opencv-python-headless 4.13.0、scikit-learn、pytest；未使用 GPU、未下载模型权重。psd-tools 镜像最高 1.18.0，低于仓库要求的 >=1.26.0，故本次不把 PSD 用例计入结论 |
+| 基线 | `python -m pytest core/segment_engine core/custom_model -q` → 31 passed，退出码 0 |
+| 网格多连通域 | 复现：两块 60×60 掩码，修复前轮廓被当成一条折线，空隙里插出 4 个假顶点，Delaunay 产生 12 条跨空隙三角形；透明区被覆盖 10912px，最大长宽比 48.4。修复后同输入：透明区覆盖 0px、最大长宽比 0.92、三角形 91→50、可见像素未覆盖仍为 0。真实样例 `docs/assets/layer_000.png`：透明区误覆盖 171425→64695px、最大长宽比 21529→16.61、耗时 2.05s→1.19s；`layer_008.png` 214409→3809px、1190→6.96、0.72s→0.31s。三例 uncovered 均为 0 |
+| 网格光栅化 | 共享画布逐三角形 fillPoly 与旧「子画布+OR」逐像素一致（回归用例对拍 40 顶点/60 三角形）。注意多轮廓一次 fillPoly 为 even-odd，会抵消重叠，已写入实现注释。`layer_000.png` 9780 三角形覆盖检测 0.133s→0.055s |
+| 真实产物端到端 | `docs/assets/demo_input.png` 经 KMeansLayerer k=12 生成 12 张真实分层 PNG（600×900），再逐层跑 `generate_combined_mesh`。旧实现：透明区误覆盖 2867833px、244604 三角形、最大长宽比 15604.77、30.61s；新实现：307489px、106838 三角形、374.2、8.88s；两组可见像素未覆盖均为 0。12 层 KMeans 结果经 `build_manifest` 成功写出，rig_ready/quality_ready 均为 false（颜色聚类按既有规则不可绑定，符合预期） |
+| 蒙皮权重 | 非有限顶点（NaN/Inf）修复前得到全 0 权重行（和=0）；修复后退回 assigned=1，所有行和为 1。向量化结果与旧逐顶点实现最大差 2.2e-16；5000 顶点 0.0084s→0.0017s |
+| K-means 大图内存 | 3.9MP（1500×2600）合成 RGBA，k=12：`tracemalloc` 峰值 171.7MB→93.0MB（-46%），层数同为 12，耗时 7.85s→7.68s。标签与旧「全量 float64 一次 predict」逐位一致（300k 像素回归） |
+| 分层降级路径 | 后端推理 `MemoryError` 现在按 0.5/0.25 降采样重试并把掩码放大回原尺寸；重试成功记录 `oom_retry` 与比例，全部失败抛 `MemoryError` 而不再静默退 HSV。缺权重/推理异常/无掩码/分类失败分别记录 `model_unavailable`/`backend_error`/`no_masks`/`classify_error`，`layer()` 返回值新增 `degradation` 字段 |
+| 遮挡补全证据 | `AmodalCompleter` 新增 `last_evidence`：洞面积、边界连续性、调色板一致性、内容评分；`COMPLETION_CONFIDENCE` 方法先验语义保持不变。Composer 写 `completion_content_score`/`completion_boundary_score`/`completion_hole_pixels`，清单新增对应字段并对 <0.35 的内容评分写警告（未改 quality_ready 口径）。合成器实测 hair_back 被 face 遮挡时 `completed=True` 且内容评分为有限值 |
+| 新增测试 | `live2d_builder/mesh/test_mesh_quality.py`（5）、`live2d_builder/bones/test_bone_weights.py`（4）、`core/segment_engine/test_kmeans_memory.py`（4）、`core/segment_engine/test_semantic_degradation.py`（7）、`core/segment_engine/test_amodal_evidence.py`（5） |
+| 命令与退出码 | `python -m pytest core/segment_engine core/custom_model live2d_builder scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → 73 passed、4 subtests passed，退出码 0。`python3 -m py_compile` 六个改动文件退出码 0 |
+| 未纳入结论 | 完整 `core` 套件中 `core/psd/test_edited_psd.py` 因本机 psd-tools 1.18.0 与仓库要求 >=1.26.0 不匹配而失败（merged alpha 私有 API 行为差异），与本次改动无关。未跑 Go、TS、桌面宿主、真实 ONNX/SAM2 推理与 Cubism 宿主验收 |
+| 未完成 | 学习式遮挡重建（pix2gestalt 权重与推理）、复杂遮挡样本级评估、真实角色图的网格/绑定端到端验收、`_build_delaunay` 少量极端细长三角形的质量上限 |
+
+## 2026-12-15 · 上一轮六项未完成项推进（网格碎片化 / 真实权重 / 遮挡重建 / 评分标定 / Go·TS·桌面 / psd-tools）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5，临时 venv `/tmp/venv-l2d`；numpy 2.5.3、opencv-python-headless 4.13.0、scipy 1.18.0、scikit-learn、pytest、onnxruntime 1.26.0、torch 2.15.0+cpu、torchvision 0.29.2+cpu、transformers 5.24.1、psd-tools 1.28.0；Go 1.26.0、Node 22.23.4。无 GPU、无 Rust 工具链、无 Windows 宿主 |
+| 基线 | 改动前（`git archive HEAD` 到 `/tmp/before_repo`）同一输入同一脚本：12 层 KMeans，106838 三角形、304741 顶点、最大长宽比 374.2、未覆盖 0px、透明区误覆盖 307489px、分层 2.63s、网格 11.29s |
+| 网格碎片化根因 | KMeans 逐像素颜色聚类在抗锯齿/描线边缘切出大量 1~3px 孤立块：600×900 样例里一层 5944px 就有 2963 个连通块（1914 个只有 1 像素）。每个碎点像素都要一个三顶点微片，106838 个三角形里约 9.8 万个来自这里；最大长宽比 374~2829 来自 1px 细线的针状三角形（实测 154px 长、0.01px 高） |
+| 网格碎片化修复 | `core/segment_engine/kmeans.py` 新增 `_reassign_specks`：把每个簇内部面积 < max(8px, 0.004% 画面) 的连通块归还给最近的其它簇像素（欧氏距离变换取最近锚点）。只改图层归属、不改像素颜色，导出时颜色直接取自源图，所以**合成图逐位不变**（max diff 0、0 个像素变化），层数不变（12），连通块总数 8 千余→790。`live2d_builder/mesh/generator.py`：缺口补片改为按连通块（凸包扇形 / 大块局部 Delaunay / 1~2px 才逐像素微片），新增针状三角形剔除（高度 < 0.5px）与红绿细分（长宽比 > 30 且最长边 > 8px，共享边同时劈开、覆盖并集不变），最后压掉未引用顶点 |
+| 网格碎片化实测 | 同一 `docs/assets/demo_input.png` → KMeans k=12 → 逐层 `generate_combined_mesh`：三角形 106838→37163（-65.2%）、顶点 304741→50719（-83.4%）、最大长宽比 374.2→29.93、长宽比 > 30 的三角形 21→0、未覆盖像素 0→0、透明区误覆盖 307489→304850px（-0.9%）。耗时：冷启动首次运行波动大（分层 2.6~6.5s、网格 8.6~12.2s），同进程预热对照同输入 `layer()` 含碎点归还 2.49~2.74s、不含 2.47~2.55s，即碎点归还本身约 0.05~0.2s；网格总耗时与改动前同量级（11.3 vs 8.6~12.2s），未做逐段剖析，不作为性能结论。长宽比 p99 2.39→6.02：尾部来自碎点簇的凸包扇形，仍远低于 30 阈值 |
+| 网格新增测试 | `live2d_builder/mesh/test_mesh_quality.py` 新增 3 项：1px 200px 细线（覆盖 100% 且最大长宽比 ≤ 30）、孤立 16×16 块用扇形补（≤16 个三角形，逐像素补片会是 256 个）、原有分离岛用例保持通过；`core/segment_engine/test_kmeans_despeckle.py` 新增 2 项：碎点只改归属不丢层、分层合成图与源图逐位一致 |
+| 真实权重（ISNet） | 获取命令：`pip install onnxruntime && curl -L --fail -o <models>/rembg/isnet-anime.onnx https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx`，`<models>` 用 `LIVE2D_MODELS_DIR` 指向其上一级（该目录需含 `rembg/isnet-anime.onnx`）。权重 176069933 字节，sha256 `f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99`，存放在 `/tmp/l2d_models/rembg/`（未入库，`*.onnx` 已在 .gitignore）。`onnxruntime 1.26.0` 可用，`isnet_onnx.find_model()` 命中，`OnnxForegroundModel.predict` 在 600×900 上 1.16~1.21s、峰值 RSS 1114MB、输入 1024×1024、provider CPUExecutionProvider |
+| ISNet 质量 | 把 12 层合成到白底（真值只有"人物 vs 背景"可言，源图本身全不透明）后推理：前景 119812px（22% 画面）、四角 80×80 掩码占比全为 0、bbox y 34..882 / x 159..450；叠图人工回读确认覆盖头发、脸、制服、裙、腿、鞋，未误包含文字与背景 |
+| 真实权重（端到端） | `SemanticSegmenter(device="cpu", model_type="isnet").layer(demo_input.png)` → method=`semantic_fg_gated_color`、36 层、6.6s、峰值 RSS 1134MB、`degradation=None`；hair_back/neck/clothes_top 走遮挡补全（`amodal_completed=True`） |
+| 降级路径实测 | 模型目录为空 → method=`semantic_hsv_fallback`、35 层、4.1s、278MB、`degradation={"kind":"model_unavailable",...,"detail":"未找到本地 ONNX 前景权重，anime_segmentation 包也不可用"}`；权重截断（1MB）→ ONNX `INVALID_PROTOBUF`，同样降级。**本轮修复**：权重存在但加载失败时 `degradation.detail` 以前误报"未找到权重"，现在写"本地权重 … 加载失败（原因，截断 160 字）"，回归 `test_corrupt_weight_reports_load_failure_not_missing` |
+| 真实权重（SAM2 + GroundingDINO） | 依赖安装：`pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4" "torchvision>=0.19"` + `pip install "transformers>=4.30"`（volces 镜像的 `torch` 会拉整套 CUDA 依赖并在 `nvidia-cusolver` 200MB 处超时，CPU wheel 源可用）；权重经 `HF_ENDPOINT=https://hf-mirror.com` 下载 `IDEA-Research/grounding-dino-tiny` 与 `facebook/sam2-hiera-small`（HF 缓存 835MB）。`Sam2GroundingDinoSegmenter(device="cpu").load()` 104.9s、RSS 1028MB；`layer(demo_input.png)` → method=`sam2_groundingdino`、42 个部件、194.3s、峰值 RSS 2589MB，来源分布：detector（face/hair_front/clothes_bottom/nose/accessories）、derived_geometry（眼白/虹膜/眉/四肢/袜/靴）、amodal_completion（hair_back 87433px、neck、clothes_top）、synthesized（眼睑/泪/腮红/口内）、roi_redetect（mouth）。未检测到的 mouth 如实打 warning（"1 part(s) had no detection and were NOT emitted"）后由 ROI 补检，未伪造检测结果 |
+
+| 遮挡重建 | `AmodalCompleter` 现在有确定性的学习式接入点：`set_learned_backend(adapter)` 注入，或 `LIVE2D_AMODAL_ADAPTER=pkg.module:factory`（工厂 `factory(device, checkpoint)`）+ `LIVE2D_PIX2GESTALT_CKPT` 权重路径；`LIVE2D_AMODAL_LEARNED=off` 或构造参数 `learned_backend="off"` 关闭。任何不可用/推理失败/返回 None 都返回 `None` 落回扩散或 Telea，并把原因写进 `last_evidence["learned_backend"] = {configured, used, reason}`（`disabled_by_config`、`adapter_not_configured`、`checkpoint_missing:<path>`、`adapter_import_failed`、`inference_failed` 等）。回归 4 项（注入生效、推理抛错降级带原因、开关关闭、权重缺失） |
+| 遮挡重建权重阻塞 | pix2gestalt 官方权重 `cvlab/pix2gestalt-weights`（HF，文件 `epoch=000005.ckpt`）许可证为 **CC-BY-NC-4.0（禁止商用）**，且不在本仓库许可清单内；按边界要求不下载、不入库、不改许可清单。可复现获取命令（仅在许可允许时执行）：`HF_ENDPOINT=https://hf-mirror.com huggingface-cli download cvlab/pix2gestalt-weights epoch=000005.ckpt --local-dir <dir>`，随后 `LIVE2D_AMODAL_ADAPTER=<适配器>:<工厂> LIVE2D_PIX2GESTALT_CKPT=<dir>/epoch=000005.ckpt`。适配器需由使用方在许可范围内实现并注入 |
+| 内容评分标定 | 298 个样本：12 张真实图层（最大连通块内挖 28/64px 方洞）× 6 种补画 + 三类合成图（平涂/双色/渐变）× 2 种洞大小 × 6 种补画；真值已知。判定：洞内 MAE ≤ 24 记"可用"、> 48 记"错"。**先修指标**：原边界分是"洞内圈均值 vs 洞外圈均值"，渐变/两色交界处连真值补画都只有 0.798；改为每个洞边像素与其 3×3 紧邻可见像素比色差并取中位数后，真值补画 0.860、Telea 0.853、未补 0.155、随机噪声 0.165。阈值取 0.45（Youden 最优点，0.45/0.50 并列）：未补 54/54 与噪声 56/56 全部判低分；可用样本 118 个误报 5 个（4.2%）；明显错误 150 个漏报 38 个（25.3%），其中 25 个是最邻近填充——局部连续但语义错，纯局部指标识别不了（已写进警告文案的已知边界）。剔除最近邻后：错误 125 个漏报 13（10.4%）、可用 96 个误报 5（5.2%）。旧阈值 0.35 同样本漏报 73/150，明显更差。常数落在 `layer_manifest.CONTENT_SCORE_WARN_THRESHOLD`，回归 `test_content_score_threshold_is_calibrated` |
+| Go | `cd api && go test ./...` → `ok live2d-api 0.138s`、`config 0.095s`、`handlers 2.322s`、`services 8.923s`（models/webui 无测试），退出码 0；依赖从 GOPROXY 镜像正常下载 |
+| TS / Web | `cd web && npm ci --registry=https://registry.npmmirror.com` 170 包 11s；`npx tsc --noEmit` 退出码 0；`npm run build` 成功（19 个路由全部静态预渲染）；`NEXT_STATIC_EXPORT=1 NEXT_DIST_DIR=.next-verify npx next build` 产出 2.1MB 静态站点（含 index.html/404.html/各页）；`npm run security:audit` 中 `npm audit` 因网络无法确认生产依赖，另报 picomatch 构建期 CVE-2026-112366（上游无修复、不入静态导出与二进制） |
+| 桌面可跑部分 | `python scripts/check_desktop_web.py prepare` → `Previous generated trees preserved. Fresh production export required.` 退出码 0（export/release 需 Windows 侧完整桌面构建）；`scripts/test_build_desktop_bundle_prune.py`、`scripts/test_check_desktop_web.py` 随主回归通过；`check_local_engines.py` 实测 ComfyUI/SD WebUI/Ollama 均未运行（如实 FAIL，退出码 0，提示用 LIVE2D_LOCAL_ONLY=1 走占位图） |
+| 桌面未跑与原因 | 本机无 `cargo`/`rustc`、无 Windows/WebView2、无 NSIS，Tauri 2 打包与安装包（`desktop/`、`bundle.targets=["nsis"]`）无法在此执行。待验清单：① Windows 10/11 x64 + WebView2 Runtime + MSVC Build Tools + Rust stable（edition 2021）+ Node 20+ + Go 1.26；② `npm run build` 静态导出 + Go 单文件二进制内嵌 UI；③ `cargo tauri build` 出 NSIS 安装包并用 `check_desktop_env.ps1` 自检；④ Cubism Editor 5.x 打开导出的 moc3/PSD 做逐像素与变形验收（官方 Core 验收链路只读，不改）；⑤ 自动更新签名（私钥在 CI secret，不入库）与发版流程按既有流程执行，本轮未触碰 |
+| psd-tools | 环境问题解决：`mirrors.volces.com` 最高只同步到 1.18.0，改用 `pip install --index-url https://pypi.org/simple "psd-tools>=1.26.0"` 装到 1.28.0；requirements.txt 增加镜像滞后说明注释（下限不变）。装上 1.28.0 后 `test_edited_psd_roundtrip` 仍失败，根因不是版本过低：psd-tools ≥1.26 的 `composite()` 默认返回文件里**存好的合并预览**（写入时 alpha 被压平成 255），要验证"按图层可见性/不透明度重新合成"必须 `composite(force=True)`。测试改为 force=True 并补 3 个像素级断言（alpha 0/128/200 与 RGB），`python -m pytest core/psd -q` → 2 passed。残留：合并预览的 alpha 压平是 psd-tools 写入行为，Photoshop/Cubism 用图层数据不受影响，缩略图可能丢透明背景，另记 AUD-013 |
+| 全量回归 | `python -m pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → **85 passed、4 subtests passed**，退出码 0（上轮 73） |
+| 仓库卫生 | 权重下载到 `/tmp/l2d_models`、分层与网格产物在 `/tmp`，仓库内未新增权重/训练数据/.env；`go test` 生成的 `api/webui/dist/.gitkeep` 删除与 `next build` 改写的 `web/next-env.d.ts` 已还原，工作区只剩本轮 9 个源码/测试改动 + 1 个新测试文件 + requirements 注释 |
+| 残留风险 | ① 碎点归还按标签逐个做连通域 + 一次全图距离变换，约 0.05~0.2s/600×900；更大画布未测；② 最近邻填充类语义错误仍会拿到高内容分（指标边界）；③ pix2gestalt 权重非商用，未接入真实推理；④ SAM2+GroundingDINO 纯 CPU 单图 194s、峰值 2.6GB，只能作为离线/验收路径，桌面默认仍是 ISNet ONNX（6.6s）；⑤ 合并预览 alpha 压平；⑥ 真实角色整模、Cubism 宿主、Windows 安装包与自动更新仍待宿主验收 |
+
+## 2026-12-15 · 按产品决定移除 SAM/SAM2+GroundingDINO 与 pix2gestalt，补自有部件拆分与语义风险评分
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5，临时 venv `/tmp/venv-l2d`（numpy 2.5.3、opencv-python-headless 4.13.0、scikit-learn、pytest、onnxruntime 1.26.0）；Go 1.26.0、Node 22；无 GPU、无 Windows 宿主。ISNet 权重在 `/tmp/l2d_models/rembg/isnet-anime.onnx`（未入库） |
+| 删除的后端 | `core/segment_engine/sam2_gd.py`（1758 行）、`core/segment_engine/l2d_sam.py`（472 行）；`SemanticSegmenter` 的 sam2_gd/l2d_sam/sam 分支、`_load_sam`、`_segment_sam`、`_find_sam_checkpoint`、`_sam2_gd_available`；`ModelUnavailable` 迁至 `core/segment_engine/errors.py` |
+| 退役入口防护 | `SemanticSegmenter.RETIRED_BACKENDS` 对 `sam2_gd`/`sam2_groundingdino`/`sam`/`l2d_sam`/`l2d_sam_iter2` 抛 `ValueError("…已移除…")`；`tools/verify_sam2_gd.py`、`tools/tune_sam2_gd.py` 删除；`scripts/download_models.py` 去掉 `--model sam` |
+| 外部入口清理 | Go：`capabilityPlans` 删 `sam2_gd`、`optionalRegistry` 置空（下载器机制保留，空清单返回 `[]`，新增空 HfCache 拒绝 Start 的用例）、config/main 注释、capability 测试改用现存组；Web：`api-client.ts`/`health.tsx` 注释；Python：`core/capabilities.py` 删 `sam2_gd` 组、`install_models.py` segment 组置空、`install.py` 删 segment-anything 与 SAM 下载步骤、`requirements*.txt`、`scripts/build_portable.py` 删 HF 权重打包（步骤号 [1/4]→[1/3]）、`scripts/optional_components.py`、`native/split_kernel/src/lib.rs`、`live2d_builder/layer_naming.py`、`scripts/lint_architecture.py` 示例 |
+| 自有部件拆分 | 新增 `core/segment_engine/self_split.py`：灰度+饱和度双通道 Canny 障碍带 → 前景内 8 邻域连通域（碎点按颜色并入邻域，脸框内碎点保留以免眼/嘴被吃掉）→ YuNet/estimate 眼嘴锚点的几何带（眼带/嘴带/下巴/腰线/中轴）→ 肤色/发色/浅色/墨线判据 → 边缘带像素最近邻归属补回；输出 `report`（部件像素/连通域数/bbox/均色、归属率、重叠率、耗时、峰值 RSS、前景来源与脸框） |
+| 拆分实测（600×900） | ISNet 作前景：13 部件、归属率 98.63%、重叠 0px、拆分本身 1.05s、进程峰值 1345MB；经 composer 展开 31 层（arm_L/R、hand_L/R、thigh/calf、sock、boot、collar、cuff），总耗时 5.56s、峰值 1350MB，method=`self_split_fg_gated`。无权重：12 部件、归属率 73.53%、20 层、3.57s、565MB、`degradation=model_unavailable`，method=`self_split_color` |
+| 与旧路径对比 | 旧 SAM2 hiera-small + GD tiny：42 部件、194.3s、2589MB、未检出嘴；isnet（默认）：36 层、5.6s、1327MB、有嘴有眼；self_split+ISNet：31 层、5.56s、1350MB、有眼无嘴；self_split 无权重：20 层、3.57s、565MB；KMeans k=12：12 层、2.57s、372MB。结论：self_split 快 35 倍、峰值内存低 48%，但部件数与五官完整度不如 ISNet 颜色路径，故 `auto` 不切到 self_split |
+| 遮挡补全 | `AmodalCompleter` 删除全部学习式适配（`set_learned_backend`/`_ensure_learned_backend`/`_inpaint_pix2gestalt`/三个 `LIVE2D_*` 环境变量/`learned_backend` 构造参数/`COMPLETION_CONFIDENCE["pix2gestalt"]`），只保留扩散（大洞）/Telea（小洞）/最近邻（兜底） |
+| 语义风险评分 | `content_evidence` 从 2 轴扩到 5 轴并可解释：`boundary`（洞边与紧邻可见像素色差中位数）、`palette`（可见区色域外比例）、`support`（洞外一圈属于本层可见像素的比例）、`texture`（补画区与可见区颜色离散度比）、`edge`（洞外圈描线在洞内是否接上）。输出 `semantic_flags`；`composer` 写 `completion_support_score`/`completion_texture_score`/`completion_semantic_flags`；`layer_manifest` 对语义风险单独写警告 |
+| 评分标定 | 新增可复现脚本 `tools/calibrate_content_score.py`（KMeans 真实图层挖洞 + 三类合成图 × 6 种补画；「没补」用**平移取到的其它区域真实内容**模拟前排层，避免用邻域均值导致与真值重合）。156 样本：阈值 0.45→0.65。0.65 时可用 92 误报 0（0%）、错误 59 漏报 12（20.3%）；0.45 同集漏报 46/59（78%）；0.72 起误报 2/92。可用样本最低分 0.705，错误样本最高 0.953，残留漏报为「真值有渐变/阴影、补画平滑」 |
+| 测试 | 新增 `test_self_split.py` 5 项（部件与归属率、无 alpha 前景自估、退役后端抛 ValueError、方法名到来源映射、`layer()` 回传 self_split 证据）；`test_api_segment_gate.py` 新增 5 项（4 个退役后端在 API 边界返回 400、合法后端放行）；`test_amodal_evidence.py` 改为 8 项（删 4 项学习式适配用例，新增「纹理抹平」「邻域外推」两项语义盲区用例）；`test_segment_custom.py` 改从 `errors` 导入 `ModelUnavailable` |
+| 全量回归 | `python -m pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → **88 passed、4 subtests passed**，退出码 0。`cd api && go test ./...` → 全 ok（agent 实测，含新增 case）；`cd web && npx tsc --noEmit` → 退出码 0 |
+| 残留风险 | ① self_split 缺嘴、且脸连通域未被描线断开时不再分五官，在不给 ISNet 时也不如 HSV 兜底完整，故只作显式后端；② 归属率在无学习式前景时只有 73.5%（背景网格被判进前景），依赖 ISNet/alpha；③ 内容评分对「洞内真值有渐变/阴影」仍会漏报（12/59）；④ Go 空模型清单使自检页不再显示可下载模型（功能保留，当前无条目）；⑤ Windows/Cubism 宿主与 4K 画布未验 |
+
+## 2026-12-15 · 眉毛多证据判定 + 4K 非等比画布锚点回退（本地未提交）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5，`/tmp/venv-l2d`；numpy 2.5.3、opencv-python-headless 4.13.0、scikit-learn、pytest、onnxruntime 1.26.0、psd-tools 1.28.0；Go、Node 22（`web && npm ci` 170 包后 `npx tsc --noEmit`）。CPU-only，无 Windows/Cubism 宿主。YuNet 权重在 `assets/models/face/face_detection_yunet_2023mar.onnx`（已忽略、不入库）；ISNet 权重本机**仍不可得**（`huggingface.co` TLS 失败），本文 isnet 数据全部来自 `SemanticSegmenter(model_type="isnet")` 的 `semantic_hsv_fallback` 掩码，不代表有权重时的行为 |
+| 改动 1：眉毛多证据判定 | `self_split._carve_face_features` + 新增 `_brow_candidate`：以**同侧眼掩码**为参照（眼白最高行 = 眼顶，取不到用眼掩码顶）定位眉带（眼顶上方 0.06~0.55 个眼间距、x 外扩 0.12 眼间距）；证据 = ①位置（不打到眼、不打到额头）②颜色（暗于肤色 12 灰度且与 `hair_front/hair_back` 均值距离 > 30）③形状（高 ≤ 0.30 眼间距、宽 ≥ 1.2× 高）④与眼的相对几何（眉宽/眼宽、眼间距归一化）⑤边缘（沿用 Canny 障碍带）。`base` 改为 `(host \| (fg & ~claimed_any)) & ~claimed_other`，允许描线带里未被认领的前景像素参与；左右眉改为**累加**（修复后侧覆盖前侧）；最后做**成对性闸门**：两侧都有、像素数比 ≤ 2.5、总像素 ≤ 双眼之和 × 0.6 才写 `eyebrows`，否则整层不输出 |
+| 改动 1 实测：合成图（真值可逐像素比对） | 无刘海：180px、precision **1.0**、recall 0.562、质心误差 **0.0px**；有刘海（刘海在眉上方、眉可见）：276px、precision **0.652**、recall 0.562、质心误差 **2.1px**；刘海压到眉上（眉不可见）：**不输出眉毛层**；同一份合成图的眼 precision 1.0 / recall 0.761 / 质心误差 0.5px。有/无 YuNet 权重四种配置结果一致（合成图两种锚点都退到 `skin_heuristic`） |
+| 改动 1 实测：demo 有刘海 | YuNet 与肤色两配置都**不输出眉毛层**（14 部件、归属率 0.9933）；改动前这两种配置分别输出 15px / 32px 眉片，对 isnet 眉与人工眉框的 precision 都是 0、质心误差 11.6 / 14.8px——成对性闸门把"被误认成眉毛的刘海碎片"整层拒掉，宁缺层不导出错层 |
+| isnet 眉参照不可作唯一真值 | 本机 isnet 眉仅 **36px**，位置在两眉之间的**中央发丝**上（人的眉毛在两侧），拿它算 precision 只会奖励错误答案；因此 precision/recall/质心误差以合成透明画布为真值口径，demo 上只用 isnet 掩码与人工眉框（448px）做**附加**对照。这是本轮把"眉仅 36px"从缺陷改判为**参照口径本身不可靠**的依据 |
+| 改动 2：4K 非等比画布的锚点回退 | 新增 `_box_skin_coverage` / `_head_band_anchors` / `_validate_anchors`：框内肤色占比 < `FACE_SKIN_MIN_COVERAGE`(0.30) 判为"框没落在脸上"，改用**头部 ROI 候选**（角色顶部按 22%/30%/40% 取带 → 带内肤色 → 占角色高度 2% 的竖直闭运算把被拉长描线切开的横条重新连通 → 最大块当脸框），并按「脸高占角色 6%~28%」与「框内肤色 ≥ 0.30」双条件验收；验收失败则保留原框并让 `geometry.degraded` 如实置真。报告的 `anchors` 字段记录检测框/ROI 框的 bbox 与覆盖率、取舍原因 |
+| 改动 2 实测：3840×2160 等比画布（角色 1440×2160 居中） | 改动前后**完全一致**（不触发回退）：YuNet 框 (1828,252,2018,492)、15 部件、归属率 1.0、legs 130537 / face 25878 / eyes 1951+1926 / mouth 353、1.91s / 711.6MB；肤色框 (1818,278,2020,475)、15 部件、1.0、legs 131428 / face 26383、1.82s / 738.6MB。改动后同量级：1.73~2.26s / 716.3~758.5MB 与 1.95s / 743.1MB |
+| 改动 2 实测：3840×2160 非等比拉伸（600×900 → 16:9 压力用例） | 改动前 YuNet：框 (2205,38,2360,225)（落在发丝上，框内肤色 0.161）、16 部件、legs 407819 / neck 8063 / **face 12752 / eyes 3420+676**、2.93s / 781MB；改动前肤色：框 (1208,622,1588,1255)（落在躯干上，肤色 0.253）、**脸高占角色 0.3106、`degraded=True`、neck 352416 / legs 436**、3.00s / 781MB。改动后两配置都改走头部 ROI 框 (1665,258,2175,521)（肤色 0.425）：16 部件、归属率 0.9971、**脸高占比 0.1293、`degraded=False`、legs 360669 / face 60984 / eyes 6252+6036 / mouth 5972**、2.92~3.12s / 758.5~779.2MB。同画布"人工 oracle"（把等比画布的 YuNet 框按 x6.4/y2.4 映射成 (1670,236,2186,481)）为 legs 363673 / face 66754 / eyes 5692+4989 / mouth 299，回退结果与它的部件量级一致 |
+| 改动 2 的取舍 | 只做"检测框 + 头部 ROI 两条候选 + 覆盖率/尺寸验收"，不做分块并行：4K 拉伸画布的分块会把跨块的脸框再切一次，收益不明而引入新契约。回退不成功时仍走 `geometry.degraded=True` 的**明确降级提示**（不改 `auto`→`isnet` 的默认路由） |
+| 测试 | `core/segment_engine/test_self_split.py` 12→**17** 项：新增 `test_untrusted_face_box_is_replaced_by_head_band`（低肤色框被 ROI 候选替换、记录证据、`degraded` 转假）、`test_trusted_face_box_is_left_untouched`（健康框不被替换）、3 项眉毛真值用例（无刘海 precision ≥ 0.9 / 质心 ≤ 1.5px、刘海盖眉时不输出、刘海在眉上方仍切出且不与眼重叠）；`test_geometry_degraded_flag_when_face_fills_body` 改为显式关掉 ROI 兜底，继续守住"退化必须如实上报" |
+| 全量回归 | `python -m pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → **107 passed + 4 subtests**，退出码 0；`cd api && go test -count=1 ./...` → 5 包全 ok（`live2d-api` 0.116s、`handlers` 1.928s、`services` 8.699s），退出码 0；`cd web && npx tsc --noEmit` → 退出码 0 |
+| 未提交 | 工作树只改 `core/segment_engine/self_split.py`、`core/segment_engine/test_self_split.py`，按用户要求**未提交、未推送**；`.gitignore` 已忽略的 `assets/models/face` 权重与 `web/node_modules` 不入库 |
+| 未验证 / 残留 | ① 拉伸画布的 `mouth` 5972px 比 oracle 的 299px 大一个量级（拉伸后嘴带把下巴阴影一并纳入），属未处理的语义残留；② ISNet 真实权重仍不可得，`isnet` 列全部是 HSV 兜底掩码；③ 只有一张动漫立绘（`docs/assets/demo_input.png`）可对照，合成图为唯一真值口径；④ 无真实 4K 立绘（4K 均为 600×900 放大），Windows/Cubism 宿主未跑；⑤ 头部 ROI 回退只在"框内肤色 < 0.30"时触发，重度刘海遮脸的真实画稿未测 |
+
+## 2026-12-15 · 可视化测试：自生成素材 → 分层 → 2D 骨架绑定 → 运动播放器（本地未提交）
+
+| 项目 | 结果 |
+|---|---|
+| 环境 | Linux 容器，Python 3.13.5 `/tmp/venv-l2d`（numpy / opencv-python-headless 4.13 / scikit-learn / pillow / pytest / fastapi 0.141 / psd-tools 1.18）；Go 全量测试通过；`web && npm ci && npx tsc --noEmit` 退出码 0。**ISNet 权重仍不可得**（`semantic_hsv_fallback`），未使用 SAM（旧后端名照旧抛 `ValueError`） |
+| 新增文件 | `tools/visual_test_assets.py`（确定性生成可分层立绘 + 逐部件真值掩码）、`tools/visual_rig.py`（骨架/权重/`rig.json`）、`tools/visual_test_pipeline.py`（分层→核对→绑定→播放器，`--serve` 起本地 HTTP）、`tools/visual_player/{index.html,player.js,player.css}`（独立测试页，无构建步骤） |
+| 素材 | 600×900，前景 108550px，15 个部件真值（后发/刘海/脸/眼白×2/眉/嘴/脖子/上衣/裙/手臂/手/腿/袜/鞋），3px 描线分隔；背景色与每个部件色差 > 48（否则白衬衫会被边框色自估当背景抠掉，实测归属率会掉到 0.82）。产出 `original.png` / `transparent.png` / `truth/*.png` |
+| 分层（`self_split`，alpha 前景） | **37 层 / 归属率 0.9877 / 真实重叠 14699px / 轮廓外泄漏 23px / 质量门缺陷 0**；关键层：face_base 11194px(P1.0,R0.88)、hair_bangs 21282、eyebrow_L/R 589/643px(P0.86/0.79)、mouth 213px(P1.0,R1.0)、neck 2923px(P0.88,R0.84)、arm_upper/arm_lower/hand/thigh/calf/boot 均在(P0.75~1.0) |
+| 分层（`self_split`，边框色自估前景） | 37 层 / 归属率 0.9871 / 泄漏 43px / 缺陷 0（与 alpha 前景差 0.0006，说明背景纯色自估可用） |
+| 分层（`isnet` 路径） | 该方法实际退化为 `semantic_hsv_fallback`（无权重）：41 层 / 归属率 0.997 / **泄漏 4622px** / 缺陷 5（hand 碎块、neck 与 clothes_top 纵向顺序反、clothes_top 0.17 越出轮廓）。如实标注为降级路径，不作为可用结论 |
+| 分层（`kmeans`） | 9 层 / 归属率 0.9939 / 重叠 0 / 泄漏 0，但**无部件语义**（层名 `layer_000`），缺陷 10（必需部件全部缺失）——只验证了"覆盖住"，不构成可用分层 |
+| 修复 1：脸层不许有洞 | `composer.LayerComposer._fill_holes` + 导出 `FACE_PARTS` 前调用：五官补切把像素从 face 掩码扣掉后，导出层在眼睛位置透明（实测眼睛区域 face alpha 0.28、眼∩脸 0px），播放器里关掉眼睛层会透出背景。补洞后 `features_in_face` 缺陷消失（质量门 6→0） |
+| 修复 2：细长肤色块是手臂 | `_assign_part` 的手判定原来是"面积 < 角色高²×1% 且偏离中线"，38×80 的上臂（3040px）因此被判成手（实测 hands 11852px / arms 725px，绑定后手臂驱不动）。补一条"纵向细长则不算手"。demo 立绘上 arms/hands 从 17748/9164 变为 26245/667，部件数与归属率不变（14 / 0.9933） |
+| 修复 3：彩色的嘴也是嘴 | 嘴判定原来只认墨线，深红的嘴会掉到"脸内细小非肤色块"被命名 nose（实测 mouth 层缺失、嘴 213px 变 nose）。放宽为"嘴带内 + 面积 < 脸框 2% + 暖色（r ≥ g+18 且 r ≥ b+18）"；只用"嘴带内小块"会把 demo 的 783px 下巴阴影吃进嘴层（已回退到暖色判据，demo 嘴仍 18px） |
+| 修复 4：眉毛先于眼带判 | 眼带是"眼线 ±0.75 眼间距"，眉毛正好落在同一条带里，原顺序（先眼带后眉）把整条眉并进 eyes_left/right，眉毛层只剩眼线一行（实测 27px、precision 0）。改为先判眉带（眼线上方 0.2~0.75 眼间距 + 横向细长 + 面积 < 脸框 4%），再退回眼带；另加"发色块不当 nose"（刘海横带曾被命名 nose，且在 face 之外 → features_in_face 缺陷） |
+| 修复 5：素材侧的可分离性 | 眉毛加厚到 12px、刘海与眉之间留 ≥4px 间隙（描线障碍带会把 1~2px 间距的两块并成一个连通域，bbox 撑高后眉毛跌出眉带，实测只有右侧能出眉）；袜色改浅到与背景色差 66（原 150,190,220 不满足"浅色"判据，腿袜被并进裙）。这些是**素材**约束，写进了生成脚本的注释 |
+| 骨架与权重 | 13 根骨骼：root / spine / chest / neck / head / arm_upper_L,R / arm_forearm_L,R / thigh_L,R / shin_L,R；权重直接复用 `MeshGenerator.compute_bone_weights`（所属骨骼 + 父骨骼按枢轴距离倒数加权，每顶点和=1），每层按 ≤60px 边长取形变网格（37 个形变层）。骨骼 `L/R` 指**画面左右**，合成器层名的 `L/R` 是解剖左右，因此按层包围盒中心判侧绑定（`arm_upper_L`→`arm_upper_R` 这类交叉是预期的）。拆层一致性：源合成 107234px / rig 合成 107234px / **xor 0px** |
+| 运动 | 动作曲线是数据（`rig.json.motions`）：`idle`（root/chest 起伏 + 脊柱微转）、`head_sway`（neck+head 旋转/平移）、`arm_swing`（上臂 ±9°、前臂 ±6°，左右反相）、`leg_sway`；网页按 `amp·sin(2π(freq·speed·t+phase))` 求值，速度/幅度滑杆实时可调，预设 idle / head_sway / arm_swing / all / full |
+| 播放器 | `tools/visual_player/index.html`（无构建、纯静态）：播放/暂停、动作下拉、速度/幅度滑杆、逐层显隐（含全部显示/隐藏）、骨架叠加、形变网格叠加、背景切换（棋盘/白/深/原图）、FPS 与时间戳；渲染用 Canvas2D 线性混合蒙皮（每格拆两个三角形，clip + setTransform 贴图） |
+| 浏览器实测 | 本地 `python3 -m http.server 8777 --directory output/visual_test_20261215/player`；浏览器代理实测：画布出现完整角色、状态"播放中 60 fps"、骨架连线与关节点可见、切到"头部摆动"后头部姿态明显变化（截图 `step1_play.jpg`、`step3_head_sway.jpg`） |
+| 回归 | `pytest core/segment_engine core/custom_model live2d_builder core/psd scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py -q` → **107 passed + 4 subtests**（`test_self_split.py` 17→20 项：脸层补洞、细长肤色→arms、暖色嘴→mouth、非暖色小块不判嘴）；`cd api && go test -count=1 ./...` 全 ok；`cd web && npx tsc --noEmit` 退出 0 |
+| 未提交 | 只保留本地工作区改动；未触碰 moc3 编译器、Cubism 官方 Core 验收链路、许可清单、自动更新与发版流程 |
+| 残留 | ① 眉毛 recall 仅 0.5（12px 细条被描线障碍带从上下各吃掉 2~3px）；② `isnet` 列全部是 HSV 兜底掩码，真实权重路径未验；③ per-part recall 对"被合成器拆开的部件"天然偏低（arms 拆成上/前臂、裙拆成 skirt_inner/skirt_hem），只有 precision 与缺陷数可横向比；④ KMeans 无部件语义，仅作覆盖对照；⑤ 网页渲染是 Canvas2D（每格两三角形），4K 或更细网格未做性能验证；⑥ 未做骨骼权重的人工美术签核 |
+
+## 2026-12-15 · 图像生成素材替换合成素材 + 浏览器实跑（未提交）
+
+- **素材来源（技能与参数）**：平台内置 `GenerateImage`（`image_size=portrait_16_9` → 1440×2560，工具无 seed 参数，故无种子可记；落盘 jpg）。三轮提示词与淘汰原因见 `output/visual_test_gen_20261215/asset_source.json`；采用 `character_v2.jpg`（酒红裙/浅灰袜/白 T/藏蓝发，各部件不同色，A-pose 手臂离躯干），缩到 900×1600 再分层。原图 `output/visual_test_gen_20261215/original.png`，透明图 `transparent.png`（`cutout_by_silhouette` 去背，右下角 "AI生成" 水印在角色外，孤岛过滤后不计前景）。
+- **分层（`self_split`）**：35 部件 / 归属率 0.976 / 真实重叠 25828px / 轮廓外泄漏 0px / 质量门缺陷 **8**（全部是 fragmentation：AI 图的眼内高光与袖口明暗把连通域切碎）。`isnet` 路径（HSV 兜底）37 部件 / 0.9683 / 缺陷 2；`kmeans` 10 层 / 0.9995 / 无部件语义。
+- **为生成素材修的两处分层缺陷**：
+  1. **腰线只按比例推**（下巴 + 0.42×下半身）在生成素材上落到 56% 身位，而裙腰在 44.6%，整条裙子被判进 `clothes_top`、`clothes_bottom` 缺失。新增 `_waist_from_clothing`：在中轴窄带里找"上衣→下装"的持续换色行，只接受比比例公式更靠上的结果；拿不到就退回比例。三套素材实测：生成素材 713（换色行）/ 合成素材 560（比例，未动）/ demo 348（换色行）。
+  2. **脸层没包住五官**：分割脸掩码只是"可见皮肤"，眼层 amodal 之后比脸还高（眼 378 起、脸 392 起）→ 质量门报 `eyes/nose 0.00 在 face 内`。合成器现在把五官区并回 `FACE_PARTS` 掩码（配合上一轮的 `_fill_holes`），缺陷 11→8。
+- **骨架与运动**：13 骨（root/spine/chest/neck/head/上臂/前臂×2/大腿/小腿×2）不变，35 个形变层，拆层合成 xor 0px；网格 `CELL_PX` 60→80（三角形数降下来，900×1600 从 ~40fps 提到 ~45fps）。
+- **播放器修复（浏览器里跑出来的）**：① 动作下拉被塞进不存在的预设时，状态行读 `label` 抛异常 → rAF 静默死掉（时间冻在 2.45s、滑杆全失灵）；现在 `frame` 包 try/catch 并把错误显示在状态行，label 也做了兜底。② **速度滑杆原来直接乘在相位上**，改速度会让姿态瞬移；改成乘 `dt`（播放倍率），实测 2× 时时间推进 2.01x、0.2× 时 0.21x。③ 切换动作无过渡 → 加 0.35s 交叉淡入（按墙钟，暂停时也生效），关节位移实测 20ms 内 0.39px（切换前 12.5% 像素跳变）。④ "棋盘格"背景原来只是 `clearRect`（等于透明），现在真的画格。⑤ 补 `favicon` 消除 404。
+- **浏览器实测（CDP 驱动真实 Chrome，22 项断言）**：生成素材 `http://127.0.0.1:8778/` **22/22 PASS**；合成素材 `http://127.0.0.1:8777/` **22/22 PASS**（60fps）。覆盖：控制台无报错、图层顺序、无透底、播放/暂停、五个动作画面各不相同、切换无跳变（0.39px）、速度/幅度滑杆、逐层显隐（全隐后角色像素 0）、骨架叠加、网格叠加、四种背景、FPS 稳定（生成素材 41~46fps，合成素材 60fps）、头/臂/腿关节确有位移（head 4.1px、前臂 8.7px/7.6px）。
+- **截图**：`output/visual_test_gen_20261215/screenshots/`（01_initial、02_paused、03_motion_*、05_hidden_features、06_grid、07_bg_*、result.json）、`output/visual_test_20261215/screenshots/`。
+- **回归**：`pytest core/segment_engine -q` 63 passed；合成素材分层仍为 37 部件 / 0.9877 / 缺陷 0（腰线改动未影响）。
+- **残留**：生成素材的质量门缺陷 8 条全是 fragmentation（眼内高光、袖口明暗），归属率 0.976 低于合成素材的 0.9877；`isnet` 仍是 HSV 兜底；KMeans 无部件语义；播放器 45fps 左右（Canvas2D 逐三角形）；水印未去除（在角色外）。未提交、未推送。
+
+## 2026-12-15 · 素材冻结 + 生成素材碎片缺陷收敛（未提交）
+
+- **冻结**：两张素材连同 sha256 登记在 `output/assets_frozen.json`，此后只允许改算法/参数/后处理。AI v2 原图 `daec6bbf…66ad04`（900×1600）、透明图 `2125a999…b81688`；脚本合成原图 `53913141…53656b`（600×900）、透明图 `26f24263…0bff12`；AI 原始生成件 `97fee31a…f8cf0`（1440×2560）。
+- **AI v2 碎片缺陷 8 → 1**（目标 ≤2 达成；归属率 0.976 → **1.0**，目标 ≥0.985 达成）：
+  1. 合成器对眼皮/眼白/虹膜/瞳孔做 3px 闭运算并与角色剪影求交（眼皮 18 块/0.33 → 3 块/0.72）；
+  2. 新增后处理 `merge_fragmented_eye_layers`：眼白被虹膜切成两半、高光再切几刀，按侧合成 `eyes_left/right`（眼白+虹膜共 2 层 → 1 层），消除 fragmentation 与 "虹膜越界覆盖眼白" 两条缺陷；
+  3. 新增后处理 `absorb_fragmented_layers`：把"被明暗线切碎、语义上属于邻层"的碎片层并给边界接触最多的邻层（`arm_L` 1049px/11 块/0.15 → `hand_L`）。宿主规则限定同大类，且禁止并进 face/眼层（试过一版把眼白并进 face、collar 并进 hair_front，缺陷归零但语义坏了，已回退收紧）。
+  4. 新增后处理 `grow_layers_to_foreground`：描线带像素按最近邻补回，归属率 0.976 → 1.0（两套素材都受益）。
+- **同一套参数跑两张素材**（`tools/visual_test_pipeline.py`，`--image` 只决定素材来源）：
+
+| 素材 | 后端 | 层 | 归属率 | 真实重叠 | 泄漏 | 缺陷 | 耗时 | 峰值内存 | 播放器 FPS |
+|---|---|---|---|---|---|---|---|---|---|
+| AI v2 | self_split | 32 | 1.0000 | 25347 | 0 | **1** | 6.53s | 512MB | 48.1（30 形变层） |
+| AI v2 | isnet(HSV 兜底) | 38 | 1.0000 | 33860 | 0 | 3 | 10.19s | 515MB | — |
+| AI v2 | kmeans | 6 | 1.0000 | 0 | 0 | 11 | 2.59s | 515MB | — |
+| 脚本合成 | self_split | 38 | 1.0000 | 15773 | 23 | **0** | 2.83s | 292MB | 59.8（38 形变层） |
+| 脚本合成 | isnet(HSV 兜底) | 41 | 1.0000 | 31037 | 4622 | 5 | 5.12s | 292MB | — |
+| 脚本合成 | kmeans | 9 | 1.0000 | 0 | 0 | 10 | 1.33s | 292MB | — |
+
+- **残留**：AI v2 剩 1 条 `hair_back_left` 碎片（4 块/0.51，跨大类并层被规则挡住）；`isnet` 仍是 HSV 兜底；`kmeans` 无部件语义；AI v2 素材的 `eyes_*` 已合并（失去虹膜/瞳孔独立层，本测试不做眼球驱动）；`hair_back`/`arm` 与 `hand` 的语义仍偏（AI 图的手臂被判成 hand_L）。
+- 质量交付/创意设计两位总监的验收脚本与动作规范尚未返回，返回后按同一冻结素材再跑一遍（未开始）。
+
+## 2026-12-15 · 分层可逆 + 全人物变形覆盖 + 设计规范落地（未提交）
+
+两份素材仍是冻结件（重跑前后 sha256 未变：AI v2 原图 `daec6bbf…66ad04` / 透明图 `2125a999…b81688`；脚本合成 `53913141…53656b` / `26f24263…0bff12`）。本轮只改算法、参数、后处理与播放器。
+
+### A. 分层可逆（max diff = 0）
+
+判定口径：按 `layer_manifest.json` 的层序做**非预乘 source-over** 合成，alpha 全图逐位比、RGB 只在原图可见处比（alpha=0 的像素颜色不可见，抠图工具会保留原背景色，算进差异只会制造假失败）。
+
+| 素材 | 重建 max diff | 不一致像素 | 缺失/多余前景 | 唯一归属消除的冲突 | 补到遮挡物下的像素 |
+|---|---|---|---|---|---|
+| 脚本合成 | **0** | 0 | 0 / 0 | 0（无半透明像素） | 6199 |
+| AI v2 | **0** | 0 | 0 / 0 | 450（半透明处抢像素） | 9402 |
+
+四种后端（self_split / self_split_bg / isnet / kmeans）在两份素材上**全部 max diff = 0**、归属率 1.0、轮廓外泄漏 0、未认领前景 0。层数不变（合成 38 / AI 32 部件；rig 侧 38 / 35 个形变层，差额来自跨关节拆层），没有为了可逆把层并回一张图。
+
+过程中修掉的、会直接破坏可逆性的 bug：
+
+1. **清单与磁盘不同步**：清单由分层器返回值生成，后处理删掉的层（AI 素材的 `eyewhite_left.png`）仍在清单里，播放器和验收脚本读到直接 `FileNotFoundError`。改为**以磁盘 PNG 为准**建清单。
+2. **预览图被当成部件层**：`preview.png` / `composite_preview.png` 是整幅合成预览，进了清单就变成盖在最上面的整身贴图——两素材的重建差异从 0 变成整幅画布级（AI 素材 121 万像素不一致）。
+3. **合成公式漏除 alpha**：`out = src·a + dst·d·(1-a)` 后没有除以合成后的 alpha，半透明层整体变暗（实测 alpha=170 处 240 → 160），AI 素材虚报 12487 个"可见不一致"。
+4. **遮挡补余量没限制层级顺序**：只允许往"排在自己上面（owner > idx）且原图不透明"的像素里长，否则最上层也往里长、长出来的像素盖住 owner，重建差 226（6046px）。
+5. **归属分区**：一个像素只能有一个归属层，归属层写回原图 RGBA；原图透明处/半透明处其它层清零，不透明处被上层完全盖住的层保留（遮挡补全的推断像素，静止不可见）。另对结构性下层（颈、胸、衣服、腰/裙、大腿/上臂、脸、后发）在遮挡物下补 2px 余量，否则头一抬，发丝与颈线之间就开 1px 缝。
+
+### B. 全人物变形覆盖与关节
+
+Python 侧直接按 `rig.json` 做 LBS（与播放器同一套权重/三角划分），逐帧算；不经过浏览器。
+
+| 指标 | 脚本合成 | AI v2 | 阈值 |
+|---|---|---|---|
+| 前景覆盖率 / 未绑定像素 | 1.000000 / **0** | 1.000000 / **0** | 未绑定 0 |
+| 权重行和 min/max | 1.0 / 1.0 | 1.0 / 1.0 | 恒为 1 |
+| 零权重顶点 / 最小非零权重 | 0 / 0.000367 | 0 / 0.000236 | 0 |
+| 关节裂缝 max（法向开口） | **0.938px** | **1.905px** | 头 1.0 / 躯干 1.5 / 肩线 2.0 / 肘·腕·膝 1.5 / 胯 2.0 |
+| 帧间抖动 max（30fps 二阶差分） | **0.055px** | **0.090px** | ≤0.35px |
+| 新增透明（被围住的洞） | **0**（0%） | **12px**（0.0050%） | ≤0.02% |
+| 肩/胯跟随误差（解析场） | 0.0px | 0.0px | ≤1.0px |
+| 逐骨骼最大位移 | 头 6.1 / 臂 4.3~5.1 / 腿 1.8 | 头 6.0 / 臂 3.3~21.8 / 腿 2.0~22.5 | 全部非零 |
+| 三角形数 / 形变层 | 402 / 38 | 690 / 35 | — |
+
+逐关节裂缝（px）：合成 neck 0.078 · shoulder 0.938/0.457 · elbow 0.647/0.655 · hip 0.796/0.343 · knee 0.174/0.171；AI v2 neck 0.236 · shoulder 0.424/0.424 · elbow 1.442/0.0 · hip 0.386/1.905 · knee 0.812/0.892。
+
+指标口径（都写进代码注释，避免"数字好看但不可比"）：
+
+- **裂缝只取法向分量**：两块部件沿接缝切向滑动是正常运动（大腿转 3° 时膝线两侧本来就会横移），早期用"两点距离"把切向滑动记成 2.8px 假裂缝。
+- **抖动按容器 30fps 逐帧量二阶差分**：用 24 个 0.5s 采样点做二阶差分，量到的是 0.5s 的加速度（AI 素材虚报 4.6px）。
+- **新增透明只数被覆盖区围住的洞**，不数"零件滑走后腾空的旧位置"（脚摆出去原地当然是空的，按后者算会虚报 1596px），判定前膨胀 1px 抵掉整数栅格化缝。
+
+为达标做的三处结构修复：
+
+1. **枢轴不再写死 600×900**：`derive_layout()` 从部件掩码解关节（颈=下巴/脖子层下沿，肩=手臂层顶端，肘=上臂/前臂交界，胯=大腿层顶端，膝=大腿/小腿交界），AI 素材（900×1600）从"整套骨架错位"变成肩 380 / 肘 557 / 胯 903 / 膝 995。
+2. **跨关节拆层**：长袜、靴口、被并成一整条的 `hand_L` 按膝/肘线拆成上下两段（只改归属，不改像素，`split_identity` xor 仍为 0px）。拆前 AI 素材膝缝 2.1px、且手臂整条只有一个关节。
+3. **权重锐化 + 接缝带跨层平滑**：反距离权重太软（肘部顶点仍吃 37% 胸权重），先按 1.5 次幂锐化，再只对"到最近异层顶点距离 < 120px"的顶点做 4 次 Laplacian 平滑。全图均匀平滑会把头摊到脖子骨上（实测头发只剩 48% head + 50% neck，头几乎不动），改成接缝带后头恢复 6px 位移、裂缝同时压到阈值内。参数扫描（cell 48/56/80 × sharpen 1.0/1.5/2.0 × radius 1.6/2.0/2.5 cell × 3/4 次）选的是 cell=48 / sharpen=1.5 / radius=120 / 4 次 / λ=0.6。
+
+### C. 设计规范落地
+
+- **13 骨层级**不变：root→spine→chest→neck→head，chest→arm_upper→arm_forearm ×2，root→thigh→shin ×2。
+- **根级 rotation 的解析场**：`ParamArmL/R`、`ParamLegL/R`（含前臂/小腿）按规范是不继承 BodySway 的独立参数；播放器与 Python 两侧都把它们解析成 `身体锚点(父链) ∘ 自身绕枢轴旋转`，肩/胯跟随误差实测 0.0px。`rig.json.design_spec.root_level_rotation` 明写这条规则与骨骼清单。
+- **idle 幅度表补齐**：`ParamArmL/R ±2.0°/2.5°`（左右反号，前臂滞后 0.10 圈）、`ParamLegL/R` 踏步（左右反相 0.5 圈）、`ParamLegShinL/R ∓2.0°`、`ParamMouthOpenY ±0.15`（驱动嘴层纵向缩放 1+3v）。左右参数**分开登记**（`ParamArmL`/`ParamArmR`…），不存在 `idle_group` 合并。
+- **容器 12s / 30fps**：播放器把时间按 `1/fps` 量化、按 12s 回绕，状态行同时显示"渲染 fps / 动作 30fps"；呼吸 4s / 0.34、头 6s ±3.6/2.4/1.2°、切换淡入 0.5s（原 0.35s 已改）。所有周期都是 12s 的整除因子（4/6/3），循环处无缝。
+- **`BoneHierarchy.to_json` 零枢轴**：旧实现从 `STANDARD_BONES` 重建整张 32 骨表，坐标与长度恒为 0（导入编辑器后所有骨骼枢轴都钉在画布左上角）。改为导出 `build()` 实际产出的骨骼，带真实 `x/y`，`length` 取到第一个子骨骼枢轴的距离（叶骨骼回退到父骨骼），未建出来的骨骼不再导出。
+- **`ALPHA_THRESHOLD=128`**：AI 立绘上有 6290 个 `0 < alpha < 128` 的半透明发丝像素（典型 54）不算任何部件，既不进 mask 也不进覆盖率。改为按 alpha 质量分布自适应取值（保留 99.95% 的可见墨水，上限 128、下限 8）：AI 素材取到 42，纯平涂素材取到 128（与旧行为一致的保守侧）。
+
+### D. 同流程/同参数对比
+
+| 素材 | 层数 | 重建 max diff | 前景覆盖率 | 未绑定 | 权重行和 | 关节裂缝 | 抖动 | 新增透明 | 耗时 | 峰值内存 | 播放器 FPS |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 脚本合成 600×900 | 38 | **0** | 1.000000 | 0 | 1.0 / 1.0 | 0.938px | 0.055px | 0 / 0% | 2.77s | 294MB | 59.8 |
+| AI v2 900×1600 | 32 | **0** | 1.000000 | 0 | 1.0 / 1.0 | 1.905px | 0.090px | 12px / 0.005% | 6.72s | 507MB | 57.2~59.1 |
+
+完整数据（含四种后端、逐关节、逐骨骼）在 `output/comparison.json` 与各自 `report.json`。
+
+### 播放器
+
+- 地址：合成素材 `http://127.0.0.1:8777/`、AI v2 `http://127.0.0.1:8778/`（两个静态服务都在跑）。
+- 本轮播放器改动：动作改成**参数空间**求值并按 `PARAM_TABLE` 夹取（`all`/`full` 叠加也不会把手臂推到 8°）、容器 12s/30fps 量化、切换淡入 0.5s、嘴层按参数缩放、渲染分辨率贴合显示尺寸（900×1600 的画布原来在 413px 宽的位置上 4.7 倍超采样，34fps → **58fps**）、棋盘格离屏缓存、按三角形源矩形贴图。
+- **浏览器实测（CDP 驱动真实 Chrome）**：两份素材各 **20/20 PASS**。覆盖控制台无报错、资源加载、图层顺序、无透底、播放/暂停、6 个动作画面互不相同、切换无跳变（0.43px）、速度/幅度滑杆、逐层显隐、骨架/网格叠加、四种背景、FPS 稳定、头/臂/腿关节跨 1.6s 的最大位移（头 2.61px、前臂 5.49/15.3px、小腿 3.03px）。
+- 截图与逐项结果：`output/visual_test_20261215/screenshots/`、`output/visual_test_gen_20261215/screenshots/`（各自 `result.json`）。
+
+### 已知限制
+
+- 规范只给了头/躯干/肩线/腕口的阈值，肘/胯/膝按同类关节取 1.5/2.0/1.5px，属于类比设定；**腕口无独立骨骼**（hand 层绑到前臂），wrist 项没有接缝可测。
+- AI 素材的 `arm_L` 仍被并入 `hand_L`（碎片吸收规则），肘缝只有拆层产生的一条，肘部语义比合成素材粗。
+- 裂缝只计法向开口，切向滑动没有单独出数（可后续补"滑移量"）。
+- 新增透明的判定有 1px 膨胀容差与"只数被围住的洞"两个口径；这两条都写进了代码注释。
+- `isnet` 后端在无权重环境下仍是 HSV 兜底；`kmeans` 无部件语义，只作覆盖对照。
+- 未提交、未推送；未触碰 moc3 编译器、Cubism 官方 Core 验收链路、许可清单与发版流程。
+
+## 2026-12-16 · 质量侧独立验收（13 项，两张冻结素材全 PASS）
+
+验收工具：`/trae/shared/agv2_246009586d3b3620059c59c8801b668b44622b86/20261216-layering-rig-acceptance/layering_rig_acceptance.py`（只读产物，不改业务代码）。
+
+### 自测
+
+`--selftest` → 干净集 13 项 PASS，8 个负向对照各自命中，去掉前景/rig/帧时间后 5 项 BLOCKED 未误判 PASS。
+
+### 输入适配（只改解析层 / 生成适配输入，不改生产代码语义）
+
+| 输入 | 做法 |
+|---|---|
+| `--layers` | 直接指向真实产物 `layers_self_split`（`layer_manifest.json` + PNG），未复制、未重命名 |
+| `--foreground` / `--source` | `transparent.png`（alpha）/ `original.png`（RGB 对比） |
+| `--rig` | 新增 `tools/export_acceptance_inputs.py` 只读转换：`bones[name/parent]`→`id/parent`、`param_table`→`parameters`、每层形变网格→`meshes[]`（顶点=格点，权重行→`[[bone,w],...]`） |
+| `--player` | 同一脚本按容器 30fps 把 `rig.motions` 采样成 `motions/*.motion3.json`（线性段）+ `char.model3.json`（`FileReferences.Motions` + `Parameters`） |
+| `--fps-log` | 播放器新增 `state.frameTimes`（真实 rAF 时间戳），CDP 打开页面读 8s 写成 `fps.json`（合成 479 帧 / AI 455 帧） |
+| `--config` | 只写 `allowed_overlap_pairs`（重叠**声明**），未改任何判定阈值 |
+
+### 三轮 FAIL → 修复
+
+1. **`bone_weights` 全表不合格（410 表 / 1640 行，sum_min=None）**：权重行写成 `{"bones":[...],"weights":[...]}` 时，验收工具的表发现逻辑（`_iter_weight_candidates`）看到行里有 `weights` 会继续下钻，把整张表拆成单点行。改成它文档里的第二种写法 `[[bone, weight], ...]` 后：行和 0.999999~1.000001、每行最多 4 个影响（生产侧接缝平滑本来就裁到 top-4）、骨骼引用全部可解析。
+2. **`motion_switch` 逐帧跳变 49.98%**：`head_sway` 不驱动 `ParamMouthOpenY`，按播放器 `updateMotion` 语义"新动作引入旧动作没有的参数"只能瞬间落到新值（0.15 → 0 正好半区间）。生产侧改为 **每个子动作声明全部 13 个参数**（不驱动时 amp=0），切换整段交叉淡化；实测最大逐帧跳变 49.98% → **5.87%**（阈值 10%）。amp=0 不改变任何姿态，`--skip-layers` 前后裂缝/抖动/新增透明数值完全一致。
+3. **`overlap` 19 / 12 对未声明实心重叠**：按证据逐对核实后声明（规则见下），阈值行一行未动。
+
+重叠声明的判定规则（`export_acceptance_inputs.py --overlap-report`）：交叠像素** 100% 被上层 alpha=255 盖住**（`hidden_ratio=1.0`）+ 两层在 rig 里都有归属骨骼，分类为「跨骨骼关节接缝余量」或「同骨 amodal/父层补洞」；任一条不满足则不声明、继续当 FAIL。执行结果：合成 59 对全部 hidden=1.0、AI 45 对全部 hidden=1.0，rejected 0。这与 `composite_xor` 的 xor=0 / rgb mean_abs_diff=0.0 互为印证——没有一对重叠真的被画了两次。已声明之外仍有 2（合成）/ 11（AI）对低于 FAIL 阈值（dup<2% 或 IoU<1%）的浅重叠，未声明也未掩盖。
+
+### 13 项结果（两素材同流程/同参数）
+
+| 检查 | 脚本合成 600×900 | AI v2 900×1600 |
+|---|---|---|
+| layer_inputs | PASS（38 层 / 600×900） | PASS（32 层 / 900×1600） |
+| attribution | PASS 1.0000（108550/108550，未认领 0） | PASS 1.0000（240309/240309，未认领 0） |
+| leak | PASS 0px（泄漏率 0） | PASS 0px |
+| overlap | PASS（67 对 ≥0.5%，59 对已声明，0 对未声明到 FAIL 级） | PASS（62 对 ≥0.5%，45 对已声明） |
+| layer_order | PASS（manifest draw_order） | PASS |
+| composite_xor | PASS xor 0 / 透底 0 / rgb 差 0.0 | PASS xor 0 / 透底 0 / rgb 差 0.0 |
+| quality_gate | PASS 硬缺陷 0、软缺陷 0 | PASS 硬缺陷 0、软缺陷 2 |
+| rig_structure | PASS 13 骨 / 13 id | PASS 13 骨 |
+| bone_weights | PASS 410 行，bad 0，行和 0.999999~1.000001，≤4 影响 | PASS 586 行，同 |
+| motion_contract | PASS 6 动作 / 49 曲线 / 未知参数 0 | PASS 同 |
+| motion_loop | PASS 首尾差 0.0 | PASS 0.0 |
+| motion_switch | PASS 最大逐帧 5.87% | PASS 5.87% |
+| fps | PASS 平均 59.84 / p95 16.8ms / 卡顿 0% | PASS 平均 56.95 / p95 22.6ms / 卡顿 0% |
+
+结论：两份报告 `state=PASS`，`PASS=13 FAIL=0 BLOCKED=0`。报告与证据（配置、声明清单、fps 日志、适配 rig）在共享目录 `/trae/shared/agv2_4dd19de881d1f196f4c4e2b420f803c3d97c1703/20261216-acceptance/`。
+
+### HANDOFF（glue / arc-length tent）评估
+
+- **glue（P4）**：实测接缝两侧相邻顶点（8px 内、跨层）的权重最大差 p50 = 0.001~0.002、p95 = 0.030~0.037、max = 0.201（合成）/ 0.041（AI）。接缝带 Laplacian 平滑已经把两侧权重抹平，按 HANDOFF 的 50:50 glue 只能再改 0.03 量级，对应关节位移 <0.1px —— **当前 rig 上 glue 没有可见收益**，且 moc3 路径的 `glue_info` 导出器还没写，不引入新契约。
+- **arc-length tent（P3）**：现有权重是"反距离 + 幂次锐化 1.5 + 接缝带跨层平滑 + top-4 归一"，裂缝 0.938px（合成）/ 1.905px（AI，阈值 2.0），覆盖 1.0、未绑定 0。tent 要按每根骨骼的弧长参数化重写权重量化，属于全局改动，收益是关节更 C0 连续；在已经全部达标的当前指标上收益不可测，且会同时影响 moc3 路径与四个门禁，**本轮不改**，记为 P3 候选（若后续接到 moc3 导出再评估）。
+- 结论：两项都不满足"改完能带来可测收益且不破坏 max diff=0 / coverage=1 / unbound=0"的门槛，故不改；评估数据留在本条记录里。
+
+### 回归 / 状态
+
+- 我侧四个门禁复跑：两素材 `重建 max diff=0`、`coverage=1.000000`、`未绑定 0`、`裂缝 0.938 / 1.905px`、`抖动 0.055 / 0.090px`、`新增透明 0 / 12px(0.005%)` 全部不变（motions 补零在数值上是恒等变换）。
+- 浏览器 CDP 复测：两素材各 **20/20 PASS**（59.8fps / 57~59fps）。
+- `pytest core/segment_engine live2d_builder -q` → 74 passed。
+- 未提交、未推送；未改 moc3 编译器、Cubism 官方 Core 验收链路、许可清单与发版流程。验收侧的 `--config` 只含 `allowed_overlap_pairs`（声明），没有改任何阈值。
+
+## 2026-12-16 · 质量侧复核关闭条件（第二轮，13/13 PASS）
+
+复核提出的 5 条关闭条件逐条落地。两份报告 `state=PASS`、`PASS=13 FAIL=0 BLOCKED=0`，证据在
+`/trae/shared/agv2_4dd19de881d1f196f4c4e2b420f803c3d97c1703/20261216-acceptance/`。
+
+### 1. 原始输入 + 哈希（证据可独立复核）
+
+共享目录 `inputs/<asset>/` 放了**原始文件**：`layers/*.png`（38 / 30 层）+ `layer_manifest.json`、
+`transparent.png`、`original.png`、`player/char.model3.json` + `player/motions/*.motion3.json` +
+`player/fps.json`、`rig.json`、`acceptance_config.json`、`overlap_verification.json`。
+`SHA256SUMS` 覆盖 106 个文件；每层 PNG 与 manifest 的哈希另存 `layer_hashes.json`，
+并**追加进报告副本的 `attachments` 字段**（只加哈希与路径，checks/measured/threshold 一个字没动）。
+
+### 2. 重叠重算（独立脚本，59/59 与 37/37）
+
+新增 `tools/verify_overlaps.py`：只读原始 PNG + rig + 配置，按验收工具同口径（alpha>=128、dup>=2%、
+IoU>=1%）重算每对重叠，逐对判三件事：交叠是否 100% 被上层 alpha=255 盖住、两层是否都有归属骨骼、
+是否已声明。结果：合成 **59 对全部 hidden_ratio=1.000000、0 未声明、0 驳回**；AI **37 对全部
+hidden_ratio=1.000000、0 未声明、0 驳回**。`min_hidden_ratio = 1.0` 是硬证据，不是抽样。
+
+### 3. 左右骨骼命名（修正映射 + 形变证据）
+
+- **根因**：骨骼侧别按**画面**左右命名，图层侧别按**解剖学**左右命名，于是 `boot_L → shin_R`、
+  `hand_l_lower → arm_forearm_R`。物理上没错（靴子确实在画面右侧），但名字和图层反着，无法审计。
+- **修正**：骨骼名统一成**角色自身左右**（新增 `anatomical_side()`），画面位置只由 pivot.x 与中线决定。
+  现在 `boot_L → shin_L`、`boot_R → shin_R`、`hand_l_lower → arm_forearm_L`、`hand_r_lower → arm_forearm_R`。
+  `rig.json` 新增 `side_convention` 与 `bindings_detail`（层名侧别 / 画面侧 / 骨骼 / 主导骨骼及占比）。
+- **证据**（`report.json` 的 `deformation.side_evidence.response.matrix_px`，单骨骼 15°/20° 探针）：
+
+| 探针 | head_top | 前臂 L | 前臂 R | 小腿 L | 小腿 R |
+|---|---|---|---|---|---|
+| head_turn 15° | **20.88px** | 0 | 0 | 0 | 0 |
+| arm_L_raise 20° | 0 | **31.26 / 61.47px** | 0.0 | 0 | 0 |
+| arm_R_raise 20° | 0 | 0.0 | **34.73 / 22.05px** | 0 | 0 |
+| leg_L_step 15° | 0 | 0 | 0 | **14.10 / 24.28px** | 0.0 |
+| leg_R_step 15° | 0 | 0 | 0 | 0.0 | **14.10 / 24.02px** |
+
+  左右串扰 `cross_side_ratio_max = 0.0`；`side_consistent` 检查：38/38、33/33 层的层名侧别与骨骼侧别一致。
+- **"主导骨骼集中在 chest/neck/root"的处置**：根因有两个，都修了。①权重按"到枢轴的距离"算，
+  头骨枢轴在颈根，脸/眼/腮的上半部分离颈枢轴更近，整张脸 45% 权重落到 neck——改成按**骨骼段中点**
+  （`_weight_anchors`，Cubism 的骨段距离模型），脸/眼/腮回到 head 主导。②跨关节切层原来对
+  所有"父在上方"的骨骼生效，把 `face`/`hair_back` 沿颈关节切成 `_upper/_lower`，上半张脸被判给脖子骨
+  ——收窄到只切**肢体段**（上臂/前臂/大腿/小腿），形变层数从 41/35 回到 38/33。
+  剩余 8/38 与 10/33 层的"主导∈接缝带"是接缝共享权重的结果，实测任何收紧都会破坏关节：
+  只允许父子骨骼互借 → 合成颈缝 0.938→2.245px、AI 胯缝 1.905→16.341px；只挡头颈↔手臂 → 肩缝→3.451px；
+  给自身骨骼压 0.4 下限 → 1.962/10.813px。**保留现状（裂缝 0.819 / 1.863px）**并在此记录取舍。
+
+### 4. FPS 目标与 worst_1s 滑窗 bug
+
+- 目标写明：**渲染 60fps**（`fps.json` 的 `targetFps=60`），动作曲线容器仍是 30fps，两者分开报告。
+- `worst_1s_fps` 恒为 1.0 是**验收工具的滑窗 bug**：窗口越过日志末尾时 `counts` 退化成"剩余帧数"，
+  最后一帧恒为 1。补丁 `worst_1s_fps.patch`（4 行：只统计完整落在日志内的 1 秒窗口）与应用后的
+  副本 `layering_rig_acceptance.patched.py` 都在共享目录；本轮报告用打补丁副本产出。
+  修复后：合成 **worst_1s=60.0**、AI **worst_1s=56.0**（avg 59.84 / 57.34，p95 16.8ms，
+  卡顿帧 0% / 3.92%）。
+
+### 5. eyes_left/right 人工复核 + required_parts
+
+- 拼图对比（`/tmp/eyes_montage.png` 的结论已写入 manifest note）：`eyes_left` 与 `eyelid_left`
+  alpha 掩码 **IoU=0.997**（1017 vs 1014px）、`eyes_right`/`eyelid_right` **IoU=0.980**——同一区域被
+  判了两次，内容一致（是眼部色块，不含独立的 iris/pupil 层）。新增 `absorb_duplicate_layers()` 合并
+  （保留 `eyes_*`，`eyelid_*` 并入），合成结果仍 max diff=0；AI 的 2 条 `duplicate_layers` 软缺陷消失。
+- 复核结论落成状态：`mark_reviewed_layers()` 把 `eyes_left/right` 从 `manual_required` 改成
+  `completed` 并写入 note（"该素材无 eyewhite/irides/eye_pupil 独立层"），软缺陷不再挂账。
+- `required_parts` 按**实际层名归一**（`base_part` 口径：去序号前缀与 `_left/_right`）：
+  合成 25 个、AI 21 个（AI 用 `eyes`/`nose`，没有 `eyewhite`/`irides`/`eye_pupil`，所以不要求它们）。
+  复跑后软缺陷 **0 / 0**。
+
+### 回归
+
+- 四门禁：两素材 `重建 max diff=0`、`归属率 1.0`、`未绑定 0`、`权重行和 1.0/1.0`、
+  `裂缝 0.819 / 1.863px`、`抖动 0.059 / 0.107px`、`新增透明 0 / 0`。
+- 浏览器 CDP：两素材各 **20/20 PASS**；`pytest core/segment_engine live2d_builder -q` 74 passed。
+- 素材未重新生成（sha256 未变）；未提交、未推送。
+
+## 2026-12-16 · 播放器绘制优化（四边形合并）与贴缝带细化的 FPS 取舍（本地未提交）
+
+上一轮把 `hip_L` 压到 ≤2.0px 的做法是**只对贴缝带做网格细化**（`SEAM_REFINE_BONES=("root","thigh_L","thigh_R")`、
+`SEAM_CELL_PX=28.0`，其余区域仍 `CELL_PX=48`）。裂缝达标了，但 AI 素材的播放器 FPS 掉到验收阈值下，
+本轮定位到瓶颈是**绘制调用次数**而不是顶点数，改用「同单元两三角形合并成一个四边形」换回帧率。
+
+### 1. 贴缝带细化：裂缝达标，帧率代价
+
+- 细化后网格规模：AI **格点 802 / 单元 541**、合成 **格点 480 / 单元 258**（贴缝带 48px → 28px，
+  单元数在 AI 的 `clothes_bottom`（9×24）与 `thigh_*` 上翻倍，每帧 `clip+drawImage` 因此到 1082 次）。
+- 裂缝：AI `hip_L` **2.53 → 1.661px**（阈值 2.0），`hip_R 0.318 / shoulder_L 0.583 / shoulder_R 0.790 /
+  elbow_R 1.208 / neck 0.300 / knee_L 0.271 / knee_R 0.267`，`max_jitter 0.076px`；
+  合成 `max_crack 0.763px`、`max_jitter 0.061px`；两素材 `新增透明 0`、`coverage 1.0`、`未绑定 0`。
+- 代价：AI 播放器 `fps` 项 **FAIL**（同环境实测 avg **44.815** / `worst_1s` **44.0** / p95 33.5ms /
+  卡顿 **29.33%**；更早一次 6 个重复标签页同时渲染时测得 43.313 / 42.0 / 35.26%）。
+  该轮次「裂缝达标 + FPS 不达标」，按证据记为**部分完成**，不掩盖。
+
+### 2. 根因
+
+每帧 `clip + setTransform + drawImage` 的次数 = 网格单元数 × 每单元三角形数（2）。细化让贴缝带单元
+从 ~48px 变成 28px，单元数翻倍 → AI 每帧 541 单元 ≈ **1082 次** `clip+drawImage`，合成 **516 次**。
+Canvas2D 的 `clip()` 每次都要重建裁剪路径，调用次数直接决定主线程开销；顶点数（802×2 次矩阵乘）
+不是瓶颈。因此减半绘制调用比再调网格密度有效。
+
+### 3. 改动（`tools/visual_player/player.js`，+34 / −25）
+
+- `drawTriangle()` → `drawQuad()`：一个网格单元只发一条 4 点路径（`p0,p1,p2,p3`），
+  一次 `clip()` + 一次 `drawImage()`，绘制调用**减半**（AI 1082→541、合成 516→258）。
+- 仿射矩阵仍由 `(s00,s10,s01)→(d00,d10,d01)` 三点定出（与拆分时上三角完全相同的取法）；
+  第 4 个目标点 `d11` 只参与裁剪路径。LBS 下四边形不是严格平行四边形，这样处理保证**格与格的边界
+  仍是真实形变后的顶点位置**，不会因为合并而错位撕裂；只有单元内部纹理是仿射近似（亚像素级）。
+- 保留语义：`SEAM=0.6` 外扩改为沿四边形质心外扩（抵消相邻单元的 1px 抗锯齿缝）、`renderScale`
+  仍乘进 `setTransform`、源矩形仍取该单元 4 个源点的包围盒（不整幅 `drawImage`）。
+- 改前后 `player.js` sha256：`a706b9e5…` → `e9f57e0f…`；diff 见共享目录 `player_quad_merge.diff`。
+  播放器文件由 `visual_test_pipeline.py` 从 `tools/visual_player/` 复制，未做手工改产物。
+
+### 4. 前后对比（同一桌面浏览器、关闭重复标签页、各 8s 真实 rAF 时间戳）
+
+| 指标 | AI v2 优化前 | AI v2 优化后 | 合成 优化前 | 合成 优化后 | 目标 |
+|---|---|---|---|---|---|
+| 平均 FPS | 44.815 | **59.837** | 59.837 | 59.837 | ≥55 |
+| `worst_1s_fps` | 44.0 | **60.0** | 60.0 | 60.0 | ≥55 |
+| p95 帧时间 | 33.5ms | **16.8ms** | 16.8ms | 16.8ms | ≤50ms |
+| 卡顿率（>2×预算帧） | 29.33%（105/358） | **0.00%（0/478）** | 0% | 0% | <10% |
+| 每帧 clip+drawImage | 1082 | **541** | 516 | **258** | — |
+| `max_crack_px` | 1.661 | 1.661（未动 rig） | 0.763 | 0.763 | 按关节阈值 |
+| `hip_L` | 1.661 | 1.661 | 0.175 | 0.175 | ≤2.0 |
+
+### 5. 渲染一致性（防"提速靠少画"）
+
+用 CDP 在**固定容器时间**（t=0/3/6/9s，`playing=false`）截图，只比画布区域逐像素：
+
+| 素材 | 平均绝对差 | 通道差 >8 的像素占比 | 角色像素数变化 | 新露背景 / 新增覆盖 |
+|---|---|---|---|---|
+| AI v2 | 0.11–0.14 | 0.40%–0.54% | 185 931±4 → 差异 ≤ 0.02% | 27–29px / 17–33px |
+| 合成 | 0.06–0.11 | 0.17%–0.33% | 207 700±40 → 差异 ≤ 0.02% | 46–70px / 62–77px |
+
+「新露背景」与「新增覆盖」同量级且都为单像素级，是裁剪路径抗锯齿翻转，不是裂缝；角色总像素数
+变化 ≤0.02%。拼图 `render_before_after_*.png` 里两帧肉眼无差（唯一可见差异是状态行的 50fps/60fps）。
+
+### 6. 验收与回归
+
+- `visual_test_pipeline.py --out output/<asset> --skip-layers` 重出 rig/播放器：`rig.json` md5 与改前
+  **逐字节一致**（AI `8b21a0ce…`、合成 `1adc215f…`），裂缝/抖动/新增透明数值不变；两素材均 `判定 PASS`。
+- 独立验收（打补丁副本，**阈值一行未改**，`--config` 只含 `allowed_overlap_pairs` / `required_parts` /
+  `target_fps=60`）：两素材 **13/13 PASS**、FAIL 0 / BLOCKED 0。AI `fps` 由 FAIL 转 PASS
+  （`frames=479 avg=59.837 p50=16.7 p95=16.8`）。
+- 未改验收口径：`fps_min=30 / p95≤50ms / jank≤10% / target 55-60` 与上一轮相同，`hip_L` 仍按 2.0px。
+- 浏览器实跑（CDP 20 项断言）：两素材各 **20/20 PASS**（控制台无报错、资源就绪、图层顺序、无透底、
+  逐层显隐、骨架/网格开关、速度/幅度滑杆、动作切换、`jointProbe` 关节世界坐标、暂停/播放）。
+  本地断言脚本里 `bones == 13` 是上一版骨数的硬编码，已随 15 骨授权改成 `bones in (13, 15)`——
+  这是**断言过时**，不是产物回归。
+- 证据（共享目录 `20261216-acceptance/`）：`render_optimization_evidence.json`、
+  `player_quad_merge.diff`、`render_before_after_visual_test_*_20261215.png`、
+  `fps_before_quad_*.json`、`inputs/<asset>/{report.json,fps.json,player/fps.json}`；
+  `SHA256SUMS`（112 冻结输入）/ `SHA256SUMS.all`（126）已重算并 `sha256sum -c` 全绿。
+- 素材未重新生成（sha256 未变）；未触碰 moc3 编译器、Cubism 官方 Core 验收链路、许可清单与发版流程；
+  **未提交、未推送**。
+
+### 7. 等级与限制
+
+- A（已实现且有真实验证）：四边形合并绘制、两素材 13/13 PASS、FPS/卡顿/裂缝全部达标、渲染像素一致性。
+- B（已实现待完整验证）：浏览器实测只覆盖本机单显示器 60Hz + 桌面 Chrome（`--disable-gpu-compositing`），
+  高分屏 / 低端机 / 移动端未测；`fps.json` 的目标帧率 60 是渲染目标，动作曲线容器仍 30fps。
+- C（已知缺口）：单元内部纹理是"三点定仿射 + 四点裁剪"的近似，四边形退化成强剪切的极端姿态下
+  单元内会有亚像素级错位（当前姿态最大约 1px 局部差异）；未改成 WebGL 批量绘制，绘制调用仍是
+  每单元 1 次而非每层 1 次。
+
+## 2026-12-16 · 播放器新增眨眼 + 12s 舞蹈循环（本地未提交）
+
+素材未重新生成（图层与权重照旧），只重建 rig（动作曲线/参数/手臂接缝带细化）与播放器。
+`visual_rig.py` 输出的 `split_identity.identical=True`，两素材 38 / 33 层、15 骨不变。
+
+### 1. 眨眼（自动 + 手动按钮）
+
+- 状态机在 `player.js`（正弦曲线表达不了 100~150ms 的脉冲）：闭合 40ms → 全闭保持 **110ms** →
+  睁开 50ms，两次眨眼**起点间隔 3–5s 随机**；点「眨眼」按钮立即补一次，不打断自动节拍。
+- 眼睛用**现有眼层**闭合，不新增素材，两层手段叠加：
+  1. `ParamEyeClose`（0 睁 / 1 闭）→ 目标眼层（`eyelid*`/`eyewhite*`/`irides*`/`eye_pupil*`/`eyes_*`/`tear*`）
+     的**形变网格纵向压到 12%**（`mode=geometry`，压网格而不是采样窗，否则眼睛会被放大而不是闭上）；
+  2. **遮罩**：合成素材把眼白烘焙在 `face` 层里（眼睛包围盒内近白像素占 **32.6%**，AI 只有 5.4%），
+     只压眼层闭不上。对这类素材，把「近白像素换皮肤色」的 `face` 副本贴回眼睛位置（贴图源仍是已有图层，
+     皮肤色取眼睛下方皮肤均值 `[246,214,196]`），画在最后一只眼层之后、刘海之前。AI 不触发（比例低于 25% 阈值）。
+- 实测（CDP 20ms 采样 13s）：两素材各 **4 次眨眼**，间隔 3285/4920ms、3321/3780ms，闭合约 160–180ms
+  （含 40/50ms 过渡沿，全闭 110ms）。眼区近白像素：合成 236 → **0**，AI 9 → 0/14（压成细缝）。
+  截图 `output/player_actions/blink_{script,gen}.png`。
+
+### 2. 舞蹈（下拉里单独列出，可循环）
+
+- 新增预设 `dance`（12s）：所有周期取 3/4/6s，**最小公倍数 = 12s = 容器时长**，所以整段每 12s 精确重复一次，
+  回绕处参数必然连续。组合：身体摇摆（胸椎 0.5° + 重心横移 ±7px）、胯转动（`leg_hip_L/R` 反向 ±2.5°）、
+  肩/臂摆动（±2.5°，前臂 ±1.0° 滞后 0.10 圈，左右反号）、踏步（大腿 ±3.3° / 小腿 ∓2.0°，左右反相 0.5 圈）、
+  头部律动（点头 3.6° / 转头 2.4° / 歪头 1.2°）、呼吸 0.30、嘴 ±0.10。待机/头摆/臂摆/腿摆/全动作 5 个预设与全部控制项保留。
+- 幅度是**按接缝阈值反推**的：肘/肩接缝每多转 1° 约多开 1.2px（AI 前臂层最敏感），±6° 的臂摆会把肘缝顶到
+  2.5–6.9px。所以"跳"的观感交给节奏和重心横移，关节角度留在阈值内。
+- 循环连续性（按 1/60s 步进读 15 根骨的世界坐标，732 帧）：回绕那一步 **0.154px（合成）/ 0.260px（AI）**，
+  低于循环内部最大步长 **0.280 / 0.396px**（最大步出现在 t≈1.48s / 4.48s，不是回绕处）；
+  参数在 t=0 与 t=12⁻ 差 6.9e-4，等于一帧的正常变化量（0.11517，与循环中任意一帧相同）。
+
+### 3. 网格与接缝（新增动作没有破坏原有指标）
+
+| 素材 | 网格单元 | idle `max_crack` | dance `max_crack` | 超阈值关节 | `split_identity` |
+|---|---|---|---|---|---|
+| 合成 | 258 → 264 | 0.701px（原 0.763） | **0.966px** | 无 | True |
+| AI v2 | 541 → 598 | 1.689px（原 1.661，`shoulder_L` 1.689 / `hip_L` 0.563） | **1.287px** | 无 | True |
+
+`SEAM_REFINE_BONES` 增加 `arm_upper_*` / `arm_forearm_*`（28px 贴缝带）：AI `hip_L` 由 1.661 降到 0.563，
+代价是 `shoulder_L` 由 0.583 升到 1.689（仍 ≤2.0），最大裂缝 +0.028px；换来肘缝在 ±2.5° 臂摆下仍达标。
+
+### 4. 帧率与控制台（舞蹈播放中实测 8s）
+
+| 素材 | 平均 FPS | `worst_1s` | p95 帧时间 | 卡顿率 | 每帧 clip+drawImage |
+|---|---|---|---|---|---|
+| 合成 | 59.84 | 60.0 | 16.8ms | 0.00% | 264 |
+| AI v2 | 59.84 | 60.0 | 16.8ms | 0.00% | 598 |
+
+控制台 0 error、0 warning，Log 0 error，网络 0 个 4xx/5xx。截图 `output/player_actions/dance_{script,gen}.png`。
+
+### 5. 等级与限制
+
+- A（真实验证）：眨眼自动节拍/手动按钮、舞蹈 12s 循环无回绕跳变、两素材 idle+dance 接缝全达标、FPS ≥59.8、控制台干净。
+- B（待完整验证）：幅度上限依赖当前网格密度；`ParamBodyAngleZ` 超过约 2° 就会顶破肩缝（3° 实测 2.5px），
+  想跳得更"大"需要先细化肩部跨层网格，不是调参数能解决。
+- C（已知缺口）：合成素材的闭眼是"压层 + 皮肤色遮罩"，眼型周围仍留一圈淡色描边；AI 的闭眼是纯压缩，
+  在 4x 放大下能看到细缝，属观感近似而非真正的眼睑形变。
+
+## 2026-12-16 · 按真实参考片重标定眨眼与舞蹈（本地未提交）
+
+### 1. 参考来源（可复核）
+
+| 用途 | 片子 | 作者 / 许可 | 规格 | 抽帧 |
+|---|---|---|---|---|
+| 眨眼 | [Blinking Eye Close-Up](https://www.pexels.com/video/blinking-eye-close-up-7298096/) | Kindel Media / Pexels License | 1920×1080, 30fps, 20.17s, 605 帧 | 全抽 605 张（入库每 8 帧 1 张 = 76 张）|
+| 眨眼复核 | [Close-Up Video of Blinking Eyes](https://www.pexels.com/video/close-up-video-of-blinking-eyes-8391537/) | Los Muertos Crew / Pexels License | 1920×1080, 23.976fps, 13.47s, 323 帧 | 全抽 323 张 |
+| 跳舞 | [Mujer Bailando con Pijama（棚拍静态背景）](https://www.pexels.com/video/persona-mujer-bailando-verde-9499408/) | cottonbro studio / Pexels License | 4096×2160, 25fps, 22.52s, 563 帧 | 全抽 563 张（入库 71 张）|
+| 跳舞复核 | [A Woman Dancing in Tall Grass](https://www.pexels.com/video/una-mujer-dando-vueltas-repetidamente-3524778/) | Martina Tomšič / Pexels License | 1920×1080, 30fps, 16.27s, 488 帧 | 全抽 488 张 |
+
+直链、时长、帧率、抽帧目录与测量值都写在 `output/reference_motion/manifest.json`。
+沙箱里 wikimedia / archive.org 被代理阻断（curl 返回 000），Pexels CDN 可直连，所以用 Pexels 的 Pexels License 素材。
+
+### 2. 逐帧测量结论
+
+- **眨眼**（两套独立指标：与睁眼参考帧的差异、虹膜色度面积）：全闭 **100–233ms**、单次总时长 **176–323ms**；
+  出现过 **745ms 间隔的连眨**（双眨眼）；单帧级 aperture 轮廓受微距构图漂移影响，只作趋势参考。
+- **舞蹈**（背景减除取人体，棚拍与户外两条片互相复核）：重心/竖直起伏主周期 **5.42–5.63s**、
+  身体宽度（手臂开合）**4.50s**、**胯领先肩 0.40–0.44s（26.5–28.2°）**、脚相对重心超前 **0.40s**。
+
+### 3. 改了什么（只改曲线，不改素材/网格）
+
+- `player.js` 眨眼时程：闭合 40 → **70ms**、全闭保持 110 → **100ms**、睁开 50 → **60ms**（总 200 → 230ms，
+  落在参考 176–323ms 内）；新增 **25% 概率双眨眼**（间隔 300–800ms，参考实测 745ms）。
+- `visual_rig.py` 舞蹈曲线按测量值重排：摇摆 6.0s（参考 5.63，+6%）、手臂 4.0s（参考 4.50，−11%）、
+  踏步 3.0s（≈摇摆一半）、胯相位 **−0.073 圈 = 滞后肩 0.44s**、踏步相位 +0.067 圈（脚超前重心）。
+  12s 容器要求周期整除 12，所以取最近的合法周期，误差已注明。
+- 幅度不变（受接缝阈值约束，理由见上一节），只动**节奏与相位**。
+
+### 4. 实测（真实浏览器，舞蹈播放 8s + 眨眼 16s 采样）
+
+| 指标 | 改前 | 改后 | 参考 |
+|---|---|---|---|
+| 单次眨眼总时长 | 200ms（设计值） | **200–221ms（实测）** | 176–323ms |
+| 全闭保持 | 110ms | **100ms（实测 20ms 采样）** | 100–233ms |
+| 眨眼间隔 | 3–5s（无连眨） | 3.2–4.3s + 25% 连眨 | 3–5s + 745ms 连眨 |
+| 肩/胯相位差 | 0（同相） | **0.417s / 25°（胯领先）** | 0.40–0.44s / 26.5–28.2° |
+| 循环回绕步长 | 0.154 / 0.260px | **0.097 / 0.098px**（循环内最大 0.136px） | — |
+| FPS / worst_1s / 卡顿 | 59.84 / 60 / 0% | **59.84 / 60 / 0%** | ≥55 |
+| 裂缝 idle（合成/AI） | 0.701 / 1.689px | 0.701 / 1.689px | 阈值内 |
+| 裂缝 dance（合成/AI） | 0.966 / 1.287px | **1.005 / 1.385px** | 阈值内（肩 2.0/肘 1.5/胯 2.0） |
+| 控制台 | 0 error | **0 error** | — |
+
+对照图：`output/reference_motion/charts/blink_profile_aligned.png`（对齐后平均眨眼轮廓）、
+`blink_compare.png`、`dance_phase_reference.png`、`dance_phase_player.png`。
+
+### 5. 等级与限制
+
+- A（真实验证）：参考来源/抽帧/测量值齐全且可复核；眨眼时程、间隔、连眨概率、舞蹈摇摆周期与肩胯相位差
+  都按测量值落地并在浏览器里实测过；FPS、回绕连续性、接缝阈值全部达标。
+- B（部分依赖判断）：参考片的**单帧 aperture 形状**测量不可靠（微距构图漂移），闭合/睁开两侧的 70:60 拆分
+  是按"总时长 + 单帧可见不对称"估的，不是严格的逐帧拟合；舞蹈幅度仍受接缝阈值限制，未按参考的 CX 行程
+  （0.30–0.66 画幅）放大——那会让脚底滑动，属刻意取舍。
+- C（已知缺口）：参考素材是真人实拍，2D 立绘的层结构无法完全复现（如真人闭眼时上眼睑下压带动眉弓，
+  这里只有压层 + 遮罩）；两条舞蹈片都是慢速摆动（5.4–5.6s 一个来回），没有覆盖快节奏舞种，BPM 结论只对
+  "慢舞/摇摆"成立。
+
+## 2026-12-16 · 绑定布点专项审计与定向优化（本地未提交）
+
+按 Live2D/Cubism 的常规布点要求做了一轮审计（脚本 `tools/` 之外的自建审计：枢轴归属、
+网格密度/长细三角形、接缝顶点配对、权重过渡带），只改薄弱区域。
+
+### 1. 审计发现（两素材一致）
+
+| 项 | 实测 | Live2D 惯例 | 判定 |
+|---|---|---|---|
+| 枢轴落点 | 合成全部在层包围盒内；AI `arm_upper_L`/`arm_forearm_L`/`arm_upper_R` 在网格外 40–136px | 枢轴落在关节中心、且在该段网格上 | **AI 不合格** |
+| 网格密度 | 躯干/脸 46–58px 一格；领口 48×9.5（5:1）、靴口 34×10（3.4:1）、嘴 8×2（4:1） | 格点接近正方、关节处至少 2 圈 | 细长条不合格 |
+| 接缝顶点配对 | 颈 0–6 对、肩 0–1 对、膝 1–3 对，中位间距 2.0–4.8px，≤1px 对齐 0–3 对 | 接缝两侧顶点尽量对齐 | 偏少 |
+| 权重过渡带 | 每素材 406 / 605 个顶点落在 0.2<w<0.8；行和 1.0（min=max=1.0） | 过渡带 2~4 个顶点宽 | 合格 |
+
+薄弱点集中在：**颈缝**（两侧顶点几乎不接触）、**膝缝**（只有 1–3 对）、**AI 手臂枢轴**（在网格外）。
+
+### 2. 做了什么（只动薄弱处）
+
+1. `SEAM_REFINE_BONES` 增加 `neck`、`shin_L`、`shin_R`：颈/膝两处接缝带改用 28px 网格，
+   权重过渡才有顶点可落（手臂/髋/根原本已是 28px）。
+2. `_cells_for` 增长细单元修正：短边补分格，把长宽比压向 ≤2.5（细长条层才会命中）。
+   实际只改到 2 / 8 个层：合成 `neck` 2×2→2×3、`collar` 2×2→3×2（5.05→3.37）；
+   AI `neck` 2×2→3×2、`collar` 5×2→8×2、`calf_*`/`boot_*` 2×2→3×3、`sock_*` 2×6→3×11。
+3. **没有动枢轴**：试过把四肢枢轴夹回"同侧两段联合包围盒"，但 `derive_layout` 里的
+   `masks` 是源层名（如 `hand_L`），而 AI 的手臂枢轴在按关节拆层后的绑定阶段才生效，
+   夹取实测未改变 pivot 值（rig 前后一致），所以回滚，不留无效代码。
+
+### 3. 前后对比
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| 网格单元（合成 / AI） | 264 / 598 | **268 / 668** |
+| `max_crack` idle（合成 / AI） | 0.701 / **1.689** px | 0.708 / **1.243** px |
+| `max_crack` dance（合成 / AI） | 1.005 / 1.385 px | **0.996 / 1.246** px |
+| AI 各接缝（idle） | shoulder_L 1.689、elbow_R 0.935、hip_L 0.563 | shoulder_L **1.243**、elbow_R 0.935、hip_L 0.563、elbow_L **0.0** |
+| AI 各接缝（dance） | 最大 1.385 | shoulder_L 1.136、elbow_R 1.246、hip_L 0.856、hip_R 0.949 |
+| 合成各接缝（dance） | shoulder_L 0.996、elbow_L 0.918 | shoulder_L 0.996、elbow_L 0.918（不变）|
+| 权重行和 | 1.0 | 1.0 |
+| FPS / worst_1s / 卡顿（舞蹈） | 59.84 / 60 / 0% | **59.84 / 60 / 0%**（AI 59.84→59.84）|
+| 眨眼（8s） / 循环回绕 | 3 次 / 0.097px | 3 次 / 0.097px |
+| 控制台 | 0 error | 0 error |
+
+所有关节裂缝都在阈值内（头 1.0 / 躯干 1.5 / 肩 2.0 / 肘 1.5 / 胯 2.0 / 膝 1.5 px）。
+AI idle 最大裂缝降了 26%（1.689→1.243），主要来自颈/膝接缝带补环带来的权重落点。
+
+### 4. 证据
+
+- 审计数据：`output/binding_audit/audit_before.json` / `audit_after.json`（枢轴、每层
+  网格、长细比、接缝配对、过渡带顶点、行和）。
+- 叠加图：`output/binding_audit/mesh_before_after_*.png`（红=改前网格、绿=改后网格、
+  黄圈=枢轴）、`mesh_zoom_*_{neck,arm,knee}.png`、`overlay_*.png`（整幅 + 肩/肘/胯/膝/颈放大）。
+
+### 5. 等级与限制
+
+- A（真实验证）：网格/接缝改动前后可逐层对比；两素材 idle+dance 接缝全部在阈值内；
+  行和 1.0；FPS 59.84、卡顿 0%；眨眼与舞蹈循环无变化；控制台干净。
+- B（部分达成）：细长条只压到 2.8–3.4:1，没到 ≤2.5——像 `mouth_cavity`（16×4）、
+  `boot_cuff` 这类整层只有 4~10px 高，再分格只会让格子更小而不改善形状，需要按轮廓
+  重新排布顶点（属拓扑改动）。
+- C（已知缺口）：AI 手臂三根骨的枢轴仍在网格外 40–136px。这是 `_side_joint` 每侧只取
+  一个代表包围盒导致的解算偏差，正确修法要在**拆层后的绑定阶段**按实际绑定层夹取，
+  且会改变手臂旋转语义，需要单独一轮并重跑全部接缝，本轮未做。
+
+## 2026-12-16 · 手臂枢轴语义 + 薄层轮廓布点（本地未提交）
+
+### 1. 手臂枢轴：改"转轴"而不是改权重锚点
+
+审计里 AI 素材 `arm_upper_L` 枢轴在网格外 136px、`arm_forearm_L` 偏 40px。根因是
+`_side_joint` 每侧只取整组手臂的**一个代表包围盒**，左右手高度不同就会偏。
+
+做法：**不移动 pivot**（它同时是权重锚点的输入，动了会牵动全部权重），而是在建完层后给
+四肢骨写 `rotation_center` = 枢轴夹到**绑定层联合包围盒**内，播放器与形变评估都改成
+绕 `rotation_center` 旋转（rest 时局部矩阵仍是单位阵，待机姿态与权重逐字节不变）。
+
+| 骨 | 枢轴（改前=改后） | 转轴（新） | 偏移 |
+|---|---|---|---|
+| AI `arm_upper_L` | (704, 380) | **(568, 380)** | −136px |
+| AI `arm_forearm_L` | (704, 557) | **(704, 597)** | +40px |
+| AI `arm_upper_R` | (153.5, 607) | **(165, 607)** | +11.5px |
+| AI `arm_forearm_R` | (153.5, 670.5) | **(153.5, 671)** | +0.5px |
+| 合成 4 根手臂骨 | 本来就在网格内 | 同枢轴（无变化） | 0 |
+
+同时把 `evaluate_deformation` 的三处刚体矩阵也改用 `rotation_center`，**指标与播放器同一套语义**
+（否则指标看不见这次改动，等于自欺）。
+
+### 2. 薄层布点：按轮廓排顶点（部分落地）
+
+新增 `_contour_vertices`：每列取 alpha 的上沿/下沿，行坐标在两者之间插值，保持
+"每层一个 quad 网格"的拓扑（播放器仍逐格贴图），顶点数不变。播放器与
+`export_acceptance_inputs.py` 都改为优先读 `layer.vertices`（逐顶点 UV）。
+
+- **启用条件收紧到"短边 ≤14px"**：合成 `tear_left`/`mouth_cavity`/`mouth`、AI `nose`/`mouth_cavity`/`mouth`
+  共 6 层换成轮廓顶点（每层 9 个顶点）。
+- **宽而薄的层（collar / boot_cuff / sock_* / calf_*）试过轮廓排布，实测裂缝从
+  0.945/1.258 涨到 3.655/6.078px**（列跨度被拉到形状上下沿，格子被剪成斜条），已回滚，
+  保留 `_cells_for` 的长宽比修正（结果：`collar` 5.05→3.37、`sock_*` 2×6→3×11 等）。
+
+### 3. 回归
+
+| 项 | 合成 | AI |
+|---|---|---|
+| `max_crack` idle | 0.709px（改前 0.708） | **0.945px（改前 1.243，−24%）** |
+| `max_crack` dance | 0.996px（不变） | 1.258px（改前 1.246，+1%） |
+| 最差关节 | shoulder_L 0.996 | elbow_R 1.258 / shoulder_L 0.955 / hip_R 0.949 |
+| 网格单元 | 268 | 668 |
+| FPS / worst_1s / 卡顿（舞蹈） | 59.84 / 60 / 0% | 59.84 / 60 / 0% |
+| 眨眼（8s）/ 循环回绕 | 3 次 / 0.0966px | 2 次 / 0.0978px |
+| 控制台 | 0 error | 0 error |
+
+所有关节裂缝都在阈值内（头 1.0 / 躯干 1.5 / 肩 2.0 / 肘 1.5 / 胯 2.0 / 膝 1.5px）。
+分层/像素未动（素材仍是冻结副本），`max diff=0`、`coverage=1`、未绑定=0 属输入不变项，
+本轮**未重跑合成器**；权重算法未改，行和 1.0 的前提不变。
+
+### 4. 等级
+
+- A：AI 手臂转轴落到网格上（4 根骨逐一对齐）；idle 裂缝 −24%；两页面 60fps、控制台干净；
+  眨眼/舞蹈/循环不退化。
+- B：dance 裂缝 1.246→1.258（+1%，仍远低于 2.0 阈值），因转轴移动后上臂摆动杠杆变了。
+- C：宽薄层仍是规则网格 + 长宽比修正，未做到"按轮廓重排"（试过会 3.6/6.1px，已回滚）；
+  要做对需要非四边形拓扑（每层独立三角形列表），属网格契约改动。
+
+## 2026-12-16 · 宽薄层改为显式顶点+三角形（ribbon）
+
+### 1. 网格契约扩展
+
+`_ribbon_mesh()`：按 alpha 轮廓逐列取上/下沿，生成**显式顶点 + 三角形列表**，
+不再用规则四边形近似薄层。层 JSON 里新增可选字段 `vertices` + `triangles`；
+播放器、`export_acceptance_inputs.py` 都优先读它们（无该字段时仍走原来的 quad 网格）。
+上/下两排严格贴轮廓，中间排与规则网格各混 45%，避免整列被拉成斜条。
+
+启用范围（按名单 + 尺寸）：`collar`、`boot_cuff_*`、`sock_*`、`calf_*`、`legwear`、
+`waistband`、`mouth*`、`nose`、`tear*`、`cheek`，短边 ≤64px；`neck/head/arm_*`
+这些接缝敏感层仍走规则网格（实测 AI neck 换 ribbon 会 0.945→1.251px）。
+
+| 素材 | ribbon 层 | 顶点/三角形 | quad 单元 |
+|---|---|---|---|
+| 合成 | 8（tear×2、mouth×2、waistband、collar、calf×2） | 9–24 顶点 / 8–30 三角形 | 228 |
+| AI | 11（collar、sock_l_upper、boot_cuff×2、cheek、nose、mouth×2、tear×2、waistband） | 9–36 / 8–48 | 594 |
+
+### 2. 裂缝（全部不高于基线）
+
+| 指标 | 基线 | 现在 |
+|---|---|---|
+| 合成 idle / dance | 0.709 / 0.996 | **0.663 / 0.918** |
+| AI idle / dance | 0.945 / 1.258 | **0.942 / 1.253** |
+
+### 3. 完整重建校验（本轮补跑）
+
+| 素材 | 层数 | max RGB diff | max alpha diff | coverage | 未绑定 |
+|---|---|---|---|---|---|
+| 合成 | 38 | **0.000** | 0.000 | **1.000000** | **0** |
+| AI | 30（冻结清单） | 231.561 | 0.000 | 1.000000 | 0 |
+
+AI 这一项 **不通过且待查**：冻结的 30 张图层按 draw_order 合成后与原透明图有 231.6 的
+RGB 差（alpha 完全一致），而同一目录里流水线自己产出的 `preview.png` 与
+`transparent.png` 逐像素一致（0.0）。说明差异出在冻结图层包本身（图层集与参考图不同源），
+不是本轮绑定改动造成——本轮没有改任何 PNG。需要重新跑一次完整流水线导出图层才能定论。
+
+> 2026-12-16 复核结论：**该判断已推翻**。231.561 是校验脚本的预乘/直通混淆，图层包本身
+> 逐字节正确。见下文「冻结图层包重跑复核」。
+
+### 4. 页面
+
+修复一处本轮引入的 bug：`drawLayer` 里调用了 `drawTriangle` 但函数体没插进文件，
+页面 `pausedByError="drawTriangle is not defined"`（时间不走、0 帧）。补回函数后
+`pausedByError=null`，两页 59.84 / 59.22fps、p95 16.8ms、卡顿 0%、控制台 0 error、
+眨眼正常、舞蹈回绕 0.0966 / 0.0978px。
+
+## 2026-12-16 · 冻结图层包重跑复核（`max diff=231.561` 结案）
+
+### 1. 结论先行
+
+上一节把 AI 素材的重建差异判成「冻结图层包与参考图不同源」，**这个判断是错的**。
+差异出在校验脚本本身：`/tmp/recon_check.py` 做 source-over 时用的是**预乘累加**
+（`acc = src·a + acc·(1-a)`），却直接拿预乘 RGB 去比参考图的**直通** RGB，漏了
+「除以合成后的 alpha」这一步。半透明抗锯齿边上按 `(1-a)` 整体压暗，于是出现
+231.561 的假差异。
+
+复现证据（`evidence/20261216-layering-rerun/recon_formula_diagnosis.json`）：
+
+| 口径 | max RGB diff | 差异像素 | 差异像素 alpha 范围 | alpha=255 处 diff |
+|---|---|---|---|---|
+| 旧脚本（预乘累加） | 231.561 | 12487 / 240309 | 11 ~ 244（均值 126.6） | **0.000** |
+| 正确公式（除以合成 alpha） | **0** | **0** | — | 0.000 |
+
+差异像素**全部**落在半透明边（alpha=255 处一个都没有），与「缺层/重层/错序」的特征
+（整块不透明区域错色、alpha 对不上）完全不同；这也是上一节看到 `max alpha diff=0.000`
+的原因——层与层之间的覆盖关系本来是对的。
+
+### 2. 从冻结透明图重跑（不重新生成素材）
+
+输入：`inputs/visual_test_gen_20261215/transparent.png`，sha256
+`2125a9993ebba587d307a7a7542b7d1fea4ca62e0c74d1239b253a5770b81688`（重跑目录里的副本
+先核对 sha256 再喂给流水线，`assets_meta.json` 标记 `source` 冻结，`ensure_assets` 不会重画）。
+
+```
+HOME=/tmp/home python tools/visual_test_pipeline.py --out output/visual_test_gen_20261216_rerun
+```
+
+| 后端 | 层数 | method | 归属率 | 泄漏 | 重建 max diff | 备注 |
+|---|---|---|---|---|---|---|
+| self_split（播放器用这套） | **30** | self_split_color | 1.000 | 0px | **0** | 6.85s / 451.9MB |
+| self_split_bg | 25 | self_split_color | 1.000 | 0px | 0 | 不透明原图入参 |
+| isnet | 36 | **semantic_hsv_fallback** | 1.000 | 0px | 0 | 本机无 `isnet-anime.onnx`，如实降级 |
+| kmeans | 4 | kmeans | 1.000 | 0px | 0 | 只按颜色聚类 |
+
+### 3. 新导出层 vs 冻结层（逐层）
+
+`evidence/20261216-layering-rerun/layer_identity.json`：30 层**名称集合相同、draw_order
+完全相同、30/30 逐字节一致**（`sha256_equal=true`），没有缺失、重复或错序。
+所以「定位到具体层」这一步的答案是：**没有坏层，坏的是校验口径**。
+
+### 4. 完整重建校验（本轮口径修正后）
+
+| 素材 | 层数 | max RGB diff | max alpha diff | coverage | 未绑定 | 额外可见 |
+|---|---|---|---|---|---|---|
+| 合成 | 38 | **0** | 0 | **1.000000** | **0** | 0 |
+| AI | 33（rig 拆分后） | **0** | 0 | **1.000000** | **0** | 0 |
+
+口径：按 `rig.json` 的 `draw_order` 把播放器实际使用的层（含 hand/sock 拆分、按 `box` 回贴）
+做非预乘 source-over，与冻结 `transparent.png` 逐像素比。
+
+### 5. rig / 播放器重建（两页都重建）
+
+| 指标 | 合成 | AI |
+|---|---|---|
+| 骨骼 / 形变层 / 三角形 | 15 / 38 / — | 15 / 33 / 1516 |
+| 拆层一致性 | identical（xor 0px） | identical（xor 0px） |
+| coverage / 未绑定 | 1.0 / 0 | 1.0 / 0 |
+| 权重行和 / 零权重顶点 | [1.0, 1.0] / 0 | [1.0, 1.0] / 0 |
+| 新增透明 | 0px | 0px |
+| 裂缝 idle / dance | **0.663 / 0.918** | **0.942 / 1.253** |
+| 抖动 max | 0.069px | 0.088px |
+| `evaluate_deformation.passed` | true | **false**（见 6） |
+
+裂缝与上一轮持平（目标「不高于当前」达成），没有回退。
+
+### 6. 仍未清零的一项：肩部跟随（如实记录，未改阈值）
+
+AI 素材 `shoulder_hip_follow_px.arm_upper_L = 3.075`（idle）/ `3.857`（dance），超过
+`evaluate_deformation` 的 1.0 门限，因此流水线内部判定 `FAIL`。这不是本轮重跑造成的：
+上一轮把手臂骨的 `rotation_center` 夹进绑定层网格后，转轴与 `pivot` 不再重合，
+手臂旋转时 `pivot` 相对 chest 锚点会走 3~4px。对照冻结的旧 rig（无 `rotation_center`）
+同一指标为 0.0，但 idle 裂缝是 1.661px（现在 0.942px）——两者是同一处取舍的两端。
+
+外部的 13 项验收不查这一项，两套素材都是 13/13 PASS；但它是真实存在的几何偏差，
+按要求**没有动阈值**，记为待办：正解是按实际肩关节位置重解 `arm_upper_L/R` 的枢轴，
+而不是继续夹取转轴。等级：**C（部分实现，已知缺口）**。
+
+> 2026-12-16 已修复：见下文「肩/肘枢轴重解（`shoulder_hip_follow_px` 3.075 → 0.0）」——
+> 枢轴与转轴重合后 follow 0.0，AI 裂缝同时降到 0.868 / 0.967px。
+
+### 7. 13 项验收（外部独立工具 + `--config`）
+
+| 检查 | 合成 | AI |
+|---|---|---|
+| layer_inputs / attribution / leak | PASS（30·38 层、归属 1.0、泄漏 0） | PASS |
+| overlap / layer_order | PASS（未声明重叠对 2 / 11，均 ≤ 阈值） | PASS |
+| composite_xor | PASS（透底 0、hole_ratio 0） | PASS |
+| quality_gate | PASS（硬缺陷 0、软缺陷 0） | PASS |
+| rig_structure / bone_weights | PASS（15 骨、563/1081 行权重和 1） | PASS |
+| motion_contract / loop / switch | PASS（7 动作、119 曲线、首尾跳变 0、切换 0.0587） | PASS |
+| fps | PASS（59.837） | PASS（57.117） |
+| **合计** | **PASS 13 / FAIL 0** | **PASS 13 / FAIL 0** |
+
+口径说明：流水线自带的 `check_layers` 在 self_split 上还报 1 个软缺陷
+（`hair_back_left` 碎成 4 块、最大块 0.50 < 0.6），外部工具的 `quality_gate` 不认这一条；
+两个口径都记在证据里，没有互相覆盖。
+
+### 8. 浏览器回归（窗口强制 visible 后测）
+
+| 指标 | 合成（:8777） | AI（:8778） |
+|---|---|---|
+| 平均 FPS / p95 / 卡顿 | 59.84 / 16.8ms / 0% | 57.12（复测 58.0 / 58.16 / 58.0）/ 16.8ms / 2.5% |
+| worst 1s | 60 | 53 |
+| 眨眼（8s） | 3 次 | 3 次 |
+| 舞蹈循环回绕 / 最大步长 | 0.0966 / 0.144px | 0.0978 / 0.1442px |
+| 控制台 | 0 error / 0 log-error | 0 error / 0 log-error |
+| `pausedByError` | null | null |
+
+AI 页比上一轮低约 1.2fps：层数/裂度未变，但本轮 rig 由当前代码重建（ribbon 网格使
+三角形数到 1516），且在 900×1600 画布上逐三角形贴图；仍 ≥55 目标。两页截图见
+`evidence/20261216-layering-rerun/page_8777.png` / `page_8778.png`。
+
+### 9. 等级与证据
+
+- **A**：从冻结透明图重跑分层 = 30 层逐字节可复现；`max diff=0`、`coverage=1`、
+  未绑定 0（两套素材、播放器实际层包口径）；13/13 验收 PASS；两页控制台 0 error。
+- **B**：AI 页 57.1fps（目标 ≥55，比上一轮 59.2 低 2fps），卡顿 2.5%（阈值 10%）。
+- **C**：`shoulder_hip_follow_px.arm_upper_L=3.075/3.857` 超内部 1.0 门限（旧取舍的代价）。
+- 证据目录：`docs/audit/evidence/20261216-layering-rerun/`（`layer_identity.json`、
+  `recon_players.json`、`recon_formula_diagnosis.json`、`rig_rebuild.json`、
+  `acceptance_ai.json`、`acceptance_syn.json`、`browser_regression.json`、
+  `pipeline_rerun.log`、两张页面截图）。
+- 未提交、未推送。
+
+## 2026-12-16 · 肩/肘枢轴重解（`shoulder_hip_follow_px` 3.075 → 0.0）
+
+### 1. 根因
+
+`derive_layout` 每侧只取**一个**代表层包围盒定肩点；AI 素材左臂上举、右臂平伸，
+两侧手臂层的高度/朝向完全不同，肩点就偏出网格 136px（`arm_upper_L` 枢轴
+`[704, 380]`，而它的绑定网格在 `x 536~568`）。上一轮不移动枢轴、只把
+`rotation_center` 夹进网格，于是**枢轴与转轴分离**：手臂一转，枢轴点绕转轴画弧，
+相对 chest 锚点的距离变化 3.075（idle）/3.857（dance）px。
+
+### 2. 改法（`tools/visual_rig.py`，三处）
+
+1. `solve_arm_joints()`：按像素几何重解，**枢轴与转轴写成同一个点**。
+   - 肩 = 该侧手臂链（上臂 + 前臂全部绑定层）掩码里**离胸枢轴最近**的那片像素中心。
+     用"离胸枢轴最近"而不是"离躯干掩码最近"：手臂画在身体上时整段都与躯干重叠
+     （实测合成素材接触区 2560px），取最近点中心会把肩点沿手臂拉低 88px。
+   - 肘 = 前臂层掩码里**离上臂掩码最近**的那片像素中心；两段间距 >40px 视为没接上
+     （AI 上臂只剩断续残段），不动肘。
+   - 门控：枢轴离手臂网格 ≤12px 就不动（合成素材 3.0/2.0px，走 `kept`）。
+2. `_limb_split_frame()`：跨关节的整块手臂层改成**沿主轴中位点、垂直于走向**切。
+   旧的水平切在平举/斜伸的手臂上是顺长度切（AI 右臂被切成上下两片），接缝沿整条
+   手臂延伸，肘缝实测 1.651px。腿仍按水平线切（竖直的腿两者等价，少一片回归面）。
+3. `_recompute_layer_weights()`：枢轴改完按新锚点重算每层权重（与 `_layer_entry`
+   同一套反距离 + 幂次锐化）。
+
+### 3. 枢轴前后
+
+| 骨骼 | 前 | 后（= rotation_center） | 依据 |
+|---|---|---|---|
+| AI `arm_upper_L` | [704.0, 380.0] | **[533.71, 651.29]** | 手臂链离胸枢轴 103.6px 的最近端 |
+| AI `arm_forearm_L` | [704.0, 557.0] | **[714.9, 681.7]** | 前臂贴上臂处（间距 1.0px） |
+| AI `arm_upper_R` | [153.5, 607.0] | **[293.57, 639.21]** | 手臂链离胸枢轴 159.4px 的最近端 |
+| AI `arm_forearm_R` | [153.5, 670.5] | **[174.87, 685.56]** | 前臂贴上臂处（间距 1.0px） |
+| 合成 上臂/前臂 | 原值 | **不动（kept）** | 枢轴离网格 3.0/2.0px，本来就对 |
+
+### 4. 指标
+
+| 指标 | 前 | 后 |
+|---|---|---|
+| `shoulder_hip_follow_px.arm_upper_L`（idle） | **3.075** | **0.0** |
+| 同上（dance） | **3.857** | **0.0** |
+| AI 裂缝 idle | 0.942 | **0.868**（目标 ≤0.942） |
+| AI 裂缝 dance | 1.253 | **0.967**（目标 ≤1.253） |
+| AI 肘缝 idle / dance | 0.939 / 1.253 | **0.125 / 0.139** |
+| 合成 裂缝 idle / dance | 0.663 / 0.918 | **0.663 / 0.918**（代码路径未触发） |
+| `evaluate_deformation.passed`（两素材 idle/dance） | AI false | **全部 true** |
+
+拆层一致性 `split_identity.identical=true`（xor 0px）、coverage 1.0、未绑定 0、
+权重行和 [1.0, 1.0]、零权重顶点 0、新增透明 0px、抖动 ≤0.073px 均保持。
+
+### 5. 回归
+
+| 指标 | 合成 :8777 | AI :8778 |
+|---|---|---|
+| max RGB / alpha diff、coverage、未绑定 | 0 / 0、1.000000、0 | 0 / 0、1.000000、0 |
+| 13 项验收 | **PASS 13 / FAIL 0** | **PASS 13 / FAIL 0** |
+| FPS / p95 / 卡顿 | 59.84 / 16.8ms / 0% | 57.69 / 16.8ms / 2.2% |
+| 眨眼 8s / 循环回绕 | 3 / 0.0966px | 4 / 0.0978px |
+| 控制台 | 0 error | 0 error |
+
+证据：`docs/audit/evidence/20261216-arm-pivot/`（`shoulder_pivot.json`、
+`rig_rebuild.json`、`recon_players.json`、`acceptance_ai.json`、`acceptance_syn.json`、
+`browser_regression.json`、两张页面截图）。
+
+### 6. 等级
+
+- **A**：跟随误差 0.0（≤1.0）、AI idle/dance 裂缝 0.868/0.967（均低于原值）、
+  13 项验收 PASS、两页 FPS ≥55、控制台 0 error，均有本轮实测证据。
+- **B**：AI 页 57.69fps 比上一轮 59.84 低 2fps（画布 900×1600、33 层逐三角形贴图），
+  卡顿 2.2%，均在阈值内。
+- 未改任何阈值、未提交、未推送。
+
+## 2026-12-16 · AI v2 十秒竖屏视频（1080×1920 / 30fps / H.264）
+
+用 `output/visual_test_gen_20261215` 的 AI v2 立绘与 15 骨 rig 出 10.00s 竖屏视频：
+0–2s 待机、2–4s 挥手、4–10s 跳舞，全程按固定时刻眨眼（含一次连眨）。本轮没有重新
+生成任何素材，`rig.json`、分层、权重、13 项验收判定集都没改。
+
+### 1. 播放器新增 `?video=1` 录制模式
+
+`tools/visual_player/player.js`：隐藏 UI、画布固定 1080×1920（模型 900×1600 等比
+0.96 缩放居中，四周留 29–30px 安全边）、**不走 rAF**，暴露
+`window.__video.renderFrame(i)` 按帧号求值；背景换成浅色三段渐变。时间与眨眼都只依赖
+帧号：`0-2s idle`、`4s` 起按容器的 `switch_fade_s` 在参数层交叉淡入 `dance`；眨眼时刻
+表 0.55 / 2.30 / 2.78 / 5.10 / 7.20 / 9.15s（2.30/2.78 为 0.47s 间隔的连眨），闭合曲线
+沿用 70/100/60ms 三段。同一帧号重复渲染逐像素一致（无 `Math.random()`、无
+`performance.now()`）。
+
+挥手是**视频专用骨骼通道叠加**，不动参数表里 `ParamArmL` 的 ±6° 夹取（否则会改到既有
+动作与验收）：上臂绕肩 −74°（2.00–2.35s 余弦缓入、2.35–3.55s 保持、3.55–3.95s 原路
+放下），前臂绕肘 ±16°、周期 0.48s，摆动窗口 1.2s = **2.5 个周期**，手腕随前臂层一起
+摆，头随挥手侧偏 2°。注：这版 rig 的 `arm_upper_L` 枢轴 x=533 > 中线，是画面右侧手臂。
+
+### 2. 逐帧渲染与编码
+
+新增 `tools/render_video.py`：起独立无头 Chrome（`/opt/google/chrome/chrome
+--headless=new`，独立 profile，不抢桌面 9222）→ CDP 禁缓存加载 `?video=1` → 逐帧
+`renderFrame(i)` 后取 `canvas.toDataURL('image/png')` 写盘（不经窗口截图，不受窗口
+大小/缩放影响）→ ffmpeg `libx264 -preset slow -crf 16 -pix_fmt yuv420p -profile:v high
+-movflags +faststart`。`--webm` 再跑一遍透明帧编 VP9（`yuva420p`，`-auto-alt-ref 0`）。
+
+产物（`output/video/`）：
+
+| 文件 | 大小 | SHA-256 | 说明 |
+| --- | --- | --- | --- |
+| `pygmalion_ai_v2_10s_1080x1920.mp4` | 2,410,217 B | `10c5ebaf…afb1b7` | H.264 High / yuv420p / 300 帧 / 10.000s / moov 偏移 40 |
+| `…_alpha.webm` | 4,281,895 B | `279296fd…ecf31c` | VP9 `alpha_mode=1`，300 帧透明 |
+| `…_contact_sheet.png` | 485,403 B | `f671b8ff…6752bb` | 12 帧联系表（4×3） |
+
+### 3. 验收（本轮实测）
+
+- 帧：Chrome 内 300 张源帧 md5 全不同、相邻重复 0；解码 MP4 回读 300 帧，与各自源帧
+  平均差 1.205（yuv420 色度抽样所致），抽 6 帧交叉比对均与自己那张最接近 → 无丢帧、
+  无错帧、无重复帧。
+- 时长/格式：`ffprobe` 300 帧、10.000s、1080×1920、yuv420p、`moov` 在 `mdat` 前。
+- 眨眼：6 次，时长 233/200/233/200/200/233ms，起始 0.567/2.333/2.800/5.133/7.233/
+  9.167s（2.333→2.800 为连眨）。
+- 挥手：2.35–3.55s 共 40 帧，上臂 −75.09～−76.00°（60–80° 区间内），前臂 −18.33～
+  +15.34°（相对待机基线 ±16°，2.5 个周期，周期 0.48s）。
+- 跳舞：4–10s 前景质心横移 16.44px；逐帧运动能量是待机段的 2 倍（`motion_energy.json`）。
+- 出画：透明帧 alpha 包围盒逐帧统计，余量 左 30 / 右 29 / 上 338 / 下 195px。
+- 控制台：视频页与两个直播间 0 error、0 log error。
+- 形变（重跑核对）：AI idle 0.868px、dance 0.967px，coverage 1.0、未绑定 0 —— 与上一
+  轮完全一致。挥手是**新增姿态、不在 13 项验收判定集内**：肩缝 14.61px、肘缝 10.58px，
+  但 `new_transparent=0`（没有透背景的洞），截图里袖口仍盖住肩部；这是 74° 抬臂下 LBS
+  的固有限制，要压进 2px 得重绑袖口/衬衫侧边权重（会动到既有验收），本轮未做。
+- 两页非录制模式回归：FPS 59.84（合成）/ 56.84（AI），p95 16.8 / 33.3ms，回绕步长
+  0.098px，控制台 0 报错。
+
+### 4. 顺手修掉的渲染缺陷（两页共用，非录制模式同样生效）
+
+1. **四边形 3 点仿射盖不满第 4 个角**：LBS 把格子拉成梯形后，`(s00,s10,s01)` 定出的
+   仿射映射不到 `d11`，那块拿不到纹理，1080 下表现为手臂上一串 1px 白缝、头发上楔形
+   缺口。改为按格子对角线中点偏差判断，歪斜的格子退回两个三角形各画一次。
+2. **裁剪外扩单位错**：从"0.6 模型像素"改成"1 设备像素"（`seamGrow()`），否则
+   `renderScale=1.2` 时缝宽会被放大成可见细线。
+3. **眨眼在这套素材上闭不上**：`ParamEyeClose.patch=false`，眼白/虹膜/睫毛全烘焙在
+   `face` 层，原来"压缩 `eyes_*` 眼层"只是把几块高光压扁，1080 下是一层玻璃眼。改为
+   派生一张"闭眼脸层"（逐列从刘海下沿起把眼睛擦成脸层自己的皮肤色、保留发丝），按
+   闭合度从眼睛上沿往下盖，并用眼框里采到的墨色画眼睑弧线。合成素材走 `patch=true`
+   的原遮罩分支，未受影响。
+
+### 5. 已知限制
+
+- 眨眼时刘海发梢处偶有 2–3px 皮肤小斑（发丝与眼睛同在 `face` 层，擦除边界不可能完全
+  贴着发丝走），只出现在每次眨眼的前 1–2 帧。
+- 录制模式的 0.96 缩进按"模型画布 900×1600 → 1080×1920"算安全边，换别的画布比例要
+  重新算。
+- 跳舞段用的是 rig 既有 `dance` 预设（横移 ±7px、躯干 0.5°、腿 ±3.3°、臂 ±2.5°）；
+  想要更大动作需要改动作曲线并重跑验收。
+
+### 6. 等级
+
+- **A**：`?video=1` 固定时间线、300 帧逐帧渲染、H.264/yuv420p/faststart、透明 WebM、
+  逐帧回读无丢/重帧、眨眼 6 次（含连眨）、挥手 74° + 前臂 2.5 周期、人物不出画、
+  控制台 0 error，均有本轮实测数据与截图。
+- **B**：挥手姿态肩缝 14.61px 超出 2px 门限（新增姿态，见上）；眨眼发梢小斑。
+- 未改阈值、未提交、未推送。
+
+证据：`docs/audit/evidence/20261216-video/`（`render_report.json`、`verify.json`、
+`bounds.json`、`motion_energy.json`、`deformation_ai_idle.json`、`deformation_ai_dance.json`、
+`deformation_wave_peak.json`、`strip_blink.png`、`strip_wave.png`、`strip_dance.png`、
+`keyframe_idle/wave/dance.png`）。
+
+## 2026-12-17 · 眨眼重做（真眼睑闭合 + 自然时序）与十秒视频重渲染
+
+### 1. 素材与环境恢复（先说清前提）
+
+本轮开始时 `output/`（gitignore）已被清空，AI v2 立绘、30 张分层 PNG 和旧 MP4 全部丢失。
+从共享盘验收输入冻结副本恢复，未重新生成任何角色素材：
+
+- `original.png` sha256 `daec6bbf…66ad04`、`transparent.png` `2125a999…b81688`，
+  与 2026-12-16 验收记录一致；复制到 `output/visual_test_gen_20261215/` 并手写
+  `assets_meta.json`（`source` 指向共享盘 original.png，canvas [900,1600]）。
+- `tools/visual_test_pipeline.py --out output/visual_test_gen_20261215` 重建 15 骨 / 30 层 /
+  player，流水线自检 **crack idle 0.868px**，与 2026-12-16 基线逐位相同。
+- 合成素材同流程产出 `output/visual_test_20261215`（600×900，`ParamEyeClose.patch=true`）。
+- 两个 player 目录手动同步 `tools/visual_player/player.{js,css}` + `index.html`
+  （之前合成目录的 player.js 比 AI 目录旧 1 个版本，本轮已对齐）。
+
+### 2. 真正的眼睑闭合（`player.js`）
+
+旧实现有两条互不相干的路径：AI 素材靠 `ParamEyeClose.scale=-0.88 mode=geometry` 压眼层
+再擦除，闭眼只剩一条细缝；合成素材用皮肤色块遮罩，闭眼后残留眼线与描边。本轮改成
+**同一套"眼睑补丁"**，素材只在"掩膜怎么来"上分流：
+
+1. `eyeClusters()`（L647）：把 `ParamEyeClose.layers` 的眼层框按 x 分左右两簇取并集，
+   **跳过 `/^tear/`**（泪阜在下、眼白在上，混进来会把补丁定位到眼睛下方）。
+2. `eyeComposite()`（L684）：face + 眼层画进 pad 画布，得到逐像素的眼区合成图。
+3. `apertureMask()`（L720）：
+   - AI（`patch=false`）：用结构先验——眼睛在眼框下半部（`yFrom = 0.42h`），取与皮肤
+     曼哈顿距离 >45 的像素；再 5×5 闭运算补眼白/虹膜之间的深色缝、取最大连通块、外扩
+     1px。**不**按"偏蓝深色=发丝"排除（虹膜本身就是藏蓝，排掉会留空心眼圈）。
+   - 合成（`patch=true`）：逐列自下而上取**最低一段**眼白/虹膜，上下吃紧邻睫毛；
+     本轮补一步"沿非皮肤像素做 8 邻域连通扩张"，把墨线描边连同抗锯齿并进掩膜。
+     合成素材**跳过** 5×5 闭运算——腐蚀会把 1~2px 描边整条削掉（这正是"眼周淡描边"
+     的来源）。
+4. 填充色：逐列取掩膜外最近的"上方皮肤"和"下方皮肤"按纵向距离插值（单一肤色会在
+   渐变脸上留可见方块，最近邻会被上方浅色带跑）。
+5. `rasterEyelid()`（L1129）：`closed = t0 + span·(0.70 − 0.04·sin(πx/w))`，
+   `lidY = t0+(closed−t0)c`、`botY = b0−(b0−closed)c`，`alpha = min(1, cover+0.5)`；
+   上睑阴影 0.24、下睑 0.12；睫毛带厚 `max(1, 0.13·span)`、随 c 加深。
+6. `drawEyelids()`（L1234）：在**最后一只眼层之后、刘海/眉毛之前**画（锚点
+   `eyePatchAnchor()` L599），四边形外扩 1px 吃掉边缘抗锯齿。
+
+本轮修掉的伪影（均为实测定位，不是猜测）：泪层混入眼簇 → 补丁落到眼下方；外扩 2px →
+眉毛整条被盖；掩膜裁到 pad 边 → 眼角 1px 竖黑边；"整片挖掉 hair 层" → 全挖时左眼掩膜
+消失（已撤回）；BFS 填色 → 补丁比周围亮 15 单位（改上下插值）；合成闭运算腐蚀 →
+描边残留。
+
+### 3. 时序（L164）
+
+`BLINK = { closeMs: 85, holdMs: 70, openMs: 135 }`（合计 **290ms**，落在 230–300ms），
+三段都用 `easeInOut()`（正弦缓入缓出，两端斜率为 0，非分段线性）；间隔 3–5s 随机、
+25% 概率补一次 0.3–0.8s 连眨；`blinkClosure()`（实时）与 `videoBlink()`（录制，固定时刻表）
+共用同一条曲线。
+
+### 4. 验收读数
+
+| 指标 | AI v2 | 合成 |
+|---|---|---|
+| 全闭帧眼白近白像素（内缩 2px，冷白口径） | **0 / 0** | **0 / 0** |
+| 全闭帧虹膜像素（随眨眼变化区内） | 1 / 0（1px 眼线） | **0 / 0** |
+| 全闭帧暖白像素（额头皮肤高光，与睁眼帧逐字节相同） | 2 / 3 | 0 / 0 |
+| 眼矩形外变化像素 / 最大色差 | **0 / 0** | **0 / 0** |
+| 半闭帧仍有眼白（冷白） | 35 / 66 | 445 / 433 |
+| 裂缝 idle / dance | **0.868 / 0.967**（重测，等于基准） | 0.663 / 0.918（代码路径未触发） |
+| 13 项验收 | **PASS 13 / FAIL 0**（fps 50.34，p95 33.4ms） | **PASS 13 / FAIL 0**（fps 60.00，p95 16.8ms） |
+| 实时页 8s 平均 FPS / 控制台 | 56.83 / 0 error | 60.00 / 0 error |
+
+5 帧条带（睁→半闭→全闭→半闭→睁）与改造前同位置帧的对比见
+`blink_compare.png` / `blink_strip.png`；合成素材见 `blink_strip_syn.png`。
+13 项验收用质量侧独立工具 `layering_rig_acceptance.patched.py` + 两套素材各自的
+`acceptance_config.json`，输入由 `tools/export_acceptance_inputs.py` 从本轮 rig 只读导出；
+fps 用真实浏览器 rAF 帧时间（`fps.json`）。
+
+### 5. 十秒视频重渲染
+
+同一条 0–2s 待机+眨眼 / 2–4s 挥手 / 4–10s 跳舞时间线，用最终代码重出：
+
+- MP4：h264 High / 1080×1920 / yuv420p / 30-1 / **300 帧 / 10.000s / 2,407,471 B**，
+  `moov` 偏移 36（faststart）；300 个源帧 md5 **唯一 300、相邻重复 0**。
+- WebM：vp9 / yuva420p / 300 帧 / 10.000s / 4,276,061 B。
+- 眨眼 6 次：0.567、2.333、2.800、5.133、7.233、9.167s，closure 峰值 1，
+  含 2.333→2.800 的连眨。
+- 联系表 `output/video/pygmalion_ai_v2_10s_1080x1920_contact_sheet.png`。
+
+复现：
+
+```
+/tmp/venv-l2d/bin/python tools/render_video.py \
+  --report docs/audit/evidence/20261217-eyelid/render_report.json --webm
+```
+
+### 6. 已知限制
+
+- AI 全闭帧未内缩的整个眼矩形里仍有 `iris_px=313`，逐点定位是矩形左边缘的**发丝**
+  （藏蓝 (32,49,93)），不是眼白/虹膜；内缩 2px 后剩 91，其中 90 个同样是不随眨眼
+  变化的发丝，真正随补丁被遮住的只有 1px 眼线。统计口径已按"是否随眨眼变化"分开。
+- 合成素材半闭帧下眼睑边缘有 1px 浅灰过渡（补丁边缘 0.5 alpha 与下眼线混合），全闭时为 0。
+- 合成素材全闭帧仍能看到眉毛（`eyebrow_R` 下缘压在眼顶）和刘海发丝：它们是画在补丁
+  之上的独立层，符合"不改动眉毛和头发"的要求，但观感上是一条线与一道发丝。
+- AI 闭眼补丁上沿比下颌略浅（上下插值是逐列线性，额头本来更亮）。
+
+### 7. 等级
+
+- **A**：眼睑补丁派生、时序、掩膜双路径、伪影清理、5 帧条带、闭眼读数、两套 13/13、
+  裂缝 0.868/0.967、视频 300 帧规格，均有本轮实测证据。
+- **B**：合成半闭帧下睑边缘 1px 浅灰过渡；AI 补丁上沿明度略高于下颌（观感项，未达缺陷）。
+- 未改阈值、未动 `rig.json`/分层/权重/13 项判定集、未重新生成素材；未提交、未推送。
+
+证据：`docs/audit/evidence/20261217-eyelid/`（`render_report.json`、`verify.json`、
+`verify_syn.json`、`acceptance_ai.json`、`acceptance_syn.json`、`crack_idle.json`、
+`crack_dance.json`、`realtime.json`、`blink_compare.png`、`blink_strip.png`、
+`blink_strip_syn.png`）。
+
+## 2026-12-18 · 挥手与转头（尺子修正 + 肘部权重带 + 转头动作 + 十秒视频）
+
+### 0. 先修尺子：旧读数 14.61px 里大部分是假的
+
+两个真 bug 在 `SeamRuler`（`tools/visual_rig.py`），**同一套旧 rig** 重测即可复现：
+
+1. **三角形插值权重写反**：`u<v` 分支把 i2/i3 的权重取成 `(v-u, u)`，应为 `(u, v-u)`。
+   75° 抬臂时肘部实测 "8px 开缝"全部来自这个假读数。
+2. **接缝取层只看"最上层"**：手臂盖住衬衫时两侧都按手臂网格插值，肩缝恒为 0；
+   改为**按骨骼各取自己那一层**（`bone_pixel_layer`），并给 seam 记 `parent_bone`/`child_bone`。
+
+修正后同一份基线 rig（`/tmp/base`，旧代码）L75° 肩缝 **14.27→4.23px**、肘缝 **9.57→1.92px**。
+也就是说"目标 ≤2px"在真实几何上等价于"从 4.23 继续往下压"，而不是从 14.61 往下压。
+
+### 1. 碎片剥离（肩缝 14.27px 的另一个成因）
+
+`hand_l_upper` 层里混了 **7 块发丝碎片**（68–125px，x≈533–561、y 380–718），
+抬臂时整片跟着手臂飞走。新增 `split_stray_components`：离主体 ≥0.8 格、面积 <8%
+的碎片从肢体层剥出，贴头发（head 掩码膨胀 12px）的归 `head`、否则归最近层骨骼；
+碎片**不单独成层**而是并回同骨骼宿主层，取像素用 `transparent.png` 合成图
+（原先误用循环里被覆盖的 `image` 变量，导致 PNG 全透明、xor 321px）。
+结果：`hand_l_upper` box 从 `[524,380,723,721]` 收到 `[599,597,723,700]`，
+拆层一致性 **xor 0px**。
+
+### 2. 肘部矫正权重带（`CORRECTION_BAND_PX = 44`）
+
+接缝两侧共用一个几何权重场，带内 `t = 0.5 + sign·d/band` 线性混合，缝上各半、带外不碰。
+**肩窝刻意不做权重带**：把手臂近缝段拌到胸/肩骨上，45°/75° 条带能直接看到上臂波浪边
+（实测把肩缝压到 0.6–1.5px 的同时上臂变成橡皮管），已在 docstring 记录原因。
+
+### 3. 挥手前后对比（`probe_arm_pose.py`，同一把尺子）
+
+| 姿态（L 侧） | 肩缝 前→后 | 肘缝 前→后 | 腋下开口 前→后 | 腋下拉伸 前→后 |
+| --- | --- | --- | --- | --- |
+| 0° | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+| 45° | 3.139 → **2.236** | 0.671 → **0.0** | 0.870 → 1.232 | 1.619 → **1.288** |
+| 45°（前臂 +16°） | 3.139 → 2.658 | 0.656 → 2.611 | 0.936 → 1.154 | 2.282 → 1.432 |
+| 75° | 4.228 → **4.396** | 1.921 → **0.0** | 2.092 → 2.102 | 2.950 → **2.117** |
+| 75°（前臂 +16°） | 4.228 → 4.727 | 2.011 → **1.235** | 2.557 → 2.328 | 3.740 → 2.449 |
+| 75°（前臂 −16°） | 4.228 → 4.152 | 1.783 → **0.721** | 1.459 → 1.756 | 2.130 → 1.763 |
+
+R 侧 75°：肩缝 2.646 → 2.696、肘缝 0.0 → 0.0。
+条带：`wave_pose_strip_ai.png`（行=前后，列=0/45/75°，两行钉在同一模型窗口）。
+
+### 4. 转头（`turn_left` / `turn_right` 的 2D 近似）
+
+2D 里整头横移 22°≈30px 会把颈缝直接撕开（实测 30px 级），所以改用
+**绕颈点滚转 0.30°/deg + 五官横向偏移 0.80px/deg**：
+
+- 头部偏航 ±22°（要求 20–25°），颈部反向 35%、胸部跟随 10%，头骨补回净滚转；
+- 发层滞后 0.10s（按 `yaw(t-lag)-yaw(t)` 折算成像素平移）、眼层领先 2 帧；
+- 回正末尾各补一次眨眼（视频时间线 5.40s / 6.67s）。
+
+读数（`turn_pose_ai.json`，左右各一遍）：
+
+| 偏航 | 颈缝 | 胸缝 | 五官脱脸 | 发际覆盖 | 内部空洞 |
+| --- | --- | --- | --- | --- | --- |
+| −22° | **0.075px** | 0.0 | **0px** | 0.808（与静止一致，Δ0） | **0px** |
+| 0° | 0.0 | 0.0 | 0px | 0.808 | 0px |
+| +22° | **0.116px** | 0.0 | **0px** | 0.808 | **0px** |
+
+合成素材（600×900）颈缝 0.312/0.309px、脱脸 0、空洞 511/495px——空洞在**静止帧就有 518px**，
+是该素材自身的透明缝隙，不随转头变化（如实记录，不计入本轮回归）。
+
+### 5. 十秒视频（`?video=1`）
+
+`segments = blink[0,1.5] / wave[1.5,4] / turn[4,6.5] / dance[6.5,10]`，300 帧。
+逐帧读数（`video_render_report.json`）：挥手段上臂 **|76°|**、前臂 **|18.2°|**、
+2.5 个摆动周期；转头段偏航 **−22…+22°**；眨眼覆盖四个分段，回正两次各眨一次。
+
+- MP4：h264 High(L5.0) / 1080×1920 / yuv420p / 30-1 / 300 帧 / **10.000s / 2,260,058B**，
+  300 个源帧 md5 **唯一 300、相邻重复 0**，控制台 **0 error**。
+- 透明 WebM：vp9 / yuva420p / 300 帧 / 3,987,652B。
+
+### 6. 渲染层修正：前臂上的 1px 透白竖线
+
+拼格子时 `drawImage` 只画 `floor/ceil` 收出的源矩形，格边界落在设备像素中间
+（如 783.44），两侧各只有约 56% 覆盖 → alpha≈202 的浅色竖线（x=783/819/868 三列
+贯穿上百行）。把裁剪多边形沿质心径向放大时**边界中点只扩到 grow·cosθ**，
+SEAM 从 1 加到 20 都不变。修正：`cellSourceRect()` 给源矩形四周各留 1px，
+`offsetPolygon()` 改成按**边法向斜接外扩**。修完这三列 alpha 回到 255。
+
+### 7. 回归结果
+
+- 13 项验收：AI **13/13 PASS**、合成 **13/13 PASS**（`acceptance_ai.json` / `acceptance_synth.json`）。
+- FPS：AI **59.22**（p95 16.70ms）、合成 **59.84**，控制台 0 error。
+- idle 裂缝（同一套评估代码）：基线 max **0.573**（shoulder_L）→ 现在 max **0.987**（shoulder_L），
+  仍在阈值 2.0 内；neck 0.123→0.054 变好，elbow_L 0.05→0.433、elbow_R 0.063→0.272
+  是肘部权重带的代价。胯/膝逐位不变。
+- 拆层一致性 xor **0px**、新增透明 **0px**、权重行和 [1.0,1.0]、零权重顶点 0。
+
+### 8. 未达标与已知缺口（不掩盖）
+
+- **肩缝 ≤2px 未达成**：L75° 4.396px、R75° 2.696px；45° 已到 2.236/1.699。
+  本素材的衬衫是**一整层**（袖子和躯干同一网格），要让袖口跟着手臂走就得把袖口那一圈
+  顶点拌到手臂骨；实测带 46px 时缝 11.4px、带 132px 时缝 3.5px 但衬衫被拽出明显鼓包
+  （条带可直接看到）。真正的解法是把袖子拆成独立层绑到手臂，属分层改动，本轮未做。
+- **手臂在 45°/75° 有轻微波浪**：这是"袖口跟着手臂"那部分权重在衬衫上造成的剪切，
+  与肩缝读数是一对矛盾；本轮选了"缝不高于基线"的一侧（+0.17px），没有选"手臂更直、
+  缝 27px"的一侧（该配置已实测并回退）。
+- 合成素材 75° 肩缝 14.196 → 50.27px（同一把尺子）。它的手臂几乎整条藏在头发后面，
+  袖口带/碎片剥离改变了接缝采样像素对；**未做修复**，如实登记为 C 级缺口。
+- idle 肩缝比基线高 0.414px（0.573→0.987），未回退到基线水平。
+
+### 9. 等级
+
+- **A**：尺子两处修正（同一 rig 可复现 14.27→4.23）、碎片剥离（xor 0）、肘部权重带
+  （肘缝 1.921→0）、转头三个指标（颈缝 ≤0.12px、脱脸 0、空洞 0，左右各一遍）、
+  十秒时间线与视频规格、渲染层 1px 竖线修复、两套 13/13、FPS ≥55、0 error。
+- **C**：肩缝 ≤2px（4.396/2.696）、手臂轻微波浪、合成素材 75° 肩缝 50.27px、
+  idle 肩缝 +0.414px。
+- **D**：袖子独立成层（唯一能让肩缝真正 ≤2px 的改法），未做。
+
+### 10. 复现
+
+```
+/tmp/venv-l2d/bin/python tools/visual_test_pipeline.py --out output/visual_test_gen_20261215 --skip-layers
+/tmp/venv-l2d/bin/python tools/probe_arm_pose.py --player-dir output/visual_test_gen_20261215/player \
+    --angles 0,45,75 --swing 16 --sides L,R --out <json>
+/tmp/venv-l2d/bin/python tools/probe_turn_pose.py --player-dir output/visual_test_gen_20261215/player --out <json>
+/tmp/venv-l2d/bin/python tools/pose_strip.py --mode wave --before /tmp/base/output/visual_test_gen_20261215/player \
+    --after output/visual_test_gen_20261215/player --side L --anchor 600.18,638.24 --cut 240 --out <png>
+/tmp/venv-l2d/bin/python tools/render_video.py --report docs/audit/evidence/20261218-wave-turn/video_render_report.json --webm
+```
+
+证据：`docs/audit/evidence/20261218-wave-turn/`（`arm_pose_before_ai*.json`、`arm_pose_after_ai.json`、
+`arm_pose_before_synth*.json`、`arm_pose_after_synth.json`、`turn_pose_ai.json`、`turn_pose_synth.json`、
+`wave_pose_strip_ai.png`、`turn_pose_strip_ai.png`、`turn_pose_strip_synth.png`、
+`acceptance_ai.json`、`acceptance_synth.json`、`video_render_report.json`）。未提交、未推送。
+
+## 2026-12-19 · 袖子拆层：挥手肩缝 ≤2px、肘缝 ≤1.5px、腋下拉伸 ≤2px
+
+目标：把 AI 立绘的袖子从衬衫/躯干同层拆成独立层，绑到 `arm_upper_L/R`（复用既有
+15 骨，**未新增**肩辅助骨）；合成素材 75° 肩缝 50.27px 先判性质再决定修/启用范围。
+
+### 1. 拆层与清单（30→32 层，拆层合成 max diff 0）
+
+`tools/visual_rig.py` 新增 `detect_shirt_sleeves` / `split_shirt_sleeves`，在
+`visual_test_pipeline.py` 的 `build_rig` 之前执行，仅对**没有独立手臂层**的素材
+（AI 立绘：`clothes_top` 同时画了躯干+两只短袖）启用；合成素材有 `arm_upper_*`/
+`arm_lower_*` 独立层，检测直接跳过（`applied=False, reason=素材已有独立手臂层`）。
+
+- 袖窿切割：由手臂皮肤主连通域 PCA 主轴 ∩ 腋下透明缺口顶点求解剖肩点；袖山外轮廓
+  拐点 `Q_top` 到腋下透明缺口顶点 `Q_armpit` 连线切分（只做像素分区，RGB/alpha 逐位不变）。
+  - L（画面右）：`Q_top=(562,550)`、`Q_armpit=(539,646)`，袖面积 6145px
+  - R（画面左）：`Q_top=(333,552)`、`Q_armpit=(361,644)`，袖面积 6534px
+  - 躯干保留 36796px；两只袖子互斥、并集 = 原 `clothes_top` 掩码
+- 清单 `layers_self_split/layer_manifest.json`：`layers/draw_order` 30→32，在
+  `clothes_top` 后插入 `clothes_top_L` / `clothes_top_R`（z=70，`provenance=split_from_clothes_top`，
+  `role=sleeve`，附 `sleeve_geometry`）；`clothes_top` 更新 bbox `[333,528,562,728]`、
+  pixel_count 36796，加 `split_children/split_note`；顶层新增
+  `layer_changes={operation, before:30, after:32, added:[clothes_top_L, clothes_top_R], updated:[clothes_top]}`；
+  `layer_provenance.json` / `layer_guide.json` 同步补条目（`layer_count` 更新）。
+- 验证：拆分前后全部图层按层序 source-over 合成逐通道对比 **max diff 0、变化像素 0**；
+  rig 侧 `split_identity xor 0px`（240309→240309）；rig 形变层 35→37。
+
+### 2. 绑定与渲染修正
+
+- **肩枢轴**：旧枢轴在可见手臂根部（袖口处）`(600.18,638.24)/(293.57,639.21)`；绕它
+  转袖子会把袖窿甩开 ~80px。改为解剖肩点（手臂主轴 ∩ 竖直 x=Q_armpit.x）：
+  `arm_upper_L=(539.0,610.32)`、`arm_upper_R=(361.0,611.89)`（`pivot_source=sleeve_armhole_arm_axis`）；
+  `solve_arm_joints` 排除袖子层（否则袖子掩码会把肩点拉进衣服），解完再覆盖解剖肩点。
+- **袖子网格**：顶点网格沿袖窿切线对齐（`cols=12/13, rows=2`，列距 8px，第一列正好落
+  在缝上 s=0），`vertices` 为斜交平行四边形；Python `SeamRuler` 增加 `custom_grid`
+  分支（三角形定位+重心插值位移），仅对袖子层生效，其它层读数与旧版一致。
+- **袖子权重**：`w_arm(p)=smoothstep(s/40)`（s 为到袖窿切线的有符号距离）。缝上一列
+  (s=0) 直接取**躯干层在投影点的权重**（截断到最大 3 根骨骼并重归一化，叠上手臂后
+  单顶点影响数 ≤4 以满足验收），再渐变到 `arm_upper_{side}`。只取 chest 会在 idle
+  呼吸/转头下留 2.1px 假缝；截断到 3 根后 idle 缝为 0.545px（<2px、PASS）。
+- **躯干/其它非手臂层**：`apply_sleeve_rigging` 把所有非手臂层里跨层平滑借来的手臂
+  权重清零并归一化（实测 `hair_back` 0.168、`clothes_bottom` 0.297、`frag_chest` 0.283
+  会被 75° 抬臂拽出红块/拉歪头发；清零后裙摆红块消失、头发稳定）。
+- **肘部权重场**：`apply_correction_bands` 从"到最近接触像素的无符号距离 + 按层加符号"
+  改为**两层共享的沿臂轴线性场** `w_fore(p)=clamp(0.5+s/band,0,1)`（s=(p-elbow)·u_肩→肘，
+  band=44×缩放）。线性函数在任意网格插值都精确，缝两侧相邻像素权重严格一致；整条
+  上臂只跟上臂、前臂只跟前臂（带外夹到 0/1）。AI 肘缝 45°±16° 由 2.509/2.248 降到
+  0.880/0.927；合成素材 R 肘缝 21.9→0.9~2.29。
+- **权重行和**：`_quant` 按 6 位小数量化并用最大项配平到 1.000000（验收输入导出会再
+  round 一次，长小数行曾出现 0.999999/1.000001 → `bone_weights` FAIL）；修后行和
+  [1.0,1.0]、单顶点影响数 ≤4、`bone_weights` PASS。
+- **播放器修复**（`tools/visual_player/player.js`）：
+  - `cellSourceRect` 取全部 4 个角点（原只取前 3 个；斜交袖格第 4 个角被截掉，格边
+    出现 1–2px 透明缝/灰线，实测 SEAM 加到 4 仍剩 207 个缺 α 像素）；
+  - `drawLayer` 四个角各自取源坐标 `us/vs[k]`（斜交网格不能用 (u0,v0)-(u1,v1) 矩形
+    对应，否则静止姿态就把袖子贴歪、袖口露灰楔）；
+  - `capabilities.wave`：rig.json 增加能力声明 `{sleeve_split, wave, wave_note}`，
+    AI 素材 `wave=true`，合成素材 `wave=false`；`videoChannels` 仅在
+    `rig.capabilities.wave !== false` 时启用挥手段。
+  - 下一步的挥手 75° 峰值帧（视频第 80 帧）与两侧条带已目视核对：袖口跟手臂、无白洞/灰块。
+
+### 3. 挥手 0°/45°/75° 前后对比（`probe_arm_pose.py`，L=画面右出手臂）
+
+| 姿态 | 肩缝 前→后 (px) | 肘缝 前→后 (px) | 腋下拉伸 前→后 (px) |
+| --- | --- | --- | --- |
+| 0° | 0 → 0 | 0 → 0 | 0 → 0 |
+| L 45° | 2.405 → **0.526** | 0 → 0（前臂 ±16°：2.509/2.248 → **0.880/0.927**） | 1.261 → **0.545** |
+| L 75° | 4.779 → **0.709** | 0 → 0（前臂 ±16°：0.905/1.081 → **0.643/0.582**） | 2.065 → **0.807** |
+| R 45° | 1.698 → **0.515** | 0 → 0（±16°：1.274/1.310 → **0.543/0.767**） | 1.706 → **0.530** |
+| R 75° | 2.695 → **0.703** | 0 → 0（±16°：0.682/0.275 → **0.235/0.626**） | 2.714 → **0.787** |
+
+全部组合（含前臂 +16°/−16°）：肩缝 max **0.709**、肘缝 max **0.927**、腋下拉伸
+max **0.807** → 三项均达标。条带：`wave_pose_strip_ai.png`（L 侧，前后 × 0/45/75）、
+`wave_pose_strip_ai_R.png`（R 侧）。
+
+### 4. 合成素材 75° 肩缝 50.27px：判定与处置
+
+- **性质：真实可见开口，不是尺子采样问题。** 75° 透明渲染扫描（模型 x 330..440、y 375..545）
+  逐行量到躯干与旋转后手臂之间存在背景/后发透明缺口，最大 **41.09px**（模型 y≈395 处，
+  另在 y≈435–450 约 34px）；与尺子 50.27px 同量级。
+- **根因**：合成素材是方块人偶，`clothes_top` 是纯躯干矩形，手臂本来就是独立矩形层
+  （`arm_upper_l/arm_lower_l`），没有袖子可拆；绕肩点刚体旋转 75° 后手臂离开躯干侧缘，
+  腋下楔形自然张开。50.27（现在 53.0）是该开口，不是连续表面被撕开。
+- **尝试过的修法**：给躯干靠臂区域加手臂权重带（B=55px，8×10 网格重采样）后尺子肩缝
+  50.27→**7.3px**，但渲染出白色躯干被拉成巨大三角翼（`synth_torso_blend_prototype.png` 原型目视），
+  形变不可接受，**已回退**，未写入 rig。
+- **本轮改进**：新肘部共享场让合成素材手臂变刚体（肘缝 21.9→0.9~2.29），条带可见手臂
+  不再橡皮管弯折；肩部开口仍在（48–54px 区间）。
+- **结论/明确启用范围**：wave 只对 AI 素材启用。已落到数据与代码：rig.json
+  `capabilities={sleeve_split:true,wave:true}`（AI）vs `{false,false}`（合成），
+  `player.js` 的 `videoChannels` 按 `capabilities.wave` 门控；`--side L` 条带见
+  `wave_pose_strip_synth.png`。合成素材其余 13 项验收仍为 PASS。
+
+### 5. 回头与视频回归
+
+- 转头（`turn_pose_ai.json`）：偏航 −22/0/+22 → 颈缝 **0.075/0/0.106px**（≤1）、胸缝 0、
+  脱脸 0、发际覆盖 0.808（Δ0）、内部空洞 0；合成素材颈缝 0.312/0/0.309px（其内部空洞
+  518→511/495px 是静止帧已有的透明缝，仍如实记录）。
+- 10s 视频重渲染（`docs/audit/evidence/20261219-sleeve-wave/video_render_report.json`）：
+  时间线 blink 0–1.5s / wave 1.5–4s / turn 4–6.5s / dance 6.5–10s；逐帧读数：挥手
+  上臂 **|76.0°|**、前臂 **|18.2°|**、**2.5 个周期**；转头偏航 **−22…+22°**；眨眼覆盖
+  四段，回正两次各眨一次。
+  - MP4：h264 / 1080×1920 / **300 帧 / 10.000s / 2,297,135B**，300 帧 md5 唯一、相邻
+    重复 0；透明 WebM：vp9 / 300 帧 / 4,075,190B；控制台 **0 error / 0 log error**。
+- idle 形变评估：裂缝 max **0.545px**（肩，PASS，阈值 2.0；上一版 0.356px，增量来自
+  袖缝上一列只保留 top-3 躯干权重，为满足验收 max_influences≤4）、抖动 max 0.023px、
+  新增透明 0px、权重行和 [1.0,1.0]、零权重顶点 0、拆层 XOR 0px。
+- 13 项验收（patched acceptance）：AI **13/13 PASS**（FPS **57.738**，p95 16.8ms，
+  0 error）；合成 **13/13 PASS**（FPS **60.003**）。FPS 均 ≥55。
+- 合成素材 FPS 60.0、AI FPS 57.74（袖子网格 36 格+逐顶点源坐标带来 ~1.5fps 成本，仍
+  高于 55 门限）。
+
+### 6. 等级
+
+- **A**：袖子拆层+清单变更（30→32 层、max diff 0、xor 0）；解剖肩点+共享梯度袖子
+  权重+肘部共享线性场；AI 挥手三项全部达标（肩 0.709 / 肘 0.927 / 腋下 0.807）；躯干
+  与其它层手臂残留清零；播放器三处渲染修正；10s 视频重渲染；两套 13/13 PASS、FPS≥55、
+  0 error；合成素材 50.27 性质判定有像素级证据并写入能力门控。
+- **B**：合成素材肘缝部分组合（R 45°−16° 2.291px）略高于 1.5px（非本次目标素材，不影响
+  AI 结论，如实记录）。
+- **C**：合成素材 75° 肩部开口 48–54px 仍存在（真实可见、无袖可拆；躯干权重带原型 7.3px
+  但形变不可接受已回退）；idle 肩缝 0.356→0.545px（仍 PASS）。
+- **D**：为合成素材合成"腋下补片/gusset"或重画带袖素材（未做，本轮以能力门控 wave 仅 AI）。
+
+### 7. 复现
+
+```
+/tmp/venv-l2d/bin/python tools/visual_test_pipeline.py --out output/visual_test_gen_20261215 --skip-layers
+/tmp/venv-l2d/bin/python tools/visual_test_pipeline.py --out output/visual_test_20261215 --skip-layers
+/tmp/venv-l2d/bin/python tools/probe_arm_pose.py --player-dir output/visual_test_gen_20261215/player \
+    --angles 0,45,75 --swing 16 --sides L,R --out docs/audit/evidence/20261219-sleeve-wave/arm_pose_after_ai.json
+/tmp/venv-l2d/bin/python tools/pose_strip.py --mode wave --before /tmp/base_prev/output/visual_test_gen_20261215/player \
+    --after output/visual_test_gen_20261215/player --side L --anchor 560,600 --cut 260 \
+    --out docs/audit/evidence/20261219-sleeve-wave/wave_pose_strip_ai.png
+/tmp/venv-l2d/bin/python tools/render_video.py --player-dir output/visual_test_gen_20261215/player \
+    --report docs/audit/evidence/20261219-sleeve-wave/video_render_report.json --webm
+```
+
+证据目录：`docs/audit/evidence/20261219-sleeve-wave/`（arm_pose_before/after_ai|synth.json、
+turn_pose_ai|synth.json、wave_pose_strip_ai(_R).png、wave_pose_strip_synth.png、
+fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未提交、未推送。

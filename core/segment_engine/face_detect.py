@@ -47,6 +47,13 @@ SOURCE_NONE = "none"
 #: 眼带/皮肤约束过滤。
 _SCORE_THRESHOLD = 0.40
 
+#: YuNet 框的可信度校验（相对前景）：脸高低于角色高度的这个比例，或框内前景
+#: 覆盖率低于该值，就认为把背景纹理当成了脸，退回肤色启发式。
+#: 6% 是宽松下限：正常立绘脸高约占角色 10~15%，放大到 4K 后仍有 12%；
+#: 只有"把发饰/背景纹理当成小脸"才会跌破 6%。
+FG_FACE_MIN_RATIO = 0.06
+FG_FACE_MIN_COVERAGE = 0.5
+
 #: YuNet 的检测输入上限（最长边）。超过就先降采样检测、再把坐标还原。
 #: 实测 2731×4096 直接检测返回空，缩到 ≤1536 立刻命中。
 _DETECT_MAX_SIDE = 1536
@@ -124,6 +131,10 @@ def default_search_dirs() -> List[Path]:
             continue
         dirs.append(base / "models")
         dirs.append(base / "models" / "face")
+        # ``scripts/download_models.py --model face`` 落到 assets/models/face，
+        # 这里也要能找到，否则下完权重仍然走肤色兜底。
+        dirs.append(base / "assets" / "models")
+        dirs.append(base / "assets" / "models" / "face")
 
     home = Path.home()
     dirs.append(home / ".pygmalion-studio" / "models")
@@ -484,6 +495,29 @@ def detect_face(
     """
     model = find_yunet_model(model_dirs)
     anchors = detect_face_yunet(rgb, model)
-    if anchors is not None:
+    if anchors is not None and _plausible_against_fg(anchors, fg):
         return anchors
     return detect_face_skin(rgb, fg)
+
+
+def _plausible_against_fg(anchors: FaceAnchors, fg: Optional[np.ndarray]) -> bool:
+    """YuNet 的框是否可信：相对角色高度不该过小，且框内大部分是前景。
+
+    为什么需要：YuNet 是真人脸模型，在立绘（尤其放大后的 4K 画布）上会把
+    背景纹理/发饰当成"小脸"。实测 3840×2160 输入返回 (2205,37,2360,226)
+    这种 155×189 的假框，脸高只占角色 8.8%，后续按脸高推出来的颈/腰带全部
+    错位（颈 352392px、腿 436px）。宁可退回肤色启发式，也不让几何先验被
+    假框带偏。
+    """
+    if fg is None or not fg.any():
+        return True
+    ys, xs = np.nonzero(fg)
+    fg_h = int(ys.max() - ys.min() + 1)
+    x0, y0, x1, y1 = anchors.box
+    box_h = int(y1 - y0 + 1)
+    if fg_h > 0 and box_h < FG_FACE_MIN_RATIO * fg_h:
+        return False
+    sub = fg[max(0, y0):max(0, y1) + 1, max(0, x0):max(0, x1) + 1]
+    if sub.size == 0 or float(sub.mean()) < FG_FACE_MIN_COVERAGE:
+        return False
+    return True

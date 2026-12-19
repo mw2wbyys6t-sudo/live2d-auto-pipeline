@@ -9,7 +9,7 @@ requirements.txt 中标注为「large, install separately with install_models.py
 用法:
     python install_models.py                # 安装全部可选依赖
     python install_models.py --all
-    python install_models.py --segment      # 语义分割 (SAM / ISNet)
+    python install_models.py --segment      # 语义分割 (ISNet，无需额外安装)
     python install_models.py --clip         # 角色视觉嵌入 (CLIP)
     python install_models.py --asr          # 语音识别 (Whisper / FunASR)
     python install_models.py --generation   # 本地扩散模型生成 (diffusers)
@@ -46,12 +46,8 @@ GROUPS: Dict[str, List[str]] = {
         "accelerate>=0.20.0",
     ],
     "segment": [
-        "segment-anything>=1.0",
-        # core/segment_engine/sam2_gd.py 点名后端硬依赖这三件：
-        # Sam2ImageProcessor 缺 torchvision 会直接 ModelUnavailable。
-        "torch>=2.0.0",
-        "torchvision>=0.15.0",
-        "transformers>=4.30.0",
+        # ISNet 前景分割的运行时（onnxruntime）由 requirements.txt 基础包提供，
+        # 权重由 scripts/download_models.py --model isnet 下载，本组无需额外安装。
     ],
     "clip": [
         "torch>=2.0.0",
@@ -70,7 +66,7 @@ GROUPS: Dict[str, List[str]] = {
 
 GROUP_DESC: Dict[str, str] = {
     "generation": "本地扩散模型图像生成",
-    "segment": "语义分割 (SAM2 + GroundingDINO / ISNet，提升分层质量；含 torch/torchvision/transformers)",
+    "segment": "ISNet 前景分割（onnxruntime 已在基础包，无需额外安装）",
     "clip": "角色视觉嵌入 (角色一致性)",
     "asr": "语音识别 (本地 Whisper / FunASR)",
     "hub": "HuggingFace 模型下载工具",
@@ -147,7 +143,7 @@ def main() -> int:
 
     if not args.dry_run:
         print("\n安装完成。")
-        print("提示: 部分能力仍需预先下载模型权重，例如 SAM/ISNet；")
+        print("提示: 部分能力仍需预先下载模型权重，例如 ISNet；")
         print("      启动时若检测不到权重会自动降级到 K-means 分层。")
     return 0
 

@@ -32,8 +32,8 @@ import cv2
 
 # Parts that must come back non-empty for a standing character.
 #
-# ``mouth`` is required here but NOT in tools/verify_sam2_gd.py's list: that
-# tool checks "did the backend separate anything", where an illustration may
+# ``mouth`` is required here but NOT part of the per-backend smoke lists: those
+# check "did the backend separate anything", where an illustration may
 # legitimately hide a feature. This module gates the *product*, and a Live2D
 # pet with no mouth layer has no mouth motion at all — measured, the production
 # defaults miss the mouth on 4 of 5 test inputs, and the face-crop pass is what

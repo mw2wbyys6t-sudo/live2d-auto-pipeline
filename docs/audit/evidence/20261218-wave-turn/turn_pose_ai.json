@@ -1,0 +1,58 @@
+{
+  "player_dir": "/workspace/live2d-auto-pipeline-fhfanse7/output/visual_test_gen_20261215/player",
+  "spec": {
+    "rollPerDeg": 0.3,
+    "chestShare": 0.1,
+    "neckShare": 0.35,
+    "eyeDxPerDeg": 0.8,
+    "hairLag": 0.1,
+    "hairSpeedDegPerS": 40.0
+  },
+  "poses": [
+    {
+      "yaw_deg": -22.0,
+      "channels": {
+        "chest": -0.66,
+        "neck": 2.31,
+        "head": -8.25
+      },
+      "neck_gap_px": 0.075,
+      "chest_gap_px": 0.0,
+      "eye_dx_px": -17.6,
+      "hair_lag_deg": 4.0,
+      "eye_outside_face_px": 0,
+      "hairline_cover_ratio": 0.808,
+      "interior_hole_px": 0
+    },
+    {
+      "yaw_deg": 0.0,
+      "channels": {
+        "chest": 0.0,
+        "neck": -0.0,
+        "head": 0.0
+      },
+      "neck_gap_px": 0.0,
+      "chest_gap_px": 0.0,
+      "eye_dx_px": 0.0,
+      "hair_lag_deg": 4.0,
+      "eye_outside_face_px": 0,
+      "hairline_cover_ratio": 0.808,
+      "interior_hole_px": 0
+    },
+    {
+      "yaw_deg": 22.0,
+      "channels": {
+        "chest": 0.66,
+        "neck": -2.31,
+        "head": 8.25
+      },
+      "neck_gap_px": 0.116,
+      "chest_gap_px": 0.0,
+      "eye_dx_px": 17.6,
+      "hair_lag_deg": 4.0,
+      "eye_outside_face_px": 0,
+      "hairline_cover_ratio": 0.808,
+      "interior_hole_px": 0
+    }
+  ]
+}

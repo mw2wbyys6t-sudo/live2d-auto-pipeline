@@ -1,0 +1,194 @@
+{
+  "asset": "visual_test_gen_20261215",
+  "frozen_manifest": "inputs/visual_test_gen_20261215/layers/layer_manifest.json",
+  "frozen_transparent_sha256": "2125a9993ebba587d307a7a7542b7d1fea4ca62e0c74d1239b253a5770b81688",
+  "rerun_transparent_sha256": "2125a9993ebba587d307a7a7542b7d1fea4ca62e0c74d1239b253a5770b81688",
+  "frozen_layers": 30,
+  "rerun_layers": 30,
+  "names_equal": true,
+  "draw_order_equal": true,
+  "identical_layers": 30,
+  "nonidentical_layers": [],
+  "per_layer": [
+    {
+      "layer": "hair_back",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "hair_back_left",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "face",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "cheek",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "eyes_left",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "eyes_right",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "tear_left",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "tear_right",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "hair_front",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "nose",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "mouth_cavity",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "mouth",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "neck",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "clothes_top",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "waistband",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "collar",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "hand_L",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "hand_R",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "skirt_inner",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "clothes_bottom",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "thigh_L",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "calf_L",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "thigh_R",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "calf_R",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "sock_L",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "sock_R",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "boot_L",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "boot_R",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "boot_cuff_L",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    },
+    {
+      "layer": "boot_cuff_R",
+      "max_channel_diff": 0,
+      "diff_pixels": 0,
+      "sha256_equal": true
+    }
+  ]
+}

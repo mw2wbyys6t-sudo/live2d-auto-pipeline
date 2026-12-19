@@ -1,5 +1,7 @@
 # 前臂肘关节、接缝闸门与自然挥手
 
+> 归档说明（2026-12-15）：本文中涉及 SAM/SAM2+GroundingDINO、l2d_sam_iter2、pix2gestalt 的方案已按产品决定废弃，分层与遮挡补全改走 KMeans + ISNet/自有颜色与边缘拆分、扩散/Telea 补画；本文保留为当时决策记录。
+
 date: 2026-12-03
 status: 已批准（2026-12-03），实施计划见 docs/superpowers/plans/2026-12-03-forearm-elbow-seam.md
 milestone: M4（见 docs/ROADMAP.md）

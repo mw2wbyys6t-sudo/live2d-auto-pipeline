@@ -2,7 +2,7 @@
 //!
 //! 边界（与 Python 流水线的分工，见 docs/staging 设计记录）：
 //! * 本 crate 只实现**确定性纯函数**：输入数组 -> 输出数组，无 IO、无模型推理、
-//!   无全局状态。Python 侧保留全部编排、启发式与 SAM2/ISNet 推理。
+//!   无全局状态。Python 侧保留全部编排、启发式与 ISNet/自有分层推理。
 //! * 每个导出函数都必须与 Python 参考实现**逐字节对拍**
 //!   （tests/unit/test_native_kernel.py），对拍不过就不接线。
 //! * Python 通过 ctypes 加载本 DLL；加载失败/环境变量关闭时自动回退原实现。

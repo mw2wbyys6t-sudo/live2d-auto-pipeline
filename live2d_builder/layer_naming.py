@@ -3,8 +3,8 @@
 同一份立绘可能来自四种分层器，层名写法完全不同：
 
 * K-means：``头发_后`` / ``衣服``
-* SAM2/ISNet：``hair_back`` / ``clothes_top``
-* l2d_sam_iter2：``hair`` / ``bottomwear``
+* ISNet：``hair_back`` / ``clothes_top``
+* 19 类部位命名（历史兼容）：``hair`` / ``bottomwear``
 * PSD 导入：``000_hair_back`` / ``Hair_Back``
 
 变形器 targets 不能靠穷举层名，否则换一个分层器或换一个角色就整条失配
