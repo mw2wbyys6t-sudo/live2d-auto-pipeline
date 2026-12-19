@@ -1,5 +1,10 @@
 # Pygmalion Studio 项目真实状态档案
 
+## 2026-12-20 全部远端分支合并入 main
+
+- 合并 A（限本地 Git，待推送）：`dev/20261219`、`trae/agent-xL2pzO`、`trae/agent-gSzzrG`、`trae/agent-8b7501c4c028872a`、`trae/agent-TPnisX` 与两个 dependabot 分支均已合入 `main`；全部 `origin/*` 分支相对 `main` 领先提交为 0。详见 EXECUTION_LOG 2026-12-20。
+- 回归 A/B：Go `go test ./...` 通过；Python 177 passed + 4 subtests，2 项失败因本机缺 `sklearn`，`fastapi`/`psd_tools` 缺失导致 2 个测试文件未收集，`web` 构建未跑（缺 `node_modules`）。
+
 ## 2026-12-19 合并与交互/漏洞修复增量
 
 - 合并状态 A（限本地 Git）：`trae/agent-xL2pzO` 与 `main` 同指 `ece0fb2`，快进合并结果为 Already up to date；未推送。

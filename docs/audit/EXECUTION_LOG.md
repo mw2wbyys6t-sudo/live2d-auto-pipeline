@@ -1,5 +1,24 @@
 # 审计执行日志
 
+## 2026-12-20 · 全远端分支同步合并至 main
+
+- 触发需求：把远端各分支内容同步合并到 `main`。
+- 合并范围（合并前均非 `main` 祖先，合并后 `git rev-list --count main..origin/<branch>` 全部为 0）：`dev/20261219`（快进 3 提交）、`trae/agent-xL2pzO`、`trae/agent-gSzzrG`、`trae/agent-8b7501c4c028872a`、`trae/agent-TPnisX`、`dependabot/.../setup-node-7.2.0`、`dependabot/.../setup-python-7.1.0`；`feat/generation-task-recovery`、`trae/agent-b579c0bcecef553a` 合并前已是 `main` 祖先。
+- 冲突处理（`dev/20261219` 为基线，逐分支 `--no-ff` 合并）：
+  - `core/psd/creator.py`：保留 xL2pzO 的 `_background_color` 保护 + `SAVING_MERGED_TRANSPARENCY` 标记与 dev 的兼容注释。
+  - `web/components/workbench/MenuBar.tsx`：保留 dev 的 `overflow-visible`。
+  - `core/segment_engine/amodal.py`：合并 dev 的 `_prefer_interior_known`/`_boundary_rgb_mae`/`last_completion_info`/`laplace_harmonic` 与 8b75 的 `content_evidence`/`last_evidence`，按 8b75 产品决定移除 pix2gestalt 学习后端；保留 gSzzrG 的可见像素 alpha 保真。
+  - `core/segment_engine/composer.py` / `layer_manifest.py`：同时保留 `completion_info` 与内容证据字段（`completion_content_score` 等）、`FACE_FEATURE_PARTS` 并集与 `face/face_base` 补全登记。
+  - `core/segment_engine/semantic.py`：保留已移除 SAM/SAM2 后端的显式报错与 `auto` 优先探测 `models/custom`，无自定义模型时回落 `isnet`；删除 `sam2_gd`/旧 SAM 探针。
+  - `core/segment_engine/test_amodal_pixels.py`：方法名期望同步为 `laplace_harmonic`；`test_api_segment_gate.py` 保留 dev 质量门禁与 8b75 退役后端两组用例。
+  - `trae/agent-TPnisX`：README/LIMITATIONS 以当前 `main` 为准（其内容已被后续文档吸收），不引入旧文案回退。
+  - 审计文档：`EXECUTION_LOG.md`、`PROJECT_ISSUES.md`、`PROJECT_CURRENT_STATE.md` 保留双方条目。
+- 验证（Linux，Python 3.14.8，Go 1.25.1，Node 24.1.0；仓库无 `.venv`/`web/node_modules`）：
+  - `cd api && go test ./...` → 退出 0（`live2d-api`、`config`、`handlers`、`services` 全部 ok）。
+  - `python3 -m pytest -q core tests live2d_builder scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py --ignore=core/segment_engine/test_api_segment_gate.py --ignore=core/psd/test_edited_psd.py` → 退出 1，177 passed + 4 subtests，2 failed：`core/segment_engine/test_kmeans_memory.py` 两项因本机缺 `sklearn`（`SKLearnKMeans` 未定义），与本次合并无关。
+  - 排除的 2 个测试文件因本机缺 `fastapi` / `psd_tools` 无法收集；`web` 的 `tsc`/`next build` 未运行（缺 `node_modules`）；Cubism/VTube Studio 宿主未复验。
+  - 证据等级：Git 合并与已执行测试为 A（限本机）；被排除/缺依赖的验证项为 B/C（待对应环境补跑）。
+
 ## 2026-12-19 · Round 8 全栈运行实测、交互连通与缺陷修复（分支 `dev/20261219`）
 
 - 触发需求：对软件进行真实构建、端到端工作流与浏览器交互测试，排查并修复发现的问题。
