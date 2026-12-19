@@ -32,6 +32,16 @@
 
 导出的模型可以直接导入 **Live2D Cubism** 或 **VTube Studio**。桌面安装包自带完整运行时，装完即用，无需配置 Python 环境。
 
+## 演示
+
+<p align="center">
+  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio 完整流程演示：一句话生成可驱动的 Live2D 模型" width="760">
+</p>
+
+这段动图来自流水线的真实产物，不是后期合成的宣传片：输入一句角色描述后，系统自动完成 **立绘生成 → 部件分层 → 网格 / 骨骼绑定 → moc3 编译 → 模型打包**。演示循环播放九组自动生成的动作（待机呼吸、点头、环顾、说话、挥手、欢呼、90° 弯肘与跳舞），眨眼、呼吸和摆动来自自动生成的参数、物理与动作配置，导出的模型可直接导入 Live2D Cubism 或 VTube Studio。
+
+> 动图约 5.9 MB，首次打开需要少量加载时间；下方工作台截图展示操作界面。
+
 ![工作台界面](docs/assets/screenshots/workbench.png)
 
 ## 开发历程
@@ -67,6 +77,13 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 | 4. 交付 | 编译 moc3、生成 PSD、打包模型与预览 | `live2d_builder/exporter/`、`core/psd/` |
 
 分层后端可以替换：K-means 不依赖额外权重，立即可用；默认的 ISNet 前景 + 颜色启发式需要 ISNet 权重，缺失时降级为颜色启发式（`semantic_hsv_fallback`）而不是中断整个流程；另有仓库自有的 `self_split`（Canny 边缘 + 连通域 + YuNet 几何先验 + 颜色 + 前景掩码）可在显式点名时使用。SAM/SAM2+GroundingDINO 后端已按产品决定移除，传入旧名字会直接得到 `ValueError`，不会被静默换成别的算法。
+
+### 自动化是怎么实现的
+
+1. **任务入口**：前端调用 `POST /api/generate/character`，Go 服务按客户端任务 ID 做幂等登记，把任务快照写入磁盘；状态按 `queued → running → succeeded / failed` 推进，服务重启会把未完成任务标记为「已中断」，不会假装成功。
+2. **流程编排**：Go 侧以 `--json` 模式启动 `core/workflow.py`，由它在单个任务内串起生图、QA、优化、分层、PSD、52 层映射、自动绑定、moc3 编译与校验，每一步的结论都写入结构化 JSON。
+3. **降级与门禁**：生图、分层后端都有回退路径（例如 ISNet 权重缺失时退到颜色启发式），但交付结论只认实测证据——`rig_ready`、`quality_ready`、`psd_success` 与官方 Cubism Core 的 `runtime_ready` 任一不达标都会返回具体阻塞原因，而不是「假成功」。
+4. **桌面与 CI 自动化**：桌面宿主启动时自动拉起本地核心并校验服务身份，退出时清理进程树；GitHub Actions / CircleCI 自动执行 Python、Go、TypeScript 回归和桌面安装包构建。
 
 ## 运行架构
 
@@ -284,6 +301,16 @@ Describe the character you want in one sentence; the pipeline runs the rest:
 
 Exported models can be imported directly into **Live2D Cubism** or **VTube Studio**. The desktop installer bundles the full runtime, so it works right after installation with no Python setup.
 
+## Demo
+
+<p align="center">
+  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio end-to-end demo: one sentence to a rigged Live2D model" width="760">
+</p>
+
+This animation is real pipeline output, not a composited promo: after one character description, the system runs **illustration generation → part layering → mesh / bone rigging → moc3 compilation → model packaging**. The clip loops through nine generated motions (idle breathing, nod, look, talk, wave, cheer, 90° elbow flex and dance); blinking, breathing and sway come from the generated parameters, physics and motion configuration, and the exported model loads directly into Live2D Cubism or VTube Studio.
+
+> The GIF is about 5.9 MB, so the first load takes a moment; the workbench screenshot below shows the UI.
+
 ![Workbench](docs/assets/screenshots/workbench.png)
 
 ## Project History
@@ -319,6 +346,13 @@ python -m core.cli generate "blue-haired catgirl, white background, anime cel sh
 | 4. Deliver | Compile moc3, produce PSD, pack the model and preview | `live2d_builder/exporter/`, `core/psd/` |
 
 Layering backends are interchangeable: K-means needs no extra weights; the default ISNet foreground + colour heuristics needs the ISNet weights and degrades to colour heuristics (`semantic_hsv_fallback`) instead of stopping the pipeline when they are missing; the repo-owned `self_split` (Canny edges + connected components + YuNet geometric priors + colour + foreground mask) is available when explicitly selected. The SAM/SAM2+GroundingDINO backends were removed by product decision — passing an old name raises `ValueError` instead of silently switching to another algorithm.
+
+### How the automation works
+
+1. **Task entry**: the UI calls `POST /api/generate/character`; the Go service registers an idempotent task by client task ID and persists a snapshot to disk. State moves through `queued → running → succeeded / failed`, and unfinished tasks are marked "interrupted" after a service restart instead of being reported as successful.
+2. **Orchestration**: the Go side launches `core/workflow.py` in `--json` mode. It chains generation, QA, optimisation, layering, PSD, 52-layer mapping, auto-rigging, moc3 compilation and validation inside one task, writing each step's result into a structured JSON document.
+3. **Fallbacks and gates**: generation and layering backends have fallback paths (for example ISNet degrades to colour heuristics when weights are missing), but delivery only accepts measured evidence — any failure of `rig_ready`, `quality_ready`, `psd_success` or the official Cubism Core `runtime_ready` returns a concrete blocker instead of a false success.
+4. **Desktop and CI automation**: the desktop host starts the local core on launch, verifies service identity and cleans up the process tree on exit; GitHub Actions / CircleCI run Python, Go and TypeScript regressions plus the desktop installer build.
 
 ## Runtime Architecture
 
@@ -540,6 +574,16 @@ carriers and distribution obligations are documented in
 
 書き出したモデルは **Live2D Cubism** や **VTube Studio** にそのまま読み込めます。デスクトップ版インストーラーは実行環境を同梱しているため、インストール直後から使え、Python の設定は不要です。
 
+## デモ
+
+<p align="center">
+  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio 全工程デモ：一文から可動 Live2D モデルまで" width="760">
+</p>
+
+このアニメーションはパイプラインの実出力であり、合成したプロモーション映像ではありません。キャラクターの説明を一文入力すると、**立ち絵生成 → パーツ分割 → メッシュ / ボーンリギング → moc3 コンパイル → モデル梱包** が自動で進みます。デモは自動作成された 9 種類のモーション（待機呼吸、うなずき、見回し、会話、手振り、歓声、90° の肘曲げ、ダンス）を順に再生し、まばたき・呼吸・揺れは自動生成されたパラメータ・物理・モーション設定によるものです。書き出したモデルは Live2D Cubism や VTube Studio にそのまま読み込めます。
+
+> GIF は約 5.9 MB のため、初回表示に少し時間がかかります。下の作業台スクリーンショットは操作画面です。
+
 ![作業台](docs/assets/screenshots/workbench.png)
 
 ## 開発の歩み
@@ -575,6 +619,13 @@ python -m core.cli generate "青髪の猫耳少女、白背景、アニメ調セ
 | 4. 納品 | moc3 のコンパイル、PSD 生成、モデルとプレビューの梱包 | `live2d_builder/exporter/`、`core/psd/` |
 
 レイヤー分割のバックエンドは差し替え可能です。K-means は追加の重みが不要ですぐ使えます。既定の ISNet 前景 + 色ヒューリスティックは ISNet の重みが必要で、無い場合は全体を止めずに色ヒューリスティック（`semantic_hsv_fallback`）へ縮退します。リポジトリ自前の `self_split`（Canny エッジ + 連結成分 + YuNet 幾何プライア + 色 + 前景マスク）は明示的に指定した場合のみ使います。SAM/SAM2+GroundingDINO バックエンドは製品判断で削除済みで、旧名を渡すと `ValueError` になります。
+
+### 自動化の仕組み
+
+1. **タスク入口**：UI が `POST /api/generate/character` を呼び、Go サービスがクライアントのタスク ID で冪等に登録してスナップショットをディスクへ保存します。状態は `queued → running → succeeded / failed` と進み、サービス再起動時に未完了タスクは「中断」として扱われ、成功扱いにはなりません。
+2. **工程の編成**：Go 側が `core/workflow.py` を `--json` モードで起動し、1 タスク内で画像生成、QA、最適化、レイヤー分割、PSD、52 レイヤー対応付け、自動リギング、moc3 コンパイルと検証を順に実行し、各段階の結論を構造化 JSON に書き出します。
+3. **縮退とゲート**：生成・分割バックエンドにはフォールバック経路があります（例：ISNet の重みが無ければ色ヒューリスティックへ）。ただし納品判断は実測証拠のみを採用し、`rig_ready`、`quality_ready`、`psd_success`、公式 Cubism Core の `runtime_ready` のいずれかが不足すれば具体的なブロッカーを返し、偽の成功にはしません。
+4. **デスクトップと CI の自動化**：デスクトップホストは起動時にローカルコアを自動起動して同一性を検証し、終了時にプロセスツリーを整理します。GitHub Actions / CircleCI は Python、Go、TypeScript の回帰とデスクトップ版インストーラーのビルドを自動実行します。
 
 ## 実行アーキテクチャ
 
