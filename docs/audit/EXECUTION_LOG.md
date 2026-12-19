@@ -1,5 +1,16 @@
 # 审计执行日志
 
+## 2026-12-20 · 修复 main CI：`.moc3` 重编译在最小 Python 环境缺 cv2
+
+- 失败证据：GitHub Actions run `50511120595`（以及 `50511106930`）的 `Go API Build & Test / Go test` 失败，`api/services/rig_editor_test.go:122` 报 `ModuleNotFoundError: No module named 'cv2'`；失败用例为 `TestRigEditorRecompileEndToEnd`。
+- 根因：`python -m live2d_builder.exporter.bindings_recompile` 会先执行包 `live2d_builder/__init__.py` 的急切导入，链路为 `pipeline → mesh.generator → cv2`；CI 的 Go 作业只安装 `Pillow numpy`，因此与 `.moc3` 重编译无关的 OpenCV 成了硬依赖。
+- 修复：`live2d_builder/__init__.py` 改为 PEP 562 惰性导出（`__getattr__` + 模块映射），`from live2d_builder import X` 的公开接口保持不变，导入 `bindings_recompile` 不再加载 OpenCV。
+- 验证（Linux，Python 3.14.8，Go 1.25.1）：
+  - 在 `sys.meta_path` 显式拦截 `cv2` 后 `import live2d_builder.exporter.bindings_recompile` 成功，且 `cv2` 不在 `sys.modules`。
+  - `cd api && LIVE2D_TEST_PYTHON=python3 go test ./services -run TestRigEditorRecompileEndToEnd -v` → PASS，退出 0。
+  - `python3 -m pytest -q live2d_builder core/segment_engine/test_amodal_evidence.py core/segment_engine/test_amodal_pixels.py` → 69 passed，退出 0。
+- 关联：CircleCI `.circleci/config.yml` 的 `go-checks` 同样只给探针 venv 安装 `Pillow numpy`，本修复同时覆盖该流水线；未在本机连接 CircleCI（无 CLI/令牌）。
+
 ## 2026-12-20 · 全远端分支同步合并至 main
 
 - 触发需求：把远端各分支内容同步合并到 `main`。
