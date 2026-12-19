@@ -170,3 +170,18 @@ test('progress mapping keeps unknown stages on generating', () => {
   assert.equal(step.progress, 12);
   assert.equal(step.message, 'working');
 });
+
+test('latest generation 404 is an empty workbench state, other errors still surface', async () => {
+  const originalFetch = globalThis.fetch;
+  let status = 404;
+  globalThis.fetch = (async () =>
+    jsonResponse({ success: false, error: '尚未有任何生成记录' }, { status })) as typeof fetch;
+  try {
+    const client = new APIClient({ baseURL: '' });
+    assert.equal(await client.getLatestGeneration({ throwOnError: true }), null);
+    status = 500;
+    await assert.rejects(() => client.getLatestGeneration({ throwOnError: true }), /尚未有任何生成记录/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

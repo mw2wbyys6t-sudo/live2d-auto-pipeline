@@ -40,7 +40,7 @@ const ChatPage: NextPage = () => {
       content:
         "Hi there! I'm your Live2D companion. Ask me anything — I can help with character design, pipeline tips, or just chat. ✨",
       emotion: 'happy',
-      timestamp: new Date().toISOString(),
+      timestamp: '',
     },
   ]);
   const [input, setInput] = useState('');

@@ -898,6 +898,8 @@ export class APIClient {
       const res = await this.request<unknown>('/api/generations/latest', undefined, options.timeoutMs ?? 15_000);
       return extractData<LatestGeneration>(res);
     } catch (err) {
+      // 没有任何生成记录是全新工作台的正常状态，后端以 404 表达，不应显示为读取失败。
+      if (err instanceof APIError && err.status === 404) return null;
       if (options.throwOnError) throw err;
       return null;
     }

@@ -202,10 +202,23 @@ class PSDCreator:
         """Create actual PSD using psd-tools."""
         try:
             psd = self._PSDImage.new(mode='RGBA', size=(w, h))
+            # psd-tools 1.18+ 用 SAVING_MERGED_TRANSPARENCY 标记让合并预览保留 alpha；
+            # 旧版依赖 _merged_alpha 属性，两者都写以兼容已发布与当前版本。
             psd._merged_alpha = True
-            # psd-tools 1.28+ defaults _background_color to 0.0, which forces _update_preview()
-            # to flatten the saved preview alpha to 255 even when _merged_alpha is True.
-            psd._background_color = None
+            if hasattr(psd, '_background_color'):
+                # new() 默认把透明画布填成不透明黑色背景（1.28+ 默认 0.0），保存时会污染合并预览。
+                psd._background_color = None
+            try:
+                from psd_tools.constants import Tag
+                from psd_tools.psd.tagged_blocks import TaggedBlocks, TaggedBlock, EmptyElement
+                layer_info = psd._record.layer_and_mask_information
+                if layer_info.tagged_blocks is None:
+                    layer_info.tagged_blocks = TaggedBlocks()
+                layer_info.tagged_blocks[Tag.SAVING_MERGED_TRANSPARENCY] = TaggedBlock(
+                    key=Tag.SAVING_MERGED_TRANSPARENCY, data=EmptyElement()
+                )
+            except (ImportError, AttributeError):
+                pass
 
             # PSD layer order is back-to-front; frompil appends to its parent.
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)

@@ -578,3 +578,19 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 解剖学关节点实测 | `ArmRotation_L=[517.0, 457.7]`、`ArmRotation_R=[315.0, 456.5]`、`LegRotation_L=[469.0, 759.8]`、`LegLowerRotation_L=[467.5, 883.5]`（原脚踝 `1118.3`）、`LegRotation_R=[361.0, 755.0]`、`LegLowerRotation_R=[363.0, 880.5]` |
 | 浏览器实时演示回读 | `live2d_demo_preview.html`（`1,004,180 B`，修复 demo `sampleWarpGrid` 越界夹取为与 Cubism Core 5.0.0 一致的线性外推，消除 `dance` 竖直裁切墙）；Playwright Chromium 截图 `demo_v5_contact_sheet.png`、`demo_v5_full_ui.png`、`demo_v5_face_def_zoom.png`，`CONSOLE/PAGE ERRORS: []`。人工目视确认：单弧闭眼、D 形口内（腔体/上牙/舌头）、`cheer` ±144° 高举、`flex_90` 90° 刚性内弯、`dance` 屈膝且无裁切墙、无裙边悬空棕丝、紧致变形器与红点枢轴准确 |
 | 证据等级与剩余边界 | 代码与 Linux 产物/浏览器回读为 A；完整宿主（Windows `live2d-py`/Cubism Core 5.0.0/VTube Studio）、Go 1.26 测试与复杂服饰自研权重仍为 B/C（未验证）：白底 `semantic_hsv_fallback` 下短袖仍随 `clothes_top` 固定，±145° 高举时上臂与袖口略有分离；`ParamMouthForm` 微笑弧在大张口时会轻微擦到上牙上缘；`dance` 大幅抬腿未做裙摆动态碰撞避让 |
+
+## 2026-12-19 · 分支合并、交互缺陷与依赖漏洞修复（主线程执行）
+
+| 项目 | 结果 |
+|---|---|
+| Git 合并 | 基线 `ece0fb2`；`git checkout main && git merge --ff-only trae/agent-xL2pzO` → Already up to date。`git fetch --all --prune` 后远端仅 `origin/main`，与本地一致；未提交、未推送。 |
+| 环境 | Linux、Python 3.14.8、Node 24.1.0、Go 1.25.1、psd-tools 1.18.0。安装 web 依赖（npm ci）及最小 Python 依赖后启动 Go :8080 与 Next dev :3000。 |
+| 初始失败 | Go `TestExportEditedPSDRealRoundtrip` 与 Python `test_edited_psd_roundtrip` 失败：`composite()` 返回 RGB / alpha 255。定位为 psd-tools 1.18 新行为：`new()` 的 `_background_color` 输出不透明底，且不再识别私有 `_merged_alpha`。 |
+| AUD-015 修复与验收 | `core/psd/creator.py` 清空 `_background_color` 并写入 `SAVING_MERGED_TRANSPARENCY` 空标记，保留旧属性。`python3 -m pytest -q core/psd/test_edited_psd.py` → 2 passed，退出 0；`go test ./services -run TestExportEditedPSDRealRoundtrip` → PASS，退出 0。 |
+| INT-001~004 浏览器实测 | Playwright 浏览器 1280×633 实测：修复前菜单下拉被 header 裁剪、404 触发错误横幅、「去写提示词」焦点不变、「设定/面板」可见无效果；修复后菜单可见且文件菜单 6 项可点击、错误横幅消失、焦点落到 `#prompt-input`、抽屉按钮隐藏。 |
+| INT-005 修复与验收 | `web/pages/chat.tsx` 欢迎消息 `timestamp` 改为 `''`；修复前控制台 10 条 hydration error，修复后 0 error/warning，发送消息 `POST /api/chat/stream` 200 并显示离线兜底回复；`node --test lib/chat-page.test.mjs` → 8 passed，退出 0。 |
+| INT-006 实施 | `web/pages/health.tsx` 剪贴板失败回退 textarea + execCommand，并显示可见失败提示；未在具备剪贴板权限的浏览器复测新提示分支。 |
+| SEC-001 修复与验收 | `web/package.json` 新增 overrides `semver: ^7.8.6`，`npm install` 后 `npm ls semver --omit=dev` → 7.8.6；`npm audit --omit=dev --json --registry=https://registry.npmjs.org` → 0 vulnerabilities，退出 0。默认镜像 npm audit 返回 404 NOT_IMPLEMENTED，属镜像能力限制；dev 期 picomatch 告警保留。 |
+| 全量回归命令与退出码 | `go test ./...` → 0（4 包 ok）；`go vet ./...` → 0；Python 6 个业务测试文件 → 50 passed, 4 subtests，退出 0；TS 编译后 `node --test .ci-tests/lib/*.test.js` → 58 passed，退出 0；`npx tsc --noEmit` → 0；`npm run build` → 0；`git diff --check` → 0。 |
+| 浏览器巡检边界 | `/` `/characters` `/models` `/settings` `/help` `/tasks` `/resources` `/voice` `/pet` `/chat` `/health` 已巡检；未点击真实出图/连接测试、大模型下载与外部邮件，避免副作用。麦克风、浏览器剪贴板权限、Tauri 宿主接口属环境限制。 |
+| 工作树归属 | 修改文件：`core/psd/creator.py`、`web/components/workbench/{MenuBar,Toolbar,Workbench,stages/GenerateStage}.tsx`、`web/lib/{api-client,api-client-generation.test}.ts`、`web/lib/chat-page.test.mjs`、`web/pages/{chat,health}.tsx`、`web/package{,-lock}.json`、`docs/audit/*`。`web/next-env.d.ts` 的 dev 生成改动已还原。 |

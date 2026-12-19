@@ -21,8 +21,8 @@ interface ToolbarProps {
   className?: string;
 }
 
-function TBtn({ icon: Icon, label, onClick, disabled, title, active }: {
-  icon: LucideIcon; label: string; onClick?: () => void; disabled?: boolean; title?: string; active?: boolean;
+function TBtn({ icon: Icon, label, onClick, disabled, title, active, className = '' }: {
+  icon: LucideIcon; label: string; onClick?: () => void; disabled?: boolean; title?: string; active?: boolean; className?: string;
 }) {
   return (
     <button
@@ -31,7 +31,7 @@ function TBtn({ icon: Icon, label, onClick, disabled, title, active }: {
       title={title || (disabled ? '未实现：该工具尚未接入' : undefined)}
       className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition-colors ${
         active ? 'bg-mint-500/10 text-mint-600' : 'text-haze-400 hover:bg-black/[0.05] hover:text-haze-200'
-      } disabled:cursor-not-allowed disabled:opacity-35`}
+      } disabled:cursor-not-allowed disabled:opacity-35 ${className}`}
     >
       <Icon className="h-3.5 w-3.5" />
       {label}
@@ -152,9 +152,9 @@ export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, 
         </>
       )}
       </div>
-      <TBtn icon={LayoutPanelLeft} label="设定" onClick={onToggleLeft} title="显示/收起左侧 dock（窄屏可用）" />
-      <TBtn icon={PanelLeft} label="作品" onClick={onOpenRail} title="打开作品库" />
-      <TBtn icon={PanelRight} label="面板" onClick={onToggleRight} title="显示/收起右侧 dock（窄屏可用）" />
+      <TBtn icon={LayoutPanelLeft} label="设定" onClick={onToggleLeft} title="显示/收起左侧 dock（窄屏可用）" className="lg:hidden" />
+      <TBtn icon={PanelLeft} label="作品" onClick={onOpenRail} title="打开作品库" className="min-[1700px]:hidden" />
+      <TBtn icon={PanelRight} label="面板" onClick={onToggleRight} title="显示/收起右侧 dock（窄屏可用）" className="xl:hidden" />
       <Div />
       <button onClick={onOpenExport} aria-haspopup="dialog" className="btn-mint flex shrink-0 items-center gap-1 px-2.5 py-1 text-[11px]">
         <Download className="h-3.5 w-3.5" /> 导出

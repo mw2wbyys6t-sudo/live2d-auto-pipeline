@@ -91,6 +91,23 @@ export default function Workbench() {
     changeMode('modeling');
   };
 
+  // 空状态「去写提示词」：宽屏直接聚焦左 dock 的提示词框；窄屏先打开左抽屉再聚焦。
+  const focusPrompt = () => {
+    setInspector('prompt');
+    const focusVisiblePrompt = () => {
+      const inputs = Array.from(document.querySelectorAll<HTMLTextAreaElement>('#prompt-input'));
+      const target = inputs.find((el) => el.offsetParent !== null);
+      if (!target) return false;
+      target.focus();
+      target.scrollIntoView({ block: 'center' });
+      return true;
+    };
+    if (!focusVisiblePrompt()) {
+      setLeftOpen(true);
+      window.setTimeout(focusVisiblePrompt, 60);
+    }
+  };
+
   // 帮助与图层编辑的键盘入口。只拦本工作台用得到的组合键：
   // 在输入框里按 Ctrl+Z 仍交给浏览器做文本撤销，不抢用户的光标历史。
   useEffect(() => {
@@ -307,7 +324,7 @@ export default function Workbench() {
 
           <main id="workbench-main" className="relative min-h-0 flex-1 bg-ink-950/30">
             <StageShell active={stage === 'generate'}>
-              <GenerateStage />
+              <GenerateStage onWritePrompt={focusPrompt} />
             </StageShell>
             <StageShell active={stage === 'layers'}>
               <LayersStage />
