@@ -72,7 +72,7 @@ export default function DockLeft({ mode, className = '' }: { mode: WorkspaceMode
                 </li>
               ))}
               {current.modelDir && <li className="truncate pl-3 text-[10px] text-haze-600" title={current.modelDir}>{current.modelDir}</li>}
-              <li className="pl-3 text-haze-500">变形器 / 网格层级：moc3 内部结构，暂不提供逐层视图</li>
+              <li className="pl-3 text-haze-500">变形器 / 网格层级：可在底部「手工建模」面板读取与编辑独立版本，并在预览中开启绑骨覆盖层</li>
             </ul>
           ) : (
             <p className="text-[11px] leading-relaxed text-haze-600">当前作品尚未导出模型：在右 dock「自动绑定」打开导出对话框构建模型包后，这里显示真实模型层级。</p>

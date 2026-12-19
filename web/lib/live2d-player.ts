@@ -8,6 +8,7 @@ import {
   PlaneGeometry,
   Texture,
   Assets,
+  WRAP_MODES,
 } from 'pixi.js';
 import type { Model3Json, ParameterDef } from '../types';
 import {
@@ -153,7 +154,9 @@ const EXTERNAL_HOLD_SECONDS = 0.25;
  * 当前导出已写真实父级，有真实值时永远优先用真实值。
  */
 const DEFORMER_PARENT_FALLBACK: Record<string, string> = {
-  HeadRig: 'BodySway',
+  BodySway: 'BodyRotationZ',
+  HeadRotationZ: 'BodySway',
+  HeadRig: 'HeadRotationZ',
   NeckBand: 'BodySway',
   HairFrontSwing: 'HeadRig',
   HairBackSwing: 'HeadRig',
@@ -166,9 +169,18 @@ const DEFORMER_PARENT_FALLBACK: Record<string, string> = {
   EyeBlink_R: 'HeadRig',
   BrowMove_L: 'HeadRig',
   BrowMove_R: 'HeadRig',
-  ShoulderLift_L: 'BodySway',
-  ShoulderLift_R: 'BodySway',
+  ArmRotation_L: 'BodySway',
+  ArmRotation_R: 'BodySway',
+  ShoulderLift_L: 'ArmRotation_L',
+  ShoulderLift_R: 'ArmRotation_R',
+  ForearmRotation_L: 'ShoulderLift_L',
+  ForearmRotation_R: 'ShoulderLift_R',
+  LegRotation_L: 'BodyRotationZ',
+  LegRotation_R: 'BodyRotationZ',
+  LegLowerRotation_L: 'LegRotation_L',
+  LegLowerRotation_R: 'LegRotation_R',
   SkirtSway: 'BodySway',
+  SkirtHemSway: 'BodySway',
   TailSwing: 'BodySway',
 };
 
@@ -394,7 +406,7 @@ export class Live2DPlayer {
     const bindingsFile = model3.FileReferences.Bindings;
     if (bindingsFile) {
       try {
-        await this.loadBindingsModel(model3, baseUrl, bindingsFile, cx, cy);
+        await this.loadBindingsModel(model3, baseUrl, bindingsFile, cx, cy, generation);
         if (generation !== this._generation) return;
         if (this.artMeshes.length > 0) {
           this._fitLayers();
@@ -459,6 +471,9 @@ export class Live2DPlayer {
     }
 
     const textures = model3.FileReferences.Textures || [];
+    if (textures.length === 0) {
+      throw new Error('模型清单既没有 PreviewLayers 也没有可用的图集贴图');
+    }
     const failedTextures: string[] = [];
     for (let i = 0; i < textures.length; i++) {
       const texUrl = textures[i].startsWith('http')
@@ -505,6 +520,7 @@ export class Live2DPlayer {
     bindingsFile: string,
     cx: number,
     cy: number,
+    generation: number,
   ): Promise<void> {
     const url = bindingsFile.startsWith('http')
       ? bindingsFile
@@ -512,11 +528,11 @@ export class Live2DPlayer {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`Failed to load bindings.json: ${res.status}`);
     const doc = (await res.json()) as BindingsDocument;
+    if (generation !== this._generation || !this.app || !this.root) return;
     if (!doc || doc.version !== 1) {
       throw new Error(`Unsupported bindings version: ${doc?.version}`);
     }
     if (!Array.isArray(doc.meshes) || doc.meshes.length === 0) return;
-    if (!this.app || !this.root) return;
 
     const canvasW = doc.canvas?.width || 1;
     const canvasH = doc.canvas?.height || 1;
@@ -536,8 +552,10 @@ export class Live2DPlayer {
     const pages: Texture[] = [];
     for (const file of textureFiles) {
       const texUrl = file.startsWith('http') ? file : baseUrl + file;
-      pages.push((await Assets.load(texUrl)) as Texture);
-      if (!this.app || !this.root) return;
+      const page = (await Assets.load(texUrl)) as Texture;
+      if (generation !== this._generation || !this.app || !this.root) return;
+      if (page?.baseTexture) page.baseTexture.wrapMode = WRAP_MODES.CLAMP;
+      pages.push(page);
     }
     if (pages.length === 0) {
       throw new Error('bindings 渲染需要至少一张图集贴图');
@@ -584,7 +602,7 @@ export class Live2DPlayer {
       .map((m, index) => ({ m, index }))
       .sort((a, b) => a.m.drawOrder - b.m.drawOrder || a.index - b.index);
     const root = this.root;
-    if (!root) return;
+    if (generation !== this._generation || !root) return;
     for (const { m } of ordered) {
       const entry = this.createArtMesh(m, pages, cx, cy, halfW, halfH);
       root.addChild(entry.mesh);
@@ -618,6 +636,10 @@ export class Live2DPlayer {
       uvs as unknown as ArrayBuffer,
       indices as unknown as ArrayBuffer,
     );
+    if (spec.texture < 0 || spec.texture >= pages.length) {
+      // eslint-disable-next-line no-console
+      console.warn(`网格 ${spec.id} 引用了越界图集索引 ${spec.texture}（共 ${pages.length} 张），暂退回第 0 张`);
+    }
     const page = pages[spec.texture] ?? pages[0];
     const material = new MeshMaterial(page ?? Texture.WHITE);
     const mesh = new Mesh(geometry, material);
@@ -780,10 +802,14 @@ export class Live2DPlayer {
       g.drawCircle(at.x, at.y, 4);
     }
 
-    // 变形器层级：子 -> 父（琥珀色），这是「绑骨链」本身
-    for (const warp of this.warps.values()) {
-      let parentId = warp.spec.parent
-        || DEFORMER_PARENT_FALLBACK[warp.spec.id]
+    // 变形器层级：子 -> 父（琥珀色），覆盖 warp 与 rotation 两类节点
+    const specs: Array<{ id: string; parent: string }> = [
+      ...Array.from(this.warps.values(), (w) => ({ id: w.spec.id, parent: w.spec.parent || '' })),
+      ...Array.from(this.rotations.values(), (r) => ({ id: r.spec.id, parent: r.spec.parent || '' })),
+    ];
+    for (const node of specs) {
+      let parentId = node.parent
+        || DEFORMER_PARENT_FALLBACK[node.id]
         || '';
       // 父级本身没有成员网格时不会出现在 centers 里（例如角色没有躯干层），
       // 这时向上找最近一个在场的祖先，避免整条链断开。
@@ -793,7 +819,7 @@ export class Live2DPlayer {
         parentId = DEFORMER_PARENT_FALLBACK[parentId] || '';
         parent = parentId ? centers.get(parentId) : undefined;
       }
-      const child = centers.get(warp.spec.id);
+      const child = centers.get(node.id);
       if (!child || !parent) continue;
       g.lineStyle(2, 0xf59e0b, 0.8);
       g.moveTo(parent.x, parent.y);
@@ -971,13 +997,15 @@ export class Live2DPlayer {
       // 手动保持的参数优先：鼠标视线、面捕、麦克风都不能把它按回去。
       if (this.externalHold.get(k) === Infinity && holdSeconds !== Infinity) continue;
       this.targetParams.set(k, clampToBounds(v, this.bounds.get(k)));
-      this.externalHold.set(k, holdSeconds);
+      if (holdSeconds > 0) this.externalHold.set(k, holdSeconds);
+      else this.externalHold.delete(k);
     }
   }
 
-  /** 解除手动保持，让动作/物理重新接管这些参数（参数面板的「复位」用）。 */
+  /** 解除手动保持并重置物理状态，让动作/物理重新接管这些参数（参数面板的「复位」用）。 */
   clearParameterHolds(): void {
     this.externalHold.clear();
+    this.physics?.reset();
   }
 
   setExpression(name: string): void {
@@ -1064,7 +1092,7 @@ export class Live2DPlayer {
   }
 
   private startIdleMotion(): void {
-    const files = this.motionGroups.get('idle') || this.motionGroups.values().next().value;
+    const files = this.motionGroups.get('idle');
     if (!files || !files.length) return;
     this.switchMotion(new MotionPlayback(files[0], 'idle', 0));
   }
@@ -1131,20 +1159,30 @@ export class Live2DPlayer {
     baseUrl: string,
     generation: number,
   ): Promise<void> {
+    const resolveAsset = (file: string): string =>
+      file.startsWith('http') ? file : `${baseUrl}${file}`;
     const refs = model3.FileReferences;
     const tasks: Array<Promise<void>> = [];
     if (refs.Physics) {
-      tasks.push(this.loadPhysics(`${baseUrl}${refs.Physics}`, generation));
+      tasks.push(this.loadPhysics(resolveAsset(refs.Physics), generation));
     }
     for (const entry of refs.Expressions || []) {
-      tasks.push(this.loadExpression(`${baseUrl}${entry.File}`, entry.Name, generation));
+      tasks.push(this.loadExpression(resolveAsset(entry.File), entry.Name, generation));
     }
+    const motionSlots = new Map<string, Array<MotionFile | undefined>>();
     for (const [group, list] of Object.entries(refs.Motions || {})) {
+      const slots: Array<MotionFile | undefined> = new Array(list.length);
+      motionSlots.set(group, slots);
       for (let i = 0; i < list.length; i++) {
-        tasks.push(this.loadMotionFile(`${baseUrl}${list[i].File}`, group, list[i], generation));
+        tasks.push(this.loadMotionFile(resolveAsset(list[i].File), group, i, slots, list[i], generation));
       }
     }
     await Promise.all(tasks);
+    if (generation !== this._generation) return;
+    for (const [group, slots] of motionSlots) {
+      const ordered = slots.filter((file): file is MotionFile => file !== undefined);
+      if (ordered.length > 0) this.motionGroups.set(group, ordered);
+    }
   }
 
   private async loadPhysics(url: string, generation: number): Promise<void> {
@@ -1189,6 +1227,8 @@ export class Live2DPlayer {
   private async loadMotionFile(
     url: string,
     group: string,
+    index: number,
+    slots: Array<MotionFile | undefined>,
     entry: { File: string; FadeInTime?: number; FadeOutTime?: number },
     generation: number,
   ): Promise<void> {
@@ -1200,9 +1240,7 @@ export class Live2DPlayer {
         fadeOut: entry.FadeOutTime,
       });
       if (generation !== this._generation) return;
-      const list = this.motionGroups.get(group) || [];
-      list.push(file);
-      this.motionGroups.set(group, list);
+      slots[index] = file;
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn(`动作 ${group}/${entry.File} 加载失败:`, err);
@@ -1255,8 +1293,10 @@ export class Live2DPlayer {
       if (held.has(id) || this.externalHold.has(id)) return;
       const next = incoming.get(id);
       const prev = outgoing.get(id);
-      // 新动作没有该参数曲线时保持当前值（用旧值当新值），不能被拉回 0。
-      const base = next !== undefined ? next : (prev ?? this.targetParams.get(id) ?? 0);
+      // 切动作时，旧动作有曲线而新动作未覆盖的参数向默认值淡出，避免残留上次姿态。
+      const base = next !== undefined
+        ? next
+        : (fade ? this.paramDefault(id) : (prev ?? this.targetParams.get(id) ?? this.paramDefault(id)));
       const blended = prev !== undefined && mix < 1
         ? prev + (base - prev) * mix
         : base;
@@ -1322,8 +1362,9 @@ export class Live2DPlayer {
       read: (name) => this.params.get(name) ?? 0,
       range: (name) => this.physicsRange(name),
       write: (name, value) => {
-        this.params.set(name, value);
-        this.targetParams.set(name, clampToBounds(value, this.bounds.get(name)));
+        const clamped = clampToBounds(value, this.bounds.get(name));
+        this.params.set(name, clamped);
+        this.targetParams.set(name, clamped);
       },
     };
   }
@@ -1602,10 +1643,11 @@ export class Live2DPlayer {
         }
       }
 
-      entry.mesh.alpha =
+      const rawAlpha =
         entry.keyformOpacities && terms.length
-          ? blendScalar(terms, entry.keyformOpacities)
+          ? blendScalar(terms, entry.keyformOpacities, entry.baseOpacity)
           : entry.baseOpacity;
+      entry.mesh.alpha = Math.min(1, Math.max(0, rawAlpha));
 
       const buffer = entry.geometry.getBuffer('aVertexPosition');
       buffer.update();

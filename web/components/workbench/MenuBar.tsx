@@ -177,7 +177,7 @@ export default function MenuBar({ viewMode, onViewModeChange, onOpenExport, onOp
   return (
     <header
       onMouseLeave={() => setOpen(null)}
-      className="col-span-full z-30 flex h-full items-center gap-0.5 overflow-x-auto border-b border-black/[0.08] bg-ink-900/85 px-2 text-xs text-haze-400 backdrop-blur"
+      className="col-span-full z-30 flex h-full items-center gap-0.5 overflow-visible border-b border-black/[0.08] bg-ink-900/85 px-2 text-xs text-haze-400 backdrop-blur"
     >
       <Link href="/" className="mr-1 flex shrink-0 items-center gap-1.5 text-haze-200" title="返回启动页">
         <img src="/app-icon.png" alt="" width={16} height={16} className="h-4 w-4 rounded-[4px] bg-white object-contain p-px ring-1 ring-black/10" />
@@ -194,7 +194,7 @@ export default function MenuBar({ viewMode, onViewModeChange, onOpenExport, onOp
             {menu.label}
           </button>
           {open === menu.label && (
-            <div role="menu" className="absolute left-0 top-full z-40 min-w-[210px] rounded-xl border border-black/10 bg-ink-900/95 p-1 shadow-2xl shadow-black/25 backdrop-blur">
+            <div role="menu" className="absolute left-0 top-full z-40 min-w-[210px] rounded-xl border border-black/10 bg-white p-1 shadow-2xl shadow-black/20">
               {menu.items.map((item) =>
                 item.href ? (
                   <Link key={item.label} href={item.href} role="menuitem" onClick={() => setOpen(null)} className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-[11px] text-haze-300 hover:bg-black/[0.05] hover:text-haze-100">

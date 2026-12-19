@@ -22,8 +22,8 @@ export default function ParamsPanel({ showParams = true }: { showParams?: boolea
   const hasMesh = rt.playerRef.current?.hasMeshGeometry ?? false;
   const paramsCount = rt.playerRef.current?.paramsCount ?? 0;
 
-  const currentModel = current?.model3Url || '';
-  const modelValue = rt.manualModelUrl || currentModel;
+  const currentModel = (current?.model3Url || '').split('?')[0];
+  const modelValue = (rt.manualModelUrl || currentModel).split('?')[0];
   // 本作品的模型排在前面，其余已导出模型放在后面，避免同名作品串台。
   const workModels = current?.models ?? [];
   const workModelUrls = new Set(workModels.map((model) => model.model3_url || '').filter(Boolean));

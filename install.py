@@ -8,7 +8,7 @@ Usage:
     python install.py --ai         # Core + AI models (large download)
     python install.py --dev        # Development install with test tools
 
-Supports: Windows, macOS, Linux. Requires Python 3.9+.
+Supports: Windows, macOS, Linux. Requires Python 3.11+, Node 20.9+, Go 1.26+.
 """
 
 import os
@@ -26,10 +26,11 @@ PYTHON = sys.executable or "python3"
 
 # Python 3.10 已于 2026-10-01 结束官方安全支持；requirements.txt 的下限
 # （Pillow 13 / rembg 2.0.86 / scikit-learn 1.9）官方均要求 >= 3.11。
-# 这里原来写 (3, 9)，与清单实际要求完全脱节 —— 3.9 走到装依赖那一步必然失败。
+# Node 下限对齐 web/package-lock.json (next@16.4.6 -> >= 20.9)，
+# Go 下限对齐 api/go.mod (go 1.26.0)。
 PYTHON_MIN = (3, 11)
-NODE_MIN = (18, 0)
-GO_MIN = (1, 21)
+NODE_MIN = (20, 9)
+GO_MIN = (1, 26)
 
 FAQ_PATH = PROJECT_ROOT / "docs" / "FAQ.md"
 

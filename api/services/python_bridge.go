@@ -343,6 +343,7 @@ print(json.dumps({
 
 	result, err := pb.runInlinePython(ctx, pyCode)
 	if err != nil {
+		removeEmptyDir(outputDir)
 		return nil, err
 	}
 
@@ -425,12 +426,14 @@ result = PSDCreator().create_psd(p["layers_dir"], p["psd_path"], canvas_size=(p[
 if not result.get("success"):
     raise RuntimeError(result.get("error") or "PSD export failed")
 print(json.dumps(result))
-`, map[string]interface{}{"scripts_dir": pb.cfg.Python.ScriptsDir, "layers_dir": dir, "psd_path": psdPath, "width": req.CanvasWidth, "height": req.CanvasHeight, "files": files, "layers": req.Layers}, 5*time.Minute)
+`, map[string]interface{}{"scripts_dir": pb.cfg.Python.ScriptsDir, "layers_dir": dir, "psd_path": psdPath, "width": req.CanvasWidth, "height": req.CanvasHeight, "layers": req.Layers}, 5*time.Minute)
 	if err != nil {
+		removeEmptyDir(out)
 		return nil, err
 	}
 	info, err := os.Stat(psdPath)
 	if err != nil || info.Size() == 0 {
+		removeEmptyDir(out)
 		return nil, fmt.Errorf("PSD 导出未产生有效文件")
 	}
 	return &models.PSDLayerResponse{PlanDir: out, PSDPath: psdPath, LayerCount: len(files), Layers: files, CreatedAt: time.Now()}, nil
@@ -641,7 +644,7 @@ source = source_for_method(result.get("method", method))
 manifest = build_manifest(result.get("layers") or [], source=source, canvas=(img.width, img.height), foreground=foreground_of(img))
 manifest_path = write_manifest(str(out_dir), manifest)
 layers = [{"name": l.get("name", ""), "part_name": l.get("part_name", l.get("name", "")), "path": l.get("path", ""), "pixel_count": l.get("pixel_count", 0)} for l in (result.get("layers") or [])]
-print(json.dumps({"method": result.get("method", method), "layers_dir": str(out_dir), "layers": layers, "composite_preview": result.get("composite_preview", "") or "", "psd_path": psd_result.get("psd_path", "") or "", "psd_success": bool(psd_result.get("success")), "manifest_path": manifest_path, "manifest_version": manifest.schema_version, "source": manifest.source, "rig_ready": manifest.rig_ready, "preview_ready": manifest.preview_ready, "missing_required": manifest.missing_required, "warnings": manifest.warnings, "custom_models": custom_used}))
+print(json.dumps({"method": result.get("method", method), "layers_dir": str(out_dir), "layers": layers, "composite_preview": result.get("composite_preview", "") or "", "psd_path": psd_result.get("psd_path", "") or "", "psd_success": bool(psd_result.get("success")), "psd_error": psd_result.get("error", "") or "", "manifest_path": manifest_path, "manifest_version": manifest.schema_version, "source": manifest.source, "rig_ready": manifest.rig_ready, "quality_ready": manifest.quality_ready, "preview_ready": manifest.preview_ready, "manual_required": manifest.manual_required, "derived_parts": manifest.derived_parts, "geometry_quality": manifest.geometry_quality, "missing_required": manifest.missing_required, "warnings": manifest.warnings, "custom_models": custom_used}))
 `
 
 // ErrCustomModelBlocked 标记「自研统一分层模型不可用，已按策略硬阻断」
@@ -987,12 +990,17 @@ def group_path(node):
     return "/".join(reversed(names))
 
 layers = []
+skipped_layers = []
 for idx, child in enumerate(reversed(leaves)):  # 底层在前，前景最后绘制
     if idx >= 500:
         break
     try:
         comp = child.composite(viewport=psd.viewbox)
-    except Exception:
+    except Exception as exc:
+        skipped_layers.append({
+            "name": getattr(child, "name", "") or "layer",
+            "reason": type(exc).__name__,
+        })
         continue
     if comp is None:
         continue
@@ -1031,6 +1039,8 @@ print(json.dumps({
     "preset": preset,
     "total_found": len(leaves),
     "filtered_count": filtered_count,
+    "skipped_count": len(skipped_layers),
+    "skipped_layers": skipped_layers,
     "recognized_count": sum(1 for l in kept if l["part"]),
 }))
 `
@@ -1212,7 +1222,22 @@ func (pb *PythonBridge) runInlinePythonTimeout(parent context.Context, code stri
 	cmd.Env = append(os.Environ(),
 		"PYTHONIOENCODING=utf-8",
 		"PYTHONPATH="+pb.cfg.Python.ScriptsDir,
+		"LIVE2D_PROJECT_ROOT="+pb.cfg.Python.ScriptsDir,
 	)
+	if settingsFile := os.Getenv("LIVE2D_SETTINGS_FILE"); settingsFile != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_SETTINGS_FILE="+settingsFile)
+	}
+	if hf := pb.cfg.Python.HfCache; hf != "" {
+		cmd.Env = append(cmd.Env,
+			"HF_HOME="+hf,
+			"HUGGINGFACE_HUB_CACHE="+hf,
+			"TRANSFORMERS_CACHE="+filepath.Join(hf, "hub"),
+		)
+	}
+	if models := pb.cfg.Python.ModelsDir; models != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_MODELS_DIR="+models+
+			string(os.PathListSeparator)+filepath.Join(models, "rembg"))
+	}
 
 	configurePythonProcess(cmd)
 	// 与 executePythonScript 同一套组灭杀语义（H4）。

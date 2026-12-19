@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { useWorkbench } from '../../lib/workbench-context';
 import { usePreviewRuntime } from '../../lib/preview-runtime';
 import type { WorkspaceMode } from './StageBar';
@@ -6,7 +7,28 @@ import AnimationEditor from './animation-editor';
 export default function BottomBar({ mode, className = '' }: { mode: WorkspaceMode; className?: string }) {
   const { works, current, selectWork, generation } = useWorkbench();
   const rt = usePreviewRuntime();
+  const [expanded, setExpanded] = useState(false);
+  const modelingRef = useRef<HTMLDivElement>(null);
   const recent = [...works].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)).slice(0, 12);
+
+  useEffect(() => {
+    const openRig = () => {
+      setExpanded(true);
+      requestAnimationFrame(() => {
+        modelingRef.current?.querySelector<HTMLElement>('button, select, input')?.focus();
+        modelingRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+    };
+    const focusAnim = () => {
+      document.querySelector<HTMLInputElement>('input[aria-label="播放位置"]')?.focus();
+    };
+    window.addEventListener('pygmalion:open-rig-editor', openRig);
+    window.addEventListener('pygmalion:focus-animation-editor', focusAnim);
+    return () => {
+      window.removeEventListener('pygmalion:open-rig-editor', openRig);
+      window.removeEventListener('pygmalion:focus-animation-editor', focusAnim);
+    };
+  }, []);
 
   if (mode === 'creation') {
     return (
@@ -46,7 +68,21 @@ export default function BottomBar({ mode, className = '' }: { mode: WorkspaceMod
 
   if (mode === 'modeling') {
     return (
-      <div className={`h-[168px] shrink-0 overflow-y-auto border-t border-black/[0.07] bg-ink-900/50 px-3 py-2 ${className}`}>
+      <div
+        ref={modelingRef}
+        className={`${expanded ? 'h-[420px] max-h-[55vh]' : 'h-[168px]'} shrink-0 overflow-y-auto border-t border-black/[0.07] bg-ink-900/50 px-3 py-2 transition-[height] ${className}`}
+      >
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="section-label">手工建模与参数</span>
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+            className="text-[10px] text-haze-500 hover:text-haze-200"
+          >
+            {expanded ? '收起高度' : '展开高度'}
+          </button>
+        </div>
         <ManualParams />
       </div>
     );

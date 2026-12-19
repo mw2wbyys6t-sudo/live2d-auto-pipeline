@@ -51,7 +51,7 @@ func (h *Handler) RegisterRigRoutes(api *gin.RouterGroup) {
 	RegisterRigEditorRoutes(
 		api,
 		services.NewRigEditorService(h.cfg.Output.BaseDir),
-		h.cfg.Python.Executable,
+		h.cfg.Python.PythonPath,
 		h.cfg.Python.ScriptsDir,
 	)
 }
@@ -1262,8 +1262,21 @@ func (h *Handler) GetAPIInfo(c *gin.Context) {
 		Data: map[string]interface{}{
 			"name":        "Pygmalion Studio API",
 			"version":     Version,
+			"backend":     "go",
 			"description": "AI角色生成、一致性维护、LLM聊天、Live2D导出 API",
 			"features":    features,
+			"capabilities": map[string]bool{
+				"layers_edit":        true,
+				"rig_editor":         true,
+				"rig_recompile":      true,
+				"projects_crud":      true,
+				"generations_crud":   true,
+				"task_recovery":      true,
+				"settings":           true,
+				"capabilities_store": true,
+				"desktop_status":     true,
+				"see_through":        false,
+			},
 			"notes": []string{
 				"See-through 抠图未实现：POST /api/see-through 返回 501",
 			},

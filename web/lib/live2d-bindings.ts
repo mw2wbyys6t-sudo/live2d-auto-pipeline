@@ -175,16 +175,16 @@ export function blendFlat(
   }
 }
 
-/** 标量版混合（键形不透明度）。 */
+/** 标量版混合（键形不透明度）。缺省项退回 `baseValue`，避免稀疏表把 alpha 拉向 0。 */
 export function blendScalar(
   terms: readonly KeyformTerm[],
   values: ArrayLike<number>,
+  baseValue = 0,
 ): number {
   let out = 0;
   for (const term of terms) {
     const v = values[term.index];
-    if (v === undefined) continue;
-    out += v * term.weight;
+    out += (v === undefined ? baseValue : v) * term.weight;
   }
   return out;
 }
@@ -216,6 +216,11 @@ export function sampleWarpGrid(
   v: number,
   out: { x: number; y: number },
 ): void {
+  if (rows <= 0 || cols <= 0 || grid.length < (rows + 1) * (cols + 1) * 2) {
+    out.x = 0;
+    out.y = 0;
+    return;
+  }
   const cx = u * cols;
   const cy = v * rows;
 
@@ -278,7 +283,7 @@ export function sampleWarpGrid(
  *
  * 由反射对拍输出（`warp_ref.csv`，15 个点）验证，最大误差 7e-8。
  */
-function sampleWarpGridOutside(
+export function sampleWarpGridOutside(
   grid: Float32Array,
   rows: number,
   cols: number,
@@ -460,8 +465,11 @@ export function applyDeformerChain(
   let px = x;
   let py = y;
   let current = deformer;
+  const seen = new Set<string>();
   let guard = 0;
   while (current && guard++ < 32) {
+    if (seen.has(current.id)) break;
+    seen.add(current.id);
     if (current.type === 'rotation') {
       const state = resolveRotation ? resolveRotation(current) : undefined;
       if (state) {

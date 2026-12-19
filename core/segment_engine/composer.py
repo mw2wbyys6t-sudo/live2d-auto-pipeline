@@ -688,6 +688,21 @@ class LayerComposer:
         capped = self.synthesize_limb_joint_caps(layers, h, w, out)
         if capped:
             log.info(f"已补全四肢关节圆球重叠：{capped}")
+            seen_joints = set()
+            for info in layers.values():
+                joint = info.get("joint")
+                if not isinstance(joint, dict):
+                    continue
+                jid = joint.get("joint_id")
+                if jid in seen_joints:
+                    continue
+                seen_joints.add(jid)
+                upper_arr = self._layer_array(layers, str(joint.get("upper_layer") or ""))
+                lower_arr = self._layer_array(layers, str(joint.get("lower_layer") or ""))
+                if upper_arr is not None and lower_arr is not None and upper_arr.shape[:2] == lower_arr.shape[:2]:
+                    joint["post_cap_overlap_px"] = int(
+                        ((upper_arr[..., 3] > 0) & (lower_arr[..., 3] > 0)).sum()
+                    )
 
         # 垫底层放在部件循环和合成层之后：它不是被检测/拆出来的部件，不走
         # 遮挡补画；但要在来源记账之前登记，才会被标成 derived 并留下校验和。

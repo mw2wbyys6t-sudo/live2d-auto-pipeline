@@ -10,6 +10,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "test": "node --test scripts/security-audit.test.mjs",
     "security:audit": "node scripts/security-audit.mjs"
   },
   "dependencies": {

@@ -187,7 +187,7 @@ export default function DebugPanel({ active = true, onLocate, issues = [] }: Deb
         <button type="button" className="btn-ghost mb-2" onClick={() => {
           const defaults = Object.fromEntries(parameters.map((p) => [p.id, p.default]));
           rt.playerRef.current?.clearParameterHolds();
-          rt.playerRef.current?.setParameters(defaults, Infinity);
+          rt.playerRef.current?.setParameters(defaults, 0);
           rt.publishParams(defaults);
           append('信息', '手动参数已复位到模型默认值');
         }}>复位参数</button>

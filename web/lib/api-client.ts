@@ -1523,13 +1523,23 @@ export interface SegmentResult {
   psd_path: string;
   psd_url: string;
   psd_success: boolean;
+  psd_error?: string;
   manifest_path?: string;
   manifest_url?: string;
   manifest_version?: string;
   source?: string;
   rig_ready?: boolean;
+  quality_ready?: boolean;
   preview_ready?: boolean;
   missing_required?: string[];
+  manual_required?: string[];
+  derived_parts?: string[];
+  geometry_quality?: {
+    version?: string;
+    status?: string;
+    reasons?: string[];
+    unverified_checks?: string[];
+  };
   warnings?: string[];
   custom_models?: string[];
 }

@@ -849,6 +849,7 @@ def assess_geometry(layers, canvas, joints=None, foreground=None) -> Dict[str, o
         checks["pixel_input"]["status"] = "unknown"
     duplicates = []
     amodal = {_canonical(name)[0] for name in _amodal_parts()}
+    overlay_sources = _synthesized_overlay_sources()
     facial = {"face_base", "eyebrow", "eye_white", "eye_iris", "eye_pupil",
               "eye_highlight", "eyelash", "eyelash_upper", "eyelash_lower",
               "eyelid", "nose", "mouth", "mouth_cavity", "lip_upper", "lip_lower"}
@@ -857,6 +858,7 @@ def assess_geometry(layers, canvas, joints=None, foreground=None) -> Dict[str, o
                 "shirt_collar", "shirt_fold", "sleeve", "lining", "brooch",
                 "skirt_body", "skirt_inner", "skirt_front", "skirt_back",
                 "skirt_side", "skirt_hem", "clothes_bottom", "waistband"}
+    areas = {name: int(mask.sum()) for name, mask in masks.items()}
     names = sorted(masks)
     for i, a in enumerate(names):
         ca, sa = _canonical(a)
@@ -870,15 +872,41 @@ def assess_geometry(layers, canvas, joints=None, foreground=None) -> Dict[str, o
                 continue
             if ca == cb and sa == sb:
                 continue
-            # Smaller incidental intersections remain diagnostics in score_masks.
+            if b in overlay_sources.get(a, ()) or a in overlay_sources.get(b, ()):
+                continue
+            sa_px, sb_px = areas[a], areas[b]
+            smaller = min(sa_px, sb_px)
+            if not smaller:
+                continue
+            inter_mask = masks[a] & masks[b]
+            inter = int(inter_mask.sum())
+            if not inter:
+                continue
+            # Passed elbow seam may overlap only within its declared overlap_bbox.
             pair = _elbow_pair(a, b)
             if pair and joints:
                 side, upper, lower = pair
-                record_data = joints.get(f"arm_{side}")
-                if _valid_elbow_record(record_data, f"arm_{side}", upper, lower) is None:
-                    continue
-            if _iou(masks[a], masks[b]) >= 0.95:
+                joint_id = f"arm_{side}"
+                record_data = joints.get(joint_id)
+                if _valid_elbow_record(record_data, joint_id, upper, lower) is None:
+                    ys, xs = np.nonzero(inter_mask)
+                    if _overlap_bbox_error(
+                        joint_id, record_data.get("overlap_bbox"),
+                        xs, ys, canvas[0], canvas[1],
+                    ) is None:
+                        continue
+            iou = _iou_from_counts(inter, sa_px, sb_px)
+            dup = inter / smaller
+            if iou >= 0.95:
                 duplicates.append(f"{a} 与 {b} 实际 alpha 几乎完全重复（IoU >= 0.95）")
+            elif dup > DUP_CONTAINMENT and iou > IOU_MAX:
+                duplicates.append(
+                    f"{a} 与 {b} 存在严重包含重叠（包含率 {dup:.2f} > {DUP_CONTAINMENT}，IoU {iou:.2f} > {IOU_MAX}）"
+                )
+            elif iou > IOU_MAX:
+                duplicates.append(
+                    f"{a} 与 {b} 存在局部重叠（IoU {iou:.2f} > {IOU_MAX}）"
+                )
     record("duplicate_layers", duplicates, unknown=not bool(masks))
     record("fragmentation", check_fragmentation({
         name: mask for name, mask in masks.items()
@@ -888,7 +916,14 @@ def assess_geometry(layers, canvas, joints=None, foreground=None) -> Dict[str, o
                     for joint_id, record in (joints or {}).items()
                     if isinstance(record, dict) and record.get("status") == "rejected"]
     if joints:
-        for directory in {path.parent for path in paths.values()}:
+        joint_dirs = {path.parent for path in paths.values()}
+        if not joint_dirs:
+            joint_dirs = {
+                Path(layer["path"]).parent
+                for layer in layers
+                if isinstance(layer, dict) and layer.get("path")
+            }
+        for directory in joint_dirs:
             joint_errors.extend(joint_overlap_evidence(directory, joints))
     verified_joints = bool(joints) and all(
         isinstance(item, dict) and item.get("status") == "passed"
@@ -907,6 +942,12 @@ def assess_geometry(layers, canvas, joints=None, foreground=None) -> Dict[str, o
                + check_unexplained(masks, foreground))
     else:
         record("silhouette", ["无有效图层"], unknown=True)
+    # 诊断项保持非阻断，避免破坏仅含离散网格块的单测契约，同时让下游可见五官/垂直序问题。
+    diagnostic_checks = {}
+    if masks:
+        diagnostic_checks["features_in_face"] = check_features_in_face(masks)
+        diagnostic_checks["vertical_order"] = check_vertical_order(masks)
+    unverified_checks = [name for name, check in checks.items() if check["status"] == "unknown"]
     reasons = [reason for check in checks.values() if check["status"] == "failed"
                for reason in check["reasons"]]
     status = "failed" if reasons else (
@@ -914,6 +955,8 @@ def assess_geometry(layers, canvas, joints=None, foreground=None) -> Dict[str, o
     if status == "unknown" and not unreadable:
         unreadable = ["没有可检查的实际图层 alpha"]
     return {"version": "1.0", "status": status, "checks": checks,
+            "unverified_checks": unverified_checks,
+            "diagnostic_checks": diagnostic_checks,
             "reasons": reasons or (unreadable if status == "unknown" else []),
             "scope": "rest_pose_alpha", "layer_count": len(masks)}
 

@@ -28,7 +28,7 @@ export default function ManualParams({ className = '' }: { className?: string })
     for (const param of params) defaults[param.id] = param.default;
     // 先解除手动保持再写默认值，否则这些参数仍被钉住，动作接管不了。
     rt.playerRef.current?.clearParameterHolds();
-    rt.playerRef.current?.setParameters(defaults);
+    rt.playerRef.current?.setParameters(defaults, 0);
     rt.publishParams(defaults);
     rt.setIdle(true);
   };

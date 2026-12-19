@@ -686,6 +686,8 @@ class WorkflowEngine:
             "not_applicable": list(manifest.not_applicable),
             "derived_parts": list(manifest.derived_parts),
             "warnings": list(manifest.warnings),
+            "amodal_completed_count": sum(1 for entry in manifest.layers if entry.amodal_completed),
+            "completion_info_count": sum(1 for entry in manifest.layers if entry.completion_info is not None),
         }
         if not manifest.rig_ready:
             log.warning(
@@ -831,6 +833,7 @@ class WorkflowEngine:
         try:
             log.section(f"Pygmalion Studio v{__version__}")
 
+            timestamp = int(time.time())
             # === Step 1: Generate or load image ===
             if input_image:
                 self._set_state("generating", f"Loading input image: {input_image}", 5)
@@ -839,7 +842,6 @@ class WorkflowEngine:
             else:
                 self._set_state("generating", f"Generating character: {effective_prompt[:60]}...", 5)
                 safe_prompt = sanitize_prompt(effective_prompt)
-                timestamp = int(time.time())
                 # NOTE: 生成图是最终交付物（用户可能要用），不要当临时文件清理。
                 options = self._local_engine_options()
                 best = None  # (score, gen_result, path)
@@ -975,7 +977,6 @@ class WorkflowEngine:
                     f"Character canvas normalized: {optimized_img.width}×{optimized_img.height}"
                 )
             # Save optimized version (output artifact, not temp)
-            timestamp = int(time.time())
             optimized_path = str(self.output_dir / f"optimized_{timestamp}.png")
             optimized_img.save(optimized_path)
             result["steps"]["optimize"] = {"path": optimized_path}
@@ -1041,9 +1042,24 @@ class WorkflowEngine:
                     joints=self._joints_from_layer_result(layer_result),
                     spine_postprocess=self.spine_postprocess,
                 )
+                moc3_summary = rig_result.get("moc3") or {}
+                motion_files: List[str] = []
+                model3_path = rig_result.get("model3_json")
+                if model3_path and Path(model3_path).is_file():
+                    try:
+                        import json
+                        model3_data = json.loads(Path(model3_path).read_text(encoding="utf-8"))
+                        for group_items in ((model3_data.get("FileReferences") or {}).get("Motions") or {}).values():
+                            for item in (group_items or []):
+                                if isinstance(item, dict) and item.get("File"):
+                                    motion_files.append(str(item["File"]))
+                    except (OSError, ValueError):
+                        pass
                 result["steps"]["rigging"] = {
                     "output_dir": rig_output,
-                    "model3_json": rig_result.get("model3_json"),
+                    "model3_json": model3_path,
+                    "bindings_path": moc3_summary.get("bindings"),
+                    "motion_files": motion_files,
                     "textures": rig_result.get("textures", []),
                     "texture": (rig_result.get("textures") or [""])[0] if rig_result.get("textures") else "",
                     "physics": rig_result.get("physics"),
@@ -1058,8 +1074,8 @@ class WorkflowEngine:
                     },
                     # moc3 验收结论必须透传：早先这里复制了 8 个字段却独独丢掉 moc3，
                     # 导致本层拿不到内核结论，只能在收尾处硬编码一句假 blocker。
-                    "moc3": rig_result.get("moc3") or {},
-                    "runtime_ready": bool((rig_result.get("moc3") or {}).get("runtime_ready")),
+                    "moc3": moc3_summary,
+                    "runtime_ready": bool(moc3_summary.get("runtime_ready")),
                 }
                 if (rig_result.get("moc3") or {}).get("runtime_ready"):
                     log.success(f"Rigging complete: {rig_result.get('model3_json', 'N/A')}")

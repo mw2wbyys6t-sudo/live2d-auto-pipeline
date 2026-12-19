@@ -306,21 +306,34 @@ func (s *RigEditorService) Recompile(ctx context.Context, url string, pythonPath
 		"--out", mocPath,
 		"--model3", model3Path,
 	)
+	env := append(os.Environ(), "PYTHONIOENCODING=utf-8")
 	if scriptsDir != "" {
 		cmd.Dir = scriptsDir
+		env = append(env, "PYTHONPATH="+scriptsDir)
+	}
+	cmd.Env = env
+	configurePythonProcess(cmd)
+	cmd.Cancel = func() error {
+		killPythonProcess(cmd)
+		return os.ErrProcessDone
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		tail := strings.TrimSpace(stderr.String())
-		if tail == "" {
-			tail = strings.TrimSpace(stdout.String())
+		raw := strings.TrimSpace(stderr.String())
+		if raw == "" {
+			raw = strings.TrimSpace(stdout.String())
 		}
-		if len(tail) > 500 {
-			tail = tail[len(tail)-500:]
+		lines := strings.Split(raw, "\n")
+		summary := strings.TrimSpace(lines[len(lines)-1])
+		if len(summary) > 200 {
+			summary = summary[len(summary)-200:]
 		}
-		return nil, fmt.Errorf("重编译 .moc3 失败: %w (%s)", err, tail)
+		if summary == "" {
+			return nil, fmt.Errorf("重编译 .moc3 失败: %w", err)
+		}
+		return nil, fmt.Errorf("重编译 .moc3 失败: %s", summary)
 	}
 	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
 	if len(lines) == 0 || lines[len(lines)-1] == "" {

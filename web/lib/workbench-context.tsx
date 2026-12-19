@@ -82,8 +82,13 @@ export interface SegmentationManifest {
   version: string;
   source: string;
   rigReady: boolean;
+  qualityReady?: boolean;
   previewReady: boolean;
   missing: string[];
+  manualRequired?: string[];
+  derivedParts?: string[];
+  geometryStatus?: string;
+  geometryReasons?: string[];
   warnings: string[];
   customModels: string[];
   url: string;
@@ -1424,8 +1429,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
           version: result.manifest_version || '',
           source: result.source || result.method || segmentation.method,
           rigReady: !!result.rig_ready,
+          qualityReady: result.quality_ready,
           previewReady: !!result.preview_ready,
           missing: result.missing_required || [],
+          manualRequired: result.manual_required,
+          derivedParts: result.derived_parts,
+          geometryStatus: result.geometry_quality?.status,
+          geometryReasons: result.geometry_quality?.reasons,
           warnings: result.warnings || [],
           customModels: result.custom_models || [],
           url: result.manifest_url || '',

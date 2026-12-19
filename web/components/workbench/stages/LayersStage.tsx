@@ -32,7 +32,19 @@ export default function LayersStage() {
   const [fitZoom, setFitZoom] = useState(1);
   const [mode, setMode] = useState<'composite' | 'solo' | 'original'>('composite');
   const [exploded, setExploded] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
   const frameRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    const onOpen = () => {
+      if (!current?.layersDir || layers.length === 0) return;
+      setEditorOpen(true);
+      requestAnimationFrame(() => editorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+    };
+    window.addEventListener('pygmalion:open-layer-editor', onOpen);
+    return () => window.removeEventListener('pygmalion:open-layer-editor', onOpen);
+  }, [current?.layersDir, layers.length]);
 
   const width = current?.width || 1024;
   const height = current?.height || 1024;
@@ -57,6 +69,7 @@ export default function LayersStage() {
     setZoomOverride(null);
     setMode('composite');
     setExploded(false);
+    setEditorOpen(false);
   }, [current?.id]);
 
   const visibleLayers = useMemo(
@@ -150,7 +163,12 @@ export default function LayersStage() {
       />
 
       {current?.layersDir && layers.length > 0 && (
-        <details className="shrink-0 max-h-[70vh] overflow-auto">
+        <details
+          ref={editorRef}
+          open={editorOpen}
+          onToggle={(e) => setEditorOpen(e.currentTarget.open)}
+          className="shrink-0 max-h-[70vh] overflow-auto"
+        >
           <summary className="cursor-pointer text-xs text-sakura-600">打开手工图层编辑</summary>
           <LayerEditEditor layers={layers} dir={current.layersDir} width={width} height={height} />
         </details>

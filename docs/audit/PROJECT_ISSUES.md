@@ -156,6 +156,8 @@
 
 ## AUD-004 · P1 · 学习式遮挡重建缺失且置信度未校准
 
+2026-12-19 Round 7 更新（C）：`core/segment_engine/layer_manifest.py` 已补齐 `LayerEntry.completion_info` 并在 `build_manifest()` / `to_dict()` 透传（含 `boundary_rgb_mae`、`is_learned`、`filled_pixels`、`quality_note`），`core/workflow.py` 记录 `amodal_completed_count` 与 `completion_info_count`（`test_manifest_preserves_completion_info` 通过）。`_inpaint_pix2gestalt` 学习式权重推理仍未接入（D）。
+
 - 文件与函数为 `core/segment_engine/amodal.py:93` 的 `AmodalCompleter.complete`、第 190 行 `_diffusion_fill`、第 255 行 `_inpaint_pix2gestalt`。
 - 证据为第 274–283 行默认模型为空且加载仅占位，第 166–171 行选择 Laplace 或 Telea，第 197–200 行明确 Laplace 邻域均值算法，第 59–65 行为固定方法置信度。
 - 复现方案为准备有明确遮挡区和本层可见区的固定输入，调用补全并记录 last_method、manifest 方法与结果，再检查纹理和边界。
@@ -166,6 +168,8 @@
 - 证据等级为 S，未在本轮运行学习模型。
 
 ## AUD-005 · P1 · quality_ready 缺少几何缺陷门禁
+
+2026-12-19 Round 7 复核与增强（B）：旧记录已过期——`build_manifest()` 实际已调用 `assess_geometry()` 并将 `quality_ready` 绑定到 `geometry_quality["status"] == "passed"`。本轮进一步加固 `core/segment_engine/layer_quality.py:assess_geometry`：新增非 amodal 包含重叠（`dup > DUP_CONTAINMENT && iou > IOU_MAX`）与局部重叠（`iou > IOU_MAX`）检测、补齐 `synthesized_overlay_sources` 豁免、对肘部通过记录校验 `_overlap_bbox_error`、当 `paths` 为空仍回查原始层目录执行 `joint_overlap_evidence`、并输出 `unverified_checks` 与非阻断 `diagnostic_checks`（`features_in_face`/`vertical_order`）；同步在 Go 桥（`api/services/python_bridge.go`）与前端（`api-client.ts`/`workbench-context.tsx`/`LayersPanel.tsx`）透传与展示 `quality_ready`、`manual_required`、`derived_parts`、`geometry_quality`。合成单测通过，真实角色动态接缝与官方 Core 复验仍待执行。以下保留原始记录。
 
 - 文件与函数为 `core/segment_engine/layer_manifest.py:627` 的 `build_manifest`。相关评分实现位于 `core/segment_engine/layer_quality.py`，含 `check_duplicates` 和 `check_overlap`。
 - 证据为第 849 行计算 rig_ready，第 903–908 行以 rig_ready、manual_required、补全证据和 dishonest_evidence 计算 quality_ready。该表达式没有引用几何缺陷评分。
@@ -179,6 +183,8 @@
 
 ## AUD-006 · P2 · Python 后端缺少工作台持久化与恢复契约
 
+2026-12-19 Round 7 更新（C）：已在 `api/handlers/handlers.go:GetAPIInfo` 与 `api_server.py:get_api_info` 同步声明 `backend`（`go`/`python`）与同名 10 项 `capabilities` 矩阵（Python 端已验证全 `false`），让客户端可诚实区分后端能力；31 条 Go 专属 CRUD/编辑路由仍未在 Python 降级服务实现。以下保留原始记录。
+
 - 文件与入口为 `api_server.py` 的 FastAPI 路由，参照 `api/main.go:321` 的 `/generate/tasks/:id`、第 354–364 行作品 generations 路由和第 372–374 行 settings 路由。
 - 证据为定向枚举 Python 的全部 `@app` 路由，可见 `/api/generations/latest`，未见与 Go 相同的作品列表增改回收、设置读写和生成任务查询路由。
 - 复现方案为用 Python 服务启动工作台，逐一调用作品列表、设置保存、刷新后的任务恢复入口，核对响应和页面状态。
@@ -189,6 +195,8 @@
 - 证据等级为 S，路由缺失来自完整装饰器扫描，UI 行为待动态核验。
 
 ## AUD-007 · P2 · 回归入口遗漏 Python 业务与 TS 单测
+
+2026-12-19 Round 7 更新（B）：`run_all_tests.sh` 已接入 Python 非 GPU `pytest`、Web 测试（有 `node_modules` 跑 `npm test`，无则明确降级跑 `security-audit.test.mjs` 并标注未跑 TS/UI 单测）及 Go `go test ./...`，且无套件执行时退出非零；`.github/workflows/ci.yml` 的 `python-checks` 与 `frontend-build` 已接入 `pytest` 与 `npm test`；`web/package.json` 已添加 `test` 脚本；`web/lib/paint-editor.test.mjs` 在缺少硬编码样例 PNG 时自动生成临时 128×128 fixture（本机 Chromium 实测 12/12 通过）。本机缺 `web/node_modules` 与 Go `1.26.0`，TS 全量单测、Go 测试与远端 CI 待运行。以下保留原始记录。
 
 - 文件与入口为 `.github/workflows/ci.yml` 的 python-checks/frontend-build job、`run_all_tests.sh`、`web/package.json` scripts。
 - 证据为 CI 第 18–95 行只见 Python 安装、许可与架构检查，第 189–195 行运行类型检查和构建。`run_all_tests.sh:33–49` 只执行 Go，`--skip-go` 后无测试退出成功。package.json 第 7–14 行缺少统一单测入口。
@@ -236,6 +244,8 @@
 
 ## AUD-009 · P2 · 启动安装最低版本与实际依赖不一致
 
+2026-12-19 Round 7 已修复（A）：`start.py` 与 `install.py` 最低版本常量及文档注释已统一为 `PYTHON_MIN=(3,11)`、`NODE_MIN=(20,9)`、`GO_MIN=(1,26)`，对齐 `requirements.txt`、`web/package-lock.json`（`next@16.4.6`）与 `api/go.mod`（`go 1.26.0`），并新增 `core/segment_engine/test_segment_custom.py::test_runtime_min_versions_match_manifests` 通过。以下保留原始记录。
+
 - 文件与入口为 `start.py:35–37`、`install.py:30–32` 的最低版本常量及版本检查，`api/go.mod:3`，`web/node_modules/next/package.json:137–138`。
 - 证据为 start 接受 Python 3.9、Node 18、Go 1.21，install 接受 Python 3.11、Node 18、Go 1.21。Go 模块要求 1.26.0，本地 Next 包要求 Node >=20.9.0。
 - 复现方案为给版本检查传入边界版本，并在隔离安装环境对比实际依赖约束。
@@ -246,6 +256,8 @@
 - 证据等级为 S，本地依赖包元数据仅证明当前已安装 Next 的要求。
 
 ## AUD-010 · P2 · Tauri 仅凭 TCP 端口判定后端就绪
+
+2026-12-19 Round 7 复核（B）：旧记录已过期。`desktop/src/runtime.rs`（第 64–81、184–227 行）已实现带 Bearer 令牌的 HTTP `GET /__desktop/health` 探针并校验服务标识/版本/PID（`pygmalion-studio|v{CARGO_PKG_VERSION}-go|1|{pid}`）；仍待干净 Windows 宿主端到端验证。以下保留原始记录。
 
 - 文件与函数为 `desktop/src/lib.rs:81` 的 `is_backend_online` 和第 163 行 `wait_for_backend`。
 - 证据为第 82 行和第 169–170 行只检查 `TcpStream::connect`。
@@ -270,6 +282,8 @@
 - 证据等级为 S。
 
 ## AUD-012 · P2 · 播放器纹理全部失败仍结束加载
+
+2026-12-19 Round 7 更新（B）：`web/lib/live2d-player.ts` 已对空 `FileReferences.Textures` 兜底分支显式抛错、在 `loadBindingsModel` 每个 `await` 后校验 `generation`、设置 `WRAP_MODES.CLAMP`、越界 `spec.texture` 告警，并在 `drawBindingsOverlay` 中补齐 rotation 父链连线及新版旋转/裙摆变形器回退表；本机缺 `web/node_modules`，`tsc`/`next build` 与实时 WebGL 播放器验收仍待执行。以下保留原始记录。
 
 - 源码证据为 web/lib/live2d-player.ts 的 loadModel3，第 415–445 行逐层捕获 PreviewLayers 加载异常，循环结束仍 _fitLayers 并 return，第 448–467 行 atlas 分支同样捕获全部异常后返回。
 - 当前行为由静态核验确认，零成功纹理时没有可用层数量的失败判断，运行复现待执行。

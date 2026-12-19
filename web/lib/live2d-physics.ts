@@ -322,6 +322,8 @@ export class PhysicsEngine {
     this.accumulator = 0;
     this.outputBase.clear();
     this.heldOutputs.clear();
+    this.previousInputs.clear();
+    this.currentInputs.clear();
   }
 
   /**

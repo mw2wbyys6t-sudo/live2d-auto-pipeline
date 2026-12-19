@@ -159,3 +159,139 @@ def test_custom_empty_output_still_raises(monkeypatch):
     segmenter = _patched_segmenter(monkeypatch, {})
     with pytest.raises(ModelUnavailable, match="没有产出任何部件掩码"):
         segmenter._segment_custom(None)
+
+
+def test_manifest_preserves_completion_info():
+    from core.segment_engine.layer_manifest import build_manifest
+
+    info = {
+        "boundary_rgb_mae": 1.25,
+        "is_learned": False,
+        "filled_pixels": 42,
+        "quality_note": "telea",
+    }
+    manifest = build_manifest(
+        [dict(name="face", provenance="model", confidence=0.9,
+              completed=True, completed_pixels=42, completion_method="telea",
+              completion_confidence=0.6, completion_info=info)],
+        "semantic",
+        (64, 64),
+    )
+    entry = manifest.to_dict()["layers"][0]
+    assert entry["completion_info"] == info
+
+
+def test_geometry_flags_partial_overlap_and_containment(tmp_path):
+    from PIL import Image
+    from core.segment_engine.layer_quality import assess_geometry
+
+    # Partial overlap: two 20x20 boxes overlapping by 10x20 (inter=200, union=600, IoU=0.33, dup=0.50)
+    a = np.zeros((64, 64, 4), dtype=np.uint8)
+    b = np.zeros((64, 64, 4), dtype=np.uint8)
+    a[10:30, 10:30] = 255
+    b[10:30, 20:40] = 255
+    pa, pb = tmp_path / "hand_L.png", tmp_path / "foot_R.png"
+    Image.fromarray(a).save(pa)
+    Image.fromarray(b).save(pb)
+    report = assess_geometry(
+        [dict(name="hand_L", path=str(pa)), dict(name="foot_R", path=str(pb))],
+        (64, 64),
+    )
+    assert report["status"] == "failed"
+    assert "局部重叠" in report["checks"]["duplicate_layers"]["reasons"][0]
+    assert "silhouette" in report["unverified_checks"]
+    assert "joint_overlap_evidence" in report["unverified_checks"]
+    assert "features_in_face" in report["diagnostic_checks"]
+    assert "vertical_order" in report["diagnostic_checks"]
+
+    # Containment: small 20x20 inside 30x30 (inter=400, smaller=400, dup=1.0, IoU=400/900=0.44)
+    c = np.zeros((64, 64, 4), dtype=np.uint8)
+    c[10:40, 10:40] = 255
+    pc = tmp_path / "leg_R.png"
+    Image.fromarray(c).save(pc)
+    containment = assess_geometry(
+        [dict(name="hand_L", path=str(pa)), dict(name="leg_R", path=str(pc))],
+        (64, 64),
+    )
+    assert containment["status"] == "failed"
+    assert "包含重叠" in containment["checks"]["duplicate_layers"]["reasons"][0]
+
+
+def test_geometry_elbow_overlap_bbox_enforced(tmp_path):
+    from PIL import Image
+    from core.segment_engine.layer_quality import assess_geometry
+
+    upper = np.zeros((32, 32, 4), dtype=np.uint8)
+    lower = np.zeros((32, 32, 4), dtype=np.uint8)
+    upper[8:24, 8:24] = 255
+    lower[8:24, 8:24] = 255
+    pu, pl = tmp_path / "arm_upper_L.png", tmp_path / "arm_lower_L.png"
+    Image.fromarray(upper).save(pu)
+    Image.fromarray(lower).save(pl)
+    joints = {"arm_L": dict(joint_id="arm_L", status="passed",
+                            upper_layer="arm_upper_L", lower_layer="arm_lower_L",
+                            overlap_bbox=[0, 0, 5, 5])}
+    report = assess_geometry(
+        [dict(name="arm_upper_L", path=str(pu)), dict(name="arm_lower_L", path=str(pl))],
+        (32, 32), joints,
+    )
+    assert report["status"] == "failed"
+    assert report["checks"]["duplicate_layers"]["reasons"]
+    assert report["checks"]["joint_overlap_evidence"]["reasons"]
+
+
+def test_geometry_joint_evidence_runs_when_paths_empty(tmp_path):
+    from core.segment_engine.layer_quality import assess_geometry
+
+    joints = {"arm_L": dict(joint_id="arm_L", status="passed",
+                            upper_layer="arm_upper_L", lower_layer="arm_lower_L",
+                            overlap_bbox=[0, 0, 5, 5])}
+    report = assess_geometry(
+        [dict(name="arm_upper_L", path=str(tmp_path / "missing_upper.png"))],
+        (32, 32), joints,
+    )
+    assert report["status"] == "failed"
+    assert report["checks"]["joint_overlap_evidence"]["status"] == "failed"
+
+
+def test_runtime_min_versions_match_manifests():
+    import re
+    from pathlib import Path
+    import install
+    import start
+
+    root = Path(__file__).resolve().parents[2]
+    go_mod = (root / "api" / "go.mod").read_text(encoding="utf-8")
+    m = re.search(r"^go\s+(\d+)\.(\d+)", go_mod, flags=re.MULTILINE)
+    assert m is not None
+    expected_go = (int(m.group(1)), int(m.group(2)))
+    assert start.GO_MIN == expected_go
+    assert install.GO_MIN == expected_go
+    assert start.PYTHON_MIN == (3, 11)
+    assert install.PYTHON_MIN == (3, 11)
+    assert start.NODE_MIN >= (20, 9)
+    assert install.NODE_MIN >= (20, 9)
+
+
+def test_manifest_complete_limb_chain_no_partial_warning():
+    from core.segment_engine.layer_manifest import build_manifest
+
+    manifest = build_manifest(
+        [
+            dict(name="arm_upper_L", provenance="model", confidence=0.9),
+            dict(name="arm_lower_L", provenance="model", confidence=0.9),
+            dict(name="thigh_L", provenance="model", confidence=0.9),
+            dict(name="calf_L", provenance="model", confidence=0.9),
+        ],
+        "semantic",
+        (64, 64),
+    )
+    partial = [w for w in manifest.warnings if "只拆出部分段" in w]
+    assert partial == []
+
+    incomplete = build_manifest(
+        [dict(name="arm_upper_L", provenance="model", confidence=0.9)],
+        "semantic",
+        (64, 64),
+    )
+    assert any("arm:L 只拆出部分段" in w for w in incomplete.warnings)

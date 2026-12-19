@@ -11,7 +11,7 @@ Usage:
     python start.py --api-only   # 同 --no-web
     python start.py --web-only   # 同 --no-api
 
-Supports: Windows, macOS, Linux. Requires Python 3.9+.
+Supports: Windows, macOS, Linux. Requires Python 3.11+, Node 20.9+, Go 1.26+.
 """
 
 import os
@@ -32,9 +32,11 @@ WEB_DIR = PROJECT_ROOT / "web"
 API_URL = "http://localhost:8080"
 WEB_URL = "http://localhost:3000"
 
-PYTHON_MIN = (3, 9)
-NODE_MIN = (18, 0)
-GO_MIN = (1, 21)
+# 与 requirements.txt (Python >= 3.11)、web/package-lock.json (next@16.4.6 -> Node >= 20.9)
+# 及 api/go.mod (go 1.26.0) 保持一致。
+PYTHON_MIN = (3, 11)
+NODE_MIN = (20, 9)
+GO_MIN = (1, 26)
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -118,7 +120,7 @@ def _run_version_cmd(cmd):
 
 
 def check_python_version(version_info=None):
-    """断言 Python >= 3.9；不满足则 sys.exit(1)。
+    """断言 Python >= 3.11；不满足则 sys.exit(1)。
 
     可选传入 version_info 以便单元测试；兼容 namedtuple(sys.version_info) 与普通 tuple。
     """

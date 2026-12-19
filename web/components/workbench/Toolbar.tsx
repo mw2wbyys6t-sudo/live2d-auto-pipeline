@@ -46,9 +46,19 @@ const Div = () => <span className="mx-0.5 h-4 w-px shrink-0 bg-black/[0.08]" />;
  * 草稿里的选择/画笔类工具照列但置灰，只有真实存在的动作可点。
  */
 export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, onToggleLeft, onToggleRight, className = '' }: ToolbarProps) {
-  const { prompt, generation, generate, current, sourceUpload, segmentation, runSegmentation } = useWorkbench();
+  const { prompt, generation, generate, current, sourceUpload, layers, segmentation, runSegmentation } = useWorkbench();
   const rt = usePreviewRuntime();
   const canSegment = (!!sourceUpload || !!current?.imagePath) && !segmentation.running && !segmentation.importing;
+  const canEditArtwork = !!current?.imageUrl;
+  const canEditLayers = !!current?.layersDir && layers.length > 0;
+  const canEditRig = !!rt.modelUrl;
+  const preferredMotion = rt.motionGroups.find((group) => group !== 'idle') || rt.motionGroups[0];
+  const openArtwork = (tool: 'brush' | 'eraser' | 'lasso' | 'crop') => {
+    window.dispatchEvent(new CustomEvent('pygmalion:open-artwork-editor', { detail: { tool } }));
+  };
+  const openLayerEditor = () => window.dispatchEvent(new CustomEvent('pygmalion:open-layer-editor'));
+  const openRigEditor = () => window.dispatchEvent(new CustomEvent('pygmalion:open-rig-editor'));
+  const focusTimeline = () => window.dispatchEvent(new CustomEvent('pygmalion:focus-animation-editor'));
 
   return (
     <div className={`flex h-full items-center gap-1 border-b border-black/[0.08] bg-ink-900/60 px-2 backdrop-blur ${className}`}>
@@ -75,12 +85,10 @@ export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, 
       <Div />
       {mode === 'creation' && (
         <>
-          <TBtn icon={MousePointer2} label="选择" disabled />
-          <TBtn icon={Move} label="移动" disabled />
-          <TBtn icon={Paintbrush} label="画笔" disabled title="未实现：局部重绘 / 画笔编辑未接入" />
-          <TBtn icon={Eraser} label="橡皮" disabled title="未实现：局部重绘 / 画笔编辑未接入" />
-          <TBtn icon={Lasso} label="套索" disabled />
-          <TBtn icon={Crop} label="裁剪" disabled />
+          <TBtn icon={Paintbrush} label="画笔" disabled={!canEditArtwork} onClick={() => openArtwork('brush')} title={canEditArtwork ? '打开立绘手工编辑器并切换到画笔' : '请先生成或上传立绘'} />
+          <TBtn icon={Eraser} label="橡皮" disabled={!canEditArtwork} onClick={() => openArtwork('eraser')} title={canEditArtwork ? '打开立绘手工编辑器并切换到橡皮' : '请先生成或上传立绘'} />
+          <TBtn icon={Lasso} label="套索" disabled={!canEditArtwork} onClick={() => openArtwork('lasso')} title={canEditArtwork ? '打开立绘手工编辑器并切换到套索选区' : '请先生成或上传立绘'} />
+          <TBtn icon={Crop} label="裁剪" disabled={!canEditArtwork} onClick={() => openArtwork('crop')} title={canEditArtwork ? '打开立绘手工编辑器并切换到裁剪框' : '请先生成或上传立绘'} />
           <Div />
           <TBtn
             icon={Wand2}
@@ -97,10 +105,9 @@ export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, 
       )}
       {mode === 'layers' && (
         <>
-          <TBtn icon={MousePointer2} label="选择" disabled />
-          <TBtn icon={Plus} label="加选" disabled title="未实现：多边形手工拆分未接入" />
-          <TBtn icon={Layers} label="合并选区" disabled title="未实现：手工拆分未接入" />
-          <TBtn icon={Lasso} label="套索" disabled title="未实现：手工拆分未接入" />
+          <TBtn icon={Plus} label="蒙版拆分" disabled={!canEditLayers} onClick={openLayerEditor} title={canEditLayers ? '展开手工图层编辑（蒙版加减选、拆为新层）' : '请先完成分层或导入 PSD'} />
+          <TBtn icon={Layers} label="合并图层" disabled={!canEditLayers} onClick={openLayerEditor} title={canEditLayers ? '展开手工图层编辑（向下合并相邻层）' : '请先完成分层或导入 PSD'} />
+          <TBtn icon={Lasso} label="颜色修补" disabled={!canEditLayers} onClick={openLayerEditor} title={canEditLayers ? '展开手工图层编辑（画笔颜色修补）' : '请先完成分层或导入 PSD'} />
           <Div />
           <button
             onClick={() => void runSegmentation()}
@@ -114,27 +121,24 @@ export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, 
       )}
       {mode === 'modeling' && (
         <>
-          <TBtn icon={MousePointer2} label="选择" disabled />
-          <TBtn icon={Crop} label="编辑网格顶点" disabled title="未实现：手工网格编辑未接入" />
-          <TBtn icon={Move} label="加形变器" disabled title="未实现：手工变形器编辑未接入" />
+          <TBtn icon={Crop} label="编辑网格顶点" disabled={!canEditRig} onClick={openRigEditor} title={canEditRig ? '展开底部手工建模编辑器修改网格顶点' : '请先构建或选择模型'} />
+          <TBtn icon={Move} label="变形器编辑" disabled={!canEditRig} onClick={openRigEditor} title={canEditRig ? '展开底部手工建模编辑器调整变形器层级与关键形状' : '请先构建或选择模型'} />
           <Div />
           <TBtn icon={Box} label="自动绑定" onClick={onOpenExport} title="自动绑定入口 = 打开「导出与交付」对话框，构建模型包（唯一启动按钮在导出面板内）" active />
         </>
       )}
       {mode === 'animation' && (
         <>
-          <TBtn icon={MousePointer2} label="选择" disabled />
-          <TBtn icon={KeyRound} label="添加关键帧" disabled title="未实现：关键帧编辑未接入" />
-          <TBtn icon={KeyRound} label="删除关键帧" disabled title="未实现：关键帧编辑未接入" />
-          <TBtn icon={Film} label="插值" disabled title="未实现：时间轴插值未接入" />
+          <TBtn icon={KeyRound} label="关键帧" onClick={focusTimeline} title="定位到下方时间轴添加/编辑关键帧" />
+          <TBtn icon={Film} label="插值与导出" onClick={focusTimeline} title="定位到下方时间轴调整入段插值并导出 motion3.json" />
           <Div />
           <TBtn
             icon={Film}
             label="播放动作"
-            onClick={() => rt.playMotion(rt.motionGroups[Math.floor(Math.random() * rt.motionGroups.length)])}
-            disabled={rt.motionGroups.length === 0}
-            title={rt.motionGroups.length ? '播放模型动作库里的一个动作组' : '当前模型没有自带动作文件'}
-            active={rt.motionGroups.length > 0}
+            onClick={() => preferredMotion && rt.playMotion(preferredMotion)}
+            disabled={!preferredMotion}
+            title={preferredMotion ? `播放动作组「${preferredMotion}」` : '当前模型没有自带动作文件'}
+            active={!!preferredMotion}
           />
         </>
       )}

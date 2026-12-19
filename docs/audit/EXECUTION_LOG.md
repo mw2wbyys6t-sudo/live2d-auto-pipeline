@@ -1,5 +1,69 @@
 # 审计执行日志
 
+## 2026-12-19 · Round 8 全栈运行实测、交互连通与缺陷修复（分支 `dev/20261219`）
+
+- 触发需求：对软件进行真实构建、端到端工作流与浏览器交互测试，排查并修复发现的问题。
+- 新增修复：
+  1. **`web/package-lock.json`**：将 5 条 `https://registry.npmmirror.com/` 替换为 `https://registry.npmjs.org/`，解除 `npm ci` `EALLOWREMOTE` 阻断。
+  2. **`web/components/workbench/MenuBar.tsx`**：将顶栏 `overflow-x-auto` 改为 `overflow-visible`（根除全部下拉菜单被 CSS 裁剪为 30px 高的缺陷），并将下拉菜单背景改为不透明 `bg-white`。
+  3. **`web/components/workbench/Toolbar.tsx` / `DockRight.tsx` / `BottomBar.tsx` / `ArtworkEditor.tsx` / `GenerateStage.tsx` / `LayersStage.tsx` / `layer-edit-editor.tsx` / `animation-editor.tsx`**：
+     - 将原本置灰/过期的工具栏与右栏按钮接到真实编辑器（`pygmalion:open-artwork-editor`、`pygmalion:open-layer-editor`、`pygmalion:open-rig-editor`、`pygmalion:focus-animation-editor`），动作播放改为确定性优先选择非 `idle` 动作组。
+     - `BottomBar` 建模区支持展开/收起高度（`168px` ↔ `420px`）；`ArtworkEditor` 支持 `initialTool` 且保持 key 稳定避免切工具丢笔触；`ArtworkEditor`/`layer-edit-editor` 保存逻辑安全解析非 JSON 错误体并显示 disabled 原因；`animation-editor` 修复曲线缺失空指针与浅色主题下拉对比度。
+  4. **`web/lib/live2d-player.ts` / `web/components/workbench/panels/ManualParams.tsx`**：`setParameters(..., holdSeconds <= 0)` 立即删除 `externalHold`；复位时传 `0`。
+  5. **`core/segment_engine/layer_manifest.py`**：修复四肢链全部段均在场时仍误报「只拆出部分段」的告警缺陷（仅在 `len(present) < len(chain)` 时告警）。
+  6. **`core/segment_engine/composer.py`**：在 `synthesize_limb_joint_caps` 之后如实记录 `joint["post_cap_overlap_px"]`（不篡改严格切缝 `status`）。
+  7. **`core/segment_engine/test_segment_custom.py`**：新增 `test_manifest_complete_limb_chain_no_partial_warning`。
+- 实测结果与退出码：
+  - `bash run_all_tests.sh`（Linux x86_64，`.venv-verify/` Python 3.12.16，Node v22.23.5，Go `GOTOOLCHAIN=auto`）→ 退出码 **`0`**：
+    - Python：**`79 passed, 4 subtests passed`** (4.61s)
+    - Web 安全门：**`4/4 passed`**
+    - Go：`live2d-api`、`live2d-api/config`、`live2d-api/handlers`、`live2d-api/services` **全部 `ok`**
+  - `go build`（`api/`）→ 退出码 **`0`**。
+  - `npx tsc --noEmit --incremental false && npm run build`（Next.js `16.4.6` Turbopack，20 静态页面）→ 退出码 **`0`**。
+  - `core.workflow --input docs/assets/demo_input.png --live2d-export --json` → 退出码 **`0`**（复跑 `wf_e2e_v2`：`PARTIAL WARNINGS: []`，`arm_L`/`arm_R` `post_cap_overlap_px = 734 / 303`，`bindings_path` 存在，`9` 组动作，PSD `42` 层 `success=True`，`completion_info_count = 4`）。
+  - Live Go API（`:8080`）+ FastAPI（`TestClient`）冒烟：`/api/health`、`/api/info`（`backend`/`capabilities`）、`/api/projects`、`POST /api/segment`（`kmeans` 200，`semantic` 缺自研模型硬阻断 422）、路径穿越拦截 400、`GET/POST /api/rig-editor` 与 `POST /api/rig-editor/recompile`（`274,624` B `.moc3`、`43` 网格、`27` 变形器、`46` 参数）均通过。
+  - Playwright Chromium（`:3000` + `:8080`）：10 条页面路由全部 HTTP `200`；`menubar_file_dropdown_unclipped`、`export_dialog_open`、`animation_focus_and_track`、`layers_mode_controls`、`debug_real_inspect`、`live_model_loaded`、`overlay_and_motion_wave`、`toolbar_expands_rig_panel`、`rig_editor_loads_real_model`、`rig_editor_recompiles_moc3` 全部通过，**`CONSOLE ERRORS: 0`、`PAGE ERRORS: 0`、`FAILED REQUESTS: 0`**。
+- 分级与未验证边界：`AUD-004`（`_inpaint_pix2gestalt` 权重推理未接入）、`AUD-006`（Python 降级后端缺 31 条 Go 专属 CRUD 路由）、以及 Windows `live2d-py` 官方 Cubism Core 5.0.0 运行时（`runtime_ready=False`）仍保持 **B/C/D**。
+
+## 2026-12-19 · Round 7 集成进软件与核心/前后端已知重大缺陷修复（分支 `dev/20261219`）
+
+- 触发需求：将 Round 1–6 实现的分层/绑定/动作/物理/重编译链路完整接入软件端，并排查修复 Go API、Python 核心、Web 播放器/编辑器、测试入口与 CI 中的已知重大问题。
+- 核心改动（共 27 文件 + 审计文档，未提交）：
+  1. **Go API / 桥接（P0 编译缺陷修复）**：
+     - `api/handlers/handlers.go`：修复 `RegisterRigRoutes` 引用不存在字段 `h.cfg.Python.Executable` → `h.cfg.Python.PythonPath`（P0 无法编译）；在 `GetAPIInfo` 增加 `backend: "go"` 与 10 项 `capabilities` 矩阵。
+     - `api/services/rig_editor.go`：补齐 `PYTHONIOENCODING=utf-8`、`PYTHONPATH`、`configurePythonProcess`/`killPythonProcess`（返回 `os.ErrProcessDone`），并将失败stderr收敛为单行 200 字符摘要。
+     - `api/services/python_bridge.go`：`bridgeSegmentScript` 透传 `psd_error`/`quality_ready`/`manual_required`/`derived_parts`/`geometry_quality`；`CreatePSDPlan` 与 `ExportEditedPSD` 失败时调用 `removeEmptyDir`（移除未用 `files`）；`bridgeImportPSDScript` 计数并返回 `skipped_count`/`skipped_layers`；`runInlinePythonTimeout` 补齐 `LIVE2D_PROJECT_ROOT`/`LIVE2D_SETTINGS_FILE`/`HF_HOME`/`HUGGINGFACE_HUB_CACHE`/`TRANSFORMERS_CACHE`/`LIVE2D_MODELS_DIR`。
+     - `api_server.py`：`get_api_info` 同步声明 `backend: "python"` 与同名 10 项 `capabilities`（均为 `False`，AUD-006）。
+  2. **Python 核心 / 质量门 / 打包 / 启动最低版本**：
+     - `core/segment_engine/layer_manifest.py`：`LayerEntry` 新增并透传 `completion_info`（AUD-004）。
+     - `core/segment_engine/layer_quality.py`：`assess_geometry` 新增非 amodal 包含重叠与局部重叠检测、豁免 `synthesized_overlay_sources`、校核肘部 `_overlap_bbox_error`、空 `paths` 仍检查 `joint_overlap_evidence`，输出 `unverified_checks` 与非阻断 `diagnostic_checks`（AUD-005）。
+     - `core/workflow.py`：单次运行复用 `timestamp`、透传 `bindings_path`/`motion_files` 至 `steps.rigging`、汇总 `amodal_completed_count`/`completion_info_count`。
+     - `start.py` / `install.py`：统一 `PYTHON_MIN=(3,11)`、`NODE_MIN=(20,9)`、`GO_MIN=(1,26)`（AUD-009）。
+     - `scripts/build_desktop_bundle.py`：`SMOKE_REQUIRED` 补入 `live2d_builder.exporter.bindings_recompile` 与 `py_moc3`。
+  3. **Web 播放器 / 手工建模编辑器 / 工作台 UI**：
+     - `web/lib/live2d-bindings.ts`：`blendScalar` 增加 `baseValue` 缺省回退、`sampleWarpGrid` 非法尺寸守卫并导出 `sampleWarpGridOutside`、`applyDeformerChain` 增加 `seen` 环检测。
+     - `web/lib/live2d-physics.ts`：`PhysicsEngine.reset()` 清理 `previousInputs` 与 `currentInputs`。
+     - `web/lib/live2d-player.ts`：引入 `WRAP_MODES.CLAMP`、更新 `DEFORMER_PARENT_FALLBACK` 至 `BodyRotationZ`/`HeadRotationZ`/`ArmRotation_*`/`ForearmRotation_*`/`LegRotation_*`/`LegLowerRotation_*`/`SkirtHemSway`、`loadBindingsModel` 全 `await` 后检查 `generation`、空 `Textures` 兜底显式抛错、越界 `spec.texture` 告警、`drawBindingsOverlay` 补齐 `rotation` 父链边、`clearParameterHolds` 重置物理、`startIdleMotion` 不再回退循环非 `idle` 动作、`loadRuntimeAssets` 支持绝对 URL 与按索引有序写入、`updateMotion` 切动作时缺失旧参数向默认值淡出、`physicsListeners` 与 `updateArtMeshes` 钳制参数与 `alpha` 至合法区间（AUD-012）。
+     - `web/components/rig-editor-preview.tsx`：拆分清单/图集加载 effect 与 `params` 渲染 effect（根除每 500ms 轮询重拉图集的性能缺陷），三角裁剪外扩 `0.45px` 缓解白缝。
+     - `web/components/rig-editor-panel.tsx`：切换模型源重置编辑状态、SVG 拖拽改用 `pointerdown`→`pointerup` 单步撤销快照、补齐 rotation 缺失键形守卫、新增 warp 关键形状选择器避免覆盖全部 `d.grids`。
+     - `web/components/workbench/panels/ParamsPanel.tsx`（剥离 `?v=...` 匹配下拉）、`DebugPanel.tsx`（复位改用有限 hold `0` 避免 `Infinity` 永久锁死）、`ParameterSlider.tsx`（`range===0` 防 `step=0`）、`DockLeft.tsx`（更新过时建模说明）、`api-client.ts`/`workbench-context.tsx`/`LayersPanel.tsx`（接入并展示 `quality_ready`/`manual_required`/`derived_parts`/`geometry_quality`）。
+  4. **统一测试入口与 CI（AUD-007）**：
+     - `run_all_tests.sh` 接入 Python `pytest`、Web 测试与 Go 测试并杜绝 `--skip-go` 零测试假成功；`.github/workflows/ci.yml` 增加非 GPU `pytest` 与 `npm test`；`web/package.json` 增加 `test` 脚本；`web/lib/paint-editor.test.mjs` 缺少硬编码 PNG 时回退生成临时 128×128 fixture。
+- 实测结果与退出码（Linux x86_64，`.venv-verify/` Python 3.12.16，Node v22.23.5，Go 1.24.3，Chromium 1255）：
+  - `pytest`（含 `core/segment_engine/test_segment_custom.py` 新增 5 项回归）→ 退出码 `0`（**`78 passed, 4 subtests passed`** in 4.05s）。
+  - `.venv-verify/bin/python -B tools/score_layering.py --selftest` → 退出码 `0`（**9/9 通过**）。
+  - `.venv-verify/bin/python -B -m py_compile api_server.py core/workflow.py core/segment_engine/layer_manifest.py core/segment_engine/layer_quality.py start.py install.py scripts/build_desktop_bundle.py` → 退出码 `0`。
+  - `gofmt -l api/handlers/handlers.go api/services/rig_editor.go api/services/python_bridge.go` → 退出码 `0`（无差异；`rig_editor.go` 末尾 `os.ErrProcessDone` 微调后复验）。
+  - `bash -n run_all_tests.sh && bash run_all_tests.sh --skip-go` → 退出码 `0`（Python **`78 passed, 4 subtests passed`**，Web 安全门 **`4/4 passed`**，明确提示缺 `web/node_modules` 未跑 TS/UI 单测）。
+  - Node `stripTypeScriptTypes` 语法校验 `live2d-bindings.ts` / `live2d-physics.ts` / `live2d-player.ts` → 全部 OK；独立运行时断言检查（`blendScalar` 稀疏回退、`sampleWarpGrid` 非法尺寸、`sampleWarpGridOutside` 导出、`applyDeformerChain` 环检测、`PhysicsEngine.reset` 清空 `previousInputs`/`currentInputs`）→ **`5/5 passed`**，退出码 `0`。
+  - `CHROME_PATH=/opt/ms-playwright/chromium-1255/chrome-linux64/chrome node web/lib/paint-editor.test.mjs` → 退出码 `0`（**`{"pass":true,"input":[128,128],"output":[64,64],"checks":12}`**）。
+  - Python `api_server.get_api_info()` → 退出码 `0`（`backend="python"`，10 项 `capabilities` 与 Go 键集一致且均为 `False`）。
+  - `git diff --check` → 退出码 `0`（修正 `test_segment_custom.py` 末尾空行后复验）。
+- 分级与未验证边界（诚实标注）：
+  - **A**：`AUD-009`（版本常量一致且单测通过）、Python 核心契约/质量门/selftest、`paint-editor` Chromium 回读、`live2d-bindings`/`live2d-physics` 5 项 Node 运行时断言。
+  - **B**：Go API（含 P0 `handlers.go` 编译修复，本机 Go `1.24.3` < `api/go.mod` `1.26.0`，未运行 `go build`/`go test`）、Web `tsc`/`next build` 与 Pixi/Workbench 实时全栈交互（本机缺 `web/node_modules`）、`AUD-005`/`AUD-007`/`AUD-010`/`AUD-012` 宿主端验收。
+  - **C/D**：`AUD-006`（Python 降级后端仅声明能力矩阵，缺 31 条 Go 专属 CRUD 路由）、`AUD-004`（`_inpaint_pix2gestalt` 权重推理未接入）、Windows `live2d-py` 官方 Cubism Core 5.0.0 运行时（`runtime_ready=False`）。
+
 ## 2026-12-19 · Round 6 消除前臂中段多余假关节（分支 `dev/20261219`）
 
 - 触发问题：用户指出手臂多出一个本不应该可活动的关节。经标尺与放大图（`diag_arm_ruler.png`、`diag_arm_bend_v8.png`）定位：短袖遮住上臂肩头后，`split_limb_segments` 按裸露高度 `50%` 硬切导致切缝与 `ForearmRotation_*` 落到 **`y = 560`**（前臂中段），而真实肘部位于 `y ≈ 495–505`；同时斜向小臂包围盒均值把 `ForearmRotation_R` 横向拉偏至 `x=277`。

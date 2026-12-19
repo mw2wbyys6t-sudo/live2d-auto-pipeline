@@ -17,23 +17,36 @@ export default function RigEditorPanel() {
  const [key,setKey]=useState(0);
  const [keyIndex,setKeyIndex]=useState(-1);
  const [control,setControl]=useState(0);
+ const [warpKeyIndex,setWarpKeyIndex]=useState(0);
  const [busy,setBusy]=useState(false);
  const [error,setError]=useState('');
  const [dirty,setDirty]=useState(false);
  const [recompiled,setRecompiled]=useState<RigRecompileResult|null>(null);
+ const dragStartRef=useRef<BindingsDocument|null>(null);
  const doc=history?.present;
  const mesh=doc?.meshes.find(m=>m.id===meshID);
  const deformer=doc?.deformers.find(d=>d.id===deformerID);
  const selectedVertices=keyIndex>=0?mesh?.keyforms?.vertices[keyIndex]:mesh?.vertices;
- useEffect(()=>{const url=rt.modelUrl?.split('?')[0]||'';if(url && !url.startsWith('/output/rig-editor/'))sourceRef.current=url;},[rt.modelUrl]);
+ useEffect(()=>{
+  const url=rt.modelUrl?.split('?')[0]||'';
+  if(url && !url.startsWith('/output/rig-editor/')){
+   if(sourceRef.current && sourceRef.current!==url){
+    setSaved(null);setHistory(null);setDirty(false);setRecompiled(null);setError('');setMeshID('');setDeformerID('');setKeyIndex(-1);setVertex(0);setControl(0);setWarpKeyIndex(0);
+   }
+   sourceRef.current=url;
+  }
+ },[rt.modelUrl]);
  const attempt=(fn:()=>void)=>{try{setError('');fn();}catch(e){setError(e instanceof Error?e.message:'编辑失败');}};
  const commit=(next:BindingsDocument)=>{setHistory(h=>h?historyPush(h,next):h);setDirty(true);};
+ const replacePresent=(next:BindingsDocument)=>{setHistory(h=>h?{...h,present:next}:h);setDirty(true);};
  const mutate=(fn:(next:BindingsDocument)=>void)=>{if(!doc)return;attempt(()=>{const next=structuredClone(doc);fn(next);commit(next);});};
- const load=async()=>{setBusy(true);setError('');setRecompiled(null);try{let source=sourceRef.current;const selected=rt.modelUrl?.split('?')[0]||'';if(selected.startsWith('/output/rig-editor/')){const response=await fetch(selected);if(!response.ok)throw Error('手工版本清单读取失败');const manifest=await response.json();source=manifest.RigEditor?.source||source;}const state=await rigEditorRequest(source);sourceRef.current=state.source_url;setSaved(state);setHistory({past:[],present:state.document,future:[]});setMeshID(state.document.meshes[0]?.id||'');setDeformerID(state.document.deformers[0]?.id||'');setParameter(state.document.parameters[0]?.id||'');setKeyIndex(-1);setVertex(0);setDirty(false);}catch(e){setError(e instanceof Error?e.message:'加载失败');}finally{setBusy(false);}};
+ const load=async()=>{setBusy(true);setError('');setRecompiled(null);try{let source=sourceRef.current;const selected=rt.modelUrl?.split('?')[0]||'';if(selected.startsWith('/output/rig-editor/')){const response=await fetch(selected);if(!response.ok)throw Error('手工版本清单读取失败');const manifest=await response.json();source=manifest.RigEditor?.source||source;}const state=await rigEditorRequest(source);sourceRef.current=state.source_url;setSaved(state);setHistory({past:[],present:state.document,future:[]});setMeshID(state.document.meshes[0]?.id||'');setDeformerID(state.document.deformers[0]?.id||'');setParameter(state.document.parameters[0]?.id||'');setKeyIndex(-1);setVertex(0);setControl(0);setWarpKeyIndex(0);setDirty(false);}catch(e){setError(e instanceof Error?e.message:'加载失败');}finally{setBusy(false);}};
  const save=async()=>{if(!doc || !saved)return;setBusy(true);setError('');setRecompiled(null);try{const state=await rigEditorRequest(saved.source_url,doc);setSaved(state);setDirty(false);rt.setManualModelUrl(state.model_url);}catch(e){setError(e instanceof Error?e.message:'保存失败');}finally{setBusy(false);}};
  const recompile=async()=>{if(!saved?.source_url)return;setBusy(true);setError('');try{let src=saved.source_url;if(dirty && doc){const st=await rigEditorRequest(src,doc);setSaved(st);setDirty(false);rt.setManualModelUrl(st.model_url);src=st.source_url;}const result=await rigEditorRecompile(src);setRecompiled(result);rt.setManualModelUrl(`${result.model_url}?v=${Date.now()}`);}catch(e){setError(e instanceof Error?e.message:'.moc3 重编译失败');}finally{setBusy(false);}};
  const number=(label:string,value:number,onChange:(value:number)=>void)=><label className="block">{label}<input aria-label={label} className="field" type="number" step="0.1" value={value} onChange={e=>{if(e.target.value!=='' && Number.isFinite(e.target.valueAsNumber))attempt(()=>onChange(e.target.valueAsNumber));}} /></label>;
  const changeVertex=(axis:0|1,value:number)=>{if(!doc || !mesh || !selectedVertices)return;if(keyIndex<0){commit(editVertex(doc,meshID,vertex,axis===0?value:selectedVertices[vertex*2],axis===1?value:selectedVertices[vertex*2+1]));}else mutate(next=>{next.meshes.find(m=>m.id===meshID)!.keyforms!.vertices[keyIndex][vertex*2+axis]=value;});};
+ const activeWarpGrid=deformer && deformer.type==='warp'?(deformer.grids[warpKeyIndex]??deformer.grids[0]):undefined;
+ const finishDrag=()=>{if(dragStartRef.current && doc){const before=dragStartRef.current;dragStartRef.current=null;setHistory(h=>h?historyPush({...h,present:before},h.present):h);}};
  return <section className="space-y-2 text-xs" aria-label="手工建模编辑器">
   <h3 className="section-label">手工网格与变形器</h3>
   <p>编辑保存在独立模型版本。保存后应用到当前预览，自动绑定不覆盖此版本，可一键重新编译为 .moc3。</p>
@@ -48,24 +61,25 @@ export default function RigEditorPanel() {
    <label className="block">编辑形状<select className="field" value={keyIndex} onChange={e=>setKeyIndex(Number(e.target.value))}><option value={-1}>基础形状</option>{mesh.keyforms?.vertices.map((_,i)=><option key={i} value={i}>已有关键形状 {i}</option>)}</select></label>
    <label className="block">顶点<select aria-label="顶点" className="field" value={vertex} onChange={e=>setVertex(Number(e.target.value))}>{Array.from({length:mesh.vertices.length/2},(_,i)=><option key={i} value={i}>{i}</option>)}</select></label>
    {number('顶点 X',selectedVertices?.[vertex*2]??0,v=>changeVertex(0,v))}{number('顶点 Y',selectedVertices?.[vertex*2+1]??0,v=>changeVertex(1,v))}
-   <svg className="w-full border bg-white" viewBox={`0 0 ${doc.canvas.width} ${doc.canvas.height}`} aria-label="网格顶点编辑" style={{touchAction:'none'}} onPointerMove={e=>{if(!(e.buttons&1) || !selectedVertices)return;const point=e.currentTarget.createSVGPoint();point.x=e.clientX;point.y=e.clientY;const matrix=e.currentTarget.getScreenCTM();if(!matrix)return;const p=point.matrixTransform(matrix.inverse());if(keyIndex<0)commit(editVertex(doc,meshID,vertex,p.x,p.y));else mutate(next=>{const v=next.meshes.find(m=>m.id===meshID)!.keyforms!.vertices[keyIndex];v[vertex*2]=p.x;v[vertex*2+1]=p.y;});}}>
+   <svg className="w-full border bg-white" viewBox={`0 0 ${doc.canvas.width} ${doc.canvas.height}`} aria-label="网格顶点编辑" style={{touchAction:'none'}} onPointerUp={finishDrag} onPointerCancel={finishDrag} onPointerMove={e=>{if(!(e.buttons&1) || !selectedVertices || !dragStartRef.current)return;const point=e.currentTarget.createSVGPoint();point.x=e.clientX;point.y=e.clientY;const matrix=e.currentTarget.getScreenCTM();if(!matrix)return;const p=point.matrixTransform(matrix.inverse());if(keyIndex<0)replacePresent(editVertex(doc,meshID,vertex,p.x,p.y));else attempt(()=>{const next=structuredClone(doc);const v=next.meshes.find(m=>m.id===meshID)!.keyforms!.vertices[keyIndex];v[vertex*2]=p.x;v[vertex*2+1]=p.y;replacePresent(next);});}}>
     {Array.from({length:mesh.indices.length/3},(_,i)=>{const ids=mesh.indices.slice(i*3,i*3+3);return <polygon key={i} points={ids.map(j=>`${selectedVertices?.[j*2]},${selectedVertices?.[j*2+1]}`).join(' ')} fill="none" stroke="#64748b" strokeWidth={doc.canvas.width/800}/>;})}
-    {Array.from({length:mesh.vertices.length/2},(_,i)=><circle key={i} cx={selectedVertices?.[i*2]} cy={selectedVertices?.[i*2+1]} r={doc.canvas.width/100} fill={vertex===i?'#e11d48':'#2563eb'} onPointerDown={e=>{setVertex(i);e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);}}/>)}
+    {Array.from({length:mesh.vertices.length/2},(_,i)=><circle key={i} cx={selectedVertices?.[i*2]} cy={selectedVertices?.[i*2+1]} r={doc.canvas.width/100} fill={vertex===i?'#e11d48':'#2563eb'} onPointerDown={e=>{dragStartRef.current=doc;setVertex(i);e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);}}/>)}
    </svg>
    <label className="block">关键形状参数<select className="field" value={parameter} onChange={e=>setParameter(e.target.value)}>{doc.parameters.map(p=><option key={p.id}>{p.id}</option>)}</select></label>
    {number('键值',key,setKey)}<button onClick={()=>attempt(()=>{if(selectedVertices)commit(saveKeyShape(doc,meshID,parameter,key,selectedVertices));})}>将当前形状存为参数键</button>
    <label className="block">所属变形器<select className="field" value={mesh.deformer} onChange={e=>mutate(next=>{next.meshes.find(m=>m.id===meshID)!.deformer=e.target.value;})}><option value="">根级</option>{doc.deformers.map(d=><option key={d.id}>{d.id}</option>)}</select></label>
-   <div className="flex gap-2">{(['rotation','warp'] as const).map(type=><button key={type} onClick={()=>mutate(next=>{const id=`manual_${type}_${Date.now()}`;const w=doc.canvas.width,h=doc.canvas.height;next.deformers.push(type==='rotation'?{id,type,parent:'',axes:[],keyforms:[{angle:0,origin:[w/2,h/2],scale:1}]}:{id,type,parent:'',rows:1,cols:1,rest:[0,0,w,h],axes:[],grids:[[0,0,w,0,0,h,w,h]]});next.meshes.find(m=>m.id===meshID)!.deformer=id;setDeformerID(id);setControl(0);setKeyIndex(-1);})}>添加 {type}</button>)}</div>
-   <select aria-label="变形器" className="field" value={deformerID} onChange={e=>{setDeformerID(e.target.value);setControl(0);}}><option value="">选择变形器</option>{doc.deformers.map(d=><option key={d.id}>{d.id}</option>)}</select>
+   <div className="flex gap-2">{(['rotation','warp'] as const).map(type=><button key={type} onClick={()=>mutate(next=>{const id=`manual_${type}_${Date.now()}`;const w=doc.canvas.width,h=doc.canvas.height;next.deformers.push(type==='rotation'?{id,type,parent:'',axes:[],keyforms:[{angle:0,origin:[w/2,h/2],scale:1}]}:{id,type,parent:'',rows:1,cols:1,rest:[0,0,w,h],axes:[],grids:[[0,0,w,0,0,h,w,h]]});next.meshes.find(m=>m.id===meshID)!.deformer=id;setDeformerID(id);setControl(0);setWarpKeyIndex(0);setKeyIndex(-1);})}>添加 {type}</button>)}</div>
+   <select aria-label="变形器" className="field" value={deformerID} onChange={e=>{setDeformerID(e.target.value);setControl(0);setWarpKeyIndex(0);}}><option value="">选择变形器</option>{doc.deformers.map(d=><option key={d.id}>{d.id}</option>)}</select>
    {deformer&&<>
     <label className="block">父级<select className="field" value={deformer.parent} onChange={e=>attempt(()=>commit(setParent(doc,deformerID,e.target.value)))}><option value="">根级</option>{doc.deformers.filter(d=>d.id!==deformerID).map(d=><option key={d.id}>{d.id}</option>)}</select></label>
     <button onClick={()=>{commit(removeDeformer(doc,deformerID));setDeformerID('');}}>删除变形器并提升子级</button>
     {deformer.type==='rotation'?<>
      <label className="block">变形器关键形状<select className="field" value={control} onChange={e=>setControl(Number(e.target.value))}>{deformer.keyforms.map((_,i)=><option key={i} value={i}>{i}</option>)}</select></label>
-     {(['中心 X','中心 Y','角度','缩放'] as const).map((label,i)=>number(label,i<2?deformer.keyforms[control]?.origin[i]??0:i===2?deformer.keyforms[control]?.angle??0:deformer.keyforms[control]?.scale??1,value=>mutate(next=>{const d=next.deformers.find(d=>d.id===deformerID)!;if(d.type!=='rotation')return;const k=d.keyforms[control];if(i<2)k.origin[i]=value;else if(i===2)k.angle=value;else{if(value<=0)throw Error('缩放必须大于零');k.scale=value;}})))}
+     {(['中心 X','中心 Y','角度','缩放'] as const).map((label,i)=>number(label,i<2?deformer.keyforms[control]?.origin[i]??0:i===2?deformer.keyforms[control]?.angle??0:deformer.keyforms[control]?.scale??1,value=>mutate(next=>{const d=next.deformers.find(d=>d.id===deformerID)!;if(d.type!=='rotation')return;const k=d.keyforms[control];if(!k)return;if(i<2)k.origin[i]=value;else if(i===2)k.angle=value;else{if(value<=0)throw Error('缩放必须大于零');k.scale=value;}})))}
     </>:<>
-     <label className="block">控制点<select className="field" value={control} onChange={e=>setControl(Number(e.target.value))}>{Array.from({length:deformer.grids[0].length/2},(_,i)=><option key={i} value={i}>{i}</option>)}</select></label>
-     {[0,1].map(axis=>number(`控制点 ${axis?'Y':'X'}`,deformer.grids[0][control*2+axis]??0,value=>mutate(next=>{const d=next.deformers.find(d=>d.id===deformerID)!;if(d.type!=='rotation')for(const grid of d.grids)grid[control*2+axis]=value;})))}
+     <label className="block">网格关键形状<select className="field" value={warpKeyIndex} onChange={e=>setWarpKeyIndex(Number(e.target.value))}>{deformer.grids.map((_,i)=><option key={i} value={i}>{i}</option>)}</select></label>
+     <label className="block">控制点<select className="field" value={control} onChange={e=>setControl(Number(e.target.value))}>{Array.from({length:(activeWarpGrid?.length??0)/2},(_,i)=><option key={i} value={i}>{i}</option>)}</select></label>
+     {[0,1].map(axis=>number(`控制点 ${axis?'Y':'X'}`,activeWarpGrid?.[control*2+axis]??0,value=>mutate(next=>{const d=next.deformers.find(d=>d.id===deformerID)!;if(d.type==='rotation')return;const grid=d.grids[warpKeyIndex]??d.grids[0];if(!grid)return;grid[control*2+axis]=value;})))}
      {[0,1].map(axis=>number(`变形器中心 ${axis?'Y':'X'}`,(deformer.rest[axis]+deformer.rest[axis+2])/2,value=>mutate(next=>{const d=next.deformers.find(d=>d.id===deformerID)!;if(d.type==='rotation')return;const delta=value-(d.rest[axis]+d.rest[axis+2])/2;d.rest[axis]+=delta;d.rest[axis+2]+=delta;d.grids.forEach(g=>{for(let i=axis;i<g.length;i+=2)g[i]+=delta;});})))}
     </>}
    </>}

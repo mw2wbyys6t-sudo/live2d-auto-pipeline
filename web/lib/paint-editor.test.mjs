@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -8,7 +8,11 @@ const root = resolve(import.meta.dirname, '../..');
 const out = resolve(root, 'output/paint-editor-acceptance');
 mkdirSync(out, { recursive: true });
 const code = stripTypeScriptTypes(readFileSync(resolve(import.meta.dirname, 'paint-editor.ts'), 'utf8')).replace(/export /g, '');
-const source = resolve(root, 'output/character_1794663348.png');
+let source = resolve(root, 'output/character_1794663348.png');
+if (!existsSync(source)) {
+  source = resolve(out, 'fixture.png');
+  execFileSync('python3', ['-c', `from PIL import Image; Image.new("RGBA",(128,128),(120,160,220,255)).save(${JSON.stringify(source)})`]);
+}
 const image = readFileSync(source).toString('base64');
 const html = `<!doctype html><body><pre id="result">pending</pre><script>${code}
 (async () => {

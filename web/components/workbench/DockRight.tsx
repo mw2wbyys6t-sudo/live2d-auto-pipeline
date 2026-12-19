@@ -90,16 +90,17 @@ export default function DockRight({ mode, viewMode, onOpenExport, className = ''
           {pro && (
             <>
               <Grp title="手工拆分">
-                <div className="grid grid-cols-2 gap-1">
-                  <button disabled className="btn-ghost cursor-not-allowed py-1.5 opacity-50" title="未实现：多边形拆分未接入">拆分（多边形）</button>
-                  <button disabled className="btn-ghost cursor-not-allowed py-1.5 opacity-50" title="未实现：选区合并未接入">合并选区</button>
-                  <button disabled className="btn-ghost col-span-2 cursor-not-allowed py-1.5 opacity-50" title="未实现：羽化处理未接入">羽化</button>
-                </div>
-                <p className="mt-1.5 text-[10px] leading-relaxed text-haze-600">在画布上方打开手工图层编辑，使用蒙版拆分、相邻图层合并或画笔修补。</p>
+                <button
+                  onClick={() => window.dispatchEvent(new CustomEvent('pygmalion:open-layer-editor'))}
+                  disabled={!current?.layersDir || layers.length === 0}
+                  className="btn-ghost w-full py-1.5 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  打开手工图层编辑
+                </button>
+                <p className="mt-1.5 text-[10px] leading-relaxed text-haze-600">使用蒙版加减选拆分为新层、向下合并相邻层、重命名或颜色修补。</p>
               </Grp>
               <Grp title="遮挡补全">
-                <button disabled className="btn-ghost w-full cursor-not-allowed py-1.5 opacity-50" title="未实现：遮挡补全未接入">补全被遮部分</button>
-                <p className="mt-1.5 text-[10px] leading-relaxed text-haze-600">遮挡补全未接入：分层结果中被遮挡区域为原图裁切或留空。</p>
+                <p className="text-[10px] leading-relaxed text-haze-600">语义分层自动执行经典补全（Telea / Laplace）并记录 boundary_rgb_mae；学习式权重推理（pix2gestalt）暂未接入。</p>
               </Grp>
             </>
           )}
@@ -126,7 +127,14 @@ export default function DockRight({ mode, viewMode, onOpenExport, className = ''
           {pro && (
             <>
               <Grp title="建模工具">
-                <p className="text-xs">请在手动参数区域打开建模编辑器。保存后请检查模型变形效果。</p>
+                <button
+                  onClick={() => window.dispatchEvent(new CustomEvent('pygmalion:open-rig-editor'))}
+                  disabled={!rt.modelUrl}
+                  className="btn-ghost w-full py-1.5 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  展开手工建模面板
+                </button>
+                <p className="mt-1.5 text-[10px] leading-relaxed text-haze-600">可编辑网格顶点、变形器层级与关键形状并重编译 .moc3。</p>
               </Grp>
               <Grp title="检查">
                 <p className="text-[10px] leading-relaxed text-haze-600">

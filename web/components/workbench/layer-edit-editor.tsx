@@ -79,7 +79,10 @@ export default function LayerEditEditor({ layers, dir, width, height }: { layers
       });
       const base = (window as unknown as {__LIVE2D_API_URL__?:string}).__LIVE2D_API_URL__ || '';
       const response = await fetch(`${base}/api/layers/manual`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({layers_dir:dir,canvas_width:width,canvas_height:height,note,layers:output})});
-      const result = await response.json(); if (!response.ok) throw new Error(result.message || '保存失败');
+      const text = await response.text();
+      let result: { data?: { layers_dir?: string; index?: unknown }; message?: string; error?: string; detail?: string } = {};
+      try { result = text ? JSON.parse(text) : {}; } catch { /* non-JSON error body */ }
+      if (!response.ok || !result.data?.layers_dir) throw new Error(result.message || result.error || result.detail || `保存失败（HTTP ${response.status}）`);
       window.dispatchEvent(new CustomEvent('manual-layers-saved', {detail:{sourceDir:dir,layersDir:result.data.layers_dir,index:result.data.index}}));
       setDirty(false); setMessage(`已保存 ${output.length} 层到 ${result.data.layers_dir}`);
     } catch (error) { setMessage(error instanceof Error ? error.message : '保存失败'); }
@@ -90,7 +93,7 @@ export default function LayerEditEditor({ layers, dir, width, height }: { layers
     <div className="flex flex-wrap gap-2 text-xs">
       <select aria-label="编辑图层" value={selected} onChange={(e) => {setSelected(Number(e.target.value));mask.current.fill(0);setRevision((n)=>n+1);}}>{state.present.map((layer,i)=><option key={i} value={i}>{layer.name}</option>)}</select>
       <input aria-label="新图层名称" value={name} onChange={(e)=>setName(e.target.value)} placeholder="新名称" className="w-32" />
-      <button disabled={!state.present[selected] || !uniqueName(name)} onClick={()=>commit(state.present.map((layer,i)=>i===selected?{...layer,name:name.trim()}:layer))}>重命名</button>
+      <button disabled={!state.present[selected] || !uniqueName(name)} title={!uniqueName(name) ? '请先输入唯一的新图层名称' : undefined} onClick={()=>commit(state.present.map((layer,i)=>i===selected?{...layer,name:name.trim()}:layer))}>重命名</button>
       <button disabled={!state.past.length} onClick={()=>{setState(undo);setDirty(true);}}>撤销</button>
       <button disabled={!state.future.length} onClick={()=>{setState(redo);setDirty(true);}}>重做</button>
       <select aria-label="笔刷工具" value={tool} onChange={(e)=>{setTool(e.target.value as typeof tool);mask.current.fill(0);setRevision((n)=>n+1);}}><option value="add">蒙版加选</option><option value="subtract">蒙版减选</option><option value="patch">颜色修补</option></select>
@@ -99,7 +102,7 @@ export default function LayerEditEditor({ layers, dir, width, height }: { layers
       <button disabled={!maskPast.current.length} onClick={()=>{maskFuture.current.unshift(mask.current.slice());mask.current=maskPast.current.pop()!;setRevision((n)=>n+1);}}>撤销蒙版</button>
       <button disabled={!maskFuture.current.length} onClick={()=>{maskPast.current.push(mask.current.slice());mask.current=maskFuture.current.shift()!;setRevision((n)=>n+1);}}>重做蒙版</button>
       <button onClick={()=>{maskPast.current.push(mask.current.slice());maskFuture.current=[];mask.current.fill(0);setRevision((n)=>n+1);}}>清空选区</button>
-      <button disabled={!state.present[selected] || !uniqueName(name)} onClick={()=>{
+      <button disabled={!state.present[selected] || !uniqueName(name)} title={!uniqueName(name) ? '请先输入唯一的新图层名称，并在画布绘制蒙版选区' : undefined} onClick={()=>{
         if (!mask.current.some(Boolean)) {setMessage('请先绘制选区');return;}
         if (state.present.some((layer)=>layer.name===name.trim())) {setMessage('新图层名称必须唯一');return;}
         const next=[...state.present];next.splice(selected,1,...splitLayer(next[selected],mask.current,name.trim()));commit(next);mask.current.fill(0);

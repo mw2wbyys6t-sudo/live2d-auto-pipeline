@@ -29,7 +29,7 @@ export default function ParameterSlider({
           type="range"
           min={param.min}
           max={param.max}
-          step={range / 100}
+          step={range > 0 ? range / 100 : 1}
           value={value}
           disabled={disabled}
           onChange={(e) => onChange?.(parseFloat(e.target.value))}

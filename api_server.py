@@ -931,6 +931,7 @@ async def get_api_info():
     return ok({
         "version": VERSION,
         "name": "Pygmalion Studio",
+        "backend": "python",
         "endpoints": {
             "health": "GET /api/health",
             "status": "GET /api/status",
@@ -939,6 +940,18 @@ async def get_api_info():
             "characters": "GET /api/characters",
         },
         "features": features,
+        "capabilities": {
+            "layers_edit": False,
+            "rig_editor": False,
+            "rig_recompile": False,
+            "projects_crud": False,
+            "generations_crud": False,
+            "task_recovery": False,
+            "settings": False,
+            "capabilities_store": False,
+            "desktop_status": False,
+            "see_through": False,
+        },
     })
 
 

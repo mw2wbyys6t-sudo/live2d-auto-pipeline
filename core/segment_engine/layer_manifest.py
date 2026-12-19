@@ -497,6 +497,8 @@ class LayerEntry:
     #: 两者必须成对出现，否则视为证据缺失，不得宣称高质量。
     completion_method: Optional[str] = None
     completion_confidence: Optional[float] = None
+    #: 补全连续性/质量证据（boundary_rgb_mae、is_learned、filled_pixels、quality_note 等）。
+    completion_info: Optional[Dict[str, Any]] = None
     #: 拆分降级证据：部件无法按语义安全拆分时的原因原文（只导出候选，不算高质量）。
     split_warnings: List[str] = field(default_factory=list)
     split_limited: bool = False
@@ -527,6 +529,8 @@ class LayerEntry:
             "completed_pixels": int(self.completed_pixels),
             "completion_method": self.completion_method,
             "completion_confidence": self.completion_confidence,
+            **({"completion_info": dict(self.completion_info)}
+               if self.completion_info is not None else {}),
             "split_warnings": list(self.split_warnings),
             "split_limited": bool(self.split_limited),
             "derived": bool(self.derived),
@@ -732,6 +736,11 @@ def build_manifest(
                     if isinstance(layer.get("completion_confidence"), (int, float))
                     else None
                 ),
+                completion_info=(
+                    dict(layer["completion_info"])
+                    if isinstance(layer.get("completion_info"), dict)
+                    else None
+                ),
                 split_warnings=[str(w) for w in (layer.get("split_warnings") or [])],
                 split_limited=bool(layer.get("split_limited", False)),
                 derived=canonical in DERIVED_PARTS,
@@ -775,7 +784,7 @@ def build_manifest(
                 continue
             present = [alts[0] for alts in chain
                        if _segment_present(alts, side, emitted)]
-            if present:
+            if present and len(present) < len(chain):
                 extra_warnings.append(
                     f"{slot} 只拆出部分段（{'、'.join(present)}），缺段按未齐全处理")
 

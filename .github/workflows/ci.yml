@@ -55,6 +55,7 @@ jobs:
                     "scipy>=1.15.3" "scikit-learn>=1.9.1" "cryptography>=50.0.2" \
                     "rich>=15.0.0" "opencv-python>=4.9.0.80" "onnxruntime>=1.31.1"
           pip install "fastapi>=0.110.0" "uvicorn>=0.54.0" "python-multipart>=0.0.32"
+          pip install "pytest>=8.0.0"
           # Install optional deps with --no-deps to avoid pulling large model packages
           pip install edge-tts || true
           # py-moc3：容器结构参考与交叉校验（纯 Python，CI 安全）。
@@ -63,6 +64,17 @@ jobs:
           pip install mediapipe || true
           pip install "pygame>=2.5.0; python_version < '3.14'" || true
           pip install sounddevice soundfile || true
+
+      - name: Run non-GPU Python unit tests
+        run: |
+          python -B -m pytest -q \
+            live2d_builder/ \
+            core/psd/test_edited_psd.py \
+            core/custom_model/test_custom_model_contract.py \
+            core/segment_engine/test_segment_custom.py \
+            core/segment_engine/test_api_segment_gate.py \
+            scripts/test_build_desktop_bundle_prune.py \
+            scripts/test_check_desktop_web.py
 
       # FOSSA 许可证 ID 的载体复核门禁（见 docs/license-policy.md §3.2.2）。
       # 这 4 条 ID 在依赖里**找不到许可证全文载体**，是扫描器误判 —— 后台按
@@ -185,6 +197,10 @@ jobs:
       - name: 生产依赖漏洞门禁（dev-only 命中只告警）
         working-directory: web
         run: npm run security:audit
+
+      - name: Run Web tests
+        working-directory: web
+        run: npm test
 
       - name: TypeScript check
         working-directory: web

@@ -147,8 +147,25 @@ export default function LayersPanel({ showList = true }: { showList?: boolean })
           </div>
           <p className="text-haze-600">
             来源 {segmentation.manifest.source || '—'}
+            {segmentation.manifest.qualityReady !== undefined && (
+              <>
+                {' · '}
+                <span className={segmentation.manifest.qualityReady ? 'text-mint-600' : 'text-amber-600'}>
+                  质量门：{segmentation.manifest.qualityReady ? '通过' : (segmentation.manifest.geometryStatus || '待复核')}
+                </span>
+              </>
+            )}
             {segmentation.manifest.missing.length > 0 && ` · 缺少：${segmentation.manifest.missing.join('、')}`}
           </p>
+          {segmentation.manifest.manualRequired && segmentation.manifest.manualRequired.length > 0 && (
+            <p className="text-amber-600/90">待人工确认：{segmentation.manifest.manualRequired.join('、')}</p>
+          )}
+          {segmentation.manifest.derivedParts && segmentation.manifest.derivedParts.length > 0 && (
+            <p className="text-haze-500">派生层：{segmentation.manifest.derivedParts.join('、')}</p>
+          )}
+          {segmentation.manifest.geometryReasons && segmentation.manifest.geometryReasons.length > 0 && (
+            <p className="text-amber-600/90">几何问题：{segmentation.manifest.geometryReasons.join('；')}</p>
+          )}
           {segmentation.manifest.warnings.length > 0 && (
             <p className="text-amber-600/80">提醒：{segmentation.manifest.warnings.join('；')}</p>
           )}

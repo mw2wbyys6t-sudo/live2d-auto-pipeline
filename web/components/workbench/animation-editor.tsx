@@ -144,7 +144,7 @@ export default function AnimationEditor({ storageKey, className }: { storageKey:
         onChange={e => { play(null); seek(e.target.valueAsNumber); }} />
     </div>
     <div className="flex flex-wrap items-center gap-3">
-      <select aria-label="模型参数" className="max-w-36 rounded border" value={id ?? ''} onChange={e => setParameter(e.target.value)}>
+      <select aria-label="模型参数" className="max-w-36 rounded border border-black/15 bg-white px-1.5 py-0.5 text-haze-200" value={id ?? ''} onChange={e => setParameter(e.target.value)}>
         {ids.map(k => <option key={k}>{k}</option>)}
       </select>
       <button disabled={!id || playing} onClick={() => change({ ...clip, tracks: [...tracks, { id, frames: [{ time, value: values[id], type: 0 }] }] }, time, id)}>+ 轨道</button>
@@ -158,11 +158,14 @@ export default function AnimationEditor({ storageKey, className }: { storageKey:
         {frame ? <>
           <Numeric label="帧时间" value={frame.time} change={v => update({ ...frame, time: v })} />
           <Numeric label="值" value={frame.value} change={v => update({ ...frame, value: v })} />
-          {index > 0 && <label>入段 <select value={frame.type} onChange={e => update({ ...frame, type: Number(e.target.value) })}>
+          {index > 0 && <label>入段 <select className="rounded border border-black/15 bg-white px-1 py-0.5 text-haze-200" value={frame.type} onChange={e => update({ ...frame, type: Number(e.target.value) })}>
             {['线性', '贝塞尔', '阶跃', '逆阶跃'].map((name, i) => <option key={name} value={i}>{name}</option>)}
           </select></label>}
           <button onClick={() => update()}>删除关键帧</button>
-        </> : <button onClick={() => update({ time, type: 0, value: sampleCurve(motion!.curves.get(selected)!, time, motion!.beziersRestricted) })}>+ 关键帧</button>}
+        </> : <button onClick={() => {
+          const curve = motion?.curves.get(selected);
+          update({ time, type: 0, value: curve ? sampleCurve(curve, time, motion!.beziersRestricted) : (values[selected] ?? 0) });
+        }}>+ 关键帧</button>}
       </>}
     </div>
     {tracks.map(t => <div key={t.id} className="flex items-center gap-3">

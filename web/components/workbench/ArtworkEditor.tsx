@@ -4,11 +4,11 @@ import { apiClient, outputUrlFromPath } from '../../lib/api-client';
 
 type ManualVersion = { id: string; kind: string; source: string; path: string; note?: string; created_at?: string };
 
-export default function ArtworkEditor({ source, workId, projectId, onClose, onSaved }: { source: string; workId: string; projectId?: string; onClose: () => void; onSaved?: () => Promise<void> }) {
+export default function ArtworkEditor({ source, workId, projectId, initialTool = 'brush', onClose, onSaved }: { source: string; workId: string; projectId?: string; initialTool?: PaintTool; onClose: () => void; onSaved?: () => Promise<void> }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const editor = useRef<PaintEditor | null>(null);
   const pointer = useRef<number | null>(null);
-  const [tool, setTool] = useState<PaintTool>('brush');
+  const [tool, setTool] = useState<PaintTool>(initialTool);
   const [color, setColor] = useState('#e791ba');
   const [size, setSize] = useState(12);
   const [note, setNote] = useState('');
@@ -19,6 +19,7 @@ export default function ArtworkEditor({ source, workId, projectId, onClose, onSa
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const refresh = () => setRevision(value => value + 1);
+  useEffect(() => { setTool(initialTool); }, [initialTool]);
 
   function load(url: string): Promise<void> {
     setReady(false);
@@ -117,9 +118,11 @@ export default function ArtworkEditor({ source, workId, projectId, onClose, onSa
       form.append('note', note);
       const base = (window as unknown as { __LIVE2D_API_URL__?: string }).__LIVE2D_API_URL__ || '';
       const response = await fetch(`${base}/api/projects/${encodeURIComponent(projectId)}/artwork`, { method: 'POST', body: form });
-      const result = await response.json();
-      if (!response.ok || !result.success) throw new Error(result.error || '保存手动版本失败');
-      setVersions(value => [...value, result.data]);
+      const text = await response.text();
+      let result: { success?: boolean; data?: ManualVersion; error?: string; message?: string; detail?: string } = {};
+      try { result = text ? JSON.parse(text) : {}; } catch { /* non-JSON error body */ }
+      if (!response.ok || !result.success || !result.data) throw new Error(result.error || result.message || result.detail || `保存手动版本失败（HTTP ${response.status}）`);
+      setVersions(value => [...value, result.data!]);
       setDirty(false);
       setMessage('手动版本已写入项目，可重新打开恢复。原始立绘及生成结果未修改。');
       if (onSaved) await onSaved().catch(() => setMessage('手动版本已保存，项目面板刷新失败，重新打开可读取。'));
