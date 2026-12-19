@@ -434,3 +434,19 @@ PSD 子任务初次实测两份 1024×1536、41 层，真实生成与 psd-tools 
 | 命令与退出码 | python -m pytest core/custom_model/test_custom_model_contract.py core/segment_engine/test_segment_custom.py -v → 14 passed，退出码 0；python -m pytest core -q → 16 passed，退出码 0 |
 | 保留归属 | runner.py 的 git 状态仅为行尾差异，semantic.py 既有未提交 diff（orphan_assign/underlay 透传）未触碰；api/ Go 桥与缺权重/推理失败回退策略未改动 |
 | 待验证 | 真实权重端到端（本机无权重）、宿主 workflow 失败传播表现 |
+
+## 2026-12-19 · 分支合并、交互缺陷与依赖漏洞修复（主线程执行）
+
+| 项目 | 结果 |
+|---|---|
+| Git 合并 | 基线 `ece0fb2`；`git checkout main && git merge --ff-only trae/agent-xL2pzO` → Already up to date。`git fetch --all --prune` 后远端仅 `origin/main`，与本地一致；未提交、未推送。 |
+| 环境 | Linux、Python 3.14.8、Node 24.1.0、Go 1.25.1、psd-tools 1.18.0。安装 web 依赖（npm ci）及最小 Python 依赖后启动 Go :8080 与 Next dev :3000。 |
+| 初始失败 | Go `TestExportEditedPSDRealRoundtrip` 与 Python `test_edited_psd_roundtrip` 失败：`composite()` 返回 RGB / alpha 255。定位为 psd-tools 1.18 新行为：`new()` 的 `_background_color` 输出不透明底，且不再识别私有 `_merged_alpha`。 |
+| AUD-015 修复与验收 | `core/psd/creator.py` 清空 `_background_color` 并写入 `SAVING_MERGED_TRANSPARENCY` 空标记，保留旧属性。`python3 -m pytest -q core/psd/test_edited_psd.py` → 2 passed，退出 0；`go test ./services -run TestExportEditedPSDRealRoundtrip` → PASS，退出 0。 |
+| INT-001~004 浏览器实测 | Playwright 浏览器 1280×633 实测：修复前菜单下拉被 header 裁剪、404 触发错误横幅、「去写提示词」焦点不变、「设定/面板」可见无效果；修复后菜单可见且文件菜单 6 项可点击、错误横幅消失、焦点落到 `#prompt-input`、抽屉按钮隐藏。 |
+| INT-005 修复与验收 | `web/pages/chat.tsx` 欢迎消息 `timestamp` 改为 `''`；修复前控制台 10 条 hydration error，修复后 0 error/warning，发送消息 `POST /api/chat/stream` 200 并显示离线兜底回复；`node --test lib/chat-page.test.mjs` → 8 passed，退出 0。 |
+| INT-006 实施 | `web/pages/health.tsx` 剪贴板失败回退 textarea + execCommand，并显示可见失败提示；未在具备剪贴板权限的浏览器复测新提示分支。 |
+| SEC-001 修复与验收 | `web/package.json` 新增 overrides `semver: ^7.8.6`，`npm install` 后 `npm ls semver --omit=dev` → 7.8.6；`npm audit --omit=dev --json --registry=https://registry.npmjs.org` → 0 vulnerabilities，退出 0。默认镜像 npm audit 返回 404 NOT_IMPLEMENTED，属镜像能力限制；dev 期 picomatch 告警保留。 |
+| 全量回归命令与退出码 | `go test ./...` → 0（4 包 ok）；`go vet ./...` → 0；Python 6 个业务测试文件 → 50 passed, 4 subtests，退出 0；TS 编译后 `node --test .ci-tests/lib/*.test.js` → 58 passed，退出 0；`npx tsc --noEmit` → 0；`npm run build` → 0；`git diff --check` → 0。 |
+| 浏览器巡检边界 | `/` `/characters` `/models` `/settings` `/help` `/tasks` `/resources` `/voice` `/pet` `/chat` `/health` 已巡检；未点击真实出图/连接测试、大模型下载与外部邮件，避免副作用。麦克风、浏览器剪贴板权限、Tauri 宿主接口属环境限制。 |
+| 工作树归属 | 修改文件：`core/psd/creator.py`、`web/components/workbench/{MenuBar,Toolbar,Workbench,stages/GenerateStage}.tsx`、`web/lib/{api-client,api-client-generation.test}.ts`、`web/lib/chat-page.test.mjs`、`web/pages/{chat,health}.tsx`、`web/package{,-lock}.json`、`docs/audit/*`。`web/next-env.d.ts` 的 dev 生成改动已还原。 |

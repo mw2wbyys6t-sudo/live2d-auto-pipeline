@@ -29,6 +29,7 @@
     "typescript": "^7.0.2"
   },
   "overrides": {
+    "semver": "^7.8.6",
     "postcss": "^8.5.14",
     "postcss-selector-parser": "^7.1.6",
     "chokidar": "^4.0.3",

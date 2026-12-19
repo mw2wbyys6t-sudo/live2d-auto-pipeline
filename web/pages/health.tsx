@@ -13,6 +13,7 @@ export default function HealthPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState('');
   const [actionError, setActionError] = useState('');
 
   // 失败必须落到界面上：此前这里没有 try/catch，Promise.all 一旦被超时/断网
@@ -98,12 +99,33 @@ export default function HealthPage() {
         `${c.ok ? '✅' : '❌'} ${c.label}${c.detail ? ` — ${c.detail}` : ''}${c.issues?.length ? ` [${c.issues.join('; ')}]` : ''}`,
       ),
     ];
+    const text = lines.join('\n');
+    let ok = false;
     try {
-      await navigator.clipboard.writeText(lines.join('\n'));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      await navigator.clipboard.writeText(text);
+      ok = true;
     } catch {
-      /* 剪贴板不可用时静默 */
+      // 非安全上下文或权限受限时回退到临时 textarea + execCommand。
+      try {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(area);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopied(true);
+      setCopyError('');
+      setTimeout(() => setCopied(false), 2000);
+    } else {
+      setCopied(false);
+      setCopyError('无法访问剪贴板，请手动复制页面中的诊断信息。');
     }
   };
 
@@ -271,6 +293,7 @@ export default function HealthPage() {
             <Copy className="w-4 h-4" />
             {copied ? '已复制' : '复制诊断信息'}
           </button>
+          {copyError && <p role="alert" className="text-xs text-rose-600">{copyError}</p>}
         </div>
     </div>
   );

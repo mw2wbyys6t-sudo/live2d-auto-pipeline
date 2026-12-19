@@ -1,5 +1,18 @@
 # 项目问题清单
 
+## 2026-12-19 合并与交互/漏洞修复
+
+- 分支合并：本地工作分支 `trae/agent-xL2pzO` 与 `main` 均指向 `ece0fb2`，`git checkout main && git merge --ff-only trae/agent-xL2pzO` 返回 Already up to date；未推送远端。
+- AUD-015 · P1 · PSD 合并预览透明通道丢失：psd-tools 1.18.0 的 `PSDImage.new` 默认 `_background_color` 会输出不透明黑底，且仅写私有 `_merged_alpha` 不再写入 `SAVING_MERGED_TRANSPARENCY`，导致 `psd.composite()` 返回 RGB、透明像素 alpha 变 255。已在 `core/psd/creator.py` 清空背景色并写入 Mtrn 标记（保留旧属性兼容）。Python `test_edited_psd.py` 2 passed；Go `TestExportEditedPSDRealRoundtrip` 通过真实 PSD 回读。
+- INT-001 · P1 · 工作台顶部菜单下拉被裁剪：`MenuBar.tsx` header 的 `overflow-x-auto` 把绝对定位下拉裁成 0 可见高度，八个菜单无法点击。移除该溢出裁剪后浏览器实测菜单可见且 6 个文件菜单项均可命中执行。
+- INT-002 · P2 · 全新工作台误报最近作品失败：后端无记录返回 404 属于正常空状态，前端 `getLatestGeneration` 却将其计入 `loadError`。现 404 返回 null，新增 TS 回归；浏览器实测错误横幅消失。
+- INT-003 · P2 · 「去写提示词」无反应：按钮只调用未挂载的 `setInspector`。现宽屏直接聚焦 `#prompt-input`，窄屏先打开左抽屉再聚焦；浏览器实测焦点落在提示词文本框。
+- INT-004 · P2 · 桌面视口「设定」「面板」为可见失效按钮：对应抽屉仅在窄屏显示。工具栏入口按断点隐藏（设定 `lg:hidden`、面板 `xl:hidden`、作品 `min-[1700px]:hidden`），浏览器实测不再可见。
+- INT-005 · P1 · `/chat` hydration 失败：欢迎消息在渲染期生成 `new Date()`，服务端与客户端时间文本不一致产生 10 条 React error。欢迎消息改用空时间戳；新增聊天页回归；浏览器实测控制台 0 error/warning 且发送消息仍可用。
+- INT-006 · P2 · `/health` 复制诊断无反馈：剪贴板 API 失败时静默。现回退临时 textarea + `execCommand('copy')`，仍失败则显示可见错误提示；类型检查与生产构建通过，最终提示分支待有剪贴板权限的浏览器复测。
+- SEC-001 · P2 · 生产依赖 semver ReDoS（GHSA-rfgr-cjwv-66j6，7.8.5）：`web/package.json` overrides 升至 `^7.8.6` 并更新锁文件；官方 registry `npm audit --omit=dev` 生产依赖 0 漏洞。本环境 npm 镜像不支持 audit 端点；构建期 picomatch 命中 CVE-2026-112366 无上游修复，仍仅存在于 devDependencies。
+- 验证记录：Go `go test ./...`、`go vet ./...` 退出 0；Python 业务回归 50 passed / 4 subtests；TS 单测 58/58、chat 页 8/8、`tsc --noEmit` 与 `npm run build` 退出 0；`git diff --check` 退出 0。环境自检页另显示面捕模型/ONNX Runtime 未安装、GPU 为 CPU，属本机依赖缺口，未伪装通过。
+
 ## 2026-12-13 桌面交付未决项
 
 - 旧桌面端接受固定端口上任意 TCP 响应的问题已改为独立进程和身份探针。仅托管模式使用新认证。旧 localhost 存储未自动迁移。端口冲突会阻止启动。旧 WebView 的草稿、动画、记忆和偏好仍依赖本地存储，保存端口不能代替文件级恢复。

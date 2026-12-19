@@ -1,5 +1,14 @@
 # Pygmalion Studio 项目真实状态档案
 
+## 2026-12-19 合并与交互/漏洞修复增量
+
+- 合并状态 A（限本地 Git）：`trae/agent-xL2pzO` 与 `main` 同指 `ece0fb2`，快进合并结果为 Already up to date；未推送。
+- PSD 导出 A（限 psd-tools 1.18.0 回读）：AUD-015 修复后 Python/Go 真实 roundtrip 通过，透明合并预览 alpha 恢复；Photoshop/Cubism 宿主未复测。
+- 工作台交互 A（限 1280px 浏览器实测）：菜单下拉可见可点、错误空态横幅消失、「去写提示词」聚焦、桌面失效抽屉按钮隐藏；见 PROJECT_ISSUES INT-001~004。
+- 对话页 A（限浏览器实测）：欢迎消息时间戳不再造成 SSR/CSR 不一致，`/chat` 控制台 0 error/warning，离线兜底回复链路正常；见 INT-005。
+- 生产依赖漏洞 B：semver 提升至 7.8.6 后官方 registry 生产 audit 0 漏洞；本环境镜像 audit 不可用，构建期 picomatch 仍待上游修复。
+- 回归：Go 全量、go vet、Python 50 项、TS 58+8 项、类型检查、Next 构建均通过；完整记录见 EXECUTION_LOG 2026-12-19。
+
 ## 2026-12-13 桌面宿主第一批改造
 
 - P0 静态审计 B。desktop-urls.csv 为 57c0790 基线，599 文件，1530 处词法命中。调用方与必需性含推断，非逐项动态验证。

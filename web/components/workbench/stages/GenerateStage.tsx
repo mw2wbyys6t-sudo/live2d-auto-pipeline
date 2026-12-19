@@ -5,7 +5,7 @@ import StageHeader from '../StageHeader';
 import { useState } from 'react';
 import ArtworkEditor from '../ArtworkEditor';
 
-export default function GenerateStage() {
+export default function GenerateStage({ onWritePrompt }: { onWritePrompt?: () => void }) {
   const { current, currentProject, refreshProject, generation, setStage, setInspector, generate, retryGenerate } = useWorkbench();
   const imageUrl = current?.imageUrl || '';
   const [editing, setEditing] = useState(false);
@@ -177,7 +177,7 @@ export default function GenerateStage() {
             <p className="mt-1.5 text-xs leading-relaxed text-haze-500">
               在右侧写一句中文描述（例如「一位穿水手服的粉发少女，日系动漫风格」），点「开始生成」。
             </p>
-            <button onClick={() => setInspector('prompt')} className="btn-soft mt-4">
+            <button onClick={() => (onWritePrompt ? onWritePrompt() : setInspector('prompt'))} className="btn-soft mt-4">
               <Wand2 className="h-3.5 w-3.5" /> 去写提示词
             </button>
             <p className="mt-3 flex items-center gap-1 text-[10px] text-haze-600">

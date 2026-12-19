@@ -177,7 +177,7 @@ export default function MenuBar({ viewMode, onViewModeChange, onOpenExport, onOp
   return (
     <header
       onMouseLeave={() => setOpen(null)}
-      className="col-span-full z-30 flex h-full items-center gap-0.5 overflow-x-auto border-b border-black/[0.08] bg-ink-900/85 px-2 text-xs text-haze-400 backdrop-blur"
+      className="col-span-full z-30 flex h-full items-center gap-0.5 border-b border-black/[0.08] bg-ink-900/85 px-2 text-xs text-haze-400 backdrop-blur"
     >
       <Link href="/" className="mr-1 flex shrink-0 items-center gap-1.5 text-haze-200" title="返回启动页">
         <img src="/app-icon.png" alt="" width={16} height={16} className="h-4 w-4 rounded-[4px] bg-white object-contain p-px ring-1 ring-black/10" />

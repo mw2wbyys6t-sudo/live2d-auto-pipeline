@@ -49,6 +49,14 @@ const persona = page => page.find(node => node.type === 'textarea' && node.props
 const character = page => page.find(node => node.type === 'select');
 const messages = page => page.nodes().filter(node => node.props?.message).map(node => node.props.message);
 
+test('welcome message has no render-time timestamp so SSR and hydration stay identical', async () => {
+  const page = mount();
+  await page.flush();
+  const welcome = messages(page).find(message => message.id === 'welcome');
+  assert.ok(welcome);
+  assert.equal(welcome.timestamp, '');
+});
+
 test('personality is isolated by character and legacy persona only applies to default assistant', async () => {
   const page = mount(undefined, { 'live2d.persona': 'Legacy default' });
   await page.flush();
