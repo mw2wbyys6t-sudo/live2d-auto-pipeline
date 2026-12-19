@@ -3,7 +3,7 @@
 ## 2026-12-20 · 全远端分支同步合并至 main
 
 - 触发需求：把远端各分支内容同步合并到 `main`。
-- 合并范围（合并前均非 `main` 祖先，合并后 `git rev-list --count main..origin/<branch>` 全部为 0）：`dev/20261219`（快进 3 提交）、`trae/agent-xL2pzO`、`trae/agent-gSzzrG`、`trae/agent-8b7501c4c028872a`、`trae/agent-TPnisX`、`dependabot/.../setup-node-7.2.0`、`dependabot/.../setup-python-7.1.0`；`feat/generation-task-recovery`、`trae/agent-b579c0bcecef553a` 合并前已是 `main` 祖先。
+- 已推送 `origin/main`。合并范围（合并前均非 `main` 祖先，合并后 `git rev-list --count origin/main..origin/<branch>` 全部为 0）：`dev/20261219`（快进 3 提交）、`trae/agent-xL2pzO`、`trae/agent-gSzzrG`、`trae/agent-8b7501c4c028872a`、`trae/agent-TPnisX`、`dependabot/.../setup-node-7.2.0`、`dependabot/.../setup-python-7.1.0`；`feat/generation-task-recovery`、`trae/agent-b579c0bcecef553a` 合并前已是 `main` 祖先。
 - 冲突处理（`dev/20261219` 为基线，逐分支 `--no-ff` 合并）：
   - `core/psd/creator.py`：保留 xL2pzO 的 `_background_color` 保护 + `SAVING_MERGED_TRANSPARENCY` 标记与 dev 的兼容注释。
   - `web/components/workbench/MenuBar.tsx`：保留 dev 的 `overflow-visible`。
