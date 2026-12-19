@@ -641,7 +641,7 @@ def check_vertical_order(masks: Dict[str, np.ndarray]) -> List[str]:
 
 def check_required(masks: Dict[str, np.ndarray],
                    require: Tuple[str, ...] = REQUIRED_PARTS) -> List[str]:
-    index = canonical_index(masks)
+    index = canonical_index({name: mask for name, mask in masks.items() if mask.any()})
     return [f"必需部件 {p} 没有掩码" for p in require if not has_part(index, p)]
 
 

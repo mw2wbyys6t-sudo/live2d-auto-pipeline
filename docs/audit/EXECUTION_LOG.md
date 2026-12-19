@@ -131,6 +131,63 @@
   - **浏览器实测演示（Playwright Chromium）**：生成无文字标注纯净立绘（`clean_live2d_demo_char` `832×1248`），实跑全管线产出 `40` 层、`41` 网格、`24` 变形器、`7` 组动作 / `77` 条曲线、`28` 表情、`7.77 MB` PSD（`success=True`）、`313,408` 字节 `.moc3` 与同尺寸重编译 `.moc3`；前景区域与原图 RGB 逐像素一致率 **`99.74%`（`MAE=0.069`）**，全部非隐藏层合成与 `composite_preview.png` **`MAE=0.00`**。构建自包含交互 HTML `live2d_demo_preview.html`（`936,682` 字节）并在无头 Chromium 核验 `Rest` / `Blink` / `AngleX +30° (NeckBand)` / `Wave` / `Dance` / `Talk` 六姿态与重建对比页，**`CONSOLE/PAGE ERRORS: []`**。
   - **视觉诚实边界**：① `semantic_hsv_fallback` 仍会在腿/臂旁残留极细棕色轮廓丝线（需自研权重或 `sam2_gd` 根治）；② 闭眼合成眼睑色略浅、闭口原画缺少口腔内壁绘制；③ 本机缺少 Go `1.26.0`、`web/node_modules` 与 Windows `live2d-py` 官方 Cubism Core 图形会话，故 Go 单测、`tsc`/Next 构建与官方宿主导入仍保持 **B/C**。
 
+## 2026-12-14 · Icarus 命名与框架选型
+
+- 用户将自研模型定名 Icarus，并指定基于本地环境训练、定位为小参数多模态模型。路线图补充 3.5 节：训练框架拟定 PyTorch、生产推理沿用 ONNX Runtime，多模态界定为视觉多输入模态融合（RGB、透明度、实例与遮挡条件、方向场）。备选 TensorFlow/Keras、JAX、PaddlePaddle 未采用并记录原因。
+- 本轮为设计决策登记，未安装依赖、未改训练或推理代码、未实测训练。当前容器缺 torch 且无 GPU，目标本地机器的硬件（GPU 型号、显存、系统）尚待用户确认或实测，批量与精度配置据此再锁定。文档变更经 `git diff --check` 校验通过。
+
+## 2026-12-14 · 自研卷发模型路线设计
+
+- 本轮起始 `git status --short` 无输出。只读核对训练代码、现有模型清单和运行器，历史训练及 ONNX 结果属于历史证据，本轮未训练、导出、下载权重或执行真实模型推理。
+- `free -h` 退出 0，显示内存总量 3.8 GiB、可用约 3.0 GiB；GPU 查询没有返回设备信息。结果仅代表当前环境。形成 docs/plans/2026-12-14-自研卷发拆分与遮挡补全模型路线图.md，包含数据、训练、评估和兼容性方案。新模型与训练数据未产出，能力状态 D，完整分层能力仍 C。
+
+## 2026-12-14 · 真实图片验收尝试
+
+- 起始 git status 干净，用户提供参考画与现有 docs/assets/demo_input.png 目视一致，文件级一致未确认。输入为 600×900 RGB，包含背景、文字和引导线；现有 layer_004/008 为部分 RGBA 产物，语义与完整标注真值未经确认。本轮未外传或上传素材。
+- `python tools/layering_prototype.py --source docs/assets/demo_input.png --output /tmp/real-semantic-acceptance-20261214` 退出1，FileNotFoundError: No custom segmentation model manifest/weights found。模型发现数量0，真实自研推理未执行。未替换已指定的自研模型策略。
+- `PYTHONPATH=/workspace python /tmp/real_layer_acceptance.py` 退出0。脚本以固定ROI与HSV范围对参考图构造人工代理掩码，87014像素；后发几何函数分成38759与48255像素，合并零缺失、零重叠，警告只分开一侧。strand_proxy_overlay.png 显示代理混入背景、领带、裙子，故分割数量与零缺失仅证明代理集合的几何运算，不能证明真实发束语义或复杂卷发能力。
+- 同脚本在原图可见发丝局部人为遮挡126像素，716像素作为可见支持，AmodalCompleter 使用 telea，回读可见 RGBA 完全一致，遮挡区RGB MAE=42.29365079365079/255、最大通道误差109。由 texture_comparison.png 可见发丝线条及明暗仍失真。该试验有原图局部真值，但并非天然遮挡的隐藏区域，更不证明复杂纹理通用能力。
+- Linux Python 3.14.8/OpenCV 5.0.0，生成6张PNG及 report.json，全部PNG通过Pillow回读。输出在 output/real-layer-acceptance-20261214，复现脚本为 /tmp/real_layer_acceptance.py。未写 PSD/MOC3、未验宿主。当前参考画是长直发而非复杂卷发；无自研权重、真实人工部件真值或可确认许可的完整数据集。整体三项为C，真实模型和复杂卷发验收待具备相应输入与权重。
+
+## 2026-12-14 · 五步分层原型执行
+
+- 起始 git status 干净，未覆盖用户既有修改。本轮保留 API 配置，不下载模型、不提交、不上传。Linux Python 3.14.8、NumPy 2.5.3、OpenCV 5.0.0、Pillow 12.2.0。新增两个独立 CLI 及对应测试，增量修改 runner、composer 及其已有测试，更新本审计记录。
+- 像素来源新增测试先因缺 pixel_evidence 失败，脸部测试先因 completed=False 失败，随后通过。运动探针 12 项初始失败，主入口测试先失败后实现。审查发现复用了互斥分区合成导致重叠混色，增加真实重叠断言复现 (105,90,115) 与预期 (30,60,140) 不同，改为 PIL source-over 后通过。未改变原 composite_partition 的旧用途。
+- 命令 `uv run --no-project --with fastapi --with httpx --with python-multipart --with pytest --with numpy --with opencv-python-headless --with pillow --with scipy python -m pytest -q core/segment_engine core/custom_model/test_custom_model_contract.py --basetemp=/tmp/five-step-regression` 退出 0，84 passed。`python -m pytest tests/unit -q` 退出 0，23 passed。先前误带不存在 tests/unit/test_deform_stress_gate.py 的命令退出 4、未执行测试，已更正，不能计作通过。
+- `python tools/deform_stress_gate.py` 退出 0，现有6类动作共13样本 safe_ranges 通过，限合成网格。`python tools/score_layering.py --selftest` 退出 0。模型 discover(resolve_roots()) 返回0，真实推理无证据，模型契约测试用替代 session，不能证明权重质量。
+- 临时输入脚本 /tmp/make_layer_prototype_fixture.py 生成自主绘制 256×320 透明受控角色、bool masks.npz 及 stationary_support.png。/tmp/build_prototype_baseline.py 关闭 AMODAL_PARTS 生成对照。最终执行 `python tools/layering_prototype.py --source output/five-step-prototype/source.png --masks output/five-step-prototype/masks.npz --output output/five-step-prototype/verified --expected-support output/five-step-prototype/stationary_support.png` 退出0。6层、7姿态，网格/参数/逐姿态坐标及溯源见 verified/prototype.json、verified/layers/layer_provenance.json、verified/motion/motion.json。
+- 对照执行 `python tools/layer_motion_probe.py --source output/five-step-prototype/source.png --layers output/five-step-prototype/uncompleted/layers --output output/five-step-prototype/uncompleted/motion --expected-support output/five-step-prototype/stationary_support.png` 退出0。-30/-20/-10/0/10/20/30 的漏底352/250/127/0/121/249/351；最终补全相同姿态全部0。两组静态重组MAE/max均0、未认领前景0，仅固定脸衣参考域，不是动态外轮廓真值。未启用underlay或orphan兜底。
+- 仓库 docs/assets/layer_008.png 复制为 existing_layer.png，测试目录手工命名 hair_bangs，仅用于验证已有透明PNG的变形，不证明该图层语义。motion探针CLI退出0，600×900动画7帧。最终受控PNG、GIF全部逐帧/图回读，comparison.png为对比交付图。早期 completed 目录的混色版本保留，不计入最终结果。重复写非空 completed 目录曾按保护逻辑退出1，随后新建 verified 重新执行。
+- 最终合并验证在上述 uv 临时环境执行 `python -m pytest -q core/segment_engine core/custom_model/test_custom_model_contract.py tests/unit --basetemp=/tmp/five-step-final`，退出0，107 passed in 3.19s。`git diff --check` 退出0。
+- 局部状态A限PNG来源、受控邻域补全及离线网格动作。整体C，真实模型、学习式补画、复杂卷发拆分、PSD/MOC3、真实Core和宿主仍待实现或验收。没有新增第三方模型、代码或素材，未改变许可登记。
+
+## 2026-12-14 · 分层质量门证据回归
+
+- 保留上轮 composer.py、test_amodal_pixels.py 和两份审计文档的未提交修改。本轮增量仅 layer_manifest.py、layer_quality.py、现有 test_api_segment_gate.py 及两份审计文档。未提交、未改依赖清单和 API 配置。
+- 上次缺 fastapi 已通过临时依赖解决。用户提供的上轮结果为 37 passed，使用 `uv run --no-project --with fastapi --with httpx --with python-multipart --with pytest --with numpy --with opencv-python-headless --with pillow --with scipy python -m pytest -q core/segment_engine --tb=short`。该阻塞已解除，历史失败记录保留作时间线。
+- 使用 128×128 实际 PNG 组成 16 个必需槽位，模型置信度 0.9，局部矩形互不重叠。新增缺嘴、空 PNG、不可读路径、missing 状态、NaN、越界置信度、补画无方法证据、非法 mouth 豁免和裸 absent 等故障注入。首次同命令退出 1，44 通过、9 失败，其中 5 项为实际放行缺陷，4 项为测试把成功 dict 返回误当 Response，已修正测试读取。
+- 最小修复将检测与补画置信度约束为 [0,1]，非有限值归为缺失。补画证据检查同时识别 status、amodal_completed、completed_pixels。status missing 不参与质量放行。N/A 限于现有眉毛与手/腿槽位并须保留非空 reason。check_required 忽略全零掩码。未将缺少前景或关节证据的 unknown 子项升级为全局失败。
+- 25 项新增回归含 4 项直接调用 segment_image，替代模型推理、composer 和 PSD 写出，实际生成 PNG 并落盘/回读 manifest，验证 API 的 quality_ready 与清单一致。有理由的隐藏手和眉毛仍能放行，合法 telea 补画仍能放行。严格 JSON 序列化验证无 NaN。
+- 本轮最终完整执行上述同一 uv 命令退出 0，62 passed in 1.04s。`python tools/score_layering.py --selftest` 退出 0，全部通过。`git diff --check` 退出 0。API 回归 PNG/manifest 位于 `/tmp/pytest-of-root/` 本次测试子目录。
+- 验证范围 A 为质量标志、PNG alpha、证据字段及 Python API 到落盘清单的一致性。无真实模型推理、PSD 写出、Go/前端 HTTP 宿主联调或动态接缝验收。证据 reason 的真实性仍依赖上游分层器，未新增证据格式。整体分层交付 C。
+
+## 2026-12-14 · 局部遮挡和拆分五官像素验收
+
+- 已读取根 AGENTS.md，开始时 `git status --short` 无输出。原有源 RGBA/软掩码保真实现保留，未改 API、依赖或模型，未提交。修改仅 composer.py、现有 test_amodal_pixels.py 和本轮两个审计文档。
+- 先添加合成复现，`python -m pytest core/segment_engine/test_amodal_pixels.py -q` 退出 1，4 通过、17 失败。证据日志位于 `/var/log/tool/command-execution/894503fa36612d08327457bebfb3bc43/output.log`。失败包含贴边透明源变实心、重叠扩散到远处、深封闭洞中心未补及拆分五官残影。
+- composer 补画候选改为前排掩码与后层局部邻域/封闭洞及源 alpha 正值区域交集。对 160×200 合成图验证零交集、8px/12px 重叠，独立远处部件不产生 alpha。120×120 环形后层保留 50×50 深洞的合理补画。PNG 落盘回读相当于直接查看移开前排后的后层，验证可见 RGBA 不变、红色前排不混入蓝色补画、透明源保持零 alpha。
+- 64×64 脸部合成图逐项验证 14 个拆分五官名称，回读移开五官后的 face PNG，深色残影被肤色替换且 alpha 不变。名称全集与绘制顺序检查同时覆盖眼白、虹膜、瞳孔、高光、嘴部子层及刘海覆盖眉毛。
+- Linux Python 3.14.8。`python -m pytest core/segment_engine -q` 收集缺少 fastapi，退出 2。随后 `python -m pytest core/segment_engine -q --ignore=core/segment_engine/test_api_segment_gate.py --basetemp=/tmp/layering-pixel-audit-final` 退出 0，33 通过，其中像素及顺序测试 23 项。PNG 与 metadata 保存在该临时目录的测试子目录。
+- `python tools/score_layering.py --selftest` 退出 0，全部自检通过。首次 diff 检查发现测试末尾多空行，已修正。真实新图推理、PSD、MOC3 与宿主未执行。普通补画仍为传统填色，开放轮廓仅补局部 12px，整体质量保持 C。
+
+## 2026-12-14 · 案例对照与补画可见像素保真
+
+- 基线 3be08b4，起始 git status 干净。Linux，Python 3.14.8，NumPy 2.5.3，OpenCV 5.0.0，Pillow 12.2.0。未调整 API 配置或接入新服务。
+- 新增 core/segment_engine/test_amodal_pixels.py，32×32 合成输入区分蓝色可见部件、红色遮挡物与透明背景。Telea、Laplace、simple_fill 各写出并回读 PNG，验证可见 RGBA 不变、补画不混入遮挡物红色、范围外 alpha 为零。另验证 composer 实际保存的 hair_back PNG 保留源 alpha 与软掩码。
+- 修复前 `python -m pytest -q core/segment_engine/test_amodal_pixels.py --tb=short` 退出 1，4 项均因可见 alpha 255 与预期 96 不符失败。修复后 `python -m pytest -q core/segment_engine/test_amodal_pixels.py core/segment_engine/test_segment_custom.py --tb=short --basetemp=/tmp/layer-pixel-acceptance` 退出 0，14 通过。临时 PNG 位于该 basetemp 各测试子目录。
+- `python tools/score_layering.py --selftest` 退出 0，干净集、7 个故障注入及拆分命名正向检查通过。包含 test_api_segment_gate.py 的组合测试在收集阶段缺少 fastapi，退出 2，未计为通过。
+- 范围 A 为补画可见像素保真的合成 PNG 回读。完整分层仍为 C，未运行真实新图语义推理、PSD 回读、MOC3 编译或 VTube Studio/Cubism 宿主。上传图片路径不存在，视频仅获取公开说明与仓库 README/LICENSE，未宣称完整观看或复现案例。
+
 ## 2026-12-13 · v0.10.12 正式版发布
 
 - 发布 `v0.10.12`，标签指向 `72d75e4`，安装包 `Pygmalion.Studio_0.10.12_x64-setup.exe` 300,618,479 字节，SHA-256 `97fbceb0…89426`，已上传 `SHA256SUMS.txt`，`/releases/latest` 回读为 v0.10.12。

@@ -94,7 +94,10 @@ class LayerComposer:
         # 五官：真实分层器产出的名字（eyewhite_* / irides_* / eyebrow_*）都要列上，
         # 否则它们会落到"未列出→按字母序追加到最后"，被画到头发和衣服之上。
         "eyes", "eyes_left", "eyes_right",
+        "eye_left", "eye_right",
+        "eye_white_L", "eye_white_R", "eye_white_left", "eye_white_right",
         "eyewhite_left", "eyewhite_right",
+        "eye_iris_L", "eye_iris_R", "eye_iris_left", "eye_iris_right",
         # split_eye_details 输出的是 L/R 后缀，两套命名都要登记：
         # 未登记的层会排到最后，被画到头发和衣服之上。
         "irides_left", "irides_right",
@@ -114,6 +117,12 @@ class LayerComposer:
         # 眼泪：合成层，画在眼睛之上。静止时**不可见**（不透明度 0），
         # 由 ParamTears × ParamTearsL/R 淡入。
         "tear_left", "tear_right",
+        # 眉毛和口鼻与眼睛同属脸部，刘海、眼镜和头饰随后覆盖。
+        "eyebrows", "eyebrow_L", "eyebrow_R",
+        "nose", "nose_mouth",
+        "mouth_cavity",
+        "tongue", "teeth", "lip_lower", "lip_upper",
+        "mouth",
         # 19 类的眼镜：压在眼睛之上、刘海之下。
         "eyewear",
         # 刘海：必须排在闭眼图之后（画在闭眼图前），否则闭眼图的补色会盖住刘海。
@@ -123,13 +132,6 @@ class LayerComposer:
         "hair_front", "hair_bangs",
         # 19 类的头饰：帽子压在头发之上。
         "headwear",
-        "eyebrows", "eyebrow_L", "eyebrow_R",
-        "nose", "nose_mouth",
-        # 口内：合成层，必须在嘴线**之前**（先画腔体，再画嘴唇）。
-        "mouth_cavity",
-        # P1 口部细节（split_mouth_details）：腔体 -> 舌 -> 齿 -> 唇 -> 嘴线。
-        "tongue", "teeth", "lip_lower", "lip_upper",
-        "mouth",
         "neck",
         # 上臂排在衣服/短袖之下：抬臂 ±160° 时圆弧肩球藏在袖口后，不出现平切缝或压住袖面。
         "arms",
@@ -202,7 +204,7 @@ class LayerComposer:
     #: 它们是被别的层遮挡的对象、不是需要补画的底层。
     AMODAL_PARTS = {
         "hair_back", "hair_back_left", "hair_back_right", "hair_mid",
-        "clothes_top", "clothes_inner", "neck",
+        "clothes_top", "clothes_inner", "neck", "face", "face_base",
         # l2d_sam_iter2
         "hair", "topwear", "bottomwear", "legwear", "neckwear",
     }
@@ -226,12 +228,15 @@ class LayerComposer:
         "eyewhite_left", "eyewhite_right", "irides_left", "irides_right",
         "eyelash_left", "eyelash_right", "eyelash_L", "eyelash_R",
         "eyelash_upper_L", "eyelash_upper_R", "eyelash_lower_L", "eyelash_lower_R",
+        "eyelash_upper_left", "eyelash_upper_right", "eyelash_lower_left", "eyelash_lower_right",
         "eye_left", "eye_right",
-        "eye_iris_left", "eye_iris_right", "eye_iris_L", "eye_iris_R",
+        "eye_iris_left", "eye_iris_right", "eye_iris_L", "eye_iris_R", "irides_L", "irides_R",
         "eye_white_left", "eye_white_right",
+        "eyebrow_L", "eyebrow_R",
         # 瞳孔与高光天然面积远小于 0.05% 画布，且已从虹膜中扣除；丢弃会在眼球中心打出白洞。
         "eye_pupil_L", "eye_pupil_R", "eye_pupil_left", "eye_pupil_right",
         "eye_highlight_L", "eye_highlight_R", "eye_highlight_left", "eye_highlight_right",
+        "nose_mouth", "lip_upper", "lip_lower", "teeth", "tongue",
     )
 
     RIG_REQUIRED_PARTS = frozenset({
@@ -277,12 +282,7 @@ class LayerComposer:
     #: 别的大部件，不是本层被压住的部分——此时保留原层，宁可有缝也不造假层。
     AMODAL_MAX_EXPANSION = 20.0
 
-    #: 「擦边重叠」判据：重叠面积不到前排层自身的这个比例，就不算前排盖住了后排。
-    #:
-    #: 分割掩码在相邻处常互相渗 1~2px。实测 neck 与 clothes_top 只重叠 79px
-    #: （占上衣 0.13%），旧逻辑却因此把整件上衣当作脖子的遮挡区（83 倍膨胀）。
-    #: 真实遮挡的形状与之相反：hair_back 被 face 压住时，重叠占脸面积 4.7%。
-    #: 取 2% 分界，既保住后发被脸遮挡时的整块补画，又不让小渗边触发巨型补画。
+    #: 旧版擦边重叠阈值，保留属性兼容性。补画范围现在统一受局部边界和封闭洞约束。
     GRAZING_OVERLAP_RATIO = 0.02
 
     #: 合成上眼睑：层名 -> 可以作为"眼睛可见区域"的候选层（按优先级）。
@@ -521,21 +521,22 @@ class LayerComposer:
             # a part drawn in front of this one.
             occluded_by = occlusion_map.get(part, {}).get("occluded_by", [])
             occluded_mask = np.zeros((h, w), dtype=bool)
-            adjacent_region = None
+            adjacent_region = self._dilate(mask, self.OCCLUSION_HARD_CUT_MARGIN)
+            # 封闭洞可以深于贴边补画宽度，外部连通区域只能补到边界附近。
+            enclosed = np.zeros_like(mask)
+            try:
+                import cv2
+
+                exterior = np.pad((~mask).astype(np.uint8), 1, constant_values=1)
+                cv2.floodFill(exterior, None, (0, 0), 2)
+                enclosed = exterior[1:-1, 1:-1] == 1
+            except ImportError:  # pragma: no cover
+                pass
+            completion_domain = (adjacent_region | enclosed) & (img_arr[..., 3] > 0)
             for other in occluded_by:
                 if other in part_masks:
                     front = np.asarray(part_masks[other], dtype=bool)
-                    overlap = int((mask & front).sum())
-                    # 只擦到边的重叠不算「整块盖住」：分割掩码在相邻处常互相渗
-                    # 1~2px，若据此把整件前排都当遮挡区，后排层的补画会膨胀几十倍
-                    # 被守卫拦下（实测 neck 因 79px 重叠被判 83 倍 → 记成缺件）。
-                    grazing = overlap < max(1.0, self.GRAZING_OVERLAP_RATIO * int(front.sum()))
-                    if grazing:
-                        if adjacent_region is None:
-                            adjacent_region = self._dilate(
-                                mask, self.OCCLUSION_HARD_CUT_MARGIN)
-                        front = front & adjacent_region
-                    occluded_mask |= front
+                    occluded_mask |= front & completion_domain
             occluded_mask &= ~mask  # only pixels we don't already own
             if spine_postprocess:
                 occluded_mask = spine_fills[part]
@@ -577,12 +578,9 @@ class LayerComposer:
                         occluded_mask=occluded_mask,
                     )
                     completed_arr = np.array(completed_layer)
-                    # Preserve RGB from the original on visible pixels, fill
-                    # alpha as union(mask, occluded_mask)
-                    layer_arr = np.zeros((h, w, 4), dtype=np.uint8)
+                    layer_arr = self._extract_layer(img_arr, soft_masks.get(part, mask))
                     union = mask | occluded_mask
-                    layer_arr[union, :3] = completed_arr[union, :3]
-                    layer_arr[union, 3] = 255
+                    layer_arr[occluded_mask] = completed_arr[occluded_mask]
                     completed = True
                     completed_pixels = int((union & ~mask).sum())
                     completion_method = getattr(self.amodal, "last_method", None) or "unknown"
@@ -734,12 +732,37 @@ class LayerComposer:
                 np.asarray(Image.open(info["path"]).convert("RGBA"))[:, :, 3].tobytes()
             ).hexdigest(),
         } for name, info in layers.items()}
+        claimed = np.zeros((h, w), dtype=bool)
+        for name, info in layers.items():
+            with Image.open(info["path"]) as image:
+                final = np.asarray(image.convert("RGBA"))
+            occupied = final[..., 3] > 0
+            altered = occupied & np.any(final != img_arr, axis=2)
+            runs = []
+            for y in np.flatnonzero(altered.any(axis=1)):
+                xs = np.flatnonzero(altered[y])
+                groups = np.split(xs, np.flatnonzero(np.diff(xs) > 1) + 1)
+                runs.extend([int(y), int(group[0]), int(group[-1]) + 1]
+                            for group in groups)
+            provenance[name]["pixel_evidence"] = {
+                "copied_pixels": int((occupied & ~altered).sum()),
+                "altered_pixels": int(altered.sum()),
+                "altered_runs": runs,
+                "completion_method": info.get("completion_method"),
+                "completion_rejected": info.get("completion_rejected", ""),
+                "meaning": "RGBA equality to source; copied does not prove semantic ownership",
+            }
+            if name not in self.REST_INVISIBLE_PARTS:
+                claimed |= occupied
         if spine_postprocess:
             for name, info in layers.items():
                 if "spine_postprocess" in info:
                     provenance[name]["spine_postprocess"] = info["spine_postprocess"]
         (out / "layer_provenance.json").write_text(
-            json.dumps({"layers": provenance}, ensure_ascii=False, indent=2),
+            json.dumps({"layers": provenance, "pixel_evidence": {
+                "source_foreground_pixels": int((img_arr[..., 3] > 0).sum()),
+                "unclaimed_source_pixels": int(((img_arr[..., 3] > 0) & ~claimed).sum()),
+            }}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 

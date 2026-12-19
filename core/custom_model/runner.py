@@ -125,6 +125,18 @@ def postprocess_segmentation(
     return masks
 
 
+def _resize_score(score: np.ndarray, size: tuple) -> np.ndarray:
+    width, height = size
+    if score.shape == (height, width):
+        return np.asarray(score, dtype=np.float32)
+    return np.asarray(
+        Image.fromarray(np.asarray(score, dtype=np.float32), mode="F").resize(
+            (width, height), Image.NEAREST
+        ),
+        dtype=np.float32,
+    )
+
+
 def _session(manifest: CustomModelManifest):
     path = manifest.model_path
     if path in _SESSIONS:
@@ -152,18 +164,56 @@ def _pick_output(session, outputs, preferred: str) -> Any:
     return outputs[0]
 
 
+def _infer(manifest: CustomModelManifest, image: Image.Image) -> Any:
+    session = _session(manifest)
+    input_name = session.get_inputs()[0].name
+    tensor = preprocess(image, manifest.input)
+    outputs = session.run(None, {input_name: tensor})
+    return _pick_output(session, outputs, manifest.output.name)
+
+
+def run_segmentation_with_evidence(
+    manifest: CustomModelManifest, image: Image.Image
+) -> tuple:
+    """Return boolean masks and raw per-label scores for a masks output.
+
+    Scores retain model values and are not interpreted as probabilities.
+    Label maps have no score representation and return ``None`` for scores.
+    """
+    if manifest.task != TASK_SEGMENTATION:
+        raise ValueError(f"不支持的任务: {manifest.task}")
+
+    raw = _infer(manifest, image)
+    size = image.size
+    masks = postprocess_segmentation(raw, manifest.output, size)
+    if manifest.output.kind != "masks":
+        return masks, None
+
+    array = np.asarray(raw, dtype=np.float32)
+    if array.ndim == 4:
+        array = array[0]
+    scores: Dict[str, np.ndarray] = {}
+    for index, name in manifest.output.labels.items():
+        channel = int(index)
+        if channel < 0 or channel >= array.shape[0]:
+            raise ValueError(
+                f"masks 标签 {name!r} 声明的通道索引 {channel} 超出模型输出"
+                f"通道数 {array.shape[0]}，清单与模型契约不一致"
+            )
+        score = array[channel]
+        if not np.isfinite(score).all():
+            raise ValueError(f"masks 标签 {name!r} 的分数包含非有限值")
+        scores[name] = _resize_score(score, size)
+    return masks, scores
+
+
 def run(manifest: CustomModelManifest, image: Image.Image) -> Any:
     """Run the model and return task-specific output.
 
     - depth: ``HxW float32`` map, larger = nearer.
     - segmentation: ``part -> boolean mask`` dict.
     """
-    session = _session(manifest)
-    input_name = session.get_inputs()[0].name
-    tensor = preprocess(image, manifest.input)
-    outputs = session.run(None, {input_name: tensor})
-    raw = _pick_output(session, outputs, manifest.output.name)
-
+    raw = _infer(manifest, image)
     size = image.size
     if manifest.task == TASK_DEPTH:
         return postprocess_depth(raw, manifest.output, size)
@@ -194,6 +244,7 @@ __all__ = [
     "preprocess",
     "postprocess_depth",
     "postprocess_segmentation",
+    "run_segmentation_with_evidence",
     "run",
     "probe",
 ]

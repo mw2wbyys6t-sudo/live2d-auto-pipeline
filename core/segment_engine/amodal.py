@@ -114,7 +114,8 @@ class AmodalCompleter:
 
         Returns:
             RGBA PIL image with the occluded region filled in. The alpha
-            channel is set to opaque on the union of visible + completed area.
+            channel preserves visible source alpha and is opaque only on the
+            completed area.
         """
         if image.mode != "RGBA":
             image = image.convert("RGBA")
@@ -194,7 +195,9 @@ class AmodalCompleter:
         out_rgb = arr[:, :, :3].copy()
         out_rgb[occ] = rgb[occ]
 
-        out_alpha = np.where(target_pixels, 255, 0).astype(np.uint8)
+        out_alpha = np.zeros((h, w), dtype=np.uint8)
+        out_alpha[vis] = arr[vis, 3]
+        out_alpha[occ] = 255
         boundary_mae = self._boundary_rgb_mae(out_rgb, known, occ)
         method = self.last_method or "unknown"
         is_learned = method == "pix2gestalt"
