@@ -35,7 +35,7 @@
 ## 演示
 
 <p align="center">
-  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio 完整流程演示：一句话生成可驱动的 Live2D 模型" width="760">
+  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio 完整流程演示：一句话生成可驱动的 Live2D 模型" width="320">
 </p>
 
 这段动图来自流水线的真实产物，不是后期合成的宣传片：输入一句角色描述后，系统自动完成 **立绘生成 → 部件分层 → 网格 / 骨骼绑定 → moc3 编译 → 模型打包**。演示循环播放九组自动生成的动作（待机呼吸、点头、环顾、说话、挥手、欢呼、90° 弯肘与跳舞），眨眼、呼吸和摆动来自自动生成的参数、物理与动作配置，导出的模型可直接导入 Live2D Cubism 或 VTube Studio。
@@ -304,7 +304,7 @@ Exported models can be imported directly into **Live2D Cubism** or **VTube Studi
 ## Demo
 
 <p align="center">
-  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio end-to-end demo: one sentence to a rigged Live2D model" width="760">
+  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio end-to-end demo: one sentence to a rigged Live2D model" width="320">
 </p>
 
 This animation is real pipeline output, not a composited promo: after one character description, the system runs **illustration generation → part layering → mesh / bone rigging → moc3 compilation → model packaging**. The clip loops through nine generated motions (idle breathing, nod, look, talk, wave, cheer, 90° elbow flex and dance); blinking, breathing and sway come from the generated parameters, physics and motion configuration, and the exported model loads directly into Live2D Cubism or VTube Studio.
@@ -577,7 +577,7 @@ carriers and distribution obligations are documented in
 ## デモ
 
 <p align="center">
-  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio 全工程デモ：一文から可動 Live2D モデルまで" width="760">
+  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio 全工程デモ：一文から可動 Live2D モデルまで" width="320">
 </p>
 
 このアニメーションはパイプラインの実出力であり、合成したプロモーション映像ではありません。キャラクターの説明を一文入力すると、**立ち絵生成 → パーツ分割 → メッシュ / ボーンリギング → moc3 コンパイル → モデル梱包** が自動で進みます。デモは自動作成された 9 種類のモーション（待機呼吸、うなずき、見回し、会話、手振り、歓声、90° の肘曲げ、ダンス）を順に再生し、まばたき・呼吸・揺れは自動生成されたパラメータ・物理・モーション設定によるものです。書き出したモデルは Live2D Cubism や VTube Studio にそのまま読み込めます。
