@@ -435,7 +435,7 @@ jobs:
           path: dist
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         # 全量运行时安装包可能超过 GitHub Release 单附件 2GB 上限。此时不阻断
         # 发布（Release 仍生成），安装包以 Actions 产物 nsis-installer 交付。
         continue-on-error: true
