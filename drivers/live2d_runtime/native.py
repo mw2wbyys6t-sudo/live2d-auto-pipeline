@@ -151,11 +151,23 @@ class CubismRenderer:
             self.parameter_write_verified = True
         return after
 
-    def draw(self):
+    def start_motion(self, group: str, index: int):
+        if self._model is None:
+            raise RuntimeError('No native model loaded')
+        motions = (self._model.GetMotions() or {}).get(group)
+        if motions is None or not 0 <= index < len(motions):
+            raise ValueError(f'No motion at {group}[{index}]')
+        self._model.StartMotion(group, index, 3)
+
+    def draw(self, parameters=None):
         if self._model is None:
             raise RuntimeError('No native model loaded')
         try:
             self._model.Update()
+            if parameters:
+                for name, value in parameters.items():
+                    if name in self.parameter_ids:
+                        self.set_parameter(name, value)
             self._model.Draw()
             self.frames_drawn += 1
         except Exception as exc:

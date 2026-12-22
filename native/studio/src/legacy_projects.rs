@@ -1,0 +1,461 @@
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
+
+use eframe::egui;
+use serde::Deserialize;
+
+use crate::{Stage, inference::Segmentation};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Deserialize)]
+struct Item {
+    project_id: String,
+    name: String,
+    stage: String,
+    #[serde(default)]
+    original_artwork: String,
+    links: Links,
+}
+
+#[derive(Clone, Deserialize)]
+struct Links {
+    #[serde(default)]
+    layers_dirs: Option<Vec<String>>,
+    #[serde(default)]
+    models: Option<Vec<Model>>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Model {
+    model3_json: String,
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    success: bool,
+    data: Option<T>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    projects: Option<Vec<Item>>,
+}
+
+#[derive(Deserialize)]
+struct LayerIndex {
+    canvas_width: Option<u32>,
+    canvas_height: Option<u32>,
+    layers: Vec<Layer>,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    name: String,
+    url: String,
+    draw_index: i32,
+    visible: Option<bool>,
+    opacity: Option<f64>,
+}
+
+pub struct Imported {
+    pub name: String,
+    pub source: Option<tempfile::NamedTempFile>,
+    pub layers: Option<Segmentation>,
+    pub model: Option<PathBuf>,
+    pub stage: Stage,
+}
+
+enum Update {
+    List(Vec<Item>),
+    Open(Box<Imported>),
+}
+
+pub struct Library {
+    pub open: bool,
+    items: Vec<Item>,
+    query: String,
+    name: String,
+    status: String,
+    pending: Option<mpsc::Receiver<std::result::Result<Update, String>>>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            open: false,
+            items: Vec::new(),
+            query: String::new(),
+            name: String::new(),
+            status: "连接本机旧版服务后读取项目库".into(),
+            pending: None,
+        }
+    }
+}
+
+impl Library {
+    pub fn update(&mut self, ctx: &egui::Context, port: u16) -> Option<Imported> {
+        let mut imported = None;
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(Ok(Update::List(items))) => {
+                    self.status = format!("{} 个项目", items.len());
+                    self.items = items;
+                    self.pending = None;
+                }
+                Ok(Ok(Update::Open(project))) => {
+                    self.status = format!("已导入 {}", project.name);
+                    imported = Some(*project);
+                    self.pending = None;
+                    self.open = false;
+                }
+                Ok(Err(error)) => {
+                    self.status = error;
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = "项目任务提前退出".into();
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let mut open = self.open;
+        egui::Window::new("项目库")
+            .open(&mut open)
+            .default_width(470.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("本机服务端口 {port}"));
+                    if ui
+                        .add_enabled(self.pending.is_none(), egui::Button::new("刷新项目"))
+                        .clicked()
+                    {
+                        self.start(ctx, move || list(port).map(Update::List));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称"));
+                    if ui
+                        .add_enabled(
+                            self.pending.is_none() && !self.name.trim().is_empty(),
+                            egui::Button::new("新建项目"),
+                        )
+                        .clicked()
+                    {
+                        let name = self.name.trim().to_owned();
+                        self.start(ctx, move || create(port, &name).map(Update::List));
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("搜索项目"));
+                ui.label(&self.status);
+                let text = self.query.trim().to_lowercase();
+                let selected = self
+                    .items
+                    .iter()
+                    .filter(|item| item.name.to_lowercase().contains(&text))
+                    .find_map(|item| {
+                        ui.add_enabled(self.pending.is_none(), egui::Button::new(&item.name))
+                            .on_hover_text(&item.project_id)
+                            .clicked()
+                            .then(|| item.clone())
+                    });
+                if let Some(item) = selected {
+                    self.start(ctx, move || {
+                        import(port, item).map(|project| Update::Open(Box::new(project)))
+                    });
+                }
+                if self.pending.is_some() {
+                    ui.spinner();
+                }
+            });
+        self.open = open;
+        imported
+    }
+
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        load: impl FnOnce() -> Result<Update> + Send + 'static,
+    ) {
+        let (send, receive) = mpsc::channel();
+        self.pending = Some(receive);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(load().map_err(|error| error.to_string()));
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into()
+}
+
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<T> {
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("项目索引过大".into());
+    }
+    let data: Envelope<T> = serde_json::from_slice(&bytes)?;
+    if data.success {
+        data.data.ok_or_else(|| "服务没有返回项目数据".into())
+    } else {
+        Err(data.error.unwrap_or_else(|| "项目请求失败".into()).into())
+    }
+}
+
+pub fn snapshot(port: u16, id: &str, folder: &Path) -> Result<PathBuf> {
+    if id.is_empty() || matches!(id, "." | "..") {
+        return Err("项目 ID 无效".into());
+    }
+    let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/api/projects/"))?;
+    url.path_segments_mut()
+        .map_err(|_| "项目地址无效")?
+        .pop_if_empty()
+        .push(id);
+    let item: Item = decode(agent().get(url.as_str()).call()?)?;
+    let imported = import(port, item)?;
+    crate::project::save(
+        folder,
+        imported.source.as_ref().map(|file| file.path()),
+        imported.layers.map(std::sync::Arc::new),
+        crate::project::Settings {
+            stage: imported.stage,
+            selected_layer: None,
+            show_source: imported.source.is_some(),
+            zoom: 1.0,
+            checkerboard: true,
+            model_manifest: None,
+        },
+    )
+}
+
+fn list(port: u16) -> Result<Vec<Item>> {
+    let catalog: Catalog = decode(
+        agent()
+            .get(format!("http://127.0.0.1:{port}/api/projects"))
+            .call()?,
+    )?;
+    Ok(catalog.projects.unwrap_or_default())
+}
+
+fn create(port: u16, name: &str) -> Result<Vec<Item>> {
+    let _: Item = decode(
+        agent()
+            .post(format!("http://127.0.0.1:{port}/api/projects"))
+            .header("Content-Type", "application/json")
+            .send(serde_json::json!({"name":name,"stage":"creation"}).to_string())?,
+    )?;
+    list(port)
+}
+
+pub(crate) fn download(
+    client: &ureq::Agent,
+    port: u16,
+    reference: &str,
+    file: &mut impl Write,
+    budget: &mut u64,
+) -> Result<()> {
+    let base = url::Url::parse(&format!("http://127.0.0.1:{port}"))?;
+    let url = base.join(reference)?;
+    if !reference.starts_with("/output/")
+        || url.origin() != base.origin()
+        || !url.path().starts_with("/output/")
+    {
+        return Err("素材地址必须是本机旧服务的产物路径".into());
+    }
+    let mut response = client.get(url.as_str()).call()?;
+    let bytes = std::io::copy(&mut response.body_mut().as_reader().take(*budget + 1), file)?;
+    *budget = budget.checked_sub(bytes).ok_or("项目素材超过下载预算")?;
+    Ok(())
+}
+
+fn import(port: u16, item: Item) -> Result<Imported> {
+    let client = agent();
+    let mut budget = 128 * 1024 * 1024;
+    let mut source = None;
+    if item.original_artwork.starts_with("/output/") || Path::new(&item.original_artwork).is_file()
+    {
+        let mut temp = tempfile::Builder::new().suffix(".png").tempfile()?;
+        if item.original_artwork.starts_with("/output/") {
+            download(
+                &client,
+                port,
+                &item.original_artwork,
+                &mut temp,
+                &mut budget,
+            )?;
+            let image = crate::inference::open_image(temp.path())?;
+            temp.as_file_mut().set_len(0)?;
+            std::io::Seek::rewind(temp.as_file_mut())?;
+            image.write_to(&mut temp, image::ImageFormat::Png)?;
+        } else {
+            crate::inference::open_image(Path::new(&item.original_artwork))?
+                .write_to(&mut temp, image::ImageFormat::Png)?;
+        }
+        source = Some(temp);
+    }
+    let dir = item.links.layers_dirs.as_ref().and_then(|dirs| dirs.last());
+    let layers = dir
+        .map(|dir| import_layers(&client, port, dir, &mut budget))
+        .transpose()?;
+    if !item.original_artwork.is_empty() && source.is_none() && layers.is_none() {
+        return Err("项目的原始立绘已不可用".into());
+    }
+    let stage = match item.stage.as_str() {
+        "layers" => Stage::Layers,
+        "modeling" => Stage::Rig,
+        "animation" => Stage::Motion,
+        "debug" => Stage::Debug,
+        _ => Stage::Create,
+    };
+    let model = item
+        .links
+        .models
+        .and_then(|models| models.into_iter().last())
+        .map(|model| PathBuf::from(model.model3_json))
+        .filter(|path| path.is_file());
+    Ok(Imported {
+        name: item.name,
+        source,
+        layers,
+        model,
+        stage,
+    })
+}
+
+pub fn import_psd(port: u16, path: &Path) -> Result<Segmentation> {
+    #[derive(Deserialize)]
+    struct Import {
+        canvas: [u32; 2],
+        layers: Vec<PsdLayer>,
+    }
+    #[derive(Deserialize)]
+    struct PsdLayer {
+        name: String,
+        url: String,
+        #[serde(default)]
+        group_path: String,
+    }
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(180)))
+        .build()
+        .into();
+    let form = ureq::unversioned::multipart::Form::new()
+        .text("preset", "full")
+        .file("file", path)?;
+    let result: Import = decode(
+        client
+            .post(format!("http://127.0.0.1:{port}/api/import/psd"))
+            .send(form)?,
+    )?;
+    let [width, height] = result.canvas;
+    if result.layers.is_empty()
+        || result.layers.len() > 128
+        || u64::from(width) * u64::from(height)
+            > (128 * 1024 * 1024) / 4 / (result.layers.len() as u64 + 1)
+    {
+        return Err("PSD 图层为空或超出原生工作台内存预算".into());
+    }
+    let staging = tempfile::tempdir()?;
+    let mut budget = 128 * 1024 * 1024;
+    let mut entries = Vec::with_capacity(result.layers.len());
+    for (index, layer) in result.layers.into_iter().enumerate() {
+        let file = format!("{index:03}.png");
+        download(
+            &client,
+            port,
+            &layer.url,
+            &mut std::fs::File::create(staging.path().join(&file))?,
+            &mut budget,
+        )?;
+        let name = if layer.group_path.is_empty() {
+            layer.name
+        } else {
+            format!("{}/{}", layer.group_path, layer.name)
+        };
+        entries.push(serde_json::json!({"name":name, "file":file}));
+    }
+    let manifest = staging.path().join("layers.json");
+    serde_json::to_writer(
+        std::fs::File::create(&manifest)?,
+        &serde_json::json!({
+            "model": "PSD 兼容导入", "canvas": [width,height], "layers": entries,
+        }),
+    )?;
+    Segmentation::reopen(&manifest)
+}
+
+fn import_layers(
+    client: &ureq::Agent,
+    port: u16,
+    dir: &str,
+    budget: &mut u64,
+) -> Result<Segmentation> {
+    let mut index: LayerIndex = decode(
+        client
+            .get(format!("http://127.0.0.1:{port}/api/layers"))
+            .query("dir", dir)
+            .call()?,
+    )?;
+    if index.layers.is_empty() || index.layers.len() > 128 {
+        return Err("旧项目图层数须为 1 到 128".into());
+    }
+    index.layers.sort_by_key(|layer| layer.draw_index);
+    let staging = tempfile::tempdir()?;
+    let mut entries = Vec::new();
+    let mut size = index.canvas_width.zip(index.canvas_height);
+    for (i, layer) in index.layers.iter().enumerate() {
+        let name = format!("{i:03}.png");
+        let path = staging.path().join(&name);
+        download(
+            client,
+            port,
+            &layer.url,
+            &mut std::fs::File::create(&path)?,
+            budget,
+        )?;
+        if size.is_none() {
+            size = Some(
+                crate::inference::open_image(&path)?
+                    .into_rgba8()
+                    .dimensions(),
+            );
+        }
+        entries.push(serde_json::json!({
+            "name": layer.name, "file": name, "visible": layer.visible.unwrap_or(true),
+            "opacity": (layer.opacity.unwrap_or(1.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+        }));
+    }
+    let (width, height) = size.ok_or("缺少旧项目画布尺寸")?;
+    let manifest = staging.path().join("layers.json");
+    serde_json::to_writer(
+        std::fs::File::create(&manifest)?,
+        &serde_json::json!({
+            "model":"旧版项目", "canvas":[width,height], "layers": entries,
+        }),
+    )?;
+    Segmentation::reopen(&manifest)
+}

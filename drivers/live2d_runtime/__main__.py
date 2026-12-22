@@ -3,6 +3,7 @@ import argparse
 import json
 
 from .native import CubismRenderer, validate_package
+from .studio_control import StudioControl
 
 
 def main():
@@ -11,7 +12,10 @@ def main():
     parser.add_argument('--frames', type=int, default=0, help='0: run until window closes')
     parser.add_argument('--parameter', action='append', default=[], metavar='ID=VALUE',
                         help='Native parameter override; may be repeated')
+    parser.add_argument('--motion', metavar='GROUP:INDEX', help='Play a declared model motion')
+    parser.add_argument('--studio-control')
     args = parser.parse_args()
+    control = StudioControl(args.studio_control)
     if args.frames < 0:
         parser.error('--frames must be non-negative')
     renderer = CubismRenderer()
@@ -33,16 +37,21 @@ def main():
         for assignment in args.parameter:
             name, value = assignment.split('=', 1)
             renderer.set_parameter(name, float(value))
+        if args.motion:
+            group, index = args.motion.rsplit(':', 1)
+            renderer.start_motion(group, int(index))
         clock = pygame.time.Clock()
         running = True
-        while running:
+        while running and not control.stopped():
             for event in pygame.event.get():
                 if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                     running = False
             if not running:
                 break
             sdk.clearBuffer()
-            renderer.draw()
+            renderer.draw(control.latest())
+            if renderer.frames_drawn == 1 and args.studio_control:
+                print('PYGMALION_PREVIEW_READY', flush=True)
             pygame.display.flip()
             if args.frames and renderer.frames_drawn >= args.frames:
                 break

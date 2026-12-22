@@ -416,7 +416,9 @@ def _build_behavior_runtime(window):
         return None
 
 
-def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False):
+def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False, studio_control=None):
+    from drivers.live2d_runtime.studio_control import StudioControl
+    control = StudioControl(studio_control)
     from drivers.live2d_runtime.native import CubismRenderer, validate_package, package_sha256
     import live2d.v3 as sdk
     validate_package(manifest)
@@ -438,7 +440,7 @@ def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False)
         renderer.load_model(manifest)
         feed.start()
         runtime = _build_behavior_runtime(window) if behavior else None
-        while window.is_running():
+        while window.is_running() and not control.stopped():
             window.handle_events()
             if not window.is_running(): break
             now = time.monotonic()
@@ -482,9 +484,10 @@ if __name__ == '__main__':
     parser.add_argument('--expected-sha256')
     parser.add_argument('--behavior', action='store_true',
                         help='启用桌宠交互（拖拽/坐靠窗口/下落）；默认关闭')
+    parser.add_argument('--studio-control')
     args = parser.parse_args()
     if args.frames < 0: parser.error('--frames must be non-negative')
     def ready(report):
         print('LIVE2D_PET=' + json.dumps(report), flush=True)
     print(json.dumps(run(args.manifest, args.frames, args.expected_sha256, ready,
-                         behavior=args.behavior)))
+                         behavior=args.behavior, studio_control=args.studio_control)))
