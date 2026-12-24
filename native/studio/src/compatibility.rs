@@ -204,63 +204,122 @@ impl Workbench {
         egui::Window::new(op.label)
             .id(egui::Id::new("legacy-operation"))
             .open(&mut open)
-            .default_width(540.0)
+            .default_width(560.0)
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("本机兼容服务端口");
-                    ui.add(egui::DragValue::new(&mut self.port).range(1..=65535));
+                    let (fg, bg) = match op.method {
+                        "GET" => (crate::theme::STATUS_OK, egui::Color32::from_rgb(24, 52, 46)),
+                        "DELETE" => (crate::theme::STATUS_ERR, crate::theme::STATUS_ERR_BG),
+                        _ => (
+                            crate::theme::ACCENT_LAVENDER,
+                            crate::theme::ACCENT_LAVENDER_BG,
+                        ),
+                    };
+                    crate::theme::badge(ui, op.method, fg, bg);
+                    ui.monospace(format!("/api{}", op.path));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::DragValue::new(&mut self.port).range(1..=65535));
+                        ui.label(
+                            egui::RichText::new("端口")
+                                .size(11.5)
+                                .color(crate::theme::TEXT_MUTED),
+                        );
+                    });
                 });
-                ui.monospace(format!("{} /api{}", op.method, op.path));
+                ui.separator();
                 if op.path.contains(":id") {
-                    ui.label("资源 ID");
-                    ui.text_edit_singleline(&mut self.id);
+                    ui.label(
+                        egui::RichText::new("资源 ID")
+                            .size(11.5)
+                            .color(crate::theme::TEXT_MUTED),
+                    );
+                    ui.add(egui::TextEdit::singleline(&mut self.id).desired_width(f32::INFINITY));
                 }
-                ui.label("查询参数（例如 project_id=123）");
-                ui.text_edit_singleline(&mut self.query);
+                ui.label(
+                    egui::RichText::new("查询参数（例如 project_id=123）")
+                        .size(11.5)
+                        .color(crate::theme::TEXT_MUTED),
+                );
+                ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(f32::INFINITY));
                 if !matches!(op.method, "GET" | "DELETE") {
-                    ui.label("请求参数（JSON）");
-                    ui.text_edit_multiline(&mut self.payload);
+                    ui.label(
+                        egui::RichText::new("请求参数（JSON）")
+                            .size(11.5)
+                            .color(crate::theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.payload)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(4),
+                    );
                 }
                 if op.file_field.is_some() {
-                    ui.label("要上传的文件路径（每行一个）");
-                    ui.text_edit_multiline(&mut self.files);
+                    ui.label(
+                        egui::RichText::new("要上传的文件路径（每行一个）")
+                            .size(11.5)
+                            .color(crate::theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.files)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(2),
+                    );
                 }
                 if op.path == "/export/live2d" {
-                    ui.label("ZIP 下载保存路径");
-                    ui.text_edit_singleline(&mut self.download_path);
-                }
-                if ui
-                    .add_enabled(self.pending.is_none(), egui::Button::new("执行"))
-                    .clicked()
-                {
-                    let (send, receive) = mpsc::channel();
-                    let (port, id, query, payload, files) = (
-                        self.port,
-                        self.id.clone(),
-                        self.query.clone(),
-                        self.payload.clone(),
-                        self.files.clone(),
+                    ui.label(
+                        egui::RichText::new("ZIP 下载保存路径")
+                            .size(11.5)
+                            .color(crate::theme::TEXT_MUTED),
                     );
-                    let download_path = self.download_path.clone();
-                    let ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        let response =
-                            request(op, port, &id, &query, &payload, &files, &download_path)
-                                .unwrap_or_else(|error| format!("请求失败：{error}"));
-                        let _ = send.send(response);
-                        ctx.request_repaint();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.download_path)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.pending.is_none(), crate::theme::primary_button("执行请求"))
+                        .clicked()
+                    {
+                        let (send, receive) = mpsc::channel();
+                        let (port, id, query, payload, files) = (
+                            self.port,
+                            self.id.clone(),
+                            self.query.clone(),
+                            self.payload.clone(),
+                            self.files.clone(),
+                        );
+                        let download_path = self.download_path.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let response =
+                                request(op, port, &id, &query, &payload, &files, &download_path)
+                                    .unwrap_or_else(|error| format!("请求失败：{error}"));
+                            let _ = send.send(response);
+                            ctx.request_repaint();
+                        });
+                        self.pending = Some(receive);
+                    }
+                    if self.pending.is_some() {
+                        ui.spinner();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("清空响应").clicked() {
+                            self.response.clear();
+                        }
                     });
-                    self.pending = Some(receive);
-                }
-                if self.pending.is_some() {
-                    ui.spinner();
-                }
+                });
+                ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.response)
+                        .font(egui::TextStyle::Monospace)
                         .interactive(false)
                         .desired_width(f32::INFINITY)
-                        .desired_rows(8),
+                        .desired_rows(10),
                 );
             });
         self.open = open;
@@ -305,14 +364,14 @@ fn request(
     let mut response = match op.method {
         "GET" => agent.get(uri).call()?,
         "DELETE" => agent.delete(uri).call()?,
-        "POST" if op.file_field.is_some() => {
+        "POST" if let Some(file_field) = op.file_field => {
             let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(payload)?;
             let mut form = Form::new();
             for (key, value) in &fields {
                 form = form.text(key.as_str(), value.as_str().ok_or("表单参数必须是字符串")?);
             }
             for file in files.lines().map(str::trim).filter(|path| !path.is_empty()) {
-                form = form.file(op.file_field.unwrap(), file)?;
+                form = form.file(file_field, file)?;
             }
             agent.post(uri).send(form)?
         }

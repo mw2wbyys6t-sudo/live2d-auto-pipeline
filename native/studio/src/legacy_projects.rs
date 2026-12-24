@@ -78,6 +78,7 @@ enum Update {
 
 pub struct Library {
     pub open: bool,
+    auto_loaded: bool,
     items: Vec<Item>,
     query: String,
     name: String,
@@ -89,10 +90,11 @@ impl Default for Library {
     fn default() -> Self {
         Self {
             open: false,
+            auto_loaded: false,
             items: Vec::new(),
             query: String::new(),
             name: String::new(),
-            status: "连接本机旧版服务后读取项目库".into(),
+            status: "准备读取本机项目库…".into(),
             pending: None,
         }
     }
@@ -104,7 +106,7 @@ impl Library {
         if let Some(pending) = &self.pending {
             match pending.try_recv() {
                 Ok(Ok(Update::List(items))) => {
-                    self.status = format!("{} 个项目", items.len());
+                    self.status = format!("共 {} 个项目", items.len());
                     self.items = items;
                     self.pending = None;
                 }
@@ -125,54 +127,151 @@ impl Library {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if !self.open {
+            self.auto_loaded = false;
+            return imported;
+        }
+        if !self.auto_loaded && self.pending.is_none() {
+            self.auto_loaded = true;
+            self.status = "正在连接本机服务读取项目…".into();
+            self.start(ctx, move || list(port).map(Update::List));
+        }
         let mut open = self.open;
         egui::Window::new("项目库")
             .open(&mut open)
-            .default_width(470.0)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 10.0])
+            .default_width(560.0)
+            .default_height(430.0)
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(format!("本机服务端口 {port}"));
-                    if ui
-                        .add_enabled(self.pending.is_none(), egui::Button::new("刷新项目"))
-                        .clicked()
-                    {
-                        self.start(ctx, move || list(port).map(Update::List));
+                    crate::theme::status_pill(ui, None, &format!("Go :{port}"));
+                    if self.pending.is_some() {
+                        ui.spinner();
                     }
+                    ui.label(
+                        egui::RichText::new(&self.status)
+                            .size(11.5)
+                            .color(crate::theme::TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(self.pending.is_none(), egui::Button::new("刷新"))
+                            .clicked()
+                        {
+                            self.start(ctx, move || list(port).map(Update::List));
+                        }
+                    });
                 });
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("项目名称"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.name)
+                            .hint_text("输入新项目名称…")
+                            .desired_width(ui.available_width() - 96.0),
+                    );
                     if ui
                         .add_enabled(
                             self.pending.is_none() && !self.name.trim().is_empty(),
-                            egui::Button::new("新建项目"),
+                            crate::theme::primary_button("新建项目"),
                         )
                         .clicked()
                     {
                         let name = self.name.trim().to_owned();
+                        self.name.clear();
                         self.start(ctx, move || create(port, &name).map(Update::List));
                     }
                 });
-                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("搜索项目"));
-                ui.label(&self.status);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("搜索项目名或 ID…")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
                 let text = self.query.trim().to_lowercase();
-                let selected = self
+                let mut selected = None;
+                let filtered: Vec<_> = self
                     .items
                     .iter()
-                    .filter(|item| item.name.to_lowercase().contains(&text))
-                    .find_map(|item| {
-                        ui.add_enabled(self.pending.is_none(), egui::Button::new(&item.name))
-                            .on_hover_text(&item.project_id)
-                            .clicked()
-                            .then(|| item.clone())
+                    .filter(|item| {
+                        text.is_empty()
+                            || item.name.to_lowercase().contains(&text)
+                            || item.project_id.to_lowercase().contains(&text)
+                    })
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() && self.pending.is_none() {
+                    ui.label(
+                        egui::RichText::new(if self.items.is_empty() {
+                            "暂无项目，可输入名称新建项目，或确认本机 Go 服务已启动。"
+                        } else {
+                            "没有匹配的项目。"
+                        })
+                        .size(12.0)
+                        .color(crate::theme::TEXT_MUTED),
+                    );
+                }
+                for item in filtered {
+                    let layer_cnt = item.links.layers_dirs.as_ref().map_or(0, Vec::len);
+                    let model_cnt = item.links.models.as_ref().map_or(0, Vec::len);
+                    let has_art = !item.original_artwork.trim().is_empty();
+                    crate::theme::card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&item.name).strong());
+                                ui.horizontal(|ui| {
+                                    crate::theme::badge(
+                                        ui,
+                                        &item.stage,
+                                        crate::theme::ACCENT_LAVENDER,
+                                        crate::theme::ACCENT_LAVENDER_BG,
+                                    );
+                                    if has_art {
+                                        crate::theme::badge(
+                                            ui,
+                                            "立绘",
+                                            crate::theme::STATUS_OK,
+                                            egui::Color32::from_rgb(24, 52, 46),
+                                        );
+                                    }
+                                    if layer_cnt > 0 {
+                                        crate::theme::badge(
+                                            ui,
+                                            &format!("图层×{layer_cnt}"),
+                                            crate::theme::TEXT_SECONDARY,
+                                            crate::theme::BG_ELEVATED,
+                                        );
+                                    }
+                                    if model_cnt > 0 {
+                                        crate::theme::badge(
+                                            ui,
+                                            &format!("模型×{model_cnt}"),
+                                            crate::theme::ACCENT_CORAL,
+                                            egui::Color32::from_rgb(58, 30, 52),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        self.pending.is_none(),
+                                        crate::theme::accent_outline_button("打开"),
+                                    )
+                                    .on_hover_text(&item.project_id)
+                                    .clicked()
+                                {
+                                    selected = Some(item);
+                                }
+                            });
+                        });
                     });
+                }
                 if let Some(item) = selected {
                     self.start(ctx, move || {
                         import(port, item).map(|project| Update::Open(Box::new(project)))
                     });
-                }
-                if self.pending.is_some() {
-                    ui.spinner();
                 }
             });
         self.open = open;

@@ -45,11 +45,38 @@ cargo run --locked --manifest-path native/studio/Cargo.toml -- \
 | Live2D 交付 | 迁移分层合成、PSD、绑定、moc3、动作预览与打包 | 按原尺寸和层序回读 PSD，在 Cubism Core 和 VTube Studio 中验收样例 |
 | 生图与发布 | 根据批准的模型格式、权重和 GPU 需求接入 Rust 生图及面捕，制作 Windows 原生安装包 | 在全新 Windows 环境安装、离线启动、执行全链路并验证卸载 |
 
-## 验收范围
+## 验收范围与架构（2026-12-23 · `feat/native-studio-polish`）
 
-Linux 原生工作台通过 8 项 Rust 测试。Windows x64 使用
-`cargo check --locked --offline --target x86_64-pc-windows-gnullvm`
-验证了包括托盘在内的代码。官方 Cubism Core 实机渲染与 Windows 托盘交互仍需目标机器点验。
+- **模块结构**：`main.rs` 精简为 CLI 入口与状态调度，界面与设计系统拆分为 `theme.rs`（匹配 `mascot.png` `[19, 18, 40]` 背景令牌与 CJK 字体探测）、`desktop_probe.rs`（非阻塞本地 `ORT` 与 `127.0.0.1:{port}` 探测）、`ui_home.rs`（无接缝看板娘首页）与 `ui_workspace.rs`（五阶段步骤条、可关闭错误横幅、行内显隐图层面板、折叠旧 API 兼容菜单与空画布引导卡）。
+- **核心健壮性与 PSD 规范修复**：
+  - `psd.rs`：改为无损 PackBits RLE（`compression = 1`）与受检 `u64` 算术，修复 `8BIMluni` 4 字节对齐（奇数字长 UTF-16 中文层名）与原导出/导入图层上下序颠倒问题（与 Adobe PSD、`psd-tools` 及 `inference.rs::composite()` 严格一致）。实测 12 层 `1024×1536` PSD 由原始约 `81,788,928 B` 压缩至 **`2,347,270 B`（缩小 34.8 倍）**，`psd-tools` 与原生 Rust 双向回读均 `max_err = 0`。
+  - `motion.rs`：清除全部 14 处生产 `.unwrap()`，新增线性/阶跃段关键帧插入与删除；`rig.rs`、`compatibility.rs` 清除剩余生产 `.unwrap()`。
+  - 原生直读 PSD 已将解码内存预算提升至 `512 MiB`（`PSD_IMPORT_BUDGET`）；含图层组的 PSD 仍走「导入分组 PSD（兼容服务）」或 `--import-legacy-psd`。
+  - **Round 11 全嵌入式三栏工作台**（`feat/native-studio-polish`）：
+    - `rig.rs`：改为嵌入式三栏网格绑定工作室（自动请求 Go `/api/generations/models`，过滤 `/output/rig-editor/` 编译快照仅展示原始可编辑模型，支持网格搜索、顶点拖拽、单轴关键形状、变形器父链、撤销/重做、`model_url` 展示与 `.moc3` 重编译；修复空切片 `select()` 下溢）。
+    - `motion.rs`：改为嵌入式三栏动画曲线工作室（内置 4.0s / 4 轨道示范动作，可零文件离线启动；新增 160 采样波形曲线图、全宽播放进度条、关键帧表格 `定位`/`插入`/`删除`、左栏 `N 帧` 角标、右栏实时参数快照与 Cubism 预览联动）。
+    - `diagnostics.rs`（新增）：嵌入式三栏调试与语音工作室（实时 `ORT` 与 `:8080` 探测状态、自动探测 `/api/health` 与 6 项一键 JSON 诊断、修正后的麦克风音量/口型进度条与 Whisper/TTS 驱动区、右栏全宽对齐的面捕/对话/设置/组件快捷入口）。
+    - `generation.rs` / `legacy_projects.rs` / `paint.rs` / `compatibility.rs` / `runtime_tools.rs` / `ui_workspace.rs`：优化画幅预设与 `W×H` 读数、项目库自动加载与居中弹窗、手绘棋盘背景与套索高亮、HTTP 方法徽章与等宽响应视图、图层「复制图层」/「删除图层」、`Create` 阶段合成图预览及中英文按钮间距。
+- **验证状态**：
+  - Linux `cargo test --locked --manifest-path native/studio/Cargo.toml`：**13 passed; 0 failed**，**0 warning**（0.01s）。
+  - Linux `cargo build --locked --release --manifest-path native/studio/Cargo.toml`：退出码 `0`，**0 warning**，产物体积 **`17,417,760 B`（16.61 MiB）**；发布版 `--import-psd` 实测 12 层 `1024×1536` RLE PSD 耗时 **`0.536s`**。
+  - Xvfb + 软件 OpenGL + Go `:8080` 实机交互截图核验全部 5 个工作区与弹窗（`native_v2_home.png`、`native_v3_projects.png`、`native_v3_create_composite.png`、`native_v3_layers_copied.png`、`native_v4_rig_loaded.png`、`native_v4_motion_playing.png`、`native_v4_debug_info.png`）：验证 `E2E Test Project` 自动加载、图层复制 `12 → 13`、绑定真实模型 `rigged_1797677539`（`43 网格 / 27 变形器 / 46 参数` / 版本 `01797677881807402449`）、示范动作波形播放（`1.264s / 4.000s`）及诊断从 `/api/health` 切换至 `/api/info`（`HTTP 200 OK`）。
+  - 待后续/目标机验收（B/C）：手绘编辑器弹窗尚未在无原生文件对话框 Linux 实机以 `--open` 打开真实立绘复拍；绑定视图可后续补充「聚焦选中网格」与背景半透明轮廓；Windows `x86_64-pc-windows-gnullvm` 编译检查、官方 Cubism Core 实机渲染、Windows 透明桌宠与系统托盘交互、真实 ONNX 分层权重及独立原生安装器尚待验收。
+
+## P0 垂直切片与红线隔离（2026-12-23 · `feat/native-studio-polish`）
+
+- **新增模块**：
+  - `compliance.rs`：软件许可与红线隔离面板（`AGPL-3.0-only` 主许可、Cubism Core 未随包分发声明、实验性 `.moc3` 默认隔离、`Edge-TTS` `LGPL-3.0`/联网授权声明、MIT/Apache 边界）、4 项 fail-closed 授权开关及去控制字符/无画面/无 PII 的底部运行日志抽屉。
+  - `workspace_store.rs`：统一 `projects/<id>` / `models/<id>` / `pets/<id>` / `cache` 目录与原子 JSON 持久化（`NamedTempFile` + `sync_all` + `persist`）、严格 ASCII ID 白名单校验（拦截路径穿越与 Windows 保留名）。
+  - `layer_ir.rs`：对齐 `core/segment_engine/layers52.py` 的 52 槽位清单、`LayerIR v1` schema/校验器（隐藏件标记 `unknown` / `confidence: 0.0`、`pixel_checksum_fnv64`、`bindable`、越界/重复校验）与诚实半自动 Cubism 5.3 `rig_manifest.json` 导出（明确注明 `127.0.0.1:22033` 插件 API 无法创建变形器/关键形态）。
+  - `face_capture.rs`（`5 面捕`）：左右分屏（`源画面 | 参数映射`）、本地隐私授权门禁、`OneEuroFilter` 滤波（含单测，留待 P4 接入真实追踪帧）与无 GPU/无摄像头降级提示。
+  - `pet_center.rs`（`6 桌宠`）：多桌宠实例列表、并发配额与 CPU 目标设置、10 态状态机预览（`idle..alarm`）、本地优先 TTS（`Piper`/`VOICEVOX`/`Edge-TTS` 联网门禁）与元音口型徽章。
+  - `i18n.rs` 与 `theme.rs::ThemeMode`：中/英切换与深/浅主题开关（已持久化至 `settings.json`；顶栏旧菜单与 `card_frame` 浅色配色尚待 P1 统一收口）。
+- **静态红线检查与实测**：
+  - `python3 scripts/check_native_redlines.py`：退出码 `0`（扫描 24 个 Rust 文件，0 禁止二进制/模式/非回环 URL，4/4 授权门禁在位，6 个新增 P0 模块 0 处生产 `.unwrap()`）。注：本脚本为仓库内原生端静态守卫，不等价于外部 `provemark_guard`。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml`：**21 passed; 0 failed**（0 warning，0.02s）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml`：退出码 `0`（**0 warning**）。
+  - Xvfb `1280×720` 与 `1920×1080` 实机验收并导出真实产物：`layer_ir.json`（`5,590 B`，`schema=1`，`12 层`，`52槽匹配 12`，`隐藏件待确认 4`）与 `rig_manifest.json`（`3,325 B`，含 `cubism_api_note`）。
 
 建模的绑定编辑器可以在网格画布拖拽顶点，并为单轴参数保存关键形状。
 动画时间轴向 Cubism 预览发送参数，桌宠使用独立 Windows 驱动。

@@ -1,18 +1,37 @@
 use std::{fs, io::Write, path::Path};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
-#[derive(Default)]
+use crate::{runtime_tools::Tools, theme};
+
 pub struct Editor {
-    open: bool,
     path: String,
+    track_search: String,
     document: Option<Value>,
     curve: usize,
     status: String,
+    status_is_error: bool,
     playhead: f64,
     playing: bool,
+    speed: f64,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            track_search: String::new(),
+            document: None,
+            curve: 0,
+            status: "读取 .motion3.json，或点击「新建示范动作」立即体验曲线编辑".into(),
+            status_is_error: false,
+            playhead: 0.0,
+            playing: false,
+            speed: 1.0,
+        }
+    }
 }
 
 impl Editor {
@@ -20,7 +39,7 @@ impl Editor {
         let Some(doc) = &self.document else {
             return Vec::new();
         };
-        let Some(duration) = doc["Meta"]["Duration"].as_f64() else {
+        let Some(duration) = doc["Meta"]["Duration"].as_f64().filter(|&v| v > 0.0) else {
             return Vec::new();
         };
         doc["Curves"]
@@ -33,7 +52,7 @@ impl Editor {
                 }
                 let values = curve["Segments"].as_array()?;
                 let points = endpoints(values, duration).ok()?;
-                let result = sample(values, &points, self.playhead);
+                let result = sample(values, &points, self.playhead)?;
                 result
                     .is_finite()
                     .then_some((curve["Id"].as_str()?, result))
@@ -41,95 +60,314 @@ impl Editor {
             .collect()
     }
 
-    pub fn menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("动画", |ui| self.open_button(ui));
+    pub fn load_demo_motion(&mut self) {
+        self.document = Some(sample_motion_document());
+        self.curve = 0;
+        self.playhead = 0.0;
+        self.playing = false;
+        self.set_ok("已载入示范动作（4.0s · 4 条轨道，可直接播放、拖动曲线与增删关键帧）");
     }
 
-    pub fn open_button(&mut self, ui: &mut egui::Ui) {
-        if ui.button("动作文件编辑").clicked() {
-            self.open = true;
-            ui.close();
-        }
+    fn set_ok(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.status_is_error = false;
     }
 
-    pub fn update(&mut self, ctx: &egui::Context) {
-        egui::Window::new("动作文件编辑")
-            .default_width(520.0)
-            .vscroll(true)
-            .open(&mut self.open)
+    fn set_err(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.status_is_error = true;
+    }
+
+    pub fn draw_embedded(&mut self, ctx: &egui::Context, tools: &mut Tools) {
+        let panel_frame = egui::Frame::new()
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .inner_margin(Margin::same(10));
+
+        // Left Panel: Motion File + Track Selector
+        egui::SidePanel::left("motion-left")
+            .default_width(264.0)
+            .frame(panel_frame)
             .show(ctx, |ui| {
-                ui.label("动作文件路径（.motion3.json）");
-                ui.text_edit_singleline(&mut self.path);
-                ui.horizontal(|ui| {
-                    if ui.button("读取动作").clicked() {
-                        match load(Path::new(self.path.trim())) {
-                            Ok(document) => {
-                                self.document = Some(document);
-                                self.curve = 0;
-                                self.playhead = 0.0;
-                                self.playing = false;
-                                self.status = "动作已载入".into();
+                theme::card_frame().show(ui, |ui| {
+                    ui.label(RichText::new("动作文件").size(13.0).strong());
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.path)
+                            .hint_text("输入 .motion3.json 路径…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(theme::primary_button("读取动作")).clicked() {
+                            match load(Path::new(self.path.trim())) {
+                                Ok(document) => {
+                                    let count = document["Curves"].as_array().map_or(0, Vec::len);
+                                    self.document = Some(document);
+                                    self.curve = 0;
+                                    self.playhead = 0.0;
+                                    self.playing = false;
+                                    self.set_ok(format!("动作已载入 · {count} 条轨道"));
+                                }
+                                Err(error) => {
+                                    self.playing = false;
+                                    self.set_err(error.to_string());
+                                }
                             }
-                            Err(error) => self.status = error.to_string(),
                         }
-                    }
-                    if ui
-                        .add_enabled(self.document.is_some(), egui::Button::new("另存动作"))
-                        .clicked()
-                    {
-                        let path = Path::new(self.path.trim());
-                        self.status = match save(path, self.document.as_ref().unwrap()) {
-                            Ok(()) => "动作已保存".into(),
-                            Err(error) => error.to_string(),
-                        };
-                    }
-                });
-                ui.label(&self.status);
-                let Some(doc) = &mut self.document else {
-                    return;
-                };
-                let duration = doc["Meta"]["Duration"].as_f64().unwrap();
-                ui.label(format!("{duration:.3} 秒"));
-                let mut looping = doc["Meta"]["Loop"].as_bool().unwrap_or(true);
-                if ui.checkbox(&mut looping, "循环").changed() {
-                    doc["Meta"]["Loop"] = looping.into();
-                }
-                let curves = doc["Curves"].as_array_mut().unwrap();
-                egui::ComboBox::from_label("轨道")
-                    .selected_text(curves[self.curve]["Id"].as_str().unwrap())
-                    .show_ui(ui, |ui| {
-                        for (index, curve) in curves.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut self.curve,
-                                index,
-                                curve["Id"].as_str().unwrap(),
-                            );
+                        if ui
+                            .add_enabled(
+                                self.document.is_some() && !self.path.trim().is_empty(),
+                                egui::Button::new("另存"),
+                            )
+                            .on_disabled_hover_text("需加载动作并填写保存路径")
+                            .clicked()
+                        {
+                            let res = self
+                                .document
+                                .as_ref()
+                                .ok_or_else(|| "当前没有可保存的动作".into())
+                                .and_then(|doc| save(Path::new(self.path.trim()), doc));
+                            match res {
+                                Ok(()) => self.set_ok("动作已保存"),
+                                Err(error) => self.set_err(error.to_string()),
+                            }
                         }
                     });
-                let segments = curves[self.curve]["Segments"].as_array_mut().unwrap();
-                let points = endpoints(segments, duration).unwrap();
-                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
                     if ui
-                        .button(if self.playing {
-                            "暂停"
-                        } else {
-                            "播放参数"
-                        })
+                        .add(
+                            theme::accent_outline_button("新建示范动作")
+                                .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        )
                         .clicked()
                     {
-                        if self.playhead >= duration {
-                            self.playhead = 0.0;
-                        }
-                        self.playing = !self.playing;
+                        self.load_demo_motion();
                     }
-                    if ui.button("回到开头").clicked() {
-                        self.playhead = 0.0;
-                        self.playing = false;
-                    }
-                    ui.add(egui::Slider::new(&mut self.playhead, 0.0..=duration).suffix(" 秒"));
                 });
+
+                ui.add_space(8.0);
+                if let Some(doc) = &self.document {
+                    let curves = doc["Curves"].as_array().cloned().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("参数轨道").size(13.0).strong());
+                        theme::badge(
+                            ui,
+                            &format!("{}", curves.len()),
+                            theme::ACCENT_LAVENDER,
+                            theme::ACCENT_LAVENDER_BG,
+                        );
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.track_search)
+                            .hint_text("搜索轨道 ID…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    let query = self.track_search.trim().to_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("motion-tracks")
+                        .show(ui, |ui| {
+                            for (i, c) in curves.iter().enumerate() {
+                                let name = c["Id"].as_str().unwrap_or("<未命名>");
+                                if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                let kf_cnt = c["Segments"]
+                                    .as_array()
+                                    .and_then(|segs| endpoints(segs, f64::MAX).ok())
+                                    .map_or(0, |pts| pts.len());
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(self.curve == i, name).clicked() {
+                                        self.curve = i;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{kf_cnt} 帧"))
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                }
+            });
+
+        // Right Panel: Live Parameter Readout + Linked Cubism Preview
+        egui::SidePanel::right("motion-right")
+            .default_width(270.0)
+            .frame(panel_frame)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.label(RichText::new("当前帧参数快照").size(13.0).strong());
+                        ui.add_space(4.0);
+                        let frame: Vec<(String, f64)> = self
+                            .parameter_frame()
+                            .into_iter()
+                            .map(|(k, v)| (k.to_owned(), v))
+                            .collect();
+                        if frame.is_empty() {
+                            ui.label(
+                                RichText::new("加载动作后实时显示当前时间点的所有参数值。")
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        } else {
+                            for (id, val) in frame.iter().take(16) {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(id).size(11.0).color(theme::TEXT_SECONDARY));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.monospace(
+                                                RichText::new(format!("{val:+7.2}"))
+                                                    .size(11.0)
+                                                    .color(theme::ACCENT_CORAL),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.label(RichText::new("联动 Cubism 预览").size(12.5).strong());
+                        ui.add_space(4.0);
+                        tools.model_controls(ui);
+                    });
+                });
+            });
+
+        // Center Panel: Transport Bar + Curve Graph + Keyframes Table
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(12)))
+            .show(ctx, |ui| {
+                let mut pending_notice: Option<(bool, String)> = None;
+                let status_color = if self.status_is_error {
+                    theme::STATUS_ERR
+                } else {
+                    theme::TEXT_SECONDARY
+                };
+                ui.label(RichText::new(&self.status).size(11.5).color(status_color));
+                ui.add_space(4.0);
+
+                let Some(doc) = &mut self.document else {
+                    ui.add_space((ui.available_height() * 0.25).max(20.0));
+                    ui.vertical_centered(|ui| {
+                        theme::elevated_card_frame(theme::BG_CARD).show(ui, |ui| {
+                            ui.set_max_width(430.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("动画曲线工作室").size(18.0).strong());
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "可读取导出的 .motion3.json 文件，或直接创建示范动作来预览时间轴曲线、实时采样播放与编辑关键帧。",
+                                    )
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(12.0);
+                                if ui
+                                    .add(theme::primary_button("新建示范动作并播放"))
+                                    .clicked()
+                                {
+                                    self.load_demo_motion();
+                                    self.playing = true;
+                                }
+                            });
+                        });
+                    });
+                    return;
+                };
+
+                let Some(duration) = doc["Meta"]["Duration"].as_f64().filter(|&v| v > 0.0) else {
+                    self.playing = false;
+                    self.set_err("动作 Meta.Duration 无效");
+                    return;
+                };
+                let mut looping = doc["Meta"]["Loop"].as_bool().unwrap_or(true);
+                let mut pending_loop: Option<bool> = None;
+                let Some(curves) = doc["Curves"].as_array_mut() else {
+                    self.playing = false;
+                    self.set_err("动作 Curves 字段无效");
+                    return;
+                };
+                if curves.is_empty() {
+                    self.playing = false;
+                    self.set_err("动作不包含任何轨道");
+                    return;
+                }
+                if self.curve >= curves.len() {
+                    self.curve = 0;
+                }
+                let track_id = curves[self.curve]["Id"]
+                    .as_str()
+                    .unwrap_or("<未命名>")
+                    .to_owned();
+                let Some(segments) = curves[self.curve]["Segments"].as_array_mut() else {
+                    self.playing = false;
+                    self.set_err("当前轨道缺少 Segments 数组");
+                    return;
+                };
+                let points = match endpoints(segments, duration) {
+                    Ok(pts) => pts,
+                    Err(err) => {
+                        self.playing = false;
+                        self.set_err(err);
+                        return;
+                    }
+                };
+
+                self.playhead = self.playhead.clamp(0.0, duration);
+                // Transport Bar
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let play_btn = if self.playing {
+                            theme::accent_outline_button("暂停")
+                        } else {
+                            theme::primary_button("播放")
+                        };
+                        if ui.add(play_btn).clicked() {
+                            if self.playhead >= duration {
+                                self.playhead = 0.0;
+                            }
+                            self.playing = !self.playing;
+                        }
+                        if ui.button("回到开头").clicked() {
+                            self.playhead = 0.0;
+                            self.playing = false;
+                        }
+                        if ui.checkbox(&mut looping, "循环").changed() {
+                            pending_loop = Some(looping);
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("速度").size(11.5).color(theme::TEXT_MUTED));
+                        for (lbl, spd) in [("0.5×", 0.5), ("1×", 1.0), ("2×", 2.0)] {
+                            ui.selectable_value(&mut self.speed, spd, lbl);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.monospace(format!("{:.3}s / {:.3}s", self.playhead, duration));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(120.0);
+                        ui.add(
+                            egui::Slider::new(&mut self.playhead, 0.0..=duration)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                    });
+                });
+
                 if self.playing {
-                    self.playhead += f64::from(ctx.input(|input| input.stable_dt).min(0.1));
+                    self.playhead +=
+                        f64::from(ctx.input(|input| input.stable_dt).min(0.1)) * self.speed;
                     if self.playhead >= duration {
                         self.playhead = if looping {
                             self.playhead % duration
@@ -140,59 +378,339 @@ impl Editor {
                     }
                     ctx.request_repaint();
                 }
-                timeline(ui, segments, &points, duration, &mut self.playhead);
-                ui.label(format!(
-                    "当前参数值  {:.4}",
-                    sample(segments, &points, self.playhead)
-                ));
-                egui::Grid::new("motion-keyframes")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label("关键帧时间");
-                        ui.label("参数值");
-                        ui.end_row();
-                        for (frame, &index) in points.iter().enumerate() {
-                            let min = frame.checked_sub(1).map_or(0.0, |prev| {
-                                segments[points[prev]].as_f64().unwrap() + 0.000_001
-                            });
-                            let max = points.get(frame + 1).map_or(duration, |&next| {
-                                segments[next].as_f64().unwrap() - 0.000_001
-                            });
-                            let mut time = segments[index].as_f64().unwrap();
-                            let mut value = segments[index + 1].as_f64().unwrap();
-                            let incoming_bezier = frame > 0 && index - points[frame - 1] == 7;
-                            let outgoing_bezier =
-                                points.get(frame + 1).is_some_and(|&next| next - index == 7);
-                            let valid_range =
-                                min <= time && time <= max && !incoming_bezier && !outgoing_bezier;
-                            let range = if valid_range { min..=max } else { time..=time };
-                            if ui
-                                .add_enabled(
-                                    valid_range,
-                                    egui::DragValue::new(&mut time)
-                                        .range(range)
-                                        .speed(0.001)
-                                        .suffix(" 秒"),
-                                )
-                                .changed()
+
+                ui.add_space(8.0);
+                // Curve Graph View
+                theme::card_frame().show(ui, |ui| {
+                    let current_val = sample(segments, &points, self.playhead).unwrap_or(0.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&track_id).strong());
+                        theme::badge(
+                            ui,
+                            &format!("{} 关键帧", points.len()),
+                            theme::ACCENT_LAVENDER,
+                            theme::ACCENT_LAVENDER_BG,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme::accent_outline_button("在当前位置插入关键帧")).clicked()
                             {
-                                segments[index] = time.into();
+                                match insert_keyframe(segments, duration, self.playhead, current_val)
+                                {
+                                    Ok(()) => {
+                                        pending_notice = Some((
+                                            false,
+                                            format!("已在 {:.3}s 插入关键帧", self.playhead),
+                                        ))
+                                    }
+                                    Err(msg) => pending_notice = Some((true, msg.into())),
+                                }
                             }
-                            if ui
-                                .add(egui::DragValue::new(&mut value).speed(0.01))
-                                .changed()
-                            {
-                                segments[index + 1] = value.into();
+                            ui.monospace(
+                                RichText::new(format!("当前值 {current_val:+.3}"))
+                                    .color(theme::ACCENT_CORAL),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let points_now = endpoints(segments, duration).unwrap_or_else(|_| points.clone());
+                    curve_graph(ui, segments, &points_now, duration, &mut self.playhead);
+                });
+
+                ui.add_space(8.0);
+                // Keyframe Table
+                let points = match endpoints(segments, duration) {
+                    Ok(pts) => pts,
+                    Err(err) => {
+                        self.set_err(err);
+                        return;
+                    }
+                };
+                let mut delete_frame: Option<usize> = None;
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new("关键帧列表").size(12.5).strong());
+                    ui.add_space(4.0);
+                    let col_w = ((ui.available_width() - 24.0) / 4.0).max(100.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("motion-kf-scroll")
+                        .show(ui, |ui| {
+                            egui::Grid::new("motion-keyframes")
+                                .striped(true)
+                                .min_col_width(col_w)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("序号").color(theme::TEXT_MUTED));
+                                    ui.label(RichText::new("时间 (秒)").color(theme::TEXT_MUTED));
+                                    ui.label(RichText::new("参数值").color(theme::TEXT_MUTED));
+                                    ui.label(RichText::new("操作").color(theme::TEXT_MUTED));
+                                    ui.end_row();
+                                    for (frame, &index) in points.iter().enumerate() {
+                                        let min = frame
+                                            .checked_sub(1)
+                                            .and_then(|prev| {
+                                                segments.get(points[prev]).and_then(Value::as_f64)
+                                            })
+                                            .map_or(0.0, |v| v + 0.000_001);
+                                        let max = points
+                                            .get(frame + 1)
+                                            .and_then(|&next| {
+                                                segments.get(next).and_then(Value::as_f64)
+                                            })
+                                            .map_or(duration, |v| v - 0.000_001);
+                                        let (Some(mut time), Some(mut value)) = (
+                                            segments.get(index).and_then(Value::as_f64),
+                                            segments.get(index + 1).and_then(Value::as_f64),
+                                        ) else {
+                                            ui.label("无效端点");
+                                            ui.end_row();
+                                            continue;
+                                        };
+                                        let incoming_bezier =
+                                            frame > 0 && index - points[frame - 1] == 7;
+                                        let outgoing_bezier = points
+                                            .get(frame + 1)
+                                            .is_some_and(|&next| next - index == 7);
+                                        let valid_range = min <= time
+                                            && time <= max
+                                            && !incoming_bezier
+                                            && !outgoing_bezier;
+                                        let range = if valid_range {
+                                            min..=max
+                                        } else {
+                                            time..=time
+                                        };
+                                        ui.label(format!("#{}", frame + 1));
+                                        if ui
+                                            .add_enabled(
+                                                valid_range,
+                                                egui::DragValue::new(&mut time)
+                                                    .range(range)
+                                                    .speed(0.001)
+                                                    .suffix(" s"),
+                                            )
+                                            .changed()
+                                        {
+                                            segments[index] = time.into();
+                                        }
+                                        if ui
+                                            .add(egui::DragValue::new(&mut value).speed(0.05))
+                                            .changed()
+                                        {
+                                            segments[index + 1] = value.into();
+                                        }
+                                        let can_delete = points.len() > 2
+                                            && frame > 0
+                                            && frame + 1 < points.len()
+                                            && !incoming_bezier
+                                            && !outgoing_bezier;
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("定位").clicked() {
+                                                self.playhead = time;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    can_delete,
+                                                    egui::Button::new("删除").small(),
+                                                )
+                                                .on_disabled_hover_text(
+                                                    "保留首尾端点；Bezier 控制段暂不支持删除",
+                                                )
+                                                .clicked()
+                                            {
+                                                delete_frame = Some(frame);
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+
+                if let Some(frame) = delete_frame {
+                    match remove_keyframe(segments, duration, frame) {
+                        Ok(()) => {
+                            pending_notice =
+                                Some((false, format!("已删除第 {} 个关键帧", frame + 1)))
+                        }
+                        Err(msg) => pending_notice = Some((true, msg.into())),
+                    }
+                }
+                if let Some(l) = pending_loop {
+                    doc["Meta"]["Loop"] = l.into();
+                }
+                if let Some((is_err, msg)) = pending_notice {
+                    if is_err {
+                        self.set_err(msg);
+                    } else {
+                        self.set_ok(msg);
+                    }
+                }
+            });
+    }
+
+    pub fn draw_timeline_drawer(
+        &mut self,
+        ctx: &egui::Context,
+        lang: crate::i18n::Lang,
+        open: &mut bool,
+    ) {
+        if !*open {
+            return;
+        }
+        let frame = egui::Frame::new()
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .inner_margin(Margin::symmetric(12, 8));
+        egui::TopBottomPanel::bottom("motion-timeline-drawer")
+            .resizable(true)
+            .default_height(186.0)
+            .height_range(130.0..=320.0)
+            .frame(frame)
+            .show(ctx, |ui| {
+                let mut load_demo = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("动画时间轴与曲线", "Animation & Curve Graph"))
+                            .size(12.5)
+                            .strong(),
+                    );
+                    if let Some(doc) = &self.document
+                        && let Some(duration) = doc["Meta"]["Duration"].as_f64().filter(|&v| v > 0.0)
+                    {
+                        let play_btn = if self.playing {
+                            theme::accent_outline_button(lang.pick("暂停", "Pause"))
+                        } else {
+                            theme::primary_button(lang.pick("播放", "Play"))
+                        };
+                        if ui.add(play_btn).clicked() {
+                            if self.playhead >= duration {
+                                self.playhead = 0.0;
                             }
+                            self.playing = !self.playing;
+                        }
+                        if ui.small_button(lang.pick("回零", "0s")).clicked() {
+                            self.playhead = 0.0;
+                            self.playing = false;
+                        }
+                        for (lbl, spd) in [("0.5×", 0.5), ("1×", 1.0), ("2×", 2.0)] {
+                            ui.selectable_value(&mut self.speed, spd, lbl);
+                        }
+                        if let Some(curves) = doc["Curves"].as_array()
+                            && !curves.is_empty()
+                        {
+                            self.curve = self.curve.min(curves.len() - 1);
+                            let current_id = curves[self.curve]["Id"]
+                                .as_str()
+                                .unwrap_or("<未命名>");
+                            egui::ComboBox::from_id_salt("drawer-track-pick")
+                                .selected_text(current_id)
+                                .show_ui(ui, |ui| {
+                                    for (i, c) in curves.iter().enumerate() {
+                                        let id = c["Id"].as_str().unwrap_or("<未命名>");
+                                        ui.selectable_value(&mut self.curve, i, id);
+                                    }
+                                });
+                        }
+                        ui.monospace(format!("{:.2}s / {:.2}s", self.playhead, duration));
+                    } else if ui
+                        .add(theme::primary_button(lang.pick(
+                            "载入示范动作",
+                            "Load Demo Motion",
+                        )))
+                        .clicked()
+                    {
+                        load_demo = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(lang.pick("收起", "Close")).clicked() {
+                            *open = false;
                         }
                     });
+                });
+                if load_demo {
+                    self.load_demo_motion();
+                }
+                ui.add_space(4.0);
+                if let Some(doc) = &self.document
+                    && let Some(duration) = doc["Meta"]["Duration"].as_f64().filter(|&v| v > 0.0)
+                    && let Some(curves) = doc["Curves"].as_array()
+                    && let Some(curve) = curves.get(self.curve.min(curves.len().saturating_sub(1)))
+                    && let Some(segments) = curve["Segments"].as_array()
+                    && let Ok(points) = endpoints(segments, duration)
+                {
+                    let looping = doc["Meta"]["Loop"].as_bool().unwrap_or(true);
+                    if self.playing {
+                        self.playhead +=
+                            f64::from(ctx.input(|input| input.stable_dt).min(0.1)) * self.speed;
+                        if self.playhead >= duration {
+                            self.playhead = if looping {
+                                self.playhead % duration
+                            } else {
+                                duration
+                            };
+                            self.playing = looping;
+                        }
+                        ctx.request_repaint();
+                    }
+                    curve_graph(ui, segments, &points, duration, &mut self.playhead);
+                } else {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "点击「载入示范动作」或在「3 动画与曲线」打开 .motion3.json，即可在任意模式下联动预览曲线。",
+                            "Click 'Load Demo Motion' or open a .motion3.json in Motion mode to scrub curves across any mode.",
+                        ))
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                    );
+                }
             });
     }
 }
 
-fn timeline(ui: &mut egui::Ui, values: &[Value], points: &[usize], duration: f64, time: &mut f64) {
+fn sample_motion_document() -> Value {
+    serde_json::json!({
+        "Version": 3,
+        "Meta": {
+            "Duration": 4.0,
+            "Fps": 30.0,
+            "Loop": true,
+            "AreBeziersRestricted": true
+        },
+        "Curves": [
+            {
+                "Target": "Parameter",
+                "Id": "ParamAngleZ",
+                "Segments": [0.0, 0.0, 0, 1.0, 22.0, 0, 2.0, 0.0, 0, 3.0, -22.0, 0, 4.0, 0.0]
+            },
+            {
+                "Target": "Parameter",
+                "Id": "ParamAngleX",
+                "Segments": [0.0, 0.0, 0, 1.2, 30.0, 0, 2.6, -30.0, 0, 4.0, 0.0]
+            },
+            {
+                "Target": "Parameter",
+                "Id": "ParamBreath",
+                "Segments": [0.0, 0.0, 0, 1.0, 1.0, 0, 2.0, 0.0, 0, 3.0, 1.0, 0, 4.0, 0.0]
+            },
+            {
+                "Target": "Parameter",
+                "Id": "ParamEyeLOpen",
+                "Segments": [0.0, 1.0, 0, 1.8, 1.0, 0, 1.92, 0.0, 0, 2.08, 1.0, 0, 4.0, 1.0]
+            }
+        ]
+    })
+}
+
+fn curve_graph(
+    ui: &mut egui::Ui,
+    values: &[Value],
+    points: &[usize],
+    duration: f64,
+    time: &mut f64,
+) {
+    let height = 210.0;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 36.0),
+        egui::vec2(ui.available_width(), height),
         egui::Sense::click_and_drag(),
     );
     if (response.clicked() || response.dragged())
@@ -201,37 +719,200 @@ fn timeline(ui: &mut egui::Ui, values: &[Value], points: &[usize], duration: f64
         *time = f64::from(((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)) * duration;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-    let position = |seconds: f64| rect.left() + (seconds / duration) as f32 * rect.width();
-    for &index in points {
-        painter.circle_filled(
-            egui::pos2(position(values[index].as_f64().unwrap()), rect.center().y),
-            4.0,
-            ui.visuals().selection.bg_fill,
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(16, 14, 32));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad_x = 12.0;
+    let pad_y = 18.0;
+    let inner = rect.shrink2(egui::vec2(pad_x, pad_y));
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let steps = 160;
+    let mut samples = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = duration * (i as f64 / steps as f64);
+        let v = sample(values, points, t).unwrap_or(0.0);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+        samples.push((t, v));
+    }
+    if !min_v.is_finite() || !max_v.is_finite() || (max_v - min_v).abs() < 1e-3 {
+        min_v = -1.0;
+        max_v = 1.0;
+    } else {
+        let margin = (max_v - min_v) * 0.12;
+        min_v -= margin;
+        max_v += margin;
+    }
+
+    let x_of = |sec: f64| inner.left() + (sec / duration) as f32 * inner.width();
+    let y_of = |val: f64| {
+        let u = ((val - min_v) / (max_v - min_v)) as f32;
+        inner.bottom() - u * inner.height()
+    };
+
+    // Subtle horizontal grid lines
+    let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgb(33, 29, 58));
+    for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let y = inner.top() + inner.height() * frac;
+        painter.line_segment(
+            [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
+            grid_stroke,
         );
     }
-    let x = position(*time);
-    painter.line_segment(
-        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(244, 136, 173)),
+    // Zero line if inside range
+    if min_v < 0.0 && max_v > 0.0 {
+        let zy = y_of(0.0);
+        painter.line_segment(
+            [egui::pos2(inner.left(), zy), egui::pos2(inner.right(), zy)],
+            Stroke::new(1.0_f32, Color32::from_rgb(66, 58, 102)),
+        );
+    }
+    // Range ticks
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 3.0),
+        egui::Align2::LEFT_TOP,
+        format!("{max_v:.1}"),
+        egui::FontId::proportional(10.0),
+        theme::TEXT_MUTED,
     );
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.bottom() - 3.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{min_v:.1}"),
+        egui::FontId::proportional(10.0),
+        theme::TEXT_MUTED,
+    );
+
+    // Waveform polyline
+    let line_pts: Vec<_> = samples
+        .into_iter()
+        .map(|(t, v)| egui::pos2(x_of(t), y_of(v)))
+        .collect();
+    painter.add(egui::Shape::line(
+        line_pts,
+        Stroke::new(2.0_f32, theme::ACCENT_LAVENDER),
+    ));
+
+    // Keyframe markers
+    for &index in points {
+        if let (Some(sec), Some(val)) = (
+            values.get(index).and_then(Value::as_f64),
+            values.get(index + 1).and_then(Value::as_f64),
+        ) {
+            let p = egui::pos2(x_of(sec), y_of(val));
+            painter.circle_filled(p, 5.0, Color32::from_rgb(24, 21, 44));
+            painter.circle_stroke(p, 5.0, Stroke::new(1.8_f32, theme::ACCENT_LAVENDER));
+        }
+    }
+
+    // Playhead
+    let px = x_of(*time);
+    painter.line_segment(
+        [egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())],
+        Stroke::new(2.0_f32, theme::ACCENT_CORAL),
+    );
+    if let Some(cv) = sample(values, points, *time) {
+        painter.circle_filled(egui::pos2(px, y_of(cv)), 4.5, theme::ACCENT_CORAL);
+    }
 }
 
-fn sample(values: &[Value], points: &[usize], time: f64) -> f64 {
-    let at = |i: usize| values[i].as_f64().unwrap();
-    let next = points.partition_point(|&index| at(index) <= time);
+fn insert_keyframe(
+    segments: &mut Vec<Value>,
+    duration: f64,
+    time: f64,
+    value: f64,
+) -> Result<(), &'static str> {
+    let points = endpoints(segments, duration)?;
+    let clamped = time.clamp(0.0, duration);
+    let next = points.partition_point(|&idx| {
+        segments
+            .get(idx)
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::INFINITY)
+            <= clamped
+    });
+    if next == 0 || next >= points.len() {
+        return Err("请在首尾端点之间插入关键帧");
+    }
+    let prev_idx = points[next - 1];
+    let next_idx = points[next];
+    let t0 = segments
+        .get(prev_idx)
+        .and_then(Value::as_f64)
+        .ok_or("端点时间无效")?;
+    let t1 = segments
+        .get(next_idx)
+        .and_then(Value::as_f64)
+        .ok_or("端点时间无效")?;
+    if (clamped - t0).abs() < 1e-4 || (t1 - clamped).abs() < 1e-4 {
+        return Err("当前位置已有关键帧");
+    }
+    let seg_type = segments
+        .get(prev_idx + 2)
+        .and_then(Value::as_f64)
+        .ok_or("插值段类型无效")?;
+    if seg_type == 1.0 {
+        return Err("Bezier 曲线段暂不支持直接拆分插入");
+    }
+    let insert_at = next_idx - 1;
+    segments.splice(
+        insert_at..insert_at,
+        [
+            Value::from(seg_type),
+            Value::from(clamped),
+            Value::from(value),
+        ],
+    );
+    Ok(())
+}
+
+fn remove_keyframe(
+    segments: &mut Vec<Value>,
+    duration: f64,
+    frame: usize,
+) -> Result<(), &'static str> {
+    let points = endpoints(segments, duration)?;
+    if points.len() <= 2 || frame == 0 || frame + 1 >= points.len() {
+        return Err("仅支持删除非首尾的关键帧");
+    }
+    let prev_idx = points[frame - 1];
+    let cur_idx = points[frame];
+    let next_idx = points[frame + 1];
+    if cur_idx - prev_idx == 7 || next_idx - cur_idx == 7 {
+        return Err("Bezier 曲线控制端点暂不支持删除");
+    }
+    segments.drain((cur_idx - 1)..(cur_idx + 2));
+    Ok(())
+}
+
+fn sample(values: &[Value], points: &[usize], time: f64) -> Option<f64> {
+    let at = |i: usize| values.get(i).and_then(Value::as_f64);
+    let first = at(1)?;
+    let next = points.partition_point(|&index| at(index).unwrap_or(f64::INFINITY) <= time);
     if next == 0 {
-        return at(1);
+        return Some(first);
     }
     let a = points[next - 1];
     let Some(&b) = points.get(next) else {
         return at(a + 1);
     };
-    let (x0, x1, y0, y1) = (at(a), at(b), at(a + 1), at(b + 1));
-    match at(a + 2) as u8 {
-        2 => y0,
-        3 => y1,
+    let (x0, x1, y0, y1) = (at(a)?, at(b)?, at(a + 1)?, at(b + 1)?);
+    let span = x1 - x0;
+    if span <= 0.0 {
+        return Some(y0);
+    }
+    let kind = at(a + 2)? as u8;
+    match kind {
+        2 => Some(y0),
+        3 => Some(y1),
         1 => {
+            let (cx1, cy1, cx2, cy2) = (at(a + 3)?, at(a + 4)?, at(a + 5)?, at(a + 6)?);
             let bezier = |t: f64, p0: f64, p1: f64, p2: f64, p3: f64| {
                 let u = 1.0 - t;
                 u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
@@ -239,15 +920,15 @@ fn sample(values: &[Value], points: &[usize], time: f64) -> f64 {
             let (mut low, mut high) = (0.0, 1.0);
             for _ in 0..24 {
                 let t = (low + high) / 2.0;
-                if bezier(t, x0, at(a + 3), at(a + 5), x1) < time {
+                if bezier(t, x0, cx1, cx2, x1) < time {
                     low = t;
                 } else {
                     high = t;
                 }
             }
-            bezier((low + high) / 2.0, y0, at(a + 4), at(a + 6), y1)
+            Some(bezier((low + high) / 2.0, y0, cy1, cy2, y1))
         }
-        _ => y0 + (y1 - y0) * (time - x0) / (x1 - x0),
+        _ => Some(y0 + (y1 - y0) * (time - x0) / span),
     }
 }
 
@@ -269,14 +950,21 @@ fn endpoints(values: &[Value], duration: f64) -> Result<Vec<usize>, &'static str
         }
         points.push(offset - 2);
     }
-    let times = points.iter().map(|&index| values[index].as_f64().unwrap());
-    if times.clone().any(|time| time < 0.0 || time > duration)
-        || times
-            .clone()
-            .zip(times.skip(1))
-            .any(|(start, end)| start >= end)
-    {
-        return Err("关键帧时间超出动作范围或未严格递增");
+    let mut prev_time: Option<f64> = None;
+    for &index in &points {
+        let time = values
+            .get(index)
+            .and_then(Value::as_f64)
+            .ok_or("关键帧时间无效")?;
+        if !time.is_finite() || time < 0.0 || time > duration {
+            return Err("关键帧时间超出动作范围或未严格递增");
+        }
+        if let Some(prev) = prev_time
+            && prev >= time
+        {
+            return Err("关键帧时间超出动作范围或未严格递增");
+        }
+        prev_time = Some(time);
     }
     Ok(points)
 }
@@ -294,7 +982,7 @@ fn load(path: &Path) -> Result<Value, Box<dyn std::error::Error>> {
 fn validate(doc: &Value) -> Result<(), Box<dyn std::error::Error>> {
     let duration = doc["Meta"]["Duration"]
         .as_f64()
-        .filter(|&v| v > 0.0)
+        .filter(|&v| v.is_finite() && v > 0.0)
         .ok_or("动作时长无效")?;
     let curves = doc["Curves"]
         .as_array()
@@ -341,7 +1029,46 @@ mod tests {
             (3.5, 35.0),
             (4.0, 40.0),
         ] {
-            assert!((sample(values, &points, time) - expected).abs() < 1e-5);
+            assert!((sample(values, &points, time).unwrap() - expected).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn inserts_and_removes_linear_keyframes_without_changing_shape() {
+        let mut values = serde_json::json!([0.0, 0.0, 0, 2.0, 20.0])
+            .as_array()
+            .unwrap()
+            .clone();
+        insert_keyframe(&mut values, 2.0, 0.5, 5.0).expect("insert");
+        let pts = endpoints(&values, 2.0).expect("valid after insert");
+        assert_eq!(pts.len(), 3);
+        assert!((sample(&values, &pts, 0.5).unwrap() - 5.0).abs() < 1e-5);
+        assert!((sample(&values, &pts, 1.25).unwrap() - 12.5).abs() < 1e-5);
+        assert!(insert_keyframe(&mut values, 2.0, 0.5, 9.0).is_err());
+        remove_keyframe(&mut values, 2.0, 1).expect("remove");
+        let pts2 = endpoints(&values, 2.0).expect("valid after remove");
+        assert_eq!(pts2.len(), 2);
+        assert!((sample(&values, &pts2, 1.0).unwrap() - 10.0).abs() < 1e-5);
+        assert!(remove_keyframe(&mut values, 2.0, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_documents_without_panicking() {
+        assert!(validate(&serde_json::json!({})).is_err());
+        assert!(validate(&serde_json::json!({"Meta":{"Duration":0},"Curves":[]})).is_err());
+        assert!(
+            validate(&serde_json::json!({
+                "Meta":{"Duration":1.0},
+                "Curves":[{"Id":"ParamAngleX","Segments":[0.0,0.0,0,0.5]}]
+            }))
+            .is_err()
+        );
+        assert!(sample(&[], &[], 0.0).is_none());
+    }
+
+    #[test]
+    fn built_in_demo_motion_passes_validation() {
+        let doc = sample_motion_document();
+        assert!(validate(&doc).is_ok());
     }
 }

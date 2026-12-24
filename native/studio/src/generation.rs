@@ -201,26 +201,111 @@ impl Panel {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        ui.heading("立绘生成");
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("立绘生成")
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("任务中心").clicked() {
+                    self.tasks_open = true;
+                    self.last_poll = None;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("正向提示词")
+                .size(11.5)
+                .color(crate::theme::TEXT_MUTED),
+        );
         ui.add(
             egui::TextEdit::multiline(&mut self.request.prompt)
-                .hint_text("正向提示词")
+                .hint_text("描述角色外观、发型、服装与背景，例如：蓝发猫耳少女，站姿，白底")
+                .desired_width(f32::INFINITY)
                 .desired_rows(3),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("负向提示词（可选）")
+                .size(11.5)
+                .color(crate::theme::TEXT_MUTED),
         );
         ui.add(
             egui::TextEdit::multiline(&mut self.request.negative_prompt)
-                .hint_text("负向提示词")
+                .hint_text("不想出现的元素，例如：watermark, blurry, extra limbs")
+                .desired_width(f32::INFINITY)
                 .desired_rows(2),
         );
-        ui.collapsing("引擎与画幅", |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("画幅预设")
+                    .size(11.5)
+                    .color(crate::theme::TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.monospace(
+                    egui::RichText::new(format!("{}×{}", self.request.width, self.request.height))
+                        .size(11.0)
+                        .color(crate::theme::TEXT_SECONDARY),
+                );
+            });
+        });
+        ui.columns(3, |cols| {
+            for (col, (label, w, h)) in cols.iter_mut().zip([
+                ("2:3 标准", 832, 1248),
+                ("2:3 高清", 1024, 1536),
+                ("1:1 方图", 1024, 1024),
+            ]) {
+                let selected = self.request.width == w && self.request.height == h;
+                let btn = egui::Button::new(
+                    egui::RichText::new(label).size(11.5).color(if selected {
+                        egui::Color32::WHITE
+                    } else {
+                        crate::theme::TEXT_SECONDARY
+                    }),
+                )
+                .fill(if selected {
+                    crate::theme::ACCENT_LAVENDER_BG
+                } else {
+                    crate::theme::BG_ELEVATED
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if selected {
+                        crate::theme::ACCENT_LAVENDER
+                    } else {
+                        crate::theme::BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(egui::vec2(col.available_width(), 26.0));
+                if col
+                    .add(btn)
+                    .on_hover_text(format!("{w} × {h} 像素"))
+                    .clicked()
+                {
+                    self.request.width = w;
+                    self.request.height = h;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.collapsing("高级参数（引擎 / 模型 / LoRA / 种子）", |ui| {
             for (text, value) in [
                 ("角色 ID", &mut self.request.character_id),
                 ("引擎 ID（空为自动）", &mut self.request.provider),
                 ("模型", &mut self.request.model),
                 ("LoRA", &mut self.request.lora),
             ] {
-                ui.label(text);
-                ui.text_edit_singleline(value);
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(11.5)
+                        .color(crate::theme::TEXT_MUTED),
+                );
+                ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
             }
             ui.horizontal(|ui| {
                 ui.add(
@@ -234,18 +319,29 @@ impl Panel {
                         .prefix("高 "),
                 );
             });
-            ui.add(egui::DragValue::new(&mut self.request.seed).prefix("种子 "));
-            ui.add(
-                egui::DragValue::new(&mut self.request.candidates)
-                    .range(1..=8)
-                    .prefix("候选数 "),
-            );
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.request.seed).prefix("种子 "));
+                ui.add(
+                    egui::DragValue::new(&mut self.request.candidates)
+                        .range(1..=8)
+                        .prefix("候选 "),
+                );
+            });
         });
+        ui.add_space(4.0);
+        let can_gen = self.pending.is_none() && !self.request.prompt.trim().is_empty();
+        let gen_btn = if can_gen {
+            crate::theme::primary_button("生成立绘").min_size(egui::vec2(ui.available_width(), 32.0))
+        } else {
+            egui::Button::new("生成立绘").min_size(egui::vec2(ui.available_width(), 32.0))
+        };
         if ui
-            .add_enabled(
-                self.pending.is_none() && !self.request.prompt.trim().is_empty(),
-                egui::Button::new("生成立绘"),
-            )
+            .add_enabled(can_gen, gen_btn)
+            .on_disabled_hover_text(if self.pending.is_some() {
+                "正在执行生成任务…"
+            } else {
+                "请先输入正向提示词"
+            })
             .clicked()
         {
             let nanos = SystemTime::now()
@@ -276,21 +372,28 @@ impl Panel {
             }
         }
         if self.pending.is_some() {
-            ui.spinner();
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("正在生成…").size(11.5).color(crate::theme::TEXT_SECONDARY));
+            });
         }
         if let Some(task) = self.tasks.iter().find(|task| task.id == self.active_id) {
             ui.add(
                 egui::ProgressBar::new(f32::from(task.progress.min(100)) / 100.0).show_percentage(),
             );
-            ui.label(&task.message);
+            ui.label(egui::RichText::new(&task.message).size(11.5).color(crate::theme::TEXT_SECONDARY));
         }
-        ui.label(&self.status);
-        if ui
-            .add_enabled(
-                !busy && self.product.is_some(),
-                egui::Button::new("将结果打开到画布"),
-            )
-            .clicked()
+        if !self.status.is_empty() {
+            ui.label(egui::RichText::new(&self.status).size(11.5).color(crate::theme::TEXT_MUTED));
+        }
+        if self.product.is_some()
+            && ui
+                .add_enabled(
+                    !busy,
+                    crate::theme::accent_outline_button("将结果打开到画布")
+                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                )
+                .clicked()
         {
             self.product.take()
         } else {

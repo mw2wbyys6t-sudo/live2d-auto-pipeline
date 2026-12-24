@@ -62,8 +62,24 @@ impl Default for Tools {
                 })
             })
             .unwrap_or_default();
-        let python = std::env::var("PYGMALION_PYTHON")
-            .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+        let python = std::env::var("PYGMALION_PYTHON").unwrap_or_else(|_| {
+            let candidates = if cfg!(windows) {
+                [
+                    root.join(".venv-verify/Scripts/python.exe"),
+                    root.join(".venv/Scripts/python.exe"),
+                ]
+            } else {
+                [
+                    root.join(".venv-verify/bin/python"),
+                    root.join(".venv/bin/python"),
+                ]
+            };
+            candidates
+                .into_iter()
+                .find(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into())
+        });
         Self {
             root: root.to_string_lossy().into_owned(),
             python,
@@ -102,6 +118,52 @@ impl Drop for Process {
 }
 
 impl Tools {
+    pub fn python_executable(&self) -> &str {
+        &self.python
+    }
+
+    pub fn repo_root(&self) -> PathBuf {
+        PathBuf::from(self.root.trim())
+    }
+
+    pub fn set_angle_xy(&mut self, angle_x: f32, angle_y: f32) {
+        self.parameters = format!("ParamAngleX={angle_x:.0},ParamAngleY={angle_y:.0}");
+    }
+
+    pub fn is_pet_running(&self) -> bool {
+        self.children.iter().any(|p| p.kind == Run::Pet)
+    }
+
+    pub fn launch_pet_for(&mut self, model: &str) -> Result<(), String> {
+        if !model.trim().is_empty() {
+            self.model = model.trim().to_owned();
+        }
+        self.stop_pet();
+        match self.spawn(Run::Pet) {
+            Ok(process) => {
+                self.children.push(process);
+                self.status = "已启动原生桌宠宿主进程".into();
+                Ok(())
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                self.status = format!("原生桌宠宿主启动失败：{msg}");
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn stop_pet(&mut self) {
+        for process in &mut self.children {
+            if process.kind == Run::Pet {
+                if let Some(control) = &process.control {
+                    let _ = std::fs::File::create(control.path().join("stop"));
+                }
+                process.stop_requested = Some(Instant::now());
+            }
+        }
+    }
+
     fn spawn(&self, kind: Run) -> Result<Process, Box<dyn std::error::Error>> {
         let root = Path::new(self.root.trim()).canonicalize()?;
         let mut command = Command::new(self.python.trim());
@@ -300,6 +362,11 @@ impl Tools {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, label: &str, kind: Run) {
+        let sep = if label.chars().next().is_some_and(|c| c.is_ascii()) {
+            " "
+        } else {
+            ""
+        };
         if let Some(index) = self.children.iter().position(|child| child.kind == kind) {
             let process = &mut self.children[index];
             if matches!(kind, Run::Preview | Run::Pet) {
@@ -315,7 +382,7 @@ impl Tools {
             if ui
                 .add_enabled(
                     process.stop_requested.is_none(),
-                    egui::Button::new(format!("停止{label}")),
+                    egui::Button::new(format!("停止{sep}{label}")),
                 )
                 .clicked()
             {
@@ -326,14 +393,14 @@ impl Tools {
                     }
                 } else {
                     self.children.remove(index);
-                    self.status = format!("已停止{label}");
+                    self.status = format!("已停止{sep}{label}");
                 }
             }
-        } else if ui.button(format!("启动{label}")).clicked() {
+        } else if ui.button(format!("启动{sep}{label}")).clicked() {
             match self.spawn(kind) {
                 Ok(process) => {
                     self.children.push(process);
-                    self.status = format!("已启动{label}驱动");
+                    self.status = format!("已启动{sep}{label}驱动");
                 }
                 Err(error) => self.status = format!("{label}启动失败：{error}"),
             }
@@ -343,9 +410,9 @@ impl Tools {
     pub fn setup(&mut self, ui: &mut egui::Ui) {
         ui.collapsing("驱动环境", |ui| {
             ui.label("项目根目录");
-            ui.text_edit_singleline(&mut self.root);
+            ui.add(egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY));
             ui.label("Python 可执行文件");
-            ui.text_edit_singleline(&mut self.python);
+            ui.add(egui::TextEdit::singleline(&mut self.python).desired_width(f32::INFINITY));
         });
     }
 
@@ -372,6 +439,7 @@ impl Tools {
         }
     }
 
+    #[allow(dead_code)]
     pub fn pet_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("桌宠", |ui| {
             ui.label("模型文件路径（.model3.json）");
@@ -383,30 +451,83 @@ impl Tools {
 
     pub fn model_controls(&mut self, ui: &mut egui::Ui) {
         self.setup(ui);
+        ui.add_space(2.0);
         ui.label("Live2D 模型文件路径");
-        ui.text_edit_singleline(&mut self.model);
+        ui.add(egui::TextEdit::singleline(&mut self.model).desired_width(f32::INFINITY));
         ui.label("预览参数（每行 ID=值）");
-        ui.text_edit_multiline(&mut self.parameters);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.parameters)
+                .desired_width(f32::INFINITY)
+                .desired_rows(3),
+        );
         ui.label("模型动作（组名:索引，可选）");
-        ui.text_edit_singleline(&mut self.motion);
+        ui.add(egui::TextEdit::singleline(&mut self.motion).desired_width(f32::INFINITY));
         ui.checkbox(&mut self.link_timeline, "让编辑器时间轴驱动 Cubism");
-        self.controls(ui, "Cubism 预览", Run::Preview);
-        self.controls(ui, "桌宠", Run::Pet);
+        ui.horizontal_wrapped(|ui| {
+            self.controls(ui, "Cubism 预览", Run::Preview);
+            self.controls(ui, "桌宠", Run::Pet);
+        });
         self.feedback(ui);
     }
 
-    pub fn voice_controls(&mut self, ui: &mut egui::Ui) {
+    pub fn voice_controls(&mut self, ui: &mut egui::Ui, consent: &crate::compliance::ConsentState) {
         self.setup(ui);
-        self.controls(ui, "本地麦克风", Run::Mic);
-        ui.add(egui::ProgressBar::new(self.volume).text("麦克风音量"));
-        ui.add(egui::ProgressBar::new(self.mouth).text("口型开度"));
+        ui.add_space(4.0);
+        if consent.mic_local_consent {
+            self.controls(ui, "本地麦克风", Run::Mic);
+        } else {
+            ui.add_enabled(false, egui::Button::new("启动本地麦克风"))
+                .on_disabled_hover_text("请先在「设置/合规」授权仅本地麦克风分析");
+            ui.label(
+                egui::RichText::new("需在「设置/合规」开启本地麦克风授权。")
+                    .size(10.5)
+                    .color(crate::theme::STATUS_WARN),
+            );
+        }
+        ui.add_space(4.0);
+        for (label, value) in [("麦克风音量", self.volume), ("口型开度", self.mouth)] {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(11.5)
+                        .color(crate::theme::TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.monospace(
+                        egui::RichText::new(format!("{:.0}%", value * 100.0))
+                            .size(11.0)
+                            .color(crate::theme::TEXT_SECONDARY),
+                    );
+                });
+            });
+            ui.add(
+                egui::ProgressBar::new(value)
+                    .desired_height(8.0)
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .fill(crate::theme::ACCENT_LAVENDER),
+            );
+            ui.add_space(2.0);
+        }
+        ui.add_space(4.0);
         ui.label("音频文件路径");
-        ui.text_edit_singleline(&mut self.audio);
-        self.controls(ui, "音频播放", Run::Audio);
-        self.controls(ui, "Whisper 转写", Run::Asr);
-        ui.label("Edge TTS 文本（发送给语音服务）");
-        ui.text_edit_multiline(&mut self.text);
-        self.controls(ui, "语音朗读", Run::Tts);
+        ui.add(egui::TextEdit::singleline(&mut self.audio).desired_width(f32::INFINITY));
+        ui.horizontal_wrapped(|ui| {
+            self.controls(ui, "音频播放", Run::Audio);
+            self.controls(ui, "Whisper 转写", Run::Asr);
+        });
+        ui.add_space(4.0);
+        ui.label("Edge TTS 文本（LGPL-3.0 · 需联网发送给外部语音服务）");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.text)
+                .desired_width(f32::INFINITY)
+                .desired_rows(3),
+        );
+        if consent.allow_network_tts {
+            self.controls(ui, "语音朗读", Run::Tts);
+        } else {
+            ui.add_enabled(false, egui::Button::new("启动语音朗读（需联网授权）"))
+                .on_disabled_hover_text("请在「设置/合规」开启 Edge-TTS 联网授权");
+        }
         self.feedback(ui);
     }
 

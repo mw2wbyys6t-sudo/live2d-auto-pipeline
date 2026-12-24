@@ -205,60 +205,87 @@ impl Editor {
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> Outcome {
         let mut outcome = Outcome::Editing;
-        ui.add_enabled_ui(self.start.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (tool, name) in [
-                    (Tool::Brush, "画笔"),
-                    (Tool::Eraser, "橡皮"),
-                    (Tool::Lasso, "套索"),
-                    (Tool::Move, "移动"),
-                    (Tool::Crop, "裁剪"),
-                ] {
-                    ui.selectable_value(&mut self.tool, tool, name);
-                }
-                ui.color_edit_button_srgba(&mut self.color);
-                ui.add(egui::Slider::new(&mut self.width, 1.0..=100.0).text("笔宽"));
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("撤销").clicked()
-                    && let Some(frame) = self.undo.pop()
-                {
-                    self.redo.push(std::mem::replace(&mut self.frame, frame));
-                    self.dirty = true;
-                }
-                if ui.button("重做").clicked()
-                    && let Some(frame) = self.redo.pop()
-                {
-                    self.undo.push(std::mem::replace(&mut self.frame, frame));
-                    self.dirty = true;
-                }
-                if ui
-                    .add_enabled(
-                        !self.frame.selection.is_empty(),
-                        egui::Button::new("取消选区"),
-                    )
-                    .clicked()
-                {
-                    self.push_undo(self.frame.clone());
-                    self.frame.selection.clear();
-                }
-                if ui
-                    .add_enabled(
-                        self.frame.selection.len() >= 3,
-                        egui::Button::new("裁剪到选区"),
-                    )
-                    .clicked()
-                {
-                    self.crop();
-                }
-                if ui.button("应用修改").clicked() {
-                    outcome = Outcome::Apply;
-                }
-                if ui.button("取消编辑").clicked() {
-                    outcome = Outcome::Cancel;
-                }
+        crate::theme::card_frame().show(ui, |ui| {
+            ui.add_enabled_ui(self.start.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (tool, name) in [
+                        (Tool::Brush, "画笔"),
+                        (Tool::Eraser, "橡皮"),
+                        (Tool::Lasso, "套索"),
+                        (Tool::Move, "移动"),
+                        (Tool::Crop, "裁剪"),
+                    ] {
+                        ui.selectable_value(&mut self.tool, tool, name);
+                    }
+                    ui.separator();
+                    ui.color_edit_button_srgba(&mut self.color);
+                    ui.add(egui::Slider::new(&mut self.width, 1.0..=100.0).text("笔宽"));
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            !self.undo.is_empty(),
+                            egui::Button::new(format!("撤销 ({})", self.undo.len())),
+                        )
+                        .clicked()
+                        && let Some(frame) = self.undo.pop()
+                    {
+                        self.redo.push(std::mem::replace(&mut self.frame, frame));
+                        self.dirty = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.redo.is_empty(),
+                            egui::Button::new(format!("重做 ({})", self.redo.len())),
+                        )
+                        .clicked()
+                        && let Some(frame) = self.redo.pop()
+                    {
+                        self.undo.push(std::mem::replace(&mut self.frame, frame));
+                        self.dirty = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.frame.selection.is_empty(),
+                            egui::Button::new("取消选区"),
+                        )
+                        .clicked()
+                    {
+                        self.push_undo(self.frame.clone());
+                        self.frame.selection.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.frame.selection.len() >= 3,
+                            egui::Button::new("裁剪到选区"),
+                        )
+                        .clicked()
+                    {
+                        self.crop();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(crate::theme::primary_button("应用修改")).clicked() {
+                            outcome = Outcome::Apply;
+                        }
+                        if ui.button("取消").clicked() {
+                            outcome = Outcome::Cancel;
+                        }
+                    });
+                });
+                let hint = match self.tool {
+                    Tool::Brush => "在画布拖拽绘制 · Esc 取消当前笔触",
+                    Tool::Eraser => "在画布拖拽擦除为透明 · Esc 取消当前笔触",
+                    Tool::Lasso => "点击或拖拽绘制套索选区，完成后可裁剪或限制笔刷范围",
+                    Tool::Move => "拖拽移动整图或选区内像素",
+                    Tool::Crop => "拖拽框选矩形区域进行裁剪",
+                };
+                ui.label(
+                    egui::RichText::new(hint)
+                        .size(11.0)
+                        .color(crate::theme::TEXT_MUTED),
+                );
             });
         });
+        ui.add_space(6.0);
         let size = egui::vec2(
             self.frame.pixels.width() as f32,
             self.frame.pixels.height() as f32,
@@ -296,9 +323,9 @@ impl Editor {
             self.dirty = false;
         }
         if let Some(texture) = &self.texture {
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_rgb(37, 35, 59));
-            ui.painter().image(
+            let painter = ui.painter().with_clip_rect(rect);
+            crate::theme::draw_checkerboard(&painter, rect, 12.0);
+            painter.image(
                 texture.id(),
                 rect,
                 Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
@@ -315,7 +342,7 @@ impl Editor {
             outline.push(outline[0]);
             ui.painter().with_clip_rect(rect).add(egui::Shape::line(
                 outline,
-                Stroke::new(1.0_f32, Color32::WHITE),
+                Stroke::new(1.5_f32, crate::theme::ACCENT_CORAL),
             ));
         }
         outcome

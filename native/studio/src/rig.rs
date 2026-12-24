@@ -1,8 +1,13 @@
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
-use eframe::egui;
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::{inference::Segmentation, live_preview::LivePreview, runtime_tools::Tools, theme};
 
 #[derive(Deserialize)]
 struct State {
@@ -22,216 +27,799 @@ struct Build {
     blocker: Option<String>,
 }
 
+#[derive(Clone, Deserialize)]
+struct ModelEntry {
+    name: String,
+    model3_url: String,
+    #[serde(default)]
+    model3_json: String,
+    #[serde(default)]
+    mod_time: String,
+}
+
+#[derive(Deserialize)]
+struct ModelsList {
+    models: Option<Vec<ModelEntry>>,
+}
+
 enum Response {
     State(State),
     Built(Build),
+    Models(Vec<ModelEntry>),
 }
 
-#[derive(Default)]
 pub struct Editor {
-    open: bool,
-    source: String,
+    pub source: String,
     state: Option<State>,
+    models: Vec<ModelEntry>,
+    models_loaded: bool,
     undo: Vec<Value>,
     redo: Vec<Value>,
     dirty: bool,
     mesh: usize,
+    mesh_search: String,
     shape: usize,
     vertex: usize,
     parameter: usize,
     key_value: f64,
     drag: Option<(usize, egui::Pos2)>,
     deformer: usize,
+    zoom: f32,
+    angle_x: f32,
+    angle_y: f32,
+    show_mesh: bool,
+    show_deformer: bool,
     status: String,
+    status_is_error: bool,
     pending: Option<mpsc::Receiver<Result<Response, String>>>,
 }
 
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            state: None,
+            models: Vec::new(),
+            models_loaded: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dirty: false,
+            mesh: 0,
+            mesh_search: String::new(),
+            shape: 0,
+            vertex: 0,
+            parameter: 0,
+            key_value: 0.0,
+            drag: None,
+            deformer: 0,
+            zoom: 1.0,
+            angle_x: 0.0,
+            angle_y: 0.0,
+            show_mesh: false,
+            show_deformer: false,
+            status: "从左侧选择模型或输入 /output/.../model3.json 读取绑定".into(),
+            status_is_error: false,
+            pending: None,
+        }
+    }
+}
+
 impl Editor {
-    pub fn open_button(&mut self, ui: &mut egui::Ui) {
-        if ui.button("绑定编辑器").clicked() {
-            self.open = true;
+    pub fn poll(&mut self, _ctx: &egui::Context) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        match pending.try_recv() {
+            Ok(result) => {
+                self.pending = None;
+                match result {
+                    Ok(Response::Models(models)) => {
+                        let total = models.len();
+                        let editable: Vec<ModelEntry> = models
+                            .into_iter()
+                            .filter(|m| !m.model3_url.starts_with("/output/rig-editor/"))
+                            .collect();
+                        let count = editable.len();
+                        self.models = editable;
+                        if (self.source.trim().is_empty()
+                            || self.source.starts_with("/output/rig-editor/"))
+                            && let Some(first) = self.models.first()
+                        {
+                            self.source = first.model3_url.clone();
+                        }
+                        if count == 0 && total > 0 {
+                            self.set_err(format!(
+                                "检测到 {total} 个编译快照，但未找到可编辑原始模型（非 /output/rig-editor/）"
+                            ));
+                        } else if count < total {
+                            self.set_ok(format!(
+                                "已发现 {count} 个可编辑模型（自动隐藏 {} 个编译快照）",
+                                total - count
+                            ));
+                        } else {
+                            self.set_ok(format!("已发现 {count} 个服务模型"));
+                        }
+                    }
+                    Ok(Response::State(state)) => {
+                        let meshes = state.document["meshes"].as_array().map_or(0, Vec::len);
+                        let deformers = state.document["deformers"].as_array().map_or(0, Vec::len);
+                        let params = state.document["parameters"].as_array().map_or(0, Vec::len);
+                        self.set_ok(format!(
+                            "已读取版本 {} · {meshes} 网格 / {deformers} 变形器 / {params} 参数",
+                            state.version
+                        ));
+                        self.source = state.source_url.clone();
+                        self.mesh = 0;
+                        self.drag = None;
+                        self.shape = 0;
+                        self.vertex = 0;
+                        self.deformer = 0;
+                        self.undo.clear();
+                        self.redo.clear();
+                        self.dirty = false;
+                        self.state = Some(state);
+                    }
+                    Ok(Response::Built(result)) => {
+                        let msg = format!(
+                            "重编译完成 {} · {} B · {}",
+                            result.version,
+                            result.moc3_bytes,
+                            if result.runtime_ready {
+                                "官方运行时已验证".to_owned()
+                            } else {
+                                result
+                                    .blocker
+                                    .unwrap_or_else(|| "官方运行时待验证".into())
+                            }
+                        );
+                        self.status_is_error = !result.runtime_ready;
+                        self.status = format!("{msg}\n{}", result.model_url);
+                    }
+                    Err(error) => self.set_err(error),
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                self.set_err("绑定请求提前退出");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
-    pub fn update(&mut self, ctx: &egui::Context, port: u16) {
-        if let Some(pending) = &self.pending {
-            match pending.try_recv() {
-                Ok(result) => {
-                    self.pending = None;
-                    match result {
-                        Ok(Response::State(state)) => {
-                            self.status = format!("已读取版本 {}", state.version);
-                            self.mesh = 0;
-                            self.drag = None;
-                            self.shape = 0;
-                            self.vertex = 0;
-                            self.deformer = 0;
-                            self.undo.clear();
-                            self.redo.clear();
-                            self.dirty = false;
-                            self.state = Some(state);
-                        }
-                        Ok(Response::Built(result)) => {
-                            self.status = format!(
-                                "版本 {} · {} 字节 · {}\n{}",
-                                result.version,
-                                result.moc3_bytes,
-                                if result.runtime_ready {
-                                    "运行时已验证".to_owned()
-                                } else {
-                                    result.blocker.unwrap_or_else(|| "运行时待验证".into())
-                                },
-                                result.model_url
-                            )
-                        }
-                        Err(error) => self.status = error,
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    self.status = "绑定请求提前退出".into();
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
+    pub fn undo(&mut self) {
+        if let Some(state) = &mut self.state
+            && let Some(doc) = self.undo.pop()
+        {
+            self.redo.push(std::mem::replace(&mut state.document, doc));
+            self.dirty = true;
         }
-        let mut open = self.open;
-        egui::Window::new("绑定编辑器")
-            .default_width(630.0)
-            .open(&mut open)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                ui.label("模型服务路径，例如 /output/模型目录/角色.model3.json");
-                ui.text_edit_singleline(&mut self.source);
-                let idle = self.pending.is_none();
-                ui.horizontal_wrapped(|ui| {
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(state) = &mut self.state
+            && let Some(doc) = self.redo.pop()
+        {
+            self.undo.push(std::mem::replace(&mut state.document, doc));
+            self.dirty = true;
+        }
+    }
+
+    pub fn has_loaded_state(&self) -> bool {
+        self.state.is_some()
+    }
+
+    fn set_ok(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_is_error = false;
+    }
+
+    fn set_err(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_is_error = true;
+    }
+
+    fn draw_9dir_pad(&mut self, ui: &mut egui::Ui, tools: &mut Tools, live_preview: &mut LivePreview) {
+        if live_preview.auto_showcase {
+            self.angle_x = live_preview.params.angle_x;
+            self.angle_y = live_preview.params.angle_y;
+        }
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("9 方向参数面板").size(12.5).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("归零").clicked() {
+                        live_preview.auto_showcase = false;
+                        self.angle_x = 0.0;
+                        self.angle_y = 0.0;
+                        live_preview.params.angle_x = 0.0;
+                        live_preview.params.angle_y = 0.0;
+                        live_preview.params.angle_z = 0.0;
+                    }
                     if ui
-                        .add_enabled(
-                            idle && !self.dirty && self.source.starts_with("/output/"),
-                            egui::Button::new("读取绑定"),
-                        )
+                        .selectable_label(live_preview.auto_showcase, "演示")
+                        .on_hover_text("自动循环 9 方向转头 + 呼吸 + 眨眼 + 发丝物理")
                         .clicked()
                     {
-                        self.start(ctx, port, self.source.trim().into(), None, false);
-                    }
-                    if let Some(state) = &self.state {
-                        if ui
-                            .add_enabled(idle && self.dirty, egui::Button::new("保存手工版本"))
-                            .clicked()
-                        {
-                            self.start(
-                                ctx,
-                                port,
-                                state.source_url.clone(),
-                                Some(state.document.clone()),
-                                false,
-                            );
-                        } else if ui
-                            .add_enabled(
-                                idle && !self.dirty && state.preview_only,
-                                egui::Button::new("重编译已保存版本"),
-                            )
-                            .clicked()
-                        {
-                            self.start(ctx, port, state.source_url.clone(), None, true);
-                        }
-                    }
-                    if ui
-                        .add_enabled(idle && self.dirty, egui::Button::new("放弃修改并重读"))
-                        .clicked()
-                        && let Some(state) = &self.state
-                    {
-                        self.start(ctx, port, state.source_url.clone(), None, false);
+                        live_preview.auto_showcase = !live_preview.auto_showcase;
                     }
                 });
-                ui.label(&self.status);
-                if !idle {
-                    ui.spinner();
-                }
-                if let Some(state) = &self.state {
-                    ui.monospace(&state.model_url);
-                }
-                if idle {
-                    self.edit(ui);
-                }
             });
-        self.open = open;
+            ui.add_space(4.0);
+            let pad_size = egui::vec2(ui.available_width().min(196.0), 116.0);
+            let (rect, response) = ui.allocate_exact_size(pad_size, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            painter.rect(
+                rect,
+                CornerRadius::same(8),
+                Color32::from_rgb(16, 15, 32),
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+
+            // Grid crosshairs + 3x3 keyform dots (-30, 0, +30)
+            let inner = rect.shrink(14.0);
+            for frac in [0.0_f32, 0.5, 1.0] {
+                let x = egui::lerp(inner.left()..=inner.right(), frac);
+                let y = egui::lerp(inner.top()..=inner.bottom(), frac);
+                painter.line_segment(
+                    [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                );
+                painter.line_segment(
+                    [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                );
+            }
+            for gx in [-30.0_f32, 0.0, 30.0] {
+                for gy in [-30.0_f32, 0.0, 30.0] {
+                    let px = egui::lerp(inner.left()..=inner.right(), (gx + 30.0) / 60.0);
+                    let py = egui::lerp(inner.bottom()..=inner.top(), (gy + 30.0) / 60.0);
+                    let active = (self.angle_x - gx).abs() < 4.0 && (self.angle_y - gy).abs() < 4.0;
+                    painter.circle_filled(
+                        egui::pos2(px, py),
+                        if active { 5.0 } else { 3.0 },
+                        if active {
+                            theme::ACCENT_CYAN
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    );
+                }
+            }
+
+            if (response.clicked() || response.dragged())
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let nx = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                let ny = ((inner.bottom() - pos.y) / inner.height().max(1.0)).clamp(0.0, 1.0);
+                live_preview.auto_showcase = false;
+                self.angle_x = (nx * 60.0 - 30.0).round();
+                self.angle_y = (ny * 60.0 - 30.0).round();
+                live_preview.params.angle_x = self.angle_x;
+                live_preview.params.angle_y = self.angle_y;
+                tools.set_angle_xy(self.angle_x, self.angle_y);
+            }
+
+            let cur_x = egui::lerp(inner.left()..=inner.right(), (self.angle_x + 30.0) / 60.0);
+            let cur_y = egui::lerp(inner.bottom()..=inner.top(), (self.angle_y + 30.0) / 60.0);
+            painter.circle_stroke(
+                egui::pos2(cur_x, cur_y),
+                7.5,
+                Stroke::new(1.8_f32, theme::ACCENT_LAVENDER),
+            );
+            painter.circle_filled(egui::pos2(cur_x, cur_y), 3.5, theme::ACCENT_CYAN);
+
+            ui.add_space(4.0);
+            ui.monospace(
+                RichText::new(format!(
+                    "X {:+.0}° · Y {:+.0}° · Z {:+.0}°",
+                    live_preview.params.angle_x,
+                    live_preview.params.angle_y,
+                    live_preview.params.angle_z
+                ))
+                .size(10.5)
+                .color(theme::TEXT_SECONDARY),
+            );
+            if ui
+                .add(
+                    egui::Slider::new(&mut live_preview.params.angle_z, -30.0..=30.0)
+                        .text("Angle Z"),
+                )
+                .changed()
+            {
+                live_preview.auto_showcase = false;
+            }
+            ui.add(
+                egui::Slider::new(&mut live_preview.params.mouth_open, 0.0..=1.0)
+                    .text("MouthOpen"),
+            );
+        });
     }
 
-    fn edit(&mut self, ui: &mut egui::Ui) {
-        let Some(state) = &mut self.state else { return };
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.undo.is_empty(), egui::Button::new("撤销"))
-                .clicked()
-                && let Some(doc) = self.undo.pop()
-            {
-                self.redo.push(std::mem::replace(&mut state.document, doc));
-                self.dirty = true;
-            }
-            if ui
-                .add_enabled(!self.redo.is_empty(), egui::Button::new("重做"))
-                .clicked()
-                && let Some(doc) = self.redo.pop()
-            {
-                self.undo.push(std::mem::replace(&mut state.document, doc));
-                self.dirty = true;
-            }
-        });
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_embedded(
+        &mut self,
+        ctx: &egui::Context,
+        port: u16,
+        tools: &mut Tools,
+        allow_experimental_moc3: bool,
+        show_timeline: &mut bool,
+        segmentation: Option<&Arc<Segmentation>>,
+        live_preview: &mut LivePreview,
+    ) {
+        if let Some(seg) = segmentation {
+            live_preview.sync_segmentation(ctx, seg);
+        }
+        if !self.models_loaded && self.pending.is_none() {
+            self.models_loaded = true;
+            self.start_models(ctx, port);
+        }
+        let idle = self.pending.is_none();
+        let panel_frame = egui::Frame::new()
+            .fill(theme::BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .inner_margin(Margin::same(10));
+
+        // Left Panel: Service model browser + Mesh list
+        egui::SidePanel::left("rig-left")
+            .default_width(276.0)
+            .frame(panel_frame)
+            .show(ctx, |ui| {
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("模型源").size(13.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(idle, egui::Button::new("刷新列表").small())
+                                .clicked()
+                            {
+                                self.start_models(ctx, port);
+                            }
+                        });
+                    });
+                    if !self.models.is_empty() {
+                        let mut picked: Option<ModelEntry> = None;
+                        egui::ComboBox::from_id_salt("rig-model-browser")
+                            .width(ui.available_width())
+                            .selected_text(
+                                self.models
+                                    .iter()
+                                    .find(|m| m.model3_url == self.source)
+                                    .map_or("选择已导出模型…", |m| m.name.as_str()),
+                            )
+                            .show_ui(ui, |ui| {
+                                for m in &self.models {
+                                    let label = if m.mod_time.len() >= 10 {
+                                        format!("{} ({})", m.name, &m.mod_time[..10])
+                                    } else {
+                                        m.name.clone()
+                                    };
+                                    if ui
+                                        .selectable_label(self.source == m.model3_url, label)
+                                        .clicked()
+                                    {
+                                        picked = Some(m.clone());
+                                    }
+                                }
+                            });
+                        if let Some(m) = picked {
+                            self.source = m.model3_url.clone();
+                            if !m.model3_json.is_empty() {
+                                tools.model = m.model3_json;
+                            }
+                            if !self.dirty && idle {
+                                self.start(ctx, port, m.model3_url, None, false);
+                            }
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.source)
+                            .hint_text("/output/.../model3.json")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let can_load = idle && !self.dirty && self.source.starts_with("/output/");
+                        if ui
+                            .add_enabled(can_load, theme::primary_button("读取绑定"))
+                            .on_disabled_hover_text(if self.dirty {
+                                "请先保存或放弃当前修改"
+                            } else {
+                                "请输入以 /output/ 开头的模型路径"
+                            })
+                            .clicked()
+                        {
+                            self.start(ctx, port, self.source.trim().into(), None, false);
+                        }
+                        let mut pending_start: Option<(String, Option<Value>, bool)> = None;
+                        if let Some(state) = &self.state {
+                            if self.dirty {
+                                if ui
+                                    .add_enabled(idle, theme::accent_outline_button("保存版本"))
+                                    .clicked()
+                                {
+                                    pending_start = Some((
+                                        state.source_url.clone(),
+                                        Some(state.document.clone()),
+                                        false,
+                                    ));
+                                }
+                                if ui
+                                    .add_enabled(idle, egui::Button::new("放弃"))
+                                    .clicked()
+                                {
+                                    pending_start = Some((state.source_url.clone(), None, false));
+                                }
+                            } else if allow_experimental_moc3
+                                && ui
+                                    .add_enabled(idle && state.preview_only, egui::Button::new("实验性重编译 .moc3"))
+                                    .on_disabled_hover_text("保存手工修改版本后可重编译 .moc3")
+                                    .clicked()
+                            {
+                                pending_start = Some((state.source_url.clone(), None, true));
+                            }
+                        }
+                        if let Some((url, doc, recompile)) = pending_start {
+                            self.start(ctx, port, url, doc, recompile);
+                        }
+                    });
+                    if !allow_experimental_moc3 {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("默认走半自动 PSD + rig_manifest.json 导出至 Cubism 5.3；实验性 .moc3 已在「设置/合规」中默认隔离。")
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                if let Some(state) = &self.state {
+                    let meshes = state.document["meshes"].as_array().cloned().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("网格列表").size(13.0).strong());
+                        theme::badge(
+                            ui,
+                            &format!("{}", meshes.len()),
+                            theme::ACCENT_LAVENDER,
+                            theme::ACCENT_LAVENDER_BG,
+                        );
+                        if self.dirty {
+                            theme::badge(
+                                ui,
+                                "未保存",
+                                theme::STATUS_WARN,
+                                Color32::from_rgb(56, 42, 24),
+                            );
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.mesh_search)
+                            .hint_text("搜索网格 ID…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    let query = self.mesh_search.trim().to_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("rig-mesh-list")
+                        .show(ui, |ui| {
+                            for (i, mesh) in meshes.iter().enumerate() {
+                                let name = id(mesh);
+                                if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                let v_cnt = mesh["vertices"].as_array().map_or(0, |v| v.len() / 2);
+                                let k_cnt = mesh["keyforms"]["vertices"]
+                                    .as_array()
+                                    .map_or(0, Vec::len);
+                                let selected = self.mesh == i;
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(selected, &name)
+                                        .clicked()
+                                    {
+                                        self.mesh = i;
+                                        self.shape = 0;
+                                        self.vertex = 0;
+                                        self.drag = None;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let meta = if k_cnt > 0 {
+                                                format!("{v_cnt}点·{k_cnt}形")
+                                            } else {
+                                                format!("{v_cnt}点")
+                                            };
+                                            ui.label(
+                                                RichText::new(meta)
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                } else {
+                    ui.label(
+                        RichText::new("尚未加载绑定文件。\n点击上方下拉选择模型后将自动读取网格与变形器。")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
+
+        // Right Panel: Vertex / Keyform / Deformer Inspector + Cubism Preview
+        egui::SidePanel::right("rig-right")
+            .default_width(276.0)
+            .frame(panel_frame)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("绑定检查器").size(13.5).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    idle && !self.redo.is_empty(),
+                                    egui::Button::new(format!("重做({})", self.redo.len())).small(),
+                                )
+                                .clicked()
+                            {
+                                self.redo();
+                            }
+                            if ui
+                                .add_enabled(
+                                    idle && !self.undo.is_empty(),
+                                    egui::Button::new(format!("撤销({})", self.undo.len())).small(),
+                                )
+                                .clicked()
+                            {
+                                self.undo();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if idle {
+                        if let Some(change) = self.edit_inspector(ui) {
+                            self.apply_change(change);
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("正在与本机绑定服务通信…");
+                        });
+                    }
+                    ui.add_space(8.0);
+                    self.draw_9dir_pad(ui, tools, live_preview);
+                    ui.add_space(8.0);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.label(RichText::new("原生 Cubism 预览").size(12.5).strong());
+                        if let Some(state) = &self.state {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("版本：{} · {}", state.version, state.model_url))
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        tools.model_controls(ui);
+                    });
+                });
+            });
+
+        // Center Panel: Large Interactive Wireframe Mesh Canvas
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(10)))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if !idle {
+                        ui.spinner();
+                    }
+                    let color = if self.status_is_error {
+                        theme::STATUS_ERR
+                    } else {
+                        theme::TEXT_SECONDARY
+                    };
+                    ui.label(RichText::new(&self.status).size(11.5).color(color));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .selectable_label(*show_timeline, "时间轴")
+                            .on_hover_text("展开/收起底部动画时间轴抽屉进行绑定联动调试")
+                            .clicked()
+                        {
+                            *show_timeline = !*show_timeline;
+                        }
+                        if ui
+                            .selectable_label(self.show_deformer, "变形器")
+                            .on_hover_text("显示/隐藏变形器控制点")
+                            .clicked()
+                        {
+                            self.show_deformer = !self.show_deformer;
+                        }
+                        if ui
+                            .selectable_label(self.show_mesh, "网格线框")
+                            .on_hover_text("显示/隐藏三角网格线框")
+                            .clicked()
+                        {
+                            self.show_mesh = !self.show_mesh;
+                        }
+                        if ui.button("适应").clicked() {
+                            self.zoom = 1.0;
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.zoom, 0.5..=4.0)
+                                .logarithmic(true)
+                                .custom_formatter(|z, _| format!("{:.0}%", z * 100.0)),
+                        );
+                    });
+                });
+                ui.separator();
+
+                let mut canvas_change = None;
+                if let Some(state) = &self.state
+                    && let Some(meshes) = state.document["meshes"]
+                        .as_array()
+                        .filter(|items| !items.is_empty())
+                {
+                    let mesh_idx = self.mesh.min(meshes.len() - 1);
+                    let mesh = &meshes[mesh_idx];
+                    let vertices = if self.shape == 0 {
+                        &mesh["vertices"]
+                    } else {
+                        mesh["keyforms"]["vertices"]
+                            .get(self.shape - 1)
+                            .unwrap_or(&mesh["vertices"])
+                    };
+                    if let Some(verts) = vertices.as_array().filter(|items| items.len() >= 2) {
+                        let canvas = &state.document["canvas"];
+                        canvas_change = mesh_canvas(
+                            ui,
+                            canvas,
+                            mesh,
+                            verts,
+                            self.zoom,
+                            &mut self.vertex,
+                            &mut self.drag,
+                        );
+                    }
+                } else if live_preview.has_layers() {
+                    live_preview.tick(ctx, false);
+                    let avail = ui.available_size();
+                    let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+                    if response.dragged() {
+                        let delta = response.drag_delta();
+                        live_preview.auto_showcase = false;
+                        live_preview.params.angle_x = (live_preview.params.angle_x + delta.x * 0.25).clamp(-30.0, 30.0);
+                        live_preview.params.angle_y = (live_preview.params.angle_y - delta.y * 0.25).clamp(-30.0, 30.0);
+                        self.angle_x = live_preview.params.angle_x;
+                        self.angle_y = live_preview.params.angle_y;
+                    }
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 8.0, Color32::from_rgb(16, 15, 30));
+                    live_preview.paint(
+                        &painter,
+                        rect,
+                        self.zoom,
+                        self.show_mesh,
+                        self.show_deformer,
+                    );
+                    let hud = format!(
+                        "2.5D 实时预览 · Angle({:+.0}°, {:+.0}°, {:+.0}°) · Breath {:.2} · HairPhys {:+.2} · 拖拽画布转头",
+                        live_preview.params.angle_x,
+                        live_preview.params.angle_y,
+                        live_preview.params.angle_z,
+                        live_preview.params.breath,
+                        live_preview.physics.front_pos,
+                    );
+                    painter.text(
+                        egui::pos2(rect.left() + 12.0, rect.bottom() - 14.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        hud,
+                        egui::FontId::monospace(11.0),
+                        theme::ACCENT_CYAN,
+                    );
+                } else {
+                    ui.add_space((ui.available_height() * 0.30).max(20.0));
+                    ui.vertical_centered(|ui| {
+                        theme::elevated_card_frame(theme::BG_CARD).show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("网格绑定工作室").size(18.0).strong());
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "从左侧下拉选择一个已导出模型（自动读取 Go 服务 /api/generations/models），即可在此拖拽网格顶点、创建单轴关键形状、调整变形器父链并重编译 .moc3。",
+                                    )
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                if let Some(first) = self.models.first().cloned() {
+                                    ui.add_space(12.0);
+                                    if ui
+                                        .add_enabled(
+                                            idle,
+                                            theme::primary_button(&format!(
+                                                "立即打开 {}",
+                                                first.name
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.source = first.model3_url.clone();
+                                        if !first.model3_json.is_empty() {
+                                            tools.model = first.model3_json;
+                                        }
+                                        self.start(ctx, port, first.model3_url, None, false);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+                if let Some(change) = canvas_change {
+                    self.apply_change(change);
+                }
+            });
+    }
+
+    fn edit_inspector(&mut self, ui: &mut egui::Ui) -> Option<Change> {
+        let state = self.state.as_ref()?;
         let mut change = None;
+
         if let Some(meshes) = state.document["meshes"]
             .as_array()
             .filter(|items| !items.is_empty())
         {
-            if select(ui, "网格", &mut self.mesh, meshes.iter().map(id)) {
-                self.shape = 0;
-                self.vertex = 0;
-                self.drag = None;
-            }
+            self.mesh = self.mesh.min(meshes.len() - 1);
             let mesh = &meshes[self.mesh];
             let shapes = mesh["keyforms"]["vertices"].as_array().map_or(0, Vec::len);
-            if select(
-                ui,
-                "形状",
-                &mut self.shape,
-                std::iter::once("基础网格".to_owned())
-                    .chain((1..=shapes).map(|i| format!("关键形状 {i}"))),
-            ) {
-                self.vertex = 0;
-            }
-            let vertices = if self.shape == 0 {
-                &mesh["vertices"]
-            } else {
-                &mesh["keyforms"]["vertices"][self.shape - 1]
-            };
-            if let Some(vertices) = vertices.as_array().filter(|items| items.len() >= 2) {
-                self.vertex = self.vertex.min(vertices.len() / 2 - 1);
-                let mut x = vertices[self.vertex * 2].as_f64().unwrap_or(0.0);
-                let mut y = vertices[self.vertex * 2 + 1].as_f64().unwrap_or(0.0);
-                ui.horizontal(|ui| {
+
+            theme::card_frame().show(ui, |ui| {
+                ui.label(RichText::new("当前网格与顶点").size(12.5).strong());
+                ui.add_space(4.0);
+                ui.monospace(id(mesh));
+                if select(
+                    ui,
+                    "形状",
+                    &mut self.shape,
+                    std::iter::once("基础网格".to_owned())
+                        .chain((1..=shapes).map(|i| format!("关键形状 {i}"))),
+                ) {
+                    self.vertex = 0;
+                }
+                let vertices = if self.shape == 0 {
+                    &mesh["vertices"]
+                } else {
+                    mesh["keyforms"]["vertices"]
+                        .get(self.shape - 1)
+                        .unwrap_or(&mesh["vertices"])
+                };
+                if let Some(vertices) = vertices.as_array().filter(|items| items.len() >= 2) {
+                    self.vertex = self.vertex.min(vertices.len() / 2 - 1);
+                    let mut x = vertices[self.vertex * 2].as_f64().unwrap_or(0.0);
+                    let mut y = vertices[self.vertex * 2 + 1].as_f64().unwrap_or(0.0);
                     ui.add(
                         egui::DragValue::new(&mut self.vertex)
                             .range(0..=vertices.len() / 2 - 1)
-                            .prefix("顶点 "),
+                            .prefix("顶点序号 "),
                     );
-                });
-                let vertex = self.vertex;
-                x = vertices[vertex * 2].as_f64().unwrap_or(x);
-                y = vertices[vertex * 2 + 1].as_f64().unwrap_or(y);
-                ui.horizontal(|ui| {
-                    let a = ui.add(egui::DragValue::new(&mut x).speed(0.1).prefix("X "));
-                    let b = ui.add(egui::DragValue::new(&mut y).speed(0.1).prefix("Y "));
-                    if (a.changed() || b.changed()) && x.is_finite() && y.is_finite() {
-                        change = Some(Change::Vertex(vertex, x, y));
-                    }
-                });
-                let canvas = &state.document["canvas"];
-                if let Some(edit) =
-                    mesh_canvas(ui, canvas, mesh, vertices, &mut self.vertex, &mut self.drag)
-                {
-                    change = Some(edit);
+                    let vertex = self.vertex;
+                    x = vertices[vertex * 2].as_f64().unwrap_or(x);
+                    y = vertices[vertex * 2 + 1].as_f64().unwrap_or(y);
+                    ui.horizontal(|ui| {
+                        let a = ui.add(egui::DragValue::new(&mut x).speed(0.5).prefix("X "));
+                        let b = ui.add(egui::DragValue::new(&mut y).speed(0.5).prefix("Y "));
+                        if (a.changed() || b.changed()) && x.is_finite() && y.is_finite() {
+                            change = Some(Change::Vertex(vertex, x, y));
+                        }
+                    });
                 }
-            }
+            });
+            ui.add_space(6.0);
         }
+
+        let mut pending_err: Option<String> = None;
         if let Some(parameters) = state.document["parameters"]
             .as_array()
             .filter(|items| !items.is_empty())
@@ -239,82 +827,104 @@ impl Editor {
                 .as_array()
                 .and_then(|items| items.get(self.mesh))
         {
-            if select(
-                ui,
-                "关键形状参数",
-                &mut self.parameter,
-                parameters.iter().map(id),
-            ) {
-                self.key_value = parameters[self.parameter]["default"]
-                    .as_f64()
-                    .unwrap_or(0.0);
-            }
-            let parameter = &parameters[self.parameter];
-            let min = parameter["min"].as_f64().unwrap_or(0.0);
-            let max = parameter["max"].as_f64().unwrap_or(min);
-            if min <= max {
-                ui.add(
-                    egui::DragValue::new(&mut self.key_value)
-                        .range(min..=max)
-                        .prefix("键值 "),
-                );
-                if ui.button("以当前形状添加或更新关键形状").clicked() {
-                    match key_shape(mesh, parameter, self.shape, self.key_value) {
-                        Ok((shape, index)) => change = Some(Change::KeyShape(shape, index)),
-                        Err(error) => self.status = error.to_owned(),
+            theme::card_frame().show(ui, |ui| {
+                ui.label(RichText::new("单轴关键形状").size(12.5).strong());
+                ui.add_space(4.0);
+                if select(ui, "参数", &mut self.parameter, parameters.iter().map(id)) {
+                    self.key_value = parameters[self.parameter]["default"]
+                        .as_f64()
+                        .unwrap_or(0.0);
+                }
+                let parameter = &parameters[self.parameter];
+                let min = parameter["min"].as_f64().unwrap_or(0.0);
+                let max = parameter["max"].as_f64().unwrap_or(min);
+                if min <= max {
+                    ui.add(
+                        egui::DragValue::new(&mut self.key_value)
+                            .range(min..=max)
+                            .speed(0.5)
+                            .prefix("键值 "),
+                    );
+                    if ui
+                        .add(
+                            theme::accent_outline_button("添加/更新关键形状")
+                                .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        )
+                        .clicked()
+                    {
+                        match key_shape(mesh, parameter, self.shape, self.key_value) {
+                            Ok((shape, index)) => change = Some(Change::KeyShape(shape, index)),
+                            Err(error) => pending_err = Some(error.to_string()),
+                        }
                     }
                 }
-            }
+            });
+            ui.add_space(6.0);
         }
+
         if let Some(deformers) = state.document["deformers"]
             .as_array()
             .filter(|items| !items.is_empty())
         {
-            select(ui, "变形器", &mut self.deformer, deformers.iter().map(id));
-            let current = id(&deformers[self.deformer]);
-            let old = deformers[self.deformer]["parent"].as_str().unwrap_or("");
-            let mut chosen = old.to_owned();
-            egui::ComboBox::from_label("父级")
-                .selected_text(if old.is_empty() { "根" } else { old })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut chosen, String::new(), "根");
-                    for parent in deformers.iter().map(id).filter(|parent| parent != &current) {
-                        if valid_parent(deformers, &current, &parent) {
-                            ui.selectable_value(&mut chosen, parent.clone(), parent);
+            theme::card_frame().show(ui, |ui| {
+                ui.label(RichText::new("变形器层级").size(12.5).strong());
+                ui.add_space(4.0);
+                select(ui, "变形器", &mut self.deformer, deformers.iter().map(id));
+                let current = id(&deformers[self.deformer]);
+                let old = deformers[self.deformer]["parent"].as_str().unwrap_or("");
+                let mut chosen = old.to_owned();
+                egui::ComboBox::from_label("父级")
+                    .selected_text(if old.is_empty() { "根（Root）" } else { old })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut chosen, String::new(), "根（Root）");
+                        for parent in deformers.iter().map(id).filter(|parent| parent != &current) {
+                            if valid_parent(deformers, &current, &parent) {
+                                ui.selectable_value(&mut chosen, parent.clone(), parent);
+                            }
                         }
-                    }
-                });
-            if chosen != old {
-                change = Some(Change::Parent(chosen));
-            }
+                    });
+                if chosen != old {
+                    change = Some(Change::Parent(chosen));
+                }
+            });
         }
-        if let Some(change) = change {
-            if self.undo.len() >= 8 {
-                self.undo.remove(0);
+        if let Some(error) = pending_err {
+            self.set_err(error);
+        }
+        change
+    }
+
+    fn apply_change(&mut self, change: Change) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        if self.undo.len() >= 16 {
+            self.undo.remove(0);
+        }
+        self.undo.push(state.document.clone());
+        self.redo.clear();
+        match change {
+            Change::KeyShape(keyforms, selected) => {
+                state.document["meshes"][self.mesh]["keyforms"] = keyforms;
+                self.shape = selected + 1;
             }
-            self.undo.push(state.document.clone());
-            self.redo.clear();
-            match change {
-                Change::KeyShape(keyforms, selected) => {
-                    state.document["meshes"][self.mesh]["keyforms"] = keyforms;
-                    self.shape = selected + 1;
-                }
-                Change::Parent(parent) => {
-                    state.document["deformers"][self.deformer]["parent"] = parent.into()
-                }
-                Change::Vertex(index, x, y) => {
-                    let mesh = &mut state.document["meshes"][self.mesh];
-                    let vertices = if self.shape == 0 {
-                        &mut mesh["vertices"]
-                    } else {
-                        &mut mesh["keyforms"]["vertices"][self.shape - 1]
-                    };
+            Change::Parent(parent) => {
+                state.document["deformers"][self.deformer]["parent"] = parent.into();
+            }
+            Change::Vertex(index, x, y) => {
+                let mesh = &mut state.document["meshes"][self.mesh];
+                let vertices = if self.shape == 0 {
+                    &mut mesh["vertices"]
+                } else {
+                    &mut mesh["keyforms"]["vertices"][self.shape - 1]
+                };
+                if index * 2 + 1 < vertices.as_array().map_or(0, Vec::len) {
                     vertices[index * 2] = x.into();
                     vertices[index * 2 + 1] = y.into();
                 }
             }
-            self.dirty = true;
         }
+        self.dirty = true;
     }
 
     fn start(
@@ -331,6 +941,16 @@ impl Editor {
         std::thread::spawn(move || {
             let _ = send
                 .send(request(port, &source, document, build).map_err(|error| error.to_string()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_models(&mut self, ctx: &egui::Context, port: u16) {
+        let (send, receive) = mpsc::channel();
+        self.pending = Some(receive);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(fetch_models(port).map_err(|error| error.to_string()));
             ctx.request_repaint();
         });
     }
@@ -353,6 +973,9 @@ fn select(
     values: impl Iterator<Item = String>,
 ) -> bool {
     let values: Vec<_> = values.collect();
+    if values.is_empty() {
+        return false;
+    }
     *index = (*index).min(values.len() - 1);
     let before = *index;
     egui::ComboBox::from_label(label)
@@ -370,6 +993,7 @@ fn mesh_canvas(
     canvas: &Value,
     mesh: &Value,
     vertices: &[Value],
+    zoom: f32,
     selected: &mut usize,
     drag: &mut Option<(usize, egui::Pos2)>,
 ) -> Option<Change> {
@@ -380,79 +1004,112 @@ fn mesh_canvas(
     if !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
         return None;
     }
-    let scale = (ui.available_width() / size.x).min(280.0 / size.y);
-    let (rect, response) = ui.allocate_exact_size(size * scale, egui::Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-    let mut points: Vec<_> = vertices
-        .chunks_exact(2)
-        .map(|pair| {
-            rect.min
-                + egui::vec2(
-                    pair[0].as_f64().unwrap_or_default() as f32,
-                    pair[1].as_f64().unwrap_or_default() as f32,
-                ) * scale
-        })
-        .collect();
-    if (response.clicked() || response.drag_started())
-        && let Some(pointer) = response.interact_pointer_pos()
-    {
-        let origin = ui
-            .input(|input| input.pointer.press_origin())
-            .unwrap_or(pointer);
-        if let Some((index, _)) = points
-            .iter()
-            .enumerate()
-            .filter(|(_, point)| point.distance(origin) <= 12.0)
-            .min_by(|a, b| a.1.distance_sq(origin).total_cmp(&b.1.distance_sq(origin)))
-        {
-            *selected = index;
-            if response.drag_started() {
-                *drag = Some((index, pointer));
+    let avail = ui.available_size();
+    let fit = (avail.x / size.x).min(avail.y / size.y).max(0.05);
+    let scale = fit * zoom;
+    let draw_size = size * scale;
+    let area = avail.max(draw_size);
+    let mut result = None;
+
+    egui::ScrollArea::both()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            let (outer, _) = ui.allocate_exact_size(area, egui::Sense::hover());
+            let rect = egui::Rect::from_center_size(outer.center(), draw_size);
+            let response =
+                ui.interact(rect, ui.id().with("rig-mesh-canvas"), egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+
+            // Subtle dark viewport & alignment cross grid
+            painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(16, 14, 32));
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            let mid_x = rect.center().x;
+            let mid_y = rect.center().y;
+            let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgb(31, 27, 56));
+            painter.line_segment([egui::pos2(mid_x, rect.top()), egui::pos2(mid_x, rect.bottom())], grid_stroke);
+            painter.line_segment([egui::pos2(rect.left(), mid_y), egui::pos2(rect.right(), mid_y)], grid_stroke);
+
+            let mut points: Vec<_> = vertices
+                .chunks_exact(2)
+                .map(|pair| {
+                    rect.min
+                        + egui::vec2(
+                            pair[0].as_f64().unwrap_or_default() as f32,
+                            pair[1].as_f64().unwrap_or_default() as f32,
+                        ) * scale
+                })
+                .collect();
+            if (response.clicked() || response.drag_started())
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                let origin = ui
+                    .input(|input| input.pointer.press_origin())
+                    .unwrap_or(pointer);
+                if let Some((index, _)) = points
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, point)| point.distance(origin) <= 14.0)
+                    .min_by(|a, b| a.1.distance_sq(origin).total_cmp(&b.1.distance_sq(origin)))
+                {
+                    *selected = index;
+                    if response.drag_started() {
+                        *drag = Some((index, pointer));
+                    }
+                }
             }
-        }
-    }
-    if response.dragged()
-        && let Some((_, point)) = drag
-        && let Some(pointer) = response.interact_pointer_pos()
-    {
-        *point = pointer.clamp(rect.min, rect.max);
-    }
-    if let Some(&(index, point)) = drag.as_ref()
-        && let Some(vertex) = points.get_mut(index)
-    {
-        *vertex = point;
-    }
-    if let Some(indices) = mesh["indices"].as_array() {
-        for triangle in indices.chunks_exact(3) {
-            let vertex = |index: usize| points.get(triangle[index].as_u64()? as usize).copied();
-            if let (Some(a), Some(b), Some(c)) = (vertex(0), vertex(1), vertex(2)) {
-                painter.add(egui::Shape::line(
-                    vec![a, b, c, a],
-                    egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
-                ));
+            if response.dragged()
+                && let Some((_, point)) = drag
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                *point = pointer.clamp(rect.min, rect.max);
             }
-        }
-    }
-    for (index, point) in points.into_iter().enumerate() {
-        let selected = index == *selected;
-        painter.circle_filled(
-            point,
-            if selected { 4.0 } else { 2.0 },
-            if selected {
-                egui::Color32::from_rgb(244, 136, 173)
-            } else {
-                ui.visuals().text_color()
-            },
-        );
-    }
-    if response.drag_stopped()
-        && let Some((index, point)) = drag.take()
-    {
-        let model = (point - rect.min) / scale;
-        return Some(Change::Vertex(index, model.x.into(), model.y.into()));
-    }
-    None
+            if let Some(&(index, point)) = drag.as_ref()
+                && let Some(vertex) = points.get_mut(index)
+            {
+                *vertex = point;
+            }
+            if let Some(indices) = mesh["indices"].as_array() {
+                let wire_stroke = Stroke::new(1.0_f32, Color32::from_rgb(109, 96, 168));
+                for triangle in indices.chunks_exact(3) {
+                    let vertex =
+                        |index: usize| points.get(triangle[index].as_u64()? as usize).copied();
+                    if let (Some(a), Some(b), Some(c)) = (vertex(0), vertex(1), vertex(2)) {
+                        painter.add(egui::Shape::line(vec![a, b, c, a], wire_stroke));
+                    }
+                }
+            }
+            for (index, point) in points.into_iter().enumerate() {
+                let is_sel = index == *selected;
+                if is_sel {
+                    painter.circle_stroke(
+                        point,
+                        7.0,
+                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(244, 136, 173, 180)),
+                    );
+                }
+                painter.circle_filled(
+                    point,
+                    if is_sel { 4.2 } else { 2.4 },
+                    if is_sel {
+                        theme::ACCENT_CORAL
+                    } else {
+                        theme::TEXT_PRIMARY
+                    },
+                );
+            }
+            if response.drag_stopped()
+                && let Some((index, point)) = drag.take()
+            {
+                let model = (point - rect.min) / scale;
+                result = Some(Change::Vertex(index, model.x.into(), model.y.into()));
+            }
+        });
+    result
 }
 
 fn key_shape(
@@ -475,7 +1132,7 @@ fn key_shape(
         let origin = parameter["default"].as_f64().ok_or("缺少默认参数值")?;
         entries.push((origin, base.clone(), opacity));
     } else {
-        let axes = keyforms["axes"].as_array().ok_or("关键形状轴无效")?;
+        let axes = keyforms["axes"].as_array().ok_or("关键形状缺少轴")?;
         if axes.len() != 1 || axes[0][0].as_str() != Some(parameter_id) {
             return Err("添加关键形状时请选择已有单轴参数");
         }
@@ -504,7 +1161,10 @@ fn key_shape(
     entries.retain(|entry| entry.0 != key);
     entries.push((key, vertices, opacity));
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let selected = entries.iter().position(|entry| entry.0 == key).unwrap();
+    let selected = entries
+        .iter()
+        .position(|entry| entry.0 == key)
+        .ok_or("关键形状写入失败")?;
     Ok((
         serde_json::json!({
             "axes":[[parameter_id,entries.iter().map(|entry| entry.0).collect::<Vec<_>>()]],
@@ -524,15 +1184,32 @@ fn valid_parent(deformers: &[Value], current: &str, parent: &str) -> bool {
         if next == current {
             return false;
         }
-        let Some(node) = deformers
+        let Some(found) = deformers
             .iter()
-            .find(|node| node["id"].as_str() == Some(next))
+            .find(|item| item["id"].as_str() == Some(next))
         else {
             return false;
         };
-        next = node["parent"].as_str().unwrap_or("");
+        next = found["parent"].as_str().unwrap_or("");
     }
     false
+}
+
+fn fetch_models(port: u16) -> Result<Response, Box<dyn std::error::Error>> {
+    use crate::legacy_projects::decode;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let list: ModelsList = decode(
+        agent
+            .get(format!("http://127.0.0.1:{port}/api/generations/models"))
+            .call()?,
+    )?;
+    Ok(Response::Models(list.models.unwrap_or_default()))
 }
 
 fn request(

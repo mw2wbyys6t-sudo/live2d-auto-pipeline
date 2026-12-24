@@ -13,6 +13,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const MAX_SIDE: u32 = 8192;
 const MASK_BUDGET: usize = 128 * 1024 * 1024;
+const PSD_IMPORT_BUDGET: u64 = 512 * 1024 * 1024;
 static RUNTIME: Mutex<Option<(PathBuf, Environment)>> = Mutex::new(None);
 
 #[derive(Deserialize)]
@@ -430,10 +431,10 @@ impl Segmentation {
         use std::io::Read;
         let mut bytes = Vec::new();
         fs::File::open(path)?
-            .take(MASK_BUDGET as u64 + 1)
+            .take(PSD_IMPORT_BUDGET + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > MASK_BUDGET {
-            return Err("PSD 文件超过 128 MiB".into());
+        if bytes.len() as u64 > PSD_IMPORT_BUDGET {
+            return Err("PSD 文件超过 512 MiB".into());
         }
         let Some(header) = bytes.get(..26) else {
             return Err("PSD 文件头不完整".into());
@@ -457,7 +458,7 @@ impl Segmentation {
             if count == 0
                 || count > 128
                 || u64::from(width) * u64::from(height) * 4 * (count as u64 + 1)
-                    > MASK_BUDGET as u64
+                    > PSD_IMPORT_BUDGET
             {
                 return Err("PSD 没有可导入图层或图层超出预算".into());
             }
@@ -470,7 +471,8 @@ impl Segmentation {
                 return Err("目前支持普通混合的平铺 PSD 图层，请先展开图层组".into());
             }
             let mut layers = Vec::with_capacity(count);
-            for layer in psd.layers() {
+            // psd 0.3.5 reverses file records (bottom-to-top) into top-to-bottom order.
+            for layer in psd.layers().iter().rev() {
                 let image =
                     RgbaImage::from_raw(width, height, layer.rgba()).ok_or("PSD 图层像素不完整")?;
                 layers.push(Layer {
@@ -564,7 +566,7 @@ impl Segmentation {
             || height == 0
             || width > MAX_SIDE
             || height > MAX_SIDE
-            || size > MASK_BUDGET as u64 / 4 / (manifest.layers.len() as u64 + 1)
+            || size * 4 * (manifest.layers.len() as u64 + 1) > PSD_IMPORT_BUDGET
         {
             return Err("图层数量或画布尺寸超出工作台内存预算".into());
         }
@@ -599,6 +601,36 @@ impl Segmentation {
             model_name: manifest.model,
             layers,
         })
+    }
+
+    pub fn segment_52_python(image: &Path, python: &str, repo_root: &Path) -> Result<Self> {
+        let script = repo_root.join("scripts/studio_segment_52.py");
+        if !script.is_file() {
+            return Err(format!("未找到本地 52 槽位分层脚本：{}", script.display()).into());
+        }
+        let out_dir = tempfile::Builder::new()
+            .prefix("pygmalion-seg52-")
+            .tempdir()?;
+        let output = std::process::Command::new(python)
+            .current_dir(repo_root)
+            .arg(&script)
+            .arg("--image")
+            .arg(image)
+            .arg("--output")
+            .arg(out_dir.path())
+            .env("PYTHONIOENCODING", "utf-8")
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr.trim();
+            return Err(format!(
+                "本地 52 槽位分层失败（{}）：{}",
+                output.status,
+                if msg.is_empty() { "未知错误" } else { msg }
+            )
+            .into());
+        }
+        Self::reopen(&out_dir.path().join("layers.json"))
     }
 
     pub fn export(&self, parent: &Path) -> Result<PathBuf> {
