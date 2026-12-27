@@ -1316,11 +1316,20 @@ def split_limb_segments(
                     continue
                 center, width = joint
                 dist = (x-center[0])**2 + (y-center[1])**2
-                for fraction,reach in ((.24,.28),(.21,.22),(.16,.32),(.3,.35),(.17,.15)):
-                    radius = int(width*fraction)
+                # Prefer a common circular end on both bones. A flat upper
+                # extension exposes its corners when the forearm rotates.
+                # Retain the previous shapes for irregular silhouettes.
+                limit = max(1, int(.21 * exposed_h))
+                radii = dict.fromkeys(round(width * f) for f in (.48, .45, .42))
+                shapes = [(r, r, True) for r in radii if 0 < r <= limit]
+                shapes.extend((int(width*f), min(int(reach*width), limit), False)
+                              for f, reach in ((.24,.28),(.21,.22),(.16,.32),(.3,.35),(.17,.15)))
+                for radius, overlap, rounded in shapes:
                     candidate = limb & ((y>=alt) | (dist <= radius**2))
-                    overlap = min(int(reach*width),max(1,int(.21*exposed_h)))
-                    extended = limb & (y<alt+overlap)
+                    if rounded:
+                        extended = limb & ((y < alt) | (dist <= radius**2))
+                    else:
+                        extended = limb & (y < alt + overlap)
                     local = (center[0]-x0,center[1]-y0)
                     trial = evaluate_elbow(key, extended, candidate, local, limb, overlap_px=overlap)
                     if trial["status"] != "passed":

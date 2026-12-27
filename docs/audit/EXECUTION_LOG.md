@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 上下臂圆弧衔接
+
+Linux Xvfb，CPU ISNet，docs/assets/demo_input.png。python -B ../studio-check/production.py elbow 退出 0，41 网格、28 表情，候选 ZIP 通过 unzip -t。工作区 studio-check/elbow-check.py 比较 waist-median 和 elbow，43 PNG 校验，PSD 回读 41 层，静态合成 SHA256 一致。双侧旋转中心不变。以接触宽度的 38% 为核心半径，前臂掩码按 10 度间隔在 ±120 度间旋转，25 档最低中心覆盖率由左右 66.3%、66.5% 均提升至 100%。此值只衡量局部掩码。elbow-compare.png 对比 Core 第 9 和 18 帧，方角改善，弯肘仍有短暗线。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，419 passed、4 subtests。证据 elbow.log、elbow-check.log、elbow-tests.log。
+
 ## 腰部补全和原图亮行复核
 
 Linux Xvfb，CPU ISNet，docs/assets/demo_input.png。python -B ../studio-check/production.py waist-median 退出 0，候选 ZIP 校验通过。工作区 studio-check/waist-metrics.py 和 waist-metrics.log 对比 contour、单行延伸 waist 和五行中位色 waist-median。43 PNG、PSD 41 像素层回读，合成预览 SHA256 不变，仅调整上衣补全区 1608 像素，alpha 不变。x=[240,360)、y=[407,417) 补全色与原图裙面 RGB MAE 分别为 142.39、28.44、7.22。此参考仅用于量化露底色差，无法证明隐藏纹理正确。组合动作 9 张 PNG 每帧只有 4 到 26 像素改变，腰线仍可见。单独重跑 run_stage(analysis)，waist-median/source-review/stage-result.json 标出 y=405、150 等原图亮行。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，417 passed、4 subtests，见 source-review-tests.log。
