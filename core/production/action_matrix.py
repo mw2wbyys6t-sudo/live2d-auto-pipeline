@@ -168,6 +168,53 @@ def measure_parameters(worker, metadata, document, rest, *, strips=None):
     return results, summary
 
 
+def measure_pose_controls(worker, metadata):
+    """Measure each facial control relative to its own head pose."""
+    import numpy as np
+
+    definitions = {p["id"]: p for p in metadata["parameters"]}
+    defaults = {name: p["default"] for name, p in definitions.items()}
+    controls = ("ParamEyeLOpen", "ParamEyeROpen", "ParamEyeBallX", "ParamEyeBallY",
+                "ParamMouthOpenY", "ParamMouthForm")
+    axes = ("ParamAngleX", "ParamAngleY")
+    missing = [name for name in axes + controls if name not in definitions]
+    report = {"missing": missing, "poses": [], "weak_controls": [], "unstable": []}
+    if any(name in missing for name in axes):
+        return report
+
+    def render(values):
+        frame = worker.frame(values, "rgba_premultiplied_deflate")
+        return _rgba(frame, metadata["width"], metadata["height"])
+
+    def difference(a, b):
+        return int(np.count_nonzero(np.max(np.abs(a.astype(np.int16) - b), axis=2) >= 8))
+
+    for x in ("default", "min", "max"):
+        for y in ("default", "min", "max"):
+            pose = {**defaults, axes[0]: definitions[axes[0]][x], axes[1]: definitions[axes[1]][y]}
+            base = render(pose)
+            area = int(np.count_nonzero(base[..., 3] > 16))
+            if not area:
+                raise ValueError("Empty head pose")
+            response = {}
+            for name in controls:
+                if name in missing:
+                    continue
+                spec = definitions[name]
+                changes = [difference(base, render({**pose, name: spec[key]}))
+                           for key in ("min", "max") if spec[key] != spec["default"]]
+                response[name] = round(max(changes, default=0) / area, 7)
+            if difference(base, render(pose)):
+                report["unstable"].append([x, y])
+            report["poses"].append({"x": x, "y": y, "area": area, "response": response})
+    neutral = report["poses"][0]["response"]
+    for name, peak in neutral.items():
+        minimum = min(p["response"][name] for p in report["poses"])
+        if not peak or minimum < peak * .25:
+            report["weak_controls"].append(name)
+    return report
+
+
 def _reset(worker, defaults, scale=1.0):
     worker.session.load_model(str(worker.manifest))
     worker.session.set_scale(scale)
@@ -307,6 +354,7 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
             raise ValueError("Core rendered an empty rest frame")
         if scan_parameters:
             measurements, summary = measure_parameters(worker, metadata, document, baseline)
+            summary["pose_controls"] = measure_pose_controls(worker, metadata)
             _write(destination / "parameter-scan.json", {"parameters": measurements, "summary": summary})
         for name in ACTION_NAMES:
             action = {"id": name, "status": "not_run", "execution_status": "not_run",

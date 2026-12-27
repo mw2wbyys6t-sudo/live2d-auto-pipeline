@@ -1071,7 +1071,13 @@ def _eye_deform(points, rect, mesh_rect, values, options):
     anchor = top + (bottom - top) * 0.62
     openness = min(1.0, max(0.0, 1.0 + values.get("open", 0.0)))
     scale = EYE_CLOSED_SCALE + (1.0 - EYE_CLOSED_SCALE) * openness
-    return [(x, anchor + (y - anchor) * scale) for x, y in points]
+    # The parent supplies global head motion. Only foreshorten the far eye
+    # locally, keeping iris, highlights and clipping mask in the same space.
+    far = max(0.0, min(1.0, values.get("yaw", 0.0) * options.get("eye_side", 0)))
+    center = (mesh_rect[0] + mesh_rect[2]) * 0.5
+    width_scale = math.cos(math.radians(50) * far)
+    return [(center + (x - center) * width_scale, anchor + (y - anchor) * scale)
+            for x, y in points]
 
 
 def _brow_deform(points, rect, mesh_rect, values, options):
@@ -1741,6 +1747,9 @@ def _profile_grids(profile: str,
     axes 是 ``((参数 id, 键值元组), ...)``，grids 按**第一个轴步长为 1** 展平排列。
     """
     roles, deform = DEFORMER_PROFILES[profile]
+    if profile == "eye" and options.get("eye_side") and "ParamAngleX" in parameters_by_id:
+        roles = (*roles, "yaw")
+        param_ids = (*param_ids, "ParamAngleX")
     if len(param_ids) != len(roles):
         return (), []
     params = [parameters_by_id.get(pid) for pid in param_ids]
@@ -2087,11 +2096,19 @@ def build_deformers(specs: List[MeshSpec],
                 mesh_rect = _rest_rect(covering)
             else:
                 mesh_rect = _rest_rect(members)
+            options = dict(entry)
             param_ids = _profile_parameter_ids(entry)
+            if profile == "eye" and name in ("EyeBlink_L", "EyeBlink_R") and parents.get(name) == "HeadRig":
+                peer = "EyeBlink_R" if name == "EyeBlink_L" else "EyeBlink_L"
+                if members_by_name.get(peer) and parents.get(peer) == "HeadRig":
+                    other = _rest_rect(members_by_name[peer])
+                    if mesh_rect[2] < other[0]:
+                        options["eye_side"] = 1
+                    elif mesh_rect[0] > other[2]:
+                        options["eye_side"] = -1
             if profile == "hair_sway":
                 # 自适应分割数：长发/宽发束按自身尺寸补足控制点，作者表的值是下限。
                 n_rows, n_cols = adaptive_hair_grid(mesh_rect, n_rows, n_cols)
-            options = dict(entry)
             if profile == "mouth_cavity" and layer_opacity is not None:
                 cav_op = layer_opacity.get("mouth_cavity")
                 if cav_op is None:

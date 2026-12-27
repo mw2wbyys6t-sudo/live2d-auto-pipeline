@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 九姿态眼口响应和侧转透视
+
+Linux Xvfb，400×600，Core 冻结时钟。按左右眼实际网格位置为远侧眼叠加横转收缩。复用 wrist/layers，python -B ../studio-check/rebuild.py eye-depth 生成模型并完成专业验证和候选打包，状态 review_required。静止帧 SHA-256 与 medial 版本一致。六个侧转组合的左右眼开合响应面积比均更接近私有基准。专业模式将响应低于正脸四分之一、缺少控制和默认姿态漂移列为复核项，阈值为工程初值。证据 wrist/eye-depth-validation/actions/parameter-scan.json。python -B -m pytest -q -p no:cacheprovider 退出 0，374 passed、4 subtests。
+
 ## 2026-12-27 · ISNet、手部与专业模式对照
 
 - 沿用前轮 Linux、Xvfb、Python 3.12 与隔离 Core 环境。项目既有 rembg v0.0.0 的 isnet-anime.onnx 校验符合 scripts/release_policy.py，使用 LIVE2D_MODELS_DIR 指向仓库外目录，ONNX Runtime CPUExecutionProvider。仅本地复测，未新增分发文件。

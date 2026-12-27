@@ -107,3 +107,26 @@ def test_parameter_scan_distinguishes_optional_and_promised_channels(monkeypatch
     assert summary["unclaimed_inactive"] == ["tail"]
     _, unknown = action_matrix.measure_parameters(Preview(), metadata, {}, rest)
     assert unknown["unconfirmed_claims"] is None
+
+
+def test_pose_control_is_checked_relative_to_each_head_pose(monkeypatch):
+    import numpy as np
+    from core.production import action_matrix
+
+    class Worker:
+        def frame(self, values, pixel_format):
+            pixels = np.full((2, 2, 4), 255, dtype=np.uint8)
+            pixels[..., 0] = 100 + 50 * values["ParamAngleX"]
+            if values["ParamAngleX"] != 1:
+                pixels[..., 1] = 100 + 50 * values["ParamEyeBallX"]
+            return pixels
+
+    monkeypatch.setattr(action_matrix, "_rgba", lambda frame, w, h: frame)
+    metadata = {"width": 2, "height": 2, "parameters": [
+        {"id": name, "min": -1, "default": 0, "max": 1}
+        for name in ("ParamAngleX", "ParamAngleY", "ParamEyeBallX")]}
+    report = action_matrix.measure_pose_controls(Worker(), metadata)
+    assert len(report["poses"]) == 9
+    assert report["weak_controls"] == ["ParamEyeBallX"]
+    assert "ParamEyeLOpen" in report["missing"]
+    assert not report["unstable"]

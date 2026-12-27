@@ -328,6 +328,13 @@ def _validation(root, output, source, previous, tier):
             if scan and (scan["unconfirmed_claims"] or scan["unstable_defaults"]):
                 report["issues"].append({"id": "parameter_response", "severity": "blocker",
                                          "scope": "dynamic", "detail": scan})
+            if tier == "professional":
+                poses = scan["pose_controls"]
+                if poses["missing"] or poses["weak_controls"] or poses["unstable"]:
+                    report["issues"].append({
+                        "id": "facial_pose_response", "severity": "review", "scope": "dynamic",
+                        "detail": {key: poses[key] for key in ("missing", "weak_controls", "unstable")},
+                    })
             report["actions"] = actions["actions"]
             for action in report["actions"]:
                 action["evidence"] = ["actions/" + name for name in action["evidence"]]

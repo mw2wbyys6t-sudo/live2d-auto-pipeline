@@ -699,3 +699,15 @@ def test_elbow_split_uses_clothes_top_shoulder_and_seam_band_pivot_x():
     expected_cx = 310.0 - 70.0 * ((ey - 445.0) / (667.0 - 445.0))
     assert abs(ey - shirt_cut) <= 2.0
     assert abs(ex - expected_cx) <= 5.0, f"pivot x={ex} drifted from elbow center {expected_cx}"
+
+
+def test_blink_preserves_neutral_pose_and_only_narrows_far_eye():
+    from live2d_builder.exporter.moc3_pipeline import _eye_deform
+
+    points = [(0, 0), (10, 10)]
+    box = (0, 0, 10, 10)
+    assert _eye_deform(points, box, box, {}, {}) == points
+    assert _eye_deform(points, box, box, {"yaw": -1}, {"eye_side": 1}) == points
+    far = _eye_deform(points, box, box, {"yaw": 1}, {"eye_side": 1})
+    assert 0 < far[0][0] < 5 < far[1][0] < 10
+    assert far[0][0] + far[1][0] == 10
