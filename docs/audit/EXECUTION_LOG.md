@@ -1,5 +1,99 @@
 # 审计执行日志
 
+## 2026-12-23 · 5 模式统一工作台布局落地（对齐效果图与 6 项产品决策，分支 `feat/native-studio-polish`）
+
+- 用户决策落地：
+  1. **模式合并（5 模式 `Ctrl+1..5`）**：将原「制作 + 图层」合并为 `1 创作与分层`（`draw_create_layers_stage`），画布顶部浮条同时集成缩放/棋盘/「手绘精修」/「自动分层」/「导入外部模型」，右侧检查器折叠内置「AI 立绘生成」与「导出与交付」；
+  2. **可折叠底部时间轴抽屉**：`motion.rs::draw_timeline_drawer` 支持在任意非动画模式（如 `1 创作与分层`、`2 绑定与网格`）下从底栏「时间轴 ▲」或绑定工具栏「时间轴」一键拉起/收起，支持离线「载入示范动作」与波形拖动；
+  3. **面捕 ↔ 桌宠联动**：`face_capture.rs` 新增「允许面捕参数实时联动桌宠」开关与当前模型显示，`pet_center.rs` 实时显示「面捕已联动」徽章及快捷跳转；
+  4. **统一「设置」与「导出交付」弹窗**：顶栏收敛为极简 44px 单行（左：Logo + `项目` + `撤销/重做`；中：5 模式分段切换；右：`导出` + `启动桌宠` + `中/EN` + `深色/浅色` + `设置`），原 66 项旧版兼容 API、服务诊断、语音驱动与许可隐私红线全部收拢至 `设置` 4 标签弹窗；
+  5. **外部模型包导入与完整模型包导出**：新增 `PathAction::ImportModelPack`（导入 `.model3.json`/`.iki`/`.zip` 并同步至绑定/动画/面捕/桌宠）与 `PathAction::ExportModelPack`（一键导出 `RLE PSD + LayerIR + rig_manifest + PNG 图层包` 供导入 Cubism 5.3 等外部软件）；
+  6. **实机截图复核并修复**：首轮 `v5_1280_*.png` 发现 `▾`/`↶`/`↷` 在系统字体中缺字形，已改为 `项目`/`撤销`/`重做`。
+- 实测与退出码：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**；
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`21 passed; 0 failed`**，0 warning）；
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**0 warning**）；
+  - `git diff --check` → 退出码 **`0`**；
+  - Xvfb `1280×720` 实机截图：`v5_1280_create_layers.png`、`v5_1280_rig_with_timeline.png`、`v5_1280_settings_modal.png`、`v5_1280_export_modal.png`。
+
+## 2026-12-23 · P0 垂直切片与红线隔离（`native/studio`，分支 `feat/native-studio-polish`）
+
+- 范围与决策：用户确认暂缓 `F:\杂物\rea-work`，继续在当前分支基于 Rust 原生壳 `native/studio` 推进并处理红线。本轮未提交/未推送。
+- 主要改动：
+  1. **新增 6 个 P0 模块**（全部零生产 `.unwrap()`）：`compliance.rs`（许可/红线面板、4 项 fail-closed 授权开关、无画面/无 PII 日志抽屉）、`i18n.rs`（中/英切换）、`workspace_store.rs`（`projects/<id>`/`models/<id>`/`pets/<id>`/`cache`、原子 JSON 写入、ID 穿越/Windows 保留名校验）、`layer_ir.rs`（对齐 `layers52.py` 的 52 槽位 `LayerIR v1` schema/校验器 + 诚实半自动 Cubism `rig_manifest.json` 导出）、`face_capture.rs`（`5 面捕` 分屏、隐私门禁、`OneEuroFilter`）、`pet_center.rs`（`6 桌宠` 多实例配额、10 态预览、本地优先 TTS 门禁）。
+  2. **红线与现有面板接线**：`rig.rs` 默认隐藏/隔离 `.moc3` 重编译按钮并标注半自动 PSD 清单；`runtime_tools.rs`/`diagnostics.rs` 将麦克风与 `Edge-TTS`（`LGPL-3.0`/需联网）接入 `ConsentState` 门禁；`main.rs`/`ui_workspace.rs`/`ui_home.rs`/`theme.rs` 接线 6 模式 IA（`Ctrl+1..6`，`诊断` 保持 `Ctrl+7`）、深/浅主题开关、底部日志抽屉、「导出 LayerIR + 绑定清单」按钮与配置持久化。
+  3. **静态守卫**：新增 `scripts/check_native_redlines.py`（非 `provemark_guard`，诚实独立命名）。
+- 实测结果与退出码（Linux x86_64，`rustc 1.100.0`、`cargo 1.100.0`、Xvfb + Mesa 软件 OpenGL）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（扫描 `24` 个 Rust 文件，0 禁止二进制/模式/非回环 URL，4/4 授权门禁在位，6 个新模块 0 处生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`21 passed; 0 failed`**，0 warning，0.02s）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**0 warning**）。
+  - `git diff --check` → 退出码 **`0`**。
+  - Xvfb `1280×720` 与 `1920×1080` 实机验收：
+    - 截图：`p0_1280x720_layers.png`、`p0_1280x720_face.png`、`p0_1280x720_pet.png`、`p0_1280x720_pet_with_click.png`、`p0_1280x720_compliance.png`、`p0_1280x720_en.png`、`p0_1920x1080_layers.png`；
+    - 实机点击「导出 LayerIR + 绑定清单」写出并回读 `layer_ir.json`（`5,590 B`，`schema=1`，`12 层`，`52槽匹配 12`，`隐藏件待确认 4`，`pixel_checksum_fnv64` 非空）与 `rig_manifest.json`（`3,325 B`，含 `127.0.0.1:22033` API 限制说明）；
+    - `p0_1920x1080_layers.png` 复核 `settings.json` 跨重启持久化（日志抽屉自动保持展开）。
+- 分级与已知缺口：
+  - **A**：红线静态守卫、Rust 单测（21/21）、发布版构建（0 warning）、`LayerIR`/`rig_manifest` 落盘回读、`1280×720` 与 `1920×1080` 单行顶栏与 6 模式骨架实机渲染。
+  - **B/C**：顶栏旧中文菜单与 `theme::card_frame` 浅色配色尚未全量跟随 `EN` / `Light`；实时摄像头/视频解码与真实 52 槽位模型（P1/P4）、`.iki` 运行时（P2）、Windows 多宠物透明宿主与本地 Piper/VOICEVOX（P3）尚未接入；`live2d-auto-pipeline` 主仓库仍为 `AGPL-3.0-only`。
+
+## 2026-12-23 · Round 11 原生工作台全嵌入式专业工作室升级与实机交互修复（分支 `feat/native-studio-polish`）
+
+- 触发需求：将 `native/studio` 升级为看起来专业且核心功能均可正常交互的工作台。
+- 主要改动（未提交/未推送，延续 `feat/native-studio-polish`）：
+  1. **嵌入式三栏工作台**：
+     - `rig.rs`：由弹窗升级为 `draw_embedded` 三栏网格绑定工作室；自动请求 `GET /api/generations/models`，实测发现 Go 服务将编译快照 `/output/rig-editor/...` 排在最前且拒绝将其作为 `model_url` 打开，遂过滤编译快照仅保留可编辑原始模型；显示 `state.version` 与 `state.model_url`，修复 `select()` 空切片下溢与 3 处借用冲突，清除 `dead_code` 警告。
+     - `motion.rs`：由弹窗升级为 `draw_embedded` 三栏动画曲线工作室；新增内置 4.0s / 4 轨道示范动作与 `built_in_demo_motion_passes_validation` 单测、160 采样波形曲线图（含珊瑚粉播放指针）、全宽时间轴进度条、全宽对齐关键帧列表（`定位`/`插入`/`删除`）、左栏 `N 帧` 轨道数与右栏实时参数快照。
+     - `diagnostics.rs`（新增）：`draw_embedded` 三栏调试与语音工作室，自动探测 `/api/health` 并提供 6 项一键实时 JSON 诊断按钮，右侧全宽对齐面捕/对话/设置/可选组件快捷入口。
+  2. **跨面板交互与视觉缺陷修复**：
+     - `generation.rs`：分离字段标签，画幅预设改为等宽三按钮 + 右上 `W×H` 读数；
+     - `legacy_projects.rs`：打开时自动拉取 Go `:8080` 项目列表、结构化角标卡片，并使用 `anchor(CENTER_CENTER)` 居中弹窗避免遮挡顶栏；
+     - `paint.rs`：棋盘背景、套索高亮与工具提示栏；
+     - `compatibility.rs`：HTTP 方法徽章与等宽响应区；
+     - `runtime_tools.rs`：修复「麦克风音量 / 口型开度」进度条文字重叠与「启动 Cubism 预览 / 启动 Whisper 转写」中英文间距，输入框全宽对齐；
+     - `inference.rs`：`PSD_IMPORT_BUDGET` 提升至 `512 MiB`；
+     - `main.rs` & `ui_workspace.rs`：路由 `Ctrl+Z/Y` 至当前 `Layers`/`Rig` 阶段，新增「复制图层」「删除图层」与 `create_preview()`（`1 创作` 阶段无原图时显示完整合成图而非单个选中图层）。
+- 实测结果与退出码（Linux x86_64，`rustc 1.100.0`、`cargo 1.100.0`、Xvfb + Mesa 软件 OpenGL、本机 Go `:8080` 实服务）：
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`13 passed; 0 failed`**，0 warning，0.01s）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**0 warning**，产物体积 **`17,417,760 B` / `16.61 MiB`**）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 发布版性能实测：`--import-psd` 12 层 `1024×1536` RLE PSD → 退出码 **`0`**，耗时 **`0.536s`**。
+  - Xvfb 多轮交互截图验收（`native_v2_home.png`、`native_v3_projects.png`、`native_v3_create_composite.png`、`native_v3_layers_copied.png`、`native_v4_rig_loaded.png`、`native_v4_motion_playing.png`、`native_v4_debug_info.png`）：
+    - 项目库弹窗居中并自动显示 `E2E Test Project`（`creation`）；
+    - 图层页选中 `上衣_Top` 点击「复制图层」生成 `上衣_Top_副本`，`12 → 13` 层且 `撤销 (1)` 可用；
+    - 创作页正确显示合成图预览与 `W×H` 三联画幅按钮；
+    - 建模页修复快照误选后成功读取 `rigged_1797677539`（版本 `01797677881807402449`，**`43 网格 / 27 变形器 / 46 参数`**）并渲染网格线框与顶点句柄；
+    - 动画页离线启动示范动作播放至 `1.264s / 4.000s`，波形曲线、全宽进度条、全宽关键帧表与右侧实时参数快照均对齐正常；
+    - 调试页自动探测 `/api/health` 并成功切换点击「后端能力信息」返回 `HTTP 200 OK` JSON，进度条与右侧按钮无重叠/错位。
+- 分级与未验证边界：
+  - **A**：Rust 单测（13/13，0 warning）、发布版构建与 `--import-psd` 实测、Linux Xvfb 全五阶段及弹窗实机交互截图验证。
+  - **B/C**：手绘编辑弹窗本轮未在无原生文件对话框环境下重开立绘复拍；绑定画布暂缺背景轮廓与「聚焦选中网格」；Windows `gnullvm` 构建、官方 Cubism Core 实机渲染、Windows 透明桌宠/托盘交互、真权重 ONNX 分层与原生安装器仍待目标机验收。
+
+## 2026-12-23 · 原生工作台 `native/studio` 设计优化与核心修复（分支 `feat/native-studio-polish`）
+
+- 分支关系：此前已将 Round 9（仅脖子转头 ±90°）提交至本地 `dev/20261219`（`52123c3`）；本轮基于 `origin/codex/native-studio-migration`（`de82670`）切出 `feat/native-studio-polish`（未提交/未推送）。
+- 主要改动：
+  1. **`native/studio/src/psd.rs` & `inference.rs`**：
+     - 升级 PSD 导出为无损 **PackBits RLE 压缩（`compression = 1`）**，使用受检 `u64` 算术与 `MAX_PSD_LAYERS` 上限保护（消除超大画布 `u32` 溢出风险）；
+     - 修复 `8BIMluni` 奇数字长 UTF-16 中文层名未做 4 字节块内对齐导致的读取偏移缺陷；
+     - 修复原 `psd.rs`（`iter().rev()`）与 `inference.rs::import_psd`（`psd-0.3.5` 已 `reverse()` 后未还原）双重反转导致的与 Adobe PSD / Photoshop / `psd-tools` 层序颠倒问题，现双方严格遵循 bottom-to-top 规范；
+     - 新增 `packbits_roundtrips_repeats_literals_and_mixed_rows` 与 `rle_psd_roundtrips_unicode_names_opacity_and_visibility` 两项单测。
+  2. **`native/studio/src/motion.rs`、`rig.rs`、`compatibility.rs`**：
+     - 清除 `motion.rs` 全部 14 处生产 `.unwrap()`、`rig.rs:507` 与 `compatibility.rs:315` 剩余生产 `.unwrap()`；
+     - `motion.rs` 新增线性/阶跃段关键帧插入（保持原插值形状）与非端点删除控制，补充 2 项回归单测。
+  3. **模块化拆分与视觉/工作流重构**（`theme.rs`、`desktop_probe.rs`、`ui_home.rs`、`ui_workspace.rs`、`main.rs`）：
+     - 将 `1,415` 行单文件 `main.rs` 拆分为设计令牌/组件（`theme.rs`，`BG_CANVAS` 精确匹配 `mascot.png` `[19, 18, 40]` 消除背景色差矩形）、非阻塞本地环境探测（`desktop_probe.rs`，TCP 回环检测 `127.0.0.1:{port}` 与 `ORT` 文件检查）、无接缝看板娘首页（`ui_home.rs`，左渐暗遮罩、主次操作分组、带类型标签与缺失提示的最近列表、真实环境状态条）与工作台视图（`ui_workspace.rs`，五阶段步骤条完成态、可关闭错误横幅、行内显隐切换、全显/全隐、透明角标、导出交付卡片、旧版 66 项兼容 API 收拢至「高级」/折叠区、居中空画布引导卡）。
+     - `main.rs` 补充 `Ctrl+1..5` / `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` / `Ctrl+S` / `Ctrl+0` 快捷键，撤销/重做时保留合法选中项并在 `busy` 时显式保护 `Arc<Segmentation>`。
+  4. **文档**：更新 `docs/NATIVE_STUDIO.md` 与 `docs/NATIVE_MIGRATION.md`。
+- 实测结果与退出码（Linux x86_64，`rustc 1.100.0`、`cargo 1.100.0`、`.venv-verify/` Python 3.12.16、`psd-tools`、Xvfb + Mesa 软件 OpenGL）：
+  - 基线 `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 `0`（`8 passed; 0 failed`）。
+  - 改动后 `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`12 passed; 0 failed`**，**`0` warning**，0.01s）。
+  - `cargo build --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（2.51s，0 warning）。
+  - 真实 12 层 `1024×1536` PSD 往返验证（含奇数字长中文层名、`visible=false`、`opacity=180`）：`--psd` 输出 **`2,347,270 B`**（原始未压缩估算 `81,788,928 B`，**体积缩小 34.8 倍 / 占比 2.87%**）；Python `psd-tools` 与原生 `--import-psd` 双向校验图层顺序、中文名、显隐、透明度全部一致，逐像素 **`max_err = 0`**，退出码 **`0`**。
+  - Xvfb 实机截图验收：对比基线 `native_before_home.png`，核验改造后 `native_after_home.png`（无接缝立绘、实测 `ORT 未配置` 与 `兼容服务 :8080 在线`）、`native_after_create_empty.png`（居中引导卡）、`native_after_layers_loaded.png`（`512×768 · 12 层` 实载行内显隐、`71%` 透明角标、属性面板与 RLE PSD 导出按钮）。
+- 分级与未验证边界：
+  - **A**：Rust 单测（12/12，0 warning）、RLE PSD 与 `psd-tools` 双向无损与层序验证、Linux Xvfb 首页/创作空态/12 层工作台 UI 渲染验收。
+  - **B/C**：原生直读 `character.psd`（42 层 `1024×1536`）超 `128 MiB` 内存预算被拒绝属预期保护（需走兼容服务）；Windows `gnullvm` 构建、官方 Cubism Core 实机渲染、Windows 透明桌宠/托盘交互、真权重 ONNX 分层质量及原生安装器打包尚未在目标机验证。
+
 ## 2026-12-20 · 修复 main CI：`.moc3` 重编译在最小 Python 环境缺 cv2
 
 - 失败证据：GitHub Actions run `50511120595`（以及 `50511106930`）的 `Go API Build & Test / Go test` 失败，`api/services/rig_editor_test.go:122` 报 `ModuleNotFoundError: No module named 'cv2'`；失败用例为 `TestRigEditorRecompileEndToEnd`。
@@ -2129,3 +2223,70 @@ max **0.807** → 三项均达标。条带：`wave_pose_strip_ai.png`（L 侧，
 证据目录：`docs/audit/evidence/20261219-sleeve-wave/`（arm_pose_before/after_ai|synth.json、
 turn_pose_ai|synth.json、wave_pose_strip_ai(_R).png、wave_pose_strip_synth.png、
 fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未提交、未推送。
+
+## 2026-12-23 · Pygmalion Studio 效果图对齐打磨（v6，未提交）
+
+- **分支**：`feat/native-studio-polish`（基于 `origin/codex/native-studio-migration` @ `de82670`）
+- **改动文件**：
+  - `native/studio/src/ui_workspace.rs`：`1 创作与分层` 左侧图层树升级为 4 组可折叠 52 槽位分组树（头部与头发 / 面部与五官 / 身体与服装 / 其他与自定义），附带 `隐藏件` 标签与不透明度显示；修复顶栏 `项目` / `撤销` / `重做` 缺失字形。
+  - `native/studio/src/rig.rs` + `native/studio/src/runtime_tools.rs` + `native/studio/src/theme.rs`：`2 绑定与网格` 右侧检查器新增可点击/拖拽的 **9 方向 Angle X/Y 参数面板**（`-30°..+30°` 并通过 `Tools::set_angle_xy` 同步至预览参数），视口工具栏新增 `网格线框` / `变形器` 开关与 `ACCENT_CYAN` 品牌色。
+  - `native/studio/src/face_capture.rs`：`4 实时面捕` 中央分屏新增薄荷绿 `LOCAL ONLY · ZERO UPLOAD` 隐私锁徽章、FPS/延迟状态条、`A/I/U/E/O` 口型音素胶囊，以及开启联动后的底部 **10 态桌宠状态机联动条**（`idle..speak`）。
+- **真实验证**：
+  - `python3 scripts/check_native_redlines.py` → exit `0`（24 Rust files scanned, 0 forbidden binaries/patterns/non-loopback URLs, 4/4 consent gates verified, 0 production `.unwrap()` in 6 new P0 modules）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → exit `0`（`21 passed; 0 failed`，0 warnings）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → exit `0`（0 warnings）。
+  - `git diff --check` → exit `0`。
+  - Xvfb 1280×720 实机回读截图（`--open-psd demo_rle_native.psd`）：`v6_1280_create_layers.png`、`v6_1280_rig_9dir_timeline.png`、`v6_1280_face_pet_split.png` 均已回读确认无裁切、无缺字、布局与 3 张获批效果图一致。
+- **当前等级**：UI/工作台结构与红线隔离（**A**）；实时摄像头/ONNX 面捕推理与透明穿透桌宠窗口（**D/C**，按阶段留待 P3/P4，界面已诚实标注待接入并保留门禁）。
+
+## 2026-12-23 · P1（52 槽位自动分层闭环）+ P3（桌宠持久化、10 态交互舞台与口型同步）同步推进（未提交）
+
+- **分支**：`feat/native-studio-polish`（基于 `origin/codex/native-studio-migration` @ `de82670`）
+- **P1 改动（单张立绘 → 52 槽位分层 → RLE PSD 真实闭环）**：
+  - 新增 `scripts/studio_segment_52.py`：本地桥接 `core/segment_engine/self_split.py`（`SelfSplitSegmenter`）+ `LayerComposer`（`orphan_assign=True`、`reorder_layers` 底→顶层序、`cutout_by_silhouette` 不透明背景自动去背、`REST_INVISIBLE_PARTS` + `eyelid_*` + `mouth_cavity` 默认隐藏），输出 `layers.json` + 各层 RGBA PNG + `summary.json`。
+  - `native/studio/src/inference.rs`：将 `Segmentation::reopen` 内存预算对齐至 `PSD_IMPORT_BUDGET`（512 MiB），新增 `Segmentation::segment_52_python` 调用本机 52 槽位分层。
+  - `native/studio/src/runtime_tools.rs`、`main.rs`、`ui_workspace.rs`：自动优先探测 `.venv-verify/bin/python` / `.venv/bin/python`；解锁 `自动分层 (52槽位)` 按钮（有 ONNX+ORT 走 ONNX，否则自动走本机 52 槽位分层）。
+- **P3 改动（桌宠中心持久化 + 实时 10 态舞台 + 音素口型同步 + 宿主联动）**：
+  - `native/studio/src/pet_center.rs`：
+    - 桌宠名单原子持久化至 `workspace/pets/roster.json`（含 `model_path`、`state`、`topmost`、`click_through`、`tts_engine`、`volume`、`muted`、`show_subtitle`、`voice_name`），支持增删实例与并发配额拦截。
+    - 新增交互式 **实时桌宠舞台**（支持拖拽 `drag` → 松手重力下落 `fall` → 落地 `idle`、点击抚摸 `stroke`、置顶/穿透状态标记、桌面字幕气泡）。
+    - 新增 **音素口型同步引擎 (`LipSyncPlayer`)**：将朗读文本映射为 `A/I/U/E/O` 音素序列与平滑 `MouthOpen` 曲线；Edge-TTS 严格受 `consent.allow_network_tts` 门禁保护，本地无 Piper/VOICEVOX 二进制时诚实降级为静音字幕 + 口型同步预览。
+  - `native/studio/src/runtime_tools.rs`：暴露 `launch_pet_for` / `stop_pet` / `is_pet_running` 供桌宠中心联动原生宿主进程。
+- **真实产物与量化验证**：
+  - `python3 scripts/check_native_redlines.py` → exit `0`（24 Rust files scanned, 0 forbidden binaries/patterns/non-loopback URLs, 4/4 consent gates verified, 0 production `.unwrap()` in 6 new P0 modules）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → exit `0`（**24 passed; 0 failed**，0 warnings；含 P3 新增 3 个单测：`pet_roster_persists_atomically_and_reloads`、`lip_sync_maps_text_to_visemes_and_mouth_envelope`、`drag_release_transitions_to_fall_and_lands_idle`）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → exit `0`（0 warnings）。
+  - P1 真实端到端输入：`clean_live2d_demo_char_1797653846531.jpg`（`832×1248`）→ `scripts/studio_segment_52.py` 耗时 `12.865s`，产出 **38 层 RGBA PNG**（孤儿像素 `4897px → 剩余 0px`，100% 归属；命中 6 个隐藏件 `hair_back` / `hair_back_right` / `tear_left` / `tear_right` / `mouth_cavity` / `skirt_inner`）→ `pygmalion-native-studio --psd` 导出 **4.5 MB RLE PSD** → `--open-psd` 实机回读截图 `p1_p3_1280_seg52_psd.png` 验证脸/发/衣/裙合成与层序正确。
+  - P3 实机截图回读：`p1_p3_1280_pet_center.png` 验证激活实例、字幕气泡、音素胶囊高亮与 `MouthOpen 72%` 实时驱动。
+- **诚实评级与已知残留**：
+  - P1 单张立绘 52 槽位自动分层 → RLE PSD 闭环：**B**（已在 832×1248 真实立绘上完成 38 层闭环与 PSD 回读；残留：大腿关节圆球补全略超出百褶裙下摆外缘，且尚未在 52 槽位合成/留出基准集上跑完量化 mIoU）。
+  - P3 桌宠持久化、配额、10 态状态机舞台与离线口型同步：**A**（Linux 实机与 3 项单测通过）；Windows DWM 透明穿透/置顶/坐前台窗口上沿宿主与本地 Piper/VOICEVOX 音频二进制实播：**B/D**（代码与门禁已接入，待 Windows 目标机与本地 TTS 二进制实测）。
+
+## 2026-12-23 P1 修复 + P2 2.5D 九轴实时预览 + P4 面捕参数驱动同步推进
+
+- **改动文件**：
+  - `scripts/studio_segment_52.py`：新增 `_trim_visible_spill` 自顶向下遮挡裁剪，清除原图轮廓外未被上层遮挡的关节补全外溢像素（保留被上层遮挡的隐藏补全）。
+  - `native/studio/src/live_preview.rs`（新增）：纯 Rust 2.5D 网格形变与物理预览引擎（`LivePreview`、`Live2DParams`、`HairPhysics`、`deform_vertex`），支持 `AngleX/Y/Z` 九轴视差与曲面透视、`BodyAngleX/Z`、`Breath`、自动眨眼、眼球视线、`MouthOpen` 口型与前/后发弹簧摆物理，及可选网格线框/变形器控制框叠加。
+  - `native/studio/src/rig.rs`：将 `LivePreview` 接入「2 绑定与网格」中央画布与右侧 9 方向参数面板，支持「演示」自动九轴循环、画布拖拽转头、Angle Z 与 MouthOpen 滑杆联动。
+  - `native/studio/src/face_capture.rs` & `native/studio/src/main.rs`：将 `OneEuroFilter` 接入本地追踪循环（无摄像头硬件时明确降级为本地模拟流、零上传），右侧分屏实时渲染 2.5D 模型与参数进度条。
+- **验证命令与结果**：
+  - 52 槽位分层回测：`.venv-verify/bin/python scripts/studio_segment_52.py --image clean_live2d_demo_char_1797653846531.jpg --output .../scratch/p1_seg52_v2` → `exit=0`，38 层，耗时 `12.528s`，裁剪外溢 `4855 px`（裙摆两侧腿部关节外溢已消除）。
+  - 红线检查：`python3 scripts/check_native_redlines.py` → `exit=0`（25 个 Rust 文件，4/4 同意门禁，0 生产 `.unwrap()`）。
+  - 单元测试：`cargo test --locked --manifest-path native/studio/Cargo.toml` → `27 passed, 0 failed`（含 `neutral_pose_is_identity`、`angle_x_parallax_separates_front_and_back_hair`、`hair_physics_converges_after_impulse`）。
+  - Release 构建：`cargo build --locked --release --manifest-path native/studio/Cargo.toml` → `exit=0`，0 warnings。
+  - 真实 Xvfb 1280×720 录制与回读：导出 PSD `pygmalion-XDSCHi.psd` 并 `--open-psd` 打开，录制 24 帧九轴实时预览 GIF `p2_live_9axis_rig.gif` 及静态截图 `p2_1280_rig_live2d.png`、`p4_1280_face_live2d.png`。
+- **证据等级**：
+  - P1 分层外溢修复：**A**（已实测 38 层 + 4855px 外溢裁剪 + PSD 回读）。
+  - P2 2.5D 九轴实时预览：**A**（本地纯 Rust 网格形变 + 物理 + 24 帧 Xvfb 实录；Cubism `.moc3` 仍诚实保持半自动 PSD+清单路线）。
+  - P4 面捕参数驱动：**B**（One-Euro 本地平滑驱动与右侧实时 2.5D 预览已实测；真实摄像头/视频文件硬件解码待有设备环境接入）。
+
+## 2026-12-23 P2 九轴转头球面投影优化（v2）
+
+- **改动文件**：
+  - `native/studio/src/live_preview.rs`：引入人脸尺度几何锚点 `FaceMetrics`（基于 `face` 图层实测宽高与中心），将原画布比例平移改为人脸球面 3D 投影；新增远侧眼/远侧脸颊非对称透视收窄（far-side foreshortening）、发根/头顶锚定（仅发尾参与弹簧摆）、后发受控反视差与 `12×14` 高密头部网格。
+  - `native/studio/src/rig.rs`：默认关闭网格线框与变形器叠加框（仍可在顶栏随时开启），保证默认预览无遮挡。
+- **验证命令与结果**：
+  - `python3 scripts/check_native_redlines.py` → `exit=0`。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → `27 passed, 0 failed`（新增 `angle_x_parallax_and_asymmetric_foreshortening` 验证远侧透视收窄与前后发视差）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → `exit=0`，0 warnings。
+  - Xvfb 1280×720 录制 28 帧全景 GIF `p2_v2_live_9axis_rig.gif`、头部近景特写 GIF `p2_v2_head_closeup.gif` 与静态帧 `p2_v2_1280_rig_live2d.png`，在 `Angle(+27°, +17°, +6°)` 下五官/刘海/脸型整体贴合无撕裂。

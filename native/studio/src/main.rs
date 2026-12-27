@@ -1,0 +1,1239 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod compatibility;
+mod compliance;
+mod desktop_probe;
+mod diagnostics;
+mod face_capture;
+mod generation;
+mod i18n;
+mod inference;
+mod layer_ir;
+mod legacy_projects;
+mod live_preview;
+mod motion;
+mod paint;
+mod pet_center;
+mod project;
+mod psd;
+mod recent;
+mod rig;
+mod runtime_tools;
+mod theme;
+#[cfg(windows)]
+mod tray;
+mod ui_home;
+mod ui_workspace;
+mod workspace_store;
+
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{Arc, mpsc},
+};
+
+use eframe::egui;
+use image::RgbaImage;
+use inference::Segmentation;
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, port, file, output] = args.as_slice()
+        && command == "--import-legacy-psd"
+    {
+        let result = port
+            .to_string_lossy()
+            .parse::<u16>()
+            .map_err(|error| error.to_string())
+            .and_then(|port| {
+                legacy_projects::import_psd(port, Path::new(file))
+                    .and_then(|doc| doc.export(Path::new(output)))
+                    .map_err(|error| error.to_string())
+            });
+        return report_path(result);
+    }
+    if let [command, port, id, output] = args.as_slice()
+        && command == "--import-legacy-project"
+    {
+        let result = port
+            .to_string_lossy()
+            .parse::<u16>()
+            .map_err(|error| error.to_string())
+            .and_then(|port| {
+                legacy_projects::snapshot(port, &id.to_string_lossy(), Path::new(output))
+                    .map_err(|error| error.to_string())
+            });
+        return report_path(result);
+    }
+    if let [command, image, manifest, runtime, output] = args.as_slice()
+        && command == "--segment"
+    {
+        let result = inference::segment(Path::new(image), Path::new(manifest), Path::new(runtime))
+            .and_then(|doc| doc.export(Path::new(output)))
+            .map_err(|error| error.to_string());
+        return report_path(result);
+    }
+    if let [command, manifest, output] = args.as_slice()
+        && command == "--psd"
+    {
+        let result = Segmentation::reopen(Path::new(manifest))
+            .and_then(|doc| Ok(psd::export(&doc, Path::new(output))?))
+            .map_err(|error| error.to_string());
+        return report_path(result);
+    }
+    if let [command, file, output] = args.as_slice()
+        && command == "--import-psd"
+    {
+        let result = Segmentation::import_psd(Path::new(file))
+            .and_then(|doc| doc.export(Path::new(output)))
+            .map_err(|error| error.to_string());
+        return report_path(result);
+    }
+
+    let opening_psd = match args.as_slice() {
+        [cmd, file] if cmd == "--open-psd" => Some(PathBuf::from(file)),
+        _ => None,
+    };
+    let (image, manifest, runtime) = match args.as_slice() {
+        [] => (None, None, inference::default_runtime()),
+        _ if opening_psd.is_some() => (None, None, inference::default_runtime()),
+        [command, image, manifest, runtime] if command == "--open" => (
+            Some(PathBuf::from(image)),
+            Some(PathBuf::from(manifest)),
+            PathBuf::from(runtime),
+        ),
+        _ => {
+            eprintln!(
+                "Usage: pygmalion-native-studio [--open IMAGE MODEL_JSON ONNX_RUNTIME | --open-psd FILE | --segment IMAGE MODEL_JSON ONNX_RUNTIME OUTPUT_FOLDER | --psd LAYERS_JSON OUTPUT_FOLDER | --import-psd FILE OUTPUT_FOLDER]"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([840.0, 560.0]);
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    match eframe::run_native(
+        "Pygmalion Studio",
+        options,
+        Box::new(move |cc| {
+            theme::install_system_font(&cc.egui_ctx);
+            theme::install_theme(&cc.egui_ctx);
+            let mut studio = Studio::new(&cc.egui_ctx, image, manifest, runtime);
+            if let Some(path) = opening_psd {
+                studio.home = false;
+                studio.apply_path(&cc.egui_ctx, PathAction::ImportPsd, path);
+            }
+            #[cfg(windows)]
+            match tray::Tray::create(&cc.egui_ctx) {
+                Ok(icon) => studio.tray = Some(icon),
+                Err(error) => studio.error = Some(format!("系统托盘启动失败：{error}")),
+            }
+            studio.load_startup_art(&cc.egui_ctx);
+            Ok(Box::new(studio))
+        }),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_path(result: Result<PathBuf, String>) -> ExitCode {
+    match result {
+        Ok(path) => {
+            println!("{}", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) enum JobResult {
+    Segmented(Result<Segmentation, String>),
+    Reopened(Result<Segmentation, String>, recent::Entry),
+    Exported(Result<PathBuf, String>),
+    ProjectSaved(Result<PathBuf, String>),
+    ProjectOpened(
+        Result<(project::Project, Option<RgbaImage>), String>,
+        recent::Entry,
+    ),
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) enum PathAction {
+    Image,
+    Manifest,
+    Runtime,
+    Reopen,
+    ImportPng,
+    ImportPsd,
+    ImportComplexPsd,
+    ImportModelPack,
+    OpenProject,
+    SaveProject,
+    Export,
+    ExportPsd,
+    ExportModelPack,
+}
+
+impl PathAction {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Image => "打开立绘",
+            Self::Manifest => "选择分层模型",
+            Self::Runtime => "选择运行时库",
+            Self::Reopen => "打开已保存图层",
+            Self::ImportPng => "导入 PNG 图层目录",
+            Self::ImportPsd => "导入 PSD",
+            Self::ImportComplexPsd => "导入分组 PSD（本机兼容服务）",
+            Self::ImportModelPack => "导入外部模型包（.model3.json / .iki / .zip）",
+            Self::OpenProject => "打开本地项目",
+            Self::SaveProject => "将本地项目另存为快照",
+            Self::Export => "选择 PNG 导出目录",
+            Self::ExportPsd => "选择 PSD 导出目录",
+            Self::ExportModelPack => "选择模型包交付导出目录",
+        }
+    }
+
+    pub(crate) fn short_tag(self) -> &'static str {
+        match self {
+            Self::OpenProject | Self::SaveProject => "项目",
+            Self::Image => "立绘",
+            Self::ImportPsd | Self::ImportComplexPsd | Self::ExportPsd => "PSD",
+            Self::Reopen | Self::ImportPng | Self::Export => "图层",
+            Self::ImportModelPack | Self::ExportModelPack => "模型包",
+            Self::Manifest => "模型",
+            Self::Runtime => "ORT",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) enum Stage {
+    Create,
+    Layers,
+    Rig,
+    Motion,
+    FaceCapture,
+    Pet,
+    Debug,
+}
+
+impl Stage {
+    pub(crate) const ALL: [(Self, &'static str, &'static str); 5] = [
+        (Self::Create, "创作与分层", "Create & Layers"),
+        (Self::Rig, "绑定与网格", "Rig"),
+        (Self::Motion, "动画与曲线", "Motion"),
+        (Self::FaceCapture, "实时面捕", "Face Track"),
+        (Self::Pet, "桌宠中心", "Pet Center"),
+    ];
+
+    pub(crate) fn normalized(self) -> Self {
+        match self {
+            Self::Layers | Self::Debug => Self::Create,
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    Compliance,
+    Diagnostics,
+    Voice,
+    LegacyApi,
+}
+
+pub(crate) struct Studio {
+    pub(crate) home: bool,
+    pub(crate) paint: Option<paint::Editor>,
+    pub(crate) project_library: legacy_projects::Library,
+    pub(crate) generation: generation::Panel,
+    painted_source: Option<tempfile::NamedTempFile>,
+    pub(crate) stage: Stage,
+    pub(crate) zoom: f32,
+    pub(crate) checkerboard: bool,
+    pub(crate) layer_search: String,
+    pub(crate) recent: Vec<recent::Entry>,
+    pub(crate) mascot: Option<egui::TextureHandle>,
+    startup: Option<mpsc::Receiver<Result<RgbaImage, String>>>,
+    pub(crate) motion: motion::Editor,
+    pub(crate) rig: rig::Editor,
+    pub(crate) tools: runtime_tools::Tools,
+    #[cfg(windows)]
+    pub(crate) tray: Option<tray::Tray>,
+    pub(crate) compatibility: compatibility::Workbench,
+    pub(crate) diagnostics: diagnostics::Diagnostics,
+    pub(crate) face_capture: face_capture::FaceCapturePanel,
+    pub(crate) live_preview: live_preview::LivePreview,
+    pub(crate) pet_center: pet_center::PetCenterPanel,
+    pub(crate) settings: workspace_store::AppSettings,
+    pub(crate) compliance_open: bool,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) export_open: bool,
+    pub(crate) show_timeline_drawer: bool,
+    pub(crate) link_face_to_pet: bool,
+    pub(crate) event_log: compliance::EventLog,
+    pub(crate) env_probe: desktop_probe::EnvProbe,
+    pub(crate) image: Option<PathBuf>,
+    pub(crate) manifest: Option<PathBuf>,
+    pub(crate) runtime: PathBuf,
+    pub(crate) segmentation: Option<Arc<Segmentation>>,
+    pub(crate) original_preview: Option<egui::TextureHandle>,
+    layer_preview: Option<egui::TextureHandle>,
+    pub(crate) selected_layer: Option<usize>,
+    composite_preview: Option<egui::TextureHandle>,
+    pub(crate) show_source: bool,
+    pub(crate) undo: Vec<Vec<inference::Layer>>,
+    pub(crate) redo: Vec<Vec<inference::Layer>>,
+    job: Option<mpsc::Receiver<JobResult>>,
+    path_dialog: Option<(PathAction, String)>,
+    pub(crate) status: String,
+    pub(crate) error: Option<String>,
+}
+
+impl Studio {
+    fn new(
+        ctx: &egui::Context,
+        image: Option<PathBuf>,
+        manifest: Option<PathBuf>,
+        runtime: PathBuf,
+    ) -> Self {
+        let settings = workspace_store::load_settings();
+        theme::install_theme_mode(ctx, settings.theme);
+        let mut event_log = compliance::EventLog::default();
+        event_log.push(
+            compliance::LogLevel::Info,
+            "BOOT",
+            "Pygmalion Studio initialized (local-first; Cubism Core external; zero upload)",
+        );
+        let mut studio = Self {
+            home: image.is_none(),
+            paint: None,
+            project_library: legacy_projects::Library::default(),
+            generation: generation::Panel::default(),
+            painted_source: None,
+            stage: Stage::Create,
+            zoom: 1.0,
+            checkerboard: true,
+            layer_search: String::new(),
+            recent: recent::load(),
+            mascot: None,
+            startup: None,
+            motion: motion::Editor::default(),
+            rig: rig::Editor::default(),
+            tools: runtime_tools::Tools::default(),
+            #[cfg(windows)]
+            tray: None,
+            compatibility: compatibility::Workbench::default(),
+            diagnostics: diagnostics::Diagnostics::default(),
+            face_capture: face_capture::FaceCapturePanel::default(),
+            live_preview: live_preview::LivePreview::default(),
+            pet_center: pet_center::PetCenterPanel::default(),
+            settings,
+            compliance_open: false,
+            settings_tab: SettingsTab::Compliance,
+            export_open: false,
+            show_timeline_drawer: false,
+            link_face_to_pet: true,
+            event_log,
+            env_probe: desktop_probe::EnvProbe::default(),
+            image: None,
+            manifest,
+            runtime,
+            segmentation: None,
+            original_preview: None,
+            layer_preview: None,
+            selected_layer: None,
+            composite_preview: None,
+            show_source: true,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            job: None,
+            path_dialog: None,
+            status: "就绪 · 请选择立绘与分层模型".into(),
+            error: None,
+        };
+        if let Some(path) = image {
+            studio.load_image(ctx, path);
+        }
+        studio
+    }
+
+    fn load_startup_art(&mut self, ctx: &egui::Context) {
+        let (send, receive) = mpsc::channel();
+        self.startup = Some(receive);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = image::load_from_memory(include_bytes!("../assets/mascot.png"))
+                .map(|image| image.into_rgba8())
+                .map_err(|error| error.to_string());
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn reset_work(&mut self) {
+        self.segmentation = None;
+        self.layer_search.clear();
+        self.layer_preview = None;
+        self.selected_layer = None;
+        self.composite_preview = None;
+        self.show_source = true;
+        self.undo.clear();
+        self.redo.clear();
+        self.error = None;
+        self.status = "等待分层".into();
+    }
+
+    fn load_image(&mut self, ctx: &egui::Context, path: PathBuf) {
+        match inference::open_image(&path) {
+            Ok(image) => {
+                self.reset_work();
+                let preview = image.thumbnail(800, 800).into_rgba8();
+                self.original_preview = Some(load_texture(ctx, "source", &preview));
+                self.stage = Stage::Create;
+                self.home = false;
+                self.status = format!("已载入立绘 · {}×{}", image.width(), image.height());
+                self.remember(recent::Entry {
+                    path: path.clone(),
+                    action: PathAction::Image,
+                });
+                self.paint = None;
+                self.painted_source = None;
+                self.image = Some(path);
+            }
+            Err(error) => self.error = Some(format!("无法打开立绘：{error}")),
+        }
+    }
+
+    pub(crate) fn start_paint(&mut self) {
+        if let Some(path) = &self.image {
+            match paint::Editor::new(path) {
+                Ok(editor) => self.paint = Some(editor),
+                Err(error) => self.error = Some(format!("无法进入手绘编辑：{error}")),
+            }
+        }
+    }
+
+    pub(crate) fn apply_paint(&mut self, ctx: &egui::Context) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(editor) = &self.paint else {
+            return Ok(());
+        };
+        let mut file = tempfile::Builder::new().suffix(".png").tempfile()?;
+        editor.png().write_to(&mut file, image::ImageFormat::Png)?;
+        let preview = image::imageops::thumbnail(editor.png(), 800, 800);
+        self.reset_work();
+        self.original_preview = Some(load_texture(ctx, "edited-source", &preview));
+        self.image = Some(file.path().to_owned());
+        self.painted_source = Some(file);
+        self.paint = None;
+        self.status = "已应用手绘修改，可以另存项目或重新分层".into();
+        Ok(())
+    }
+
+    fn open_legacy_project(&mut self, ctx: &egui::Context, project: legacy_projects::Imported) {
+        let source = match project
+            .source
+            .as_ref()
+            .map(|file| inference::open_image(file.path()))
+            .transpose()
+        {
+            Ok(source) => source,
+            Err(error) => {
+                self.error = Some(format!("无法恢复旧项目立绘：{error}"));
+                return;
+            }
+        };
+        self.reset_work();
+        self.image = project.source.as_ref().map(|file| file.path().to_owned());
+        self.painted_source = project.source;
+        self.paint = None;
+        self.original_preview = source.map(|image| {
+            load_texture(
+                ctx,
+                "legacy-source",
+                &image.thumbnail(800, 800).into_rgba8(),
+            )
+        });
+        self.segmentation = project.layers.map(Arc::new);
+        self.show_source = self.segmentation.is_none();
+        self.stage = project.stage;
+        self.tools.model = project
+            .model
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.home = false;
+        self.status = format!("已打开旧项目 {} · 可另存为本地快照", project.name);
+    }
+
+    pub(crate) fn open_generated(&mut self, ctx: &egui::Context, product: generation::Product) {
+        match inference::open_image(product.image.path()) {
+            Ok(image) => {
+                self.reset_work();
+                self.paint = None;
+                self.original_preview = Some(load_texture(
+                    ctx,
+                    "generated-artwork",
+                    &image.thumbnail(800, 800).into_rgba8(),
+                ));
+                self.image = Some(product.image.path().to_owned());
+                self.painted_source = Some(product.image);
+                self.status = product.notices;
+            }
+            Err(error) => self.error = Some(format!("无法打开生成立绘：{error}")),
+        }
+    }
+
+    fn remember(&mut self, entry: recent::Entry) {
+        if let Err(error) = recent::remember(&mut self.recent, entry) {
+            self.error = Some(format!("无法保存最近打开记录：{error}"));
+        }
+    }
+
+    pub(crate) fn start_segmentation(&mut self, ctx: &egui::Context) {
+        let Some(image) = self.image.clone() else {
+            return;
+        };
+        let manifest = self.manifest.clone();
+        let runtime = self.runtime.clone();
+        let use_onnx = manifest.is_some() && desktop_probe::EnvProbe::runtime_found(&runtime);
+        let python = self.tools.python_executable().to_owned();
+        let repo_root = self.tools.repo_root();
+        self.reset_work();
+        self.status = if use_onnx {
+            "正在本机运行 ONNX 分层…".into()
+        } else {
+            "正在本机运行 52 槽位自研分层…".into()
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = if let (true, Some(manifest)) = (use_onnx, manifest) {
+                inference::segment(&image, &manifest, &runtime).map_err(|e| e.to_string())
+            } else {
+                inference::Segmentation::segment_52_python(&image, &python, &repo_root)
+                    .map_err(|e| e.to_string())
+            };
+            let _ = sender.send(JobResult::Segmented(result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn choose_path(&mut self, ctx: &egui::Context, action: PathAction) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let picker = rfd::FileDialog::new().set_title(action.title());
+            let path = match action {
+                PathAction::Image => picker
+                    .add_filter("PNG / JPEG / WebP", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file(),
+                PathAction::Manifest => picker.add_filter("model.json", &["json"]).pick_file(),
+                PathAction::Runtime => picker.pick_file(),
+                PathAction::OpenProject => picker.add_filter("project.json", &["json"]).pick_file(),
+                PathAction::ImportPsd | PathAction::ImportComplexPsd => {
+                    picker.add_filter("PSD", &["psd"]).pick_file()
+                }
+                PathAction::ImportModelPack => picker
+                    .add_filter("Live2D / Iki Model Pack", &["json", "iki", "zip", "moc3"])
+                    .pick_file(),
+                PathAction::Reopen => picker.add_filter("layers.json", &["json"]).pick_file(),
+                PathAction::Export
+                | PathAction::ExportPsd
+                | PathAction::ExportModelPack
+                | PathAction::ImportPng
+                | PathAction::SaveProject => picker.pick_folder(),
+            };
+            if let Some(path) = path {
+                self.apply_path(ctx, action, path);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = ctx;
+            let initial = match action {
+                PathAction::Image => self.image.as_deref(),
+                PathAction::Manifest => self.manifest.as_deref(),
+                PathAction::Runtime => Some(self.runtime.as_path()),
+                PathAction::Reopen
+                | PathAction::ImportPng
+                | PathAction::ImportPsd
+                | PathAction::ImportComplexPsd
+                | PathAction::ImportModelPack
+                | PathAction::OpenProject => None,
+                PathAction::Export
+                | PathAction::ExportPsd
+                | PathAction::ExportModelPack
+                | PathAction::SaveProject => self.image.as_ref().and_then(|path| path.parent()),
+            };
+            self.path_dialog = Some((
+                action,
+                initial
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+
+    pub(crate) fn apply_path(&mut self, ctx: &egui::Context, action: PathAction, path: PathBuf) {
+        match action {
+            PathAction::Image => self.load_image(ctx, path),
+            PathAction::Manifest => {
+                self.reset_work();
+                self.status = format!("已选择模型：{}", path.display());
+                self.manifest = Some(path);
+            }
+            PathAction::Runtime => {
+                self.reset_work();
+                self.status = format!("已选择运行时库：{}", path.display());
+                self.runtime = path;
+            }
+            PathAction::ImportModelPack => {
+                if !path.exists() {
+                    self.error = Some(format!("外部模型包路径不存在：{}", path.display()));
+                    return;
+                }
+                let display = path.to_string_lossy().into_owned();
+                self.tools.model = display.clone();
+                if display.starts_with("/output/") {
+                    self.rig.source = display.clone();
+                }
+                self.home = false;
+                self.stage = Stage::Rig;
+                let msg = format!("已导入外部模型包并同步至绑定/动画/桌宠：{}", path.display());
+                self.status = msg.clone();
+                self.error = None;
+                self.event_log
+                    .push(compliance::LogLevel::Info, "MODEL_PACK", msg);
+                self.remember(recent::Entry { path, action });
+            }
+            PathAction::Reopen
+            | PathAction::ImportPng
+            | PathAction::ImportPsd
+            | PathAction::ImportComplexPsd => {
+                let port = self.compatibility.port();
+                self.status = "正在读取图层…".into();
+                self.error = None;
+                let (tx, rx) = mpsc::channel();
+                self.job = Some(rx);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = match action {
+                        PathAction::ImportPng => Segmentation::import_png_folder(&path),
+                        PathAction::ImportPsd => Segmentation::import_psd(&path),
+                        PathAction::ImportComplexPsd => legacy_projects::import_psd(port, &path),
+                        _ => Segmentation::reopen(&path),
+                    }
+                    .map_err(|error| error.to_string());
+                    let _ = tx.send(JobResult::Reopened(result, recent::Entry { path, action }));
+                    ctx.request_repaint();
+                });
+            }
+            PathAction::OpenProject => {
+                self.status = "正在恢复项目快照…".into();
+                self.error = None;
+                let (sender, receiver) = mpsc::channel();
+                self.job = Some(receiver);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = project::open(&path)
+                        .and_then(|project| {
+                            let preview = project
+                                .source
+                                .as_deref()
+                                .map(inference::open_image)
+                                .transpose()?
+                                .map(|image| image.thumbnail(800, 800).into_rgba8());
+                            Ok((project, preview))
+                        })
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(JobResult::ProjectOpened(
+                        result,
+                        recent::Entry { path, action },
+                    ));
+                    ctx.request_repaint();
+                });
+            }
+            PathAction::SaveProject => {
+                self.status = "正在保存项目快照…".into();
+                self.error = None;
+                let (sender, receiver) = mpsc::channel();
+                self.job = Some(receiver);
+                let source = self.image.clone();
+                let layers = self.segmentation.clone();
+                let settings = project::Settings {
+                    stage: self.stage,
+                    selected_layer: self.selected_layer,
+                    show_source: self.show_source,
+                    zoom: self.zoom,
+                    checkerboard: self.checkerboard,
+                    model_manifest: self.manifest.clone(),
+                };
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = project::save(&path, source.as_deref(), layers, settings)
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(JobResult::ProjectSaved(result));
+                    ctx.request_repaint();
+                });
+            }
+            PathAction::Export => self.start_export(ctx, path, false),
+            PathAction::ExportPsd => self.start_export(ctx, path, true),
+            PathAction::ExportModelPack => self.export_model_pack_to_dir(path),
+        }
+    }
+
+    fn export_model_pack_to_dir(&mut self, parent: PathBuf) {
+        let Some(seg) = self.segmentation.as_deref() else {
+            self.error = Some("请先打开或生成图层后再导出模型包".into());
+            return;
+        };
+        let ir = layer_ir::build_layer_ir(seg);
+        if let Err(errors) = layer_ir::validate_layer_ir(&ir) {
+            self.error = Some(format!("LayerIR 校验未通过：{}", errors.join("；")));
+            return;
+        }
+        let manifest = layer_ir::build_rig_manifest(&ir);
+        let result = (|| -> Result<PathBuf, String> {
+            let bundle_dir = parent.join("pygmalion_model_pack");
+            std::fs::create_dir_all(&bundle_dir).map_err(|e| e.to_string())?;
+            psd::export(seg, &bundle_dir).map_err(|e| e.to_string())?;
+            workspace_store::write_json_atomic(&bundle_dir.join("layer_ir.json"), &ir)
+                .map_err(|e| e.to_string())?;
+            workspace_store::write_json_atomic(&bundle_dir.join("rig_manifest.json"), &manifest)
+                .map_err(|e| e.to_string())?;
+            seg.export(&bundle_dir).map_err(|e| e.to_string())?;
+            Ok(bundle_dir)
+        })();
+        match result {
+            Ok(dir) => {
+                let msg = format!(
+                    "已导出模型包（RLE PSD + LayerIR + rig_manifest + PNG 图层包）→ {}",
+                    dir.display()
+                );
+                self.status = msg.clone();
+                self.error = None;
+                self.event_log
+                    .push(compliance::LogLevel::Info, "EXPORT_PACK", msg);
+            }
+            Err(err) => {
+                self.event_log
+                    .push(compliance::LogLevel::Error, "EXPORT_PACK", err.clone());
+                self.error = Some(format!("导出模型包失败：{err}"));
+            }
+        }
+    }
+
+    fn show_path_dialog(&mut self, ctx: &egui::Context) {
+        let Some((action, path)) = self.path_dialog.as_mut() else {
+            return;
+        };
+        let action = *action;
+        let response = egui::Modal::new(egui::Id::new("path-dialog")).show(ctx, |ui| {
+            ui.heading(action.title());
+            ui.label(match action {
+                PathAction::Export
+                | PathAction::ExportPsd
+                | PathAction::ExportModelPack
+                | PathAction::ImportPng
+                | PathAction::SaveProject => "输入已有目录的绝对路径",
+                _ => "输入文件的绝对路径",
+            });
+            let field = ui.add(egui::TextEdit::singleline(path).desired_width(500.0));
+            if !field.has_focus() && !field.lost_focus() {
+                field.request_focus();
+            }
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                let accept = ui
+                    .add_enabled(!path.trim().is_empty(), theme::primary_button("确定"))
+                    .clicked();
+                let cancel = ui.button("取消").clicked();
+                ((accept || enter) && !path.trim().is_empty(), cancel)
+            })
+            .inner
+        });
+        if response.inner.0 {
+            let path = PathBuf::from(path.trim());
+            self.path_dialog = None;
+            self.apply_path(ctx, action, path);
+        } else if response.inner.1 || response.should_close() {
+            self.path_dialog = None;
+        }
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context, folder: PathBuf, as_psd: bool) {
+        let Some(result) = self.segmentation.clone() else {
+            return;
+        };
+        self.error = None;
+        self.status = if as_psd {
+            "正在导出 RLE 压缩 PSD…".into()
+        } else {
+            "正在导出 PNG 图层包…".into()
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = if as_psd {
+                psd::export(&result, &folder).map_err(|e| e.to_string())
+            } else {
+                result.export(&folder).map_err(|e| e.to_string())
+            };
+            let _ = sender.send(JobResult::Exported(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn receive_result(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else { return };
+        let message = match job.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.error = Some("后台任务提前退出".into());
+                self.job = None;
+                return;
+            }
+        };
+        self.job = None;
+        match message {
+            JobResult::Segmented(Ok(result)) => {
+                self.status = format!("分层完成 · {} · {} 个部件", result.model_name, result.layers.len());
+                self.segmentation = Some(Arc::new(result));
+                self.show_source = false;
+            }
+            JobResult::Reopened(Ok(result), entry) => {
+                self.reset_work();
+                self.paint = None;
+                self.painted_source = None;
+                self.image = None;
+                let preview = image::imageops::thumbnail(&result.composite(), 800, 800);
+                self.original_preview = Some(load_texture(ctx, "composite", &preview));
+                self.status = format!("已打开 {} 个图层", result.layers.len());
+                self.stage = Stage::Layers;
+                self.home = false;
+                self.remember(entry);
+                self.segmentation = Some(Arc::new(result));
+                self.show_source = false;
+            }
+            JobResult::ProjectOpened(Ok((project, source_preview)), entry) => {
+                self.reset_work();
+                self.paint = None;
+                self.painted_source = None;
+                self.image = project.source;
+                self.original_preview = source_preview
+                    .as_ref()
+                    .map(|preview| load_texture(ctx, "project-source", preview));
+                self.segmentation = project.layers.map(Arc::new);
+                self.stage = project.settings.stage;
+                self.zoom = project.settings.zoom.clamp(0.25, 4.0);
+                self.checkerboard = project.settings.checkerboard;
+                self.manifest = project
+                    .settings
+                    .model_manifest
+                    .filter(|path| path.is_file());
+                self.show_source = self.image.is_some() && project.settings.show_source;
+                if !self.show_source {
+                    let layer = project.settings.selected_layer.filter(|&i| {
+                        self.segmentation
+                            .as_ref()
+                            .is_some_and(|doc| i < doc.layers.len())
+                    });
+                    self.select_layer(ctx, layer);
+                }
+                self.home = false;
+                self.status = "项目快照已恢复".into();
+                self.remember(entry);
+            }
+            JobResult::ProjectSaved(Ok(path)) => {
+                self.status = format!("已保存项目快照 {}", path.display());
+                self.remember(recent::Entry {
+                    path,
+                    action: PathAction::OpenProject,
+                });
+            }
+            JobResult::Exported(Ok(folder)) => {
+                self.status = format!("已导出到 {}", folder.display());
+            }
+            JobResult::Segmented(Err(error))
+            | JobResult::Reopened(Err(error), _)
+            | JobResult::ProjectOpened(Err(error), _)
+            | JobResult::ProjectSaved(Err(error))
+            | JobResult::Exported(Err(error)) => {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, busy: bool) {
+        if self.home || self.path_dialog.is_some() || ctx.wants_keyboard_input() {
+            return;
+        }
+        let (stage_key, undo, redo, save, fit) = ctx.input(|input| {
+            let cmd = input.modifiers.command || input.modifiers.ctrl;
+            let shift = input.modifiers.shift;
+            let stage_key = if cmd {
+                [
+                    (egui::Key::Num1, Stage::Create),
+                    (egui::Key::Num2, Stage::Rig),
+                    (egui::Key::Num3, Stage::Motion),
+                    (egui::Key::Num4, Stage::FaceCapture),
+                    (egui::Key::Num5, Stage::Pet),
+                ]
+                .into_iter()
+                .find_map(|(key, stage)| input.key_pressed(key).then_some(stage))
+            } else {
+                None
+            };
+            (
+                stage_key,
+                cmd && !shift && input.key_pressed(egui::Key::Z),
+                cmd && ((shift && input.key_pressed(egui::Key::Z)) || input.key_pressed(egui::Key::Y)),
+                cmd && input.key_pressed(egui::Key::S),
+                cmd && input.key_pressed(egui::Key::Num0),
+            )
+        });
+        if let Some(stage) = stage_key {
+            self.stage = stage;
+        }
+        if !busy {
+            match self.stage.normalized() {
+                Stage::Create => {
+                    if undo {
+                        self.restore_stack(true);
+                    } else if redo {
+                        self.restore_stack(false);
+                    }
+                }
+                Stage::Rig => {
+                    if undo {
+                        self.rig.undo();
+                    } else if redo {
+                        self.rig.redo();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !busy && save && (self.image.is_some() || self.segmentation.is_some()) {
+            self.choose_path(ctx, PathAction::SaveProject);
+        }
+        if fit {
+            self.zoom = 1.0;
+        }
+    }
+
+    pub(crate) fn edit_stack(&mut self, edit: impl FnOnce(&mut Vec<inference::Layer>)) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(document) = self.segmentation.as_mut().and_then(Arc::get_mut) else {
+            self.status = "图层正在被后台任务读取，请稍候再编辑".into();
+            return;
+        };
+        if self.undo.len() == 32 {
+            self.undo.remove(0);
+        }
+        self.undo.push(document.layers.clone());
+        self.redo.clear();
+        edit(&mut document.layers);
+        self.invalidate_preview();
+    }
+
+    pub(crate) fn restore_stack(&mut self, undo: bool) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(document) = self.segmentation.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        let (source, destination) = if undo {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        if let Some(layers) = source.pop() {
+            destination.push(std::mem::replace(&mut document.layers, layers));
+            self.selected_layer = self
+                .selected_layer
+                .filter(|&i| i < document.layers.len())
+                .or_else(|| (!document.layers.is_empty()).then_some(document.layers.len() - 1));
+            self.invalidate_preview();
+        }
+    }
+
+    fn invalidate_preview(&mut self) {
+        self.composite_preview = None;
+        self.layer_preview = None;
+        self.show_source = false;
+    }
+
+    pub(crate) fn select_layer(&mut self, ctx: &egui::Context, index: Option<usize>) {
+        let _ = ctx;
+        self.selected_layer = index;
+        self.layer_preview = None;
+        self.show_source = false;
+    }
+
+    pub(crate) fn preview(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        if self.show_source || self.segmentation.is_none() {
+            return self.original_preview.as_ref();
+        }
+        let document = self.segmentation.as_ref()?;
+        let (cache, image) = if let Some(index) = self.selected_layer {
+            (&mut self.layer_preview, Some(index))
+        } else {
+            (&mut self.composite_preview, None)
+        };
+        Some(cache.get_or_insert_with(|| {
+            let image =
+                image.map_or_else(|| document.composite(), |index| document.layer_image(index));
+            let preview = image::DynamicImage::ImageRgba8(image)
+                .thumbnail(800, 800)
+                .into_rgba8();
+            load_texture(ctx, "layer-preview", &preview)
+        }))
+    }
+
+    pub(crate) fn persist_settings(&mut self) {
+        if let Err(err) = workspace_store::save_settings(&self.settings) {
+            self.event_log.push(
+                compliance::LogLevel::Error,
+                "SETTINGS",
+                format!("保存配置失败：{err}"),
+            );
+            self.error = Some(format!("配置保存失败：{err}"));
+        }
+    }
+
+    pub(crate) fn export_layer_ir_and_manifest(&mut self) {
+        let Some(seg) = self.segmentation.as_deref() else {
+            self.error = Some("请先打开或生成图层后再导出 LayerIR".into());
+            return;
+        };
+        let ir = layer_ir::build_layer_ir(seg);
+        if let Err(errors) = layer_ir::validate_layer_ir(&ir) {
+            let msg = format!("LayerIR 校验未通过：{}", errors.join("；"));
+            self.event_log
+                .push(compliance::LogLevel::Error, "LAYER_IR", msg.clone());
+            self.error = Some(msg);
+            return;
+        }
+        let manifest = layer_ir::build_rig_manifest(&ir);
+        let Some(root) = workspace_store::WorkspaceLayout::default_root() else {
+            self.error = Some("无法确定本地工作区目录".into());
+            return;
+        };
+        let result = (|| -> Result<PathBuf, String> {
+            let ws = workspace_store::WorkspaceLayout::open(root).map_err(|e| e.to_string())?;
+            let dir = ws.project_dir("active")?;
+            workspace_store::write_json_atomic(&dir.join("layer_ir.json"), &ir)
+                .map_err(|e| e.to_string())?;
+            workspace_store::write_json_atomic(&dir.join("rig_manifest.json"), &manifest)
+                .map_err(|e| e.to_string())?;
+            Ok(dir)
+        })();
+        match result {
+            Ok(dir) => {
+                let hidden = ir.layers.iter().filter(|l| l.is_hidden_part).count();
+                let mapped = ir.layers.iter().filter(|l| l.slot_id.is_some()).count();
+                let msg = format!(
+                    "已导出 LayerIR + rig_manifest（{} 层 · 52槽匹配 {} · 隐藏件待确认 {}）→ {}",
+                    ir.layers.len(),
+                    mapped,
+                    hidden,
+                    dir.display()
+                );
+                self.status = msg.clone();
+                self.event_log
+                    .push(compliance::LogLevel::Info, "LAYER_IR", msg);
+            }
+            Err(err) => {
+                self.event_log
+                    .push(compliance::LogLevel::Error, "LAYER_IR", err.clone());
+                self.error = Some(format!("导出 LayerIR 失败：{err}"));
+            }
+        }
+    }
+}
+
+fn load_texture(ctx: &egui::Context, name: &str, image: &RgbaImage) -> egui::TextureHandle {
+    let size = [image.width() as usize, image.height() as usize];
+    ctx.load_texture(
+        name,
+        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(startup) = &self.startup {
+            match startup.try_recv() {
+                Ok(result) => {
+                    self.startup = None;
+                    match result {
+                        Ok(image) => self.mascot = Some(load_texture(ctx, "studio-mascot", &image)),
+                        Err(error) => self.error = Some(format!("看板娘素材加载失败：{error}")),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.startup = None;
+                    self.error = Some("启动素材加载提前结束".into());
+                }
+                Err(mpsc::TryRecvError::Empty) if self.home => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_CANVAS))
+                        .show(ctx, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space((ui.available_height() * 0.38).max(16.0));
+                                ui.label(
+                                    egui::RichText::new("Pygmalion Studio")
+                                        .size(34.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add_space(10.0);
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new("正在加载工作台素材…")
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+                        });
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        self.receive_result(ctx);
+        let port = self.compatibility.port();
+        self.env_probe.poll(ctx, port);
+        if self.job.is_none()
+            && let Some(project) = self.project_library.update(ctx, port)
+        {
+            self.open_legacy_project(ctx, project);
+        }
+        self.compatibility.update(ctx);
+        self.rig.poll(ctx);
+        self.diagnostics.poll();
+        self.tools.publish_motion(self.motion.parameter_frame());
+        self.generation.task_center(ctx, port);
+        self.tools.poll(ctx);
+        #[cfg(windows)]
+        if let Some(tray) = &mut self.tray {
+            tray.update(ctx, &mut self.tools);
+        }
+
+        let busy = self.job.is_some();
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+
+        self.handle_shortcuts(ctx, busy);
+        ui_workspace::draw_top_bar(self, ctx, busy);
+        ui_workspace::draw_error_banner(self, ctx);
+        ui_workspace::draw_status_bar(self, ctx, busy);
+        compliance::draw_log_drawer(
+            ctx,
+            &mut self.event_log,
+            self.settings.lang,
+            &mut self.settings.show_log_drawer,
+        );
+        if !self.home
+            && self.show_timeline_drawer
+            && self.stage.normalized() != Stage::Motion
+        {
+            self.motion
+                .draw_timeline_drawer(ctx, self.settings.lang, &mut self.show_timeline_drawer);
+        }
+
+        let mut settings_dirty = false;
+        let mut jump_stage: Option<Stage> = None;
+        let mut trigger_action: Option<PathAction> = None;
+        if self.home {
+            ui_home::draw(self, ctx, busy);
+        } else {
+            match self.stage.normalized() {
+                Stage::Create | Stage::Layers | Stage::Debug => {
+                    ui_workspace::draw_create_layers_stage(self, ctx, busy);
+                }
+                Stage::Rig => self.rig.draw_embedded(
+                    ctx,
+                    port,
+                    &mut self.tools,
+                    self.settings.consent.allow_experimental_moc3,
+                    &mut self.show_timeline_drawer,
+                    self.segmentation.as_ref(),
+                    &mut self.live_preview,
+                ),
+                Stage::Motion => self.motion.draw_embedded(ctx, &mut self.tools),
+                Stage::FaceCapture => self.face_capture.draw_embedded(
+                    ctx,
+                    self.settings.lang,
+                    &mut self.settings.consent,
+                    &mut settings_dirty,
+                    &mut self.event_log,
+                    self.settings.show_left_panel,
+                    self.settings.show_right_panel,
+                    &mut self.link_face_to_pet,
+                    &self.tools.model,
+                    &mut jump_stage,
+                    self.segmentation.as_ref(),
+                    &mut self.live_preview,
+                ),
+                Stage::Pet => {
+                    let lang = self.settings.lang;
+                    let show_left = self.settings.show_left_panel;
+                    let show_right = self.settings.show_right_panel;
+                    let mut consent_copy = self.settings.consent.clone();
+                    self.pet_center.draw_embedded(
+                        ctx,
+                        lang,
+                        &mut self.settings,
+                        &mut settings_dirty,
+                        &mut consent_copy,
+                        &mut self.tools,
+                        &mut self.event_log,
+                        show_left,
+                        show_right,
+                        self.link_face_to_pet,
+                        &mut jump_stage,
+                        &mut trigger_action,
+                    );
+                    self.settings.consent = consent_copy;
+                }
+            }
+        }
+
+        if let Some(next) = jump_stage {
+            self.stage = next;
+        }
+        if let Some(act) = trigger_action {
+            self.choose_path(ctx, act);
+        }
+
+        ui_workspace::draw_settings_modal(self, ctx, port, &mut settings_dirty);
+        ui_workspace::draw_export_modal(self, ctx, busy);
+        if settings_dirty {
+            self.persist_settings();
+        }
+
+        self.show_path_dialog(ctx);
+    }
+}
