@@ -2302,6 +2302,21 @@ fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未
   - 默认安装包切换：**C**（脚本/工作流/安装脚本已切换并通过静态检查；Windows 实机安装/卸载与旧版更新升级待 M6）。
   - MediaPipe WASM 视频转动作：保留旧 Web 兼容入口，原生实现待 M6 评估模型/权重。
 
+## 2026-12-27 推送前补齐同步（视线 / 绑定网格工具 / 原生面捕帧）
+
+- **改动文件**：
+  - `native/studio/src/gaze.rs`（新增）+ `live_preview.rs` + `rig.rs`：指针驱动眼/头/身体临界阻尼视线跟随与离开回正。
+  - `native/studio/src/rig_tools.rs`（新增）+ `rig.rs`：网格顶点细分（同步 UV/关键形/权重）与内部顶点单环删除（拒绝关键形翻转）。
+  - `api/services/native_bridge.go`、`api/handlers/handlers.go`、`api/main.go`、`api/handlers/tracking_test.go`、`api/services/native_bridge_frame_sink_test.go`：新增最新面捕帧缓存与 `GET /api/tracking/frame`。
+  - `native/studio/src/face_capture.rs` + `main.rs`：启动 `/api/tracking/start`、后台轮询 `/api/tracking/frame` 并映射 `live2d_params` 到 2.5D 参数；无帧 1 秒后降级本地模拟流。
+- **验证**：
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → **54 passed; 0 failed**。
+  - `cargo build --locked --manifest-path native/studio/Cargo.toml` → exit 0，0 warnings。
+  - `python3 scripts/check_native_redlines.py` → 33 Rust files，0 违规，4/4 consent gates。
+  - `cd api && go build -trimpath -tags nomsgpack ./...` → exit 0；`go test ./services -run 'TestReadLoopForwardsFramesOnlyWhenFaceDetected|TestLatestFrameStoresNewestAndClearsOnStop|TestFrameSinkUnsubscribe|TestProduction' -count=1` → ok；`go test ./handlers -run TestTrackingEndpointsWithoutBinary -count=1` → ok。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → exit 0（52.83s）；产物 `native/studio/target/release/pygmalion-studio`（`18,039,200 B`）。
+- **边界**：真实摄像头帧驱动链路已接通，但无摄像头硬件环境未实机采集；MediaPipe WASM 视频转动作仍需旧 Web 兼容入口或 M6 批准原生姿态模型。
+
 ## 2026-12-23 P2 九轴转头球面投影优化（v2）
 
 - **改动文件**：

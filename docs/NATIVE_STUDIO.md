@@ -11,8 +11,9 @@
 - **AI 分层与依据**：创作/分层阶段新增 Go/Python 分层方式（`semantic_auto`、人像精拆三档、`semantic`、`kmeans`），上传 → `/api/segment` → 下载图层恢复原生画布；存在 `layer_manifest.json` 时在图层属性旁展示来源/支持度/补画方式/需复核项。本地 ONNX 与 52 槽位入口保留。
 - **AI 选区/局部补画**：图层属性提供「AI 选区 / 局部补画」窗口：正/负提示点、选框、局部精修 crop、蒙版刷选/擦除与多级撤销，调用 `/api/layers/segment` 展示候选蒙版与预测 IoU，支持替换/提取原图新层/原图填充；局部补画调用 `/api/layers/patch`（auto/LaMa/classical/SD 1.5、提示词、种子），候选经确认后写入图层并进入撤销栈。
 - **检查与工具**：新增立绘尺寸/透明通道/触边检查、绑定网格/关键形空网格与翻转/退化三角形扫描、模型 ZIP 导入（`/api/import/model`）、动画「转头微笑 / 舞步」性能片段与幅度调节、面捕中性校准偏置记录/重置；绑定阶段 9 方向参数面板保留。
+- **推送前补充同步（2026-12-27）**：新增鼠标视线跟随（`gaze.rs`，绑定 2.5D 预览指针驱动眼/头/身体并在离开后回正）；绑定检查器新增「细分选中顶点 / 删除内部顶点」（`rig_tools.rs`，同步 UV/关键形/权重并拒绝翻转关键形）；Go 后端新增 `GET /api/tracking/frame` 保留最新原生面捕帧，实时面捕阶段改为调用 `/api/tracking/start` + 轮询该接口映射 `live2d_params` 到 2.5D 参数，无帧时诚实降级本地模拟流。
 - **打包**：`native/studio` 二进制名改为 `pygmalion-studio`；`desktop/studio-preview.iss` 默认壳指向 `native/studio/target/release/pygmalion-studio.exe`，安装包输出 `dist/installer`；构建脚本与 CI 默认构建原生工作台并使用 Inno Setup 6 打包，旧 `desktop/` Tauri 壳源码保留。
-- **验证**：Linux `cargo test --locked --manifest-path native/studio/Cargo.toml` → 47 passed / 0 failed；`python3 scripts/check_native_redlines.py` → 31 Rust 文件、0 违规；Go 后端 `go build ./...` 与 `go test ./services -run 'TestProduction...'` 通过。Windows 安装包实机安装/卸载、旧版自动更新升级、真实摄像头硬件解码、Cubism Core/VTube Studio 宿主回读与 MediaPipe WASM「视频转动作」原生实现列在 M6/兼容入口，尚未宣称完成。
+- **验证**：Linux `cargo test --locked --manifest-path native/studio/Cargo.toml` → 54 passed / 0 failed；`python3 scripts/check_native_redlines.py` → 33 Rust 文件、0 违规；Go 后端 `go build ./...`、`go test ./services`（含 `TestLatestFrameStoresNewestAndClearsOnStop`）与 `go test ./handlers -run TestTrackingEndpointsWithoutBinary` 通过。Windows 安装包实机安装/卸载、旧版自动更新升级、真实摄像头硬件帧验收、Cubism Core/VTube Studio 宿主回读与 MediaPipe WASM「视频转动作」原生实现列在 M6/兼容入口，尚未宣称完成。
 
 ## 运行
 

@@ -1,14 +1,90 @@
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
+use serde::Deserialize;
 
 use crate::{
+    api,
     compliance::{ConsentState, EventLog, LogLevel},
     i18n::Lang,
     inference::Segmentation,
-    live_preview::LivePreview,
+    live_preview::{Live2DParams, LivePreview},
     theme,
 };
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TrackingFrame {
+    pub live2d_params: BTreeMap<String, f32>,
+    pub fps: f32,
+    pub timestamp: u64,
+}
+
+/// 把原生面捕帧的 Live2D 参数映射到 2.5D 预览参数，并应用镜像、死区与范围限制。
+pub fn apply_tracking_params(
+    params: &mut Live2DParams,
+    values: &BTreeMap<String, f32>,
+    deadzone: f32,
+    mirror: bool,
+) -> bool {
+    if values.is_empty() {
+        return false;
+    }
+    let get = |key: &str| values.get(key).copied();
+    let axis = |key: &str, sign: f32| -> Option<f32> {
+        get(key).map(|value| {
+            let value = value * sign;
+            if value.abs() < deadzone * 30.0 {
+                0.0
+            } else {
+                value.clamp(-30.0, 30.0)
+            }
+        })
+    };
+    let mirror_sign = if mirror { -1.0 } else { 1.0 };
+    if let Some(value) = axis("ParamAngleX", mirror_sign) {
+        params.angle_x = value;
+    }
+    if let Some(value) = axis("ParamAngleY", 1.0) {
+        params.angle_y = value;
+    }
+    if let Some(value) = axis("ParamAngleZ", mirror_sign) {
+        params.angle_z = value;
+    }
+    if let Some(value) = get("ParamBodyAngleX") {
+        params.body_angle_x = value.clamp(-10.0, 10.0);
+    }
+    if let Some(value) = get("ParamBodyAngleZ") {
+        params.body_angle_z = value.clamp(-10.0, 10.0);
+    }
+    if let Some(value) = get("ParamEyeLOpen") {
+        params.eye_l_open = value.clamp(0.0, 1.0);
+    }
+    if let Some(value) = get("ParamEyeROpen") {
+        params.eye_r_open = value.clamp(0.0, 1.0);
+    }
+    if let Some(value) = get("ParamEyeBallX") {
+        params.eyeball_x = (value * mirror_sign).clamp(-1.0, 1.0);
+    }
+    if let Some(value) = get("ParamEyeBallY") {
+        params.eyeball_y = value.clamp(-1.0, 1.0);
+    }
+    if let Some(value) = get("ParamMouthOpenY") {
+        params.mouth_open = value.clamp(0.0, 1.0);
+    }
+    if let Some(value) = get("ParamBreath") {
+        params.breath = value.clamp(0.0, 1.0);
+    }
+    true
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureSource {
@@ -90,6 +166,12 @@ pub struct FaceCapturePanel {
     filter_x: OneEuroFilter,
     filter_y: OneEuroFilter,
     filter_z: OneEuroFilter,
+    frame_stop: Option<Arc<AtomicBool>>,
+    frame_rx: Option<mpsc::Receiver<Result<Option<TrackingFrame>, String>>>,
+    live_frame: Option<TrackingFrame>,
+    last_frame_at: Option<Instant>,
+    frame_error: Option<String>,
+    bound_port: u16,
     pub status: String,
 }
 
@@ -129,16 +211,129 @@ impl Default for FaceCapturePanel {
                 prev_x: None,
                 prev_dx: 0.0,
             },
-            status: "待机 · 勾选本地隐私授权后可启动本地追踪驱动（无摄像头时自动降级为本地模拟/视线驱动，零上传）".into(),
+            frame_stop: None,
+            frame_rx: None,
+            live_frame: None,
+            last_frame_at: None,
+            frame_error: None,
+            bound_port: 0,
+            status: "待机 · 勾选本地隐私授权后可启动原生面捕（无硬件帧时降级为本地模拟/视线驱动，零上传）".into(),
         }
     }
 }
 
 impl FaceCapturePanel {
+    fn start_tracking(&mut self, ctx: &egui::Context, port: u16) {
+        self.stop_tracking();
+        self.live_frame = None;
+        self.last_frame_at = None;
+        self.frame_error = None;
+        self.bound_port = port;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        self.frame_stop = Some(stop.clone());
+        self.frame_rx = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let started: Result<serde_json::Value, String> = api::post_json(
+                port,
+                "/api/tracking/start",
+                &serde_json::json!({}),
+                Duration::from_secs(10),
+            );
+            if let Err(error) = started {
+                let _ = sender.send(Err(format!("启动原生面捕失败：{error}")));
+                ctx.request_repaint();
+                return;
+            }
+            let mut last_error: Option<String> = None;
+            while !stop.load(Ordering::SeqCst) {
+                match api::get_json::<Option<TrackingFrame>>(
+                    port,
+                    "/api/tracking/frame",
+                    Duration::from_secs(2),
+                ) {
+                    Ok(Some(frame)) => {
+                        last_error = None;
+                        let _ = sender.send(Ok(Some(frame)));
+                    }
+                    Ok(None) => {
+                        if last_error.take().is_some() {
+                            let _ = sender.send(Ok(None));
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("面捕帧读取失败：{error}");
+                        if last_error.as_deref() != Some(message.as_str()) {
+                            last_error = Some(message.clone());
+                            let _ = sender.send(Err(message));
+                        }
+                    }
+                }
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+    }
+
+    fn stop_tracking(&mut self) {
+        if let Some(stop) = self.frame_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.frame_rx = None;
+        self.live_frame = None;
+        self.last_frame_at = None;
+        if self.bound_port != 0 {
+            let _ = api::post_json::<serde_json::Value, _>(
+                self.bound_port,
+                "/api/tracking/stop",
+                &serde_json::json!({}),
+                Duration::from_secs(5),
+            );
+            self.bound_port = 0;
+        }
+    }
+
+    fn poll_frames(&mut self) {
+        let Some(rx) = &self.frame_rx else { return };
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Ok(Some(frame))) => {
+                    self.live_frame = Some(frame);
+                    self.last_frame_at = Some(Instant::now());
+                    self.frame_error = None;
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    self.frame_error = Some(error);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.frame_rx = None;
+            self.frame_stop = None;
+            self.bound_port = 0;
+            if self.tracking_active {
+                self.tracking_active = false;
+                self.status = self
+                    .frame_error
+                    .clone()
+                    .unwrap_or_else(|| "面捕已停止".into());
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_embedded(
         &mut self,
         ctx: &egui::Context,
+        port: u16,
         lang: Lang,
         consent: &mut ConsentState,
         settings_dirty: &mut bool,
@@ -154,30 +349,58 @@ impl FaceCapturePanel {
         if let Some(seg) = segmentation {
             live_preview.sync_segmentation(ctx, seg);
         }
-        if !consent.camera_local_consent {
+        self.poll_frames();
+        if !consent.camera_local_consent && (self.tracking_active || self.frame_stop.is_some()) {
+            self.stop_tracking();
             self.tracking_active = false;
         }
         if self.tracking_active {
-            let t = ctx.input(|i| i.time) as f32;
-            let raw_x = (t * 1.05).sin() * 26.0 * if self.mirror { -1.0 } else { 1.0 };
-            let raw_y = (t * 0.72).cos() * 18.0;
-            let raw_z = (t * 0.55).sin() * 9.0;
-            self.filter_x.min_cutoff = self.min_cutoff;
-            self.filter_x.beta = self.beta;
-            self.filter_y.min_cutoff = self.min_cutoff;
-            self.filter_y.beta = self.beta;
-            self.filter_z.min_cutoff = self.min_cutoff;
-            self.filter_z.beta = self.beta;
-            let ax = self.filter_x.update(raw_x, 1.0 / 60.0) - self.neutral_angle[0];
-            let ay = self.filter_y.update(raw_y, 1.0 / 60.0) - self.neutral_angle[1];
-            let az = self.filter_z.update(raw_z, 1.0 / 60.0) - self.neutral_angle[2];
-            live_preview.params.angle_x = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax };
-            live_preview.params.angle_y = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay };
-            live_preview.params.angle_z = az;
-            live_preview.params.eyeball_x = (ax / 30.0).clamp(-1.0, 1.0);
-            live_preview.params.eyeball_y = (ay / 30.0).clamp(-1.0, 1.0);
-            live_preview.params.mouth_open = ((t * 2.1).sin() * 0.5 + 0.5).powf(2.0) * 0.65;
-            live_preview.tick(ctx, true);
+            let live = self
+                .live_frame
+                .clone()
+                .filter(|frame| {
+                    self.last_frame_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                        && !frame.live2d_params.is_empty()
+                });
+            if let Some(frame) = live {
+                apply_tracking_params(
+                    &mut live_preview.params,
+                    &frame.live2d_params,
+                    self.deadzone,
+                    self.mirror,
+                );
+                live_preview.params.angle_x -= self.neutral_angle[0];
+                live_preview.params.angle_y -= self.neutral_angle[1];
+                live_preview.params.angle_z -= self.neutral_angle[2];
+                live_preview.tick(ctx, true);
+                self.status = format!(
+                    "原生面捕帧 · {} 个参数 · {:.1} FPS · 零上传",
+                    frame.live2d_params.len(),
+                    frame.fps
+                );
+            } else {
+                let t = ctx.input(|i| i.time) as f32;
+                let raw_x = (t * 1.05).sin() * 26.0 * if self.mirror { -1.0 } else { 1.0 };
+                let raw_y = (t * 0.72).cos() * 18.0;
+                let raw_z = (t * 0.55).sin() * 9.0;
+                self.filter_x.min_cutoff = self.min_cutoff;
+                self.filter_x.beta = self.beta;
+                self.filter_y.min_cutoff = self.min_cutoff;
+                self.filter_y.beta = self.beta;
+                self.filter_z.min_cutoff = self.min_cutoff;
+                self.filter_z.beta = self.beta;
+                let ax = self.filter_x.update(raw_x, 1.0 / 60.0) - self.neutral_angle[0];
+                let ay = self.filter_y.update(raw_y, 1.0 / 60.0) - self.neutral_angle[1];
+                let az = self.filter_z.update(raw_z, 1.0 / 60.0) - self.neutral_angle[2];
+                live_preview.params.angle_x = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax };
+                live_preview.params.angle_y = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay };
+                live_preview.params.angle_z = az;
+                live_preview.params.eyeball_x = (ax / 30.0).clamp(-1.0, 1.0);
+                live_preview.params.eyeball_y = (ay / 30.0).clamp(-1.0, 1.0);
+                live_preview.params.mouth_open = ((t * 2.1).sin() * 0.5 + 0.5).powf(2.0) * 0.65;
+                live_preview.tick(ctx, true);
+            }
         } else if live_preview.has_layers() {
             live_preview.tick(ctx, false);
         }
@@ -352,22 +575,32 @@ impl FaceCapturePanel {
                             .on_disabled_hover_text(lang.pick("请先勾选本地隐私授权", "Grant local consent first"))
                             .clicked()
                         {
-                            self.tracking_active = !self.tracking_active;
                             if self.tracking_active {
+                                self.tracking_active = false;
+                                self.stop_tracking();
+                                self.status = lang.pick("已停止面捕追踪", "Face tracking stopped").into();
+                                log.push(LogLevel::Info, "FACE", "Face tracker stopped");
+                            } else {
+                                self.tracking_active = true;
                                 self.filter_x.reset();
                                 self.filter_y.reset();
                                 self.filter_z.reset();
+                                self.start_tracking(ctx, port);
                                 self.status = lang
                                     .pick(
-                                        "运行中 · One-Euro 本地平滑驱动 2.5D 预览（无摄像头硬件自动降级为本地模拟流 · 零上传）",
-                                        "Active · One-Euro smoothed local driver (no camera hardware: local synthetic fallback · zero upload)",
+                                        "正在启动原生面捕（/api/tracking/start）；无摄像头帧时自动使用本地模拟流 · 零上传",
+                                        "Starting native tracking; falls back to local synthetic frames when no camera frames arrive · zero upload",
                                     )
                                     .into();
-                                log.push(LogLevel::Info, "FACE", "Local face tracker started (synthetic CPU fallback)");
-                            } else {
-                                self.status = lang.pick("已停止面捕追踪", "Face tracking stopped").into();
-                                log.push(LogLevel::Info, "FACE", "Face tracker stopped");
+                                log.push(LogLevel::Info, "FACE", "Native face tracker session requested");
                             }
+                        }
+                        if let Some(error) = &self.frame_error {
+                            ui.label(
+                                RichText::new(error)
+                                    .size(10.5)
+                                    .color(theme::STATUS_WARN),
+                            );
                         }
                     });
                     ui.add_space(8.0);
@@ -457,11 +690,26 @@ impl FaceCapturePanel {
                             egui::StrokeKind::Inside,
                         );
                         let msg = if !consent.camera_local_consent {
-                            lang.pick("等待隐私授权\n（不会采集任何画面）", "Awaiting privacy consent\n(no frames captured)")
+                            lang.pick("等待隐私授权\n（不会采集任何画面）", "Awaiting privacy consent\n(no frames captured)").to_owned()
+                        } else if self
+                            .last_frame_at
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                        {
+                            format!(
+                                "原生面捕帧 {} · 本地处理 · 零上传",
+                                self.live_frame
+                                    .as_ref()
+                                    .map(|frame| format!("{:.1} FPS", frame.fps))
+                                    .unwrap_or_else(|| "采集中".into())
+                            )
                         } else if self.source == CaptureSource::Camera {
-                            lang.pick("无可用摄像头 / P4 追踪器待接入\n本地处理 · 零上传", "No camera / P4 tracker pending\nLocal-only · Zero upload")
+                            lang.pick(
+                                "等待原生面捕帧（无硬件帧时使用本地模拟流）\n本地处理 · 零上传",
+                                "Waiting for native frames (synthetic fallback when none)\nLocal-only · Zero upload",
+                            )
+                            .to_owned()
                         } else {
-                            lang.pick("视频文件模式（P4 接入解码与拖动）", "Video file mode (P4 decoder pending)")
+                            lang.pick("视频文件模式（原生帧来源为摄像头）", "Video file mode (native source is camera)").to_owned()
                         };
                         ui.painter().text(
                             rect.center(),
@@ -606,6 +854,30 @@ impl FaceCapturePanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracking_frame_maps_live2d_params_with_mirror_and_deadzone() {
+        let mut values = BTreeMap::new();
+        values.insert("ParamAngleX".to_string(), 20.0);
+        values.insert("ParamAngleY".to_string(), -0.2);
+        values.insert("ParamAngleZ".to_string(), 5.0);
+        values.insert("ParamBodyAngleX".to_string(), 4.0);
+        values.insert("ParamEyeLOpen".to_string(), 0.25);
+        values.insert("ParamMouthOpenY".to_string(), 0.7);
+        values.insert("ParamEyeBallX".to_string(), 0.5);
+        values.insert("ParamBreath".to_string(), 0.6);
+        let mut params = Live2DParams::default();
+        assert!(apply_tracking_params(&mut params, &values, 0.02, true));
+        assert_eq!(params.angle_x, -20.0);
+        assert_eq!(params.angle_y, 0.0);
+        assert_eq!(params.angle_z, -5.0);
+        assert_eq!(params.body_angle_x, 4.0);
+        assert_eq!(params.eye_l_open, 0.25);
+        assert_eq!(params.mouth_open, 0.7);
+        assert_eq!(params.eyeball_x, -0.5);
+        assert_eq!(params.breath, 0.6);
+        assert!(!apply_tracking_params(&mut params, &BTreeMap::new(), 0.02, true));
+    }
 
     #[test]
     fn one_euro_filter_smooths_step_and_resets() {

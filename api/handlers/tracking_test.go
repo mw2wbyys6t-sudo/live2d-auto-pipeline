@@ -34,6 +34,25 @@ func TestTrackingEndpointsWithoutBinary(t *testing.T) {
 	r.POST("/api/tracking/start", h.StartTracking)
 	r.POST("/api/tracking/stop", h.StopTracking)
 	r.GET("/api/tracking/status", h.TrackingStatus)
+	r.GET("/api/tracking/frame", h.TrackingFrame)
+
+	// /tracking/frame — 无帧时 200 + data=null
+	{
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/tracking/frame", nil)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("frame 应返回 200，实为 %d", w.Code)
+		}
+		var body map[string]interface{}
+		json.Unmarshal(w.Body.Bytes(), &body)
+		if ok, _ := body["success"].(bool); !ok {
+			t.Error("frame 无帧时应返回 success=true 与 data=null")
+		}
+		if body["data"] != nil {
+			t.Errorf("frame 无帧时 data 应为 null，实为 %v", body["data"])
+		}
+	}
 
 	// /tracking/status — 始终 200
 	{

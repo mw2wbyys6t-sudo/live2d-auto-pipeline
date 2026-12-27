@@ -25,14 +25,15 @@
 - 创作/分层阶段新增 Go/Python AI 分层（`semantic_auto` / 人像精拆三档 / `semantic` / `kmeans`）与 `layer_manifest.json` 图层依据展示；保留本地 ONNX 与 52 槽位。
 - 新增「AI 选区 / 局部补画」窗口：提示点、选框、局部 crop、蒙版刷选/擦除与多级撤销；`/api/layers/segment` 候选蒙版、`/api/layers/patch`（auto/LaMa/传统/SD 1.5 + 提示词/种子）候选确认后写入图层并支持撤销。
 - 新增立绘透明/触边检查、绑定网格空网格/异常面扫描、模型 ZIP 校验导入、动画「转头微笑 / 舞步」性能片段与幅度调节、面捕中性校准偏置与重置；保留 9 方向参数面板。
+- 推送前补充同步：绑定 2.5D 预览接入鼠标视线跟随（`gaze.rs`）；绑定检查器新增网格细分与删除内部顶点（`rig_tools.rs`）；Go 后端新增 `GET /api/tracking/frame`，实时面捕改为原生面捕帧轮询并在无帧时降级本地模拟流。
 - `native/studio` 二进制名改为 `pygmalion-studio`；安装脚本默认壳与 CI 切换为原生工作台 + Inno Setup 6，输出 `dist/installer`。
 
 ### 验证与已知限制
 
-- `cargo test --locked --manifest-path native/studio/Cargo.toml` → 47 passed / 0 failed。
+- `cargo test --locked --manifest-path native/studio/Cargo.toml` → 54 passed / 0 failed。
 - `cargo build --locked --manifest-path native/studio/Cargo.toml` → 0 warnings。
-- `python3 scripts/check_native_redlines.py` → 31 Rust 文件、0 违规、4/4 同意门禁、0 生产 `.unwrap()`。
-- Go 后端 `go build ./...` 与 `go test ./services -run 'TestProduction...|TestPromptedSegment|TestPatch'` 通过。
+- `python3 scripts/check_native_redlines.py` → 33 Rust 文件、0 违规、4/4 同意门禁、0 生产 `.unwrap()`。
+- Go 后端 `go build ./...`、`go test ./services`（含面捕帧仓库/生产队列/选区补画）与 `go test ./handlers -run TestTrackingEndpointsWithoutBinary` 通过。
 - 未完成并如实保留：Windows 安装包实机安装/卸载、旧版自动更新升级、真实摄像头/视频硬件解码、Cubism Core/VTube Studio 宿主回读（M6）；浏览器 MediaPipe WASM「视频转动作」保留旧 Web 兼容入口。
 
 ## 未发布 · 2026-12-15 分层后端收敛：移除 SAM/SAM2+GroundingDINO 与学习式补全

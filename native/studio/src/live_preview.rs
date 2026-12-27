@@ -180,6 +180,7 @@ pub struct LivePreview {
     pub auto_breath_blink: bool,
     pub time: f32,
     last_frame_secs: Option<f64>,
+    gaze: crate::gaze::GazeController,
 }
 
 impl Default for LivePreview {
@@ -196,6 +197,7 @@ impl Default for LivePreview {
             auto_breath_blink: true,
             time: 0.0,
             last_frame_secs: None,
+            gaze: crate::gaze::GazeController::default(),
         }
     }
 }
@@ -203,6 +205,14 @@ impl Default for LivePreview {
 impl LivePreview {
     pub fn has_layers(&self) -> bool {
         !self.layers.is_empty()
+    }
+
+    pub fn set_gaze_target(&mut self, x: f32, y: f32) {
+        self.gaze.set_target(x, y, None);
+    }
+
+    pub fn clear_gaze_target(&mut self) {
+        self.gaze.clear();
     }
 
     pub fn sync_segmentation(&mut self, ctx: &egui::Context, seg: &Arc<Segmentation>) {
@@ -216,6 +226,7 @@ impl LivePreview {
         }
         self.layers.clear();
         self.cache_key = key;
+        self.gaze.reset();
         let cw = seg.image.width().max(1);
         let ch = seg.image.height().max(1);
         self.canvas_w = cw as f32;
@@ -318,6 +329,16 @@ impl LivePreview {
             self.params.eyeball_x = (t * 0.90).sin() * 0.65;
             self.params.eyeball_y = (t * 0.58).sin() * 0.45;
             self.params.mouth_open = ((t * 1.35).sin() * 0.5 + 0.5).powf(3.0) * 0.45;
+        }
+        if !external_driven
+            && let Some(gaze) = self.gaze.step(dt)
+        {
+            self.auto_showcase = false;
+            self.params.angle_x = gaze.head_x;
+            self.params.angle_y = gaze.head_y;
+            self.params.body_angle_x = gaze.body_x;
+            self.params.eyeball_x = gaze.eye_x;
+            self.params.eyeball_y = gaze.eye_y;
         }
 
         if self.auto_breath_blink {

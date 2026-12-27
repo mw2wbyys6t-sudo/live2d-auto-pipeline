@@ -16,7 +16,7 @@ entry:
 - 旧 Tauri 宿主（兼容）: `desktop/src/lib.rs`、`desktop/src/runtime.rs`。
 
 contract:
-- HTTP：Go 提供 `/api/health`、`/api/info`、`/api/segment`、`/api/upload`、`/api/layers/*`、`/api/rig-editor*`、`/api/export/live2d`、`/api/generate/*`、`/api/production/jobs*`、`/api/layers/segment`、`/api/layers/patch`、`/api/cubism-preview/*`、`/api/import/model` 等；响应外层为 `{"success": bool, "data": ..., "error": ...}`（部分接口用 `message` 返回错误）。
+- HTTP：Go 提供 `/api/health`、`/api/info`、`/api/segment`、`/api/upload`、`/api/layers/*`、`/api/rig-editor*`、`/api/export/live2d`、`/api/generate/*`、`/api/production/jobs*`、`/api/layers/segment`、`/api/layers/patch`、`/api/cubism-preview/*`、`/api/import/model`、`/api/tracking/start|stop|status|frame` 等；响应外层为 `{"success": bool, "data": ..., "error": ...}`（部分接口用 `message` 返回错误）。
 - 桌面托管：原生工作台 `runtime.rs` 启动 `live2d-api -desktop-managed -host 127.0.0.1 -port <port>` 并从 stdin 写入 64 位十六进制令牌；stdout 输出 `PYGMALION_READY:<port>`；`api.rs` 为所有本机请求注入 Cookie `pygmalion_<port>=<token>` 与非 GET/HEAD 的匹配 Origin `http://127.0.0.1:<port>`；`/__desktop/health` 返回 `pygmalion-studio|v<version>-go|1|<pid>`，版本须等于 `Cargo.toml` 版本（当前 0.10.12）。
 - 模型契约：`model.json` 1.0（ONNX segmentation，输入单张 NCHW 图像，输出遮罩或标签图）；`layers.json` 与 `model3.json`、`layer_ir.json` / `rig_manifest.json`、`layer_manifest.json`。
 - 生产队列：`GET/POST /api/production/jobs`、`GET /api/production/jobs/:id`、`POST .../control`、`POST .../workbench`、`POST .../adopt-layers`、`GET .../artifacts/*path`；阶段 analysis/layers/rig/validation/delivery。
@@ -27,9 +27,11 @@ flow:
 - 生产回流：批量生产 → workbench 副本 → 原生图层精修 → 保存手工版本 → adopt-layers → 队列从图层阶段重跑。
 - AI 分层：选择方式 → `/api/upload` → `/api/segment` → 下载图层与 `layer_manifest.json` → 恢复到原生画布。
 - 局部补画：选区/蒙版 → `/api/layers/patch` → 候选预览 → 确认后替换图层像素并入撤销栈。
+- 面捕：`/api/tracking/start` → 轮询 `/api/tracking/frame`（无帧时回退本地模拟流）→ 映射 `live2d_params` 到 2.5D 预览参数与中性偏置。
+- 视线/绑定工具：Layers 2.5D 预览指针 `GazeController`；绑定检查器 `rig_tools::refine/remove_interior` 修改文档并入撤销栈。
 
 convention:
-- 原生 Rust 工作台源码按模式拆模块（`ui_workspace.rs` 负责壳层，`inference/rig/motion/face_capture/pet_center/production/retouch/remote_layers/checks/api/runtime` 负责领域逻辑与基础设施）；不得在生产路径使用 `.unwrap()`；所有本机 HTTP 请求走 `api::agent`，不自行拼认证头。
+- 原生 Rust 工作台源码按模式拆模块（`ui_workspace.rs` 负责壳层，`inference/rig/motion/face_capture/pet_center/production/retouch/remote_layers/checks/rig_tools/gaze/api/runtime` 负责领域逻辑与基础设施）；不得在生产路径使用 `.unwrap()`；所有本机 HTTP 请求走 `api::agent`，不自行拼认证头。
 - 旧 Web/Tauri/Go/Python 能力保留兼容；新增 UI 默认调用本机 Go API，不直连公网。
 - Praxis 流程：`docs/staging/specs|plans` 存放进行中变更，完成后并入本文档与 `CHANGELOG.md`。
 - Python/Go/Rust 测试分别通过 `run_all_tests.sh`、`go test ./...`、`cargo test --locked --manifest-path native/studio/Cargo.toml` 执行；原生静态红线为 `python3 scripts/check_native_redlines.py`。

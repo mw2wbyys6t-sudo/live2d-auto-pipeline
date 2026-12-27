@@ -415,6 +415,7 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.POST("/tracking/start", h.StartTracking)
 		api.POST("/tracking/stop", h.StopTracking)
 		api.GET("/tracking/status", h.TrackingStatus)
+		api.GET("/tracking/frame", h.TrackingFrame)
 		api.GET("/tracking/face.task", h.FaceLandmarkerModel)
 
 		// 跨页面流水线接力 v0.10.1：最近生成 / 真实分层 / 图片上传

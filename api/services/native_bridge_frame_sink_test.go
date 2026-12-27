@@ -43,6 +43,26 @@ func TestReadLoopForwardsFramesOnlyWhenFaceDetected(t *testing.T) {
 	}
 }
 
+func TestLatestFrameStoresNewestAndClearsOnStop(t *testing.T) {
+	const stream = `{"type":"frame","blendshapes":{"jawOpen":0.2},"live2d_params":{"ParamAngleX":12.5},"fps":30}
+{"type":"frame","blendshapes":{"jawOpen":0.4},"live2d_params":{"ParamAngleX":22.5},"fps":31}
+`
+	nb := NewNativeBridge(nil, nil)
+	nb.readLoop(strings.NewReader(stream))
+	frame, ok := nb.LatestFrame()
+	if !ok {
+		t.Fatal("应保留最新面捕帧")
+	}
+	params, _ := frame["live2d_params"].(map[string]float64)
+	if params["ParamAngleX"] != 22.5 {
+		t.Fatalf("应保留最新帧参数，实为 %v", params)
+	}
+	nb.readLoop(strings.NewReader(`{"type":"stopped"}` + "\n"))
+	if _, ok := nb.LatestFrame(); ok {
+		t.Fatal("stopped 后应清空最新帧")
+	}
+}
+
 // 取消订阅后不应再收到任何帧。
 func TestFrameSinkUnsubscribe(t *testing.T) {
 	calls := 0

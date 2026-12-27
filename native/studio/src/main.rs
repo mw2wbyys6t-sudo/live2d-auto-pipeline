@@ -7,6 +7,7 @@ mod compliance;
 mod desktop_probe;
 mod diagnostics;
 mod face_capture;
+mod gaze;
 mod generation;
 mod i18n;
 mod inference;
@@ -23,6 +24,7 @@ mod recent;
 mod retouch;
 mod remote_layers;
 mod rig;
+mod rig_tools;
 mod runtime;
 mod runtime_tools;
 mod theme;
@@ -1518,6 +1520,7 @@ impl eframe::App for Studio {
                 Stage::Motion => self.motion.draw_embedded(ctx, &mut self.tools),
                 Stage::FaceCapture => self.face_capture.draw_embedded(
                     ctx,
+                    port,
                     self.settings.lang,
                     &mut self.settings.consent,
                     &mut settings_dirty,

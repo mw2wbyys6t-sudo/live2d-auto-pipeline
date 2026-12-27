@@ -1964,6 +1964,16 @@ func (h *Handler) TrackingStatus(c *gin.Context) {
 	})
 }
 
+// TrackingFrame 返回最新一帧原生面捕参数，供原生工作台轮询（无帧时 data 为 null）。
+func (h *Handler) TrackingFrame(c *gin.Context) {
+	frame, ok := h.nativeBridge.LatestFrame()
+	if !ok {
+		c.JSON(http.StatusOK, models.Response{Success: true, Data: nil})
+		return
+	}
+	c.JSON(http.StatusOK, models.Response{Success: true, Data: frame})
+}
+
 // ShutdownNativeBridge 彻底关闭面捕子进程（供 main.go 退出信号处理调用）。
 func (h *Handler) ShutdownNativeBridge() {
 	if h.cubismPreview != nil {

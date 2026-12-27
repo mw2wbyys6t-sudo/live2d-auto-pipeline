@@ -723,6 +723,15 @@ impl Editor {
                     live_preview.tick(ctx, false);
                     let avail = ui.available_size();
                     let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+                    if response.hovered()
+                        && let Some(pointer) = response.hover_pos()
+                    {
+                        let x = ((pointer.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
+                        let y = 1.0 - ((pointer.y - rect.top()) / rect.height().max(1.0)) * 2.0;
+                        live_preview.set_gaze_target(x, y);
+                    } else if !response.dragged() {
+                        live_preview.clear_gaze_target();
+                    }
                     if response.dragged() {
                         let delta = response.drag_delta();
                         live_preview.auto_showcase = false;
@@ -802,6 +811,7 @@ impl Editor {
     fn edit_inspector(&mut self, ui: &mut egui::Ui) -> Option<Change> {
         let state = self.state.as_ref()?;
         let mut change = None;
+        let mut pending_err: Option<String> = None;
 
         if let Some(meshes) = state.document["meshes"]
             .as_array()
@@ -832,7 +842,8 @@ impl Editor {
                         .unwrap_or(&mesh["vertices"])
                 };
                 if let Some(vertices) = vertices.as_array().filter(|items| items.len() >= 2) {
-                    self.vertex = self.vertex.min(vertices.len() / 2 - 1);
+                    let vertex_count = vertices.len() / 2;
+                    self.vertex = self.vertex.min(vertex_count - 1);
                     let mut x = vertices[self.vertex * 2].as_f64().unwrap_or(0.0);
                     let mut y = vertices[self.vertex * 2 + 1].as_f64().unwrap_or(0.0);
                     ui.add(
@@ -850,12 +861,47 @@ impl Editor {
                             change = Some(Change::Vertex(vertex, x, y));
                         }
                     });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                vertex_count < 32767,
+                                egui::Button::new("细分选中顶点").small(),
+                            )
+                            .on_hover_text("在选中顶点相邻三角形内插入重心点，并同步 UV/关键形/权重")
+                            .clicked()
+                        {
+                            match crate::rig_tools::refine(mesh, vertex) {
+                                Ok(updated) => {
+                                    let mut document = state.document.clone();
+                                    document["meshes"][self.mesh] = updated;
+                                    change = Some(Change::Document(document, Some(vertex_count)));
+                                }
+                                Err(error) => pending_err = Some(error),
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                vertex_count > 3,
+                                egui::Button::new("删除内部顶点").small(),
+                            )
+                            .on_hover_text("仅删除被单环三角形包围的内部顶点；轮廓/接缝顶点会被拒绝")
+                            .clicked()
+                        {
+                            match crate::rig_tools::remove_interior(mesh, vertex) {
+                                Ok(updated) => {
+                                    let mut document = state.document.clone();
+                                    document["meshes"][self.mesh] = updated;
+                                    change = Some(Change::Document(document, None));
+                                }
+                                Err(error) => pending_err = Some(error),
+                            }
+                        }
+                    });
                 }
             });
             ui.add_space(6.0);
         }
 
-        let mut pending_err: Option<String> = None;
         if let Some(parameters) = state.document["parameters"]
             .as_array()
             .filter(|items| !items.is_empty())
@@ -959,6 +1005,12 @@ impl Editor {
                     vertices[index * 2 + 1] = y.into();
                 }
             }
+            Change::Document(document, vertex) => {
+                state.document = document;
+                self.shape = 0;
+                self.vertex = vertex.unwrap_or(0);
+                self.set_ok("已更新网格拓扑（可撤销/重做；保存版本后生效）");
+            }
         }
         self.dirty = true;
     }
@@ -996,6 +1048,7 @@ enum Change {
     KeyShape(Value, usize),
     Vertex(usize, f64, f64),
     Parent(String),
+    Document(Value, Option<usize>),
 }
 
 fn id(item: &Value) -> String {

@@ -33,6 +33,30 @@ type NativeBridge struct {
 	// 上同步调用，必须立即返回；同一时刻只支持一个消费者。
 	sinkMu    sync.RWMutex
 	frameSink func(params map[string]float64)
+	// latestFrame keeps the newest parsed tracking frame for local polling
+	// clients (native workbench); cleared on stop/shutdown.
+	frameMu     sync.RWMutex
+	latestFrame map[string]interface{}
+}
+
+// LatestFrame returns a copy of the newest native tracking frame, if any.
+func (nb *NativeBridge) LatestFrame() (map[string]interface{}, bool) {
+	nb.frameMu.RLock()
+	defer nb.frameMu.RUnlock()
+	if nb.latestFrame == nil {
+		return nil, false
+	}
+	copied := make(map[string]interface{}, len(nb.latestFrame))
+	for key, value := range nb.latestFrame {
+		copied[key] = value
+	}
+	return copied, true
+}
+
+func (nb *NativeBridge) setLatestFrame(frame map[string]interface{}) {
+	nb.frameMu.Lock()
+	nb.latestFrame = frame
+	nb.frameMu.Unlock()
 }
 
 // NewNativeBridge 创建原生面捕桥接服务。
@@ -277,26 +301,28 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 			}
 
 		case "frame":
+			frameData := map[string]interface{}{
+				"source":    "native",
+				"timestamp": msg.TimestampMs,
+				"fps":       msg.FPS,
+			}
+			if msg.Live2DParams != nil {
+				frameData["live2d_params"] = msg.Live2DParams
+			}
+			if msg.LandmarkCount != nil {
+				frameData["landmark_count"] = *msg.LandmarkCount
+				frameData["blendshape_source"] = msg.BlendshapeSource
+			}
+			if msg.Blendshapes != nil {
+				frameData["blendshapes"] = msg.Blendshapes
+			}
+			if msg.HeadRotation != nil {
+				frameData["head_rotation"] = msg.HeadRotation
+			}
+			// Keep the newest frame for local pollers even without WS clients.
+			nb.setLatestFrame(frameData)
 			// 每帧通过 WebSocket 推送给前端
 			if nb.hub != nil {
-				frameData := map[string]interface{}{
-					"source":    "native",
-					"timestamp": msg.TimestampMs,
-					"fps":       msg.FPS,
-				}
-				if msg.Live2DParams != nil {
-					frameData["live2d_params"] = msg.Live2DParams
-				}
-				if msg.LandmarkCount != nil {
-					frameData["landmark_count"] = *msg.LandmarkCount
-					frameData["blendshape_source"] = msg.BlendshapeSource
-				}
-				if msg.Blendshapes != nil {
-					frameData["blendshapes"] = msg.Blendshapes
-				}
-				if msg.HeadRotation != nil {
-					frameData["head_rotation"] = msg.HeadRotation
-				}
 				nb.hub.Broadcast("tracking_frame", frameData)
 			}
 			// 有真实人脸时才转发给进程内消费者（桌宠）；无人脸时消费者
@@ -307,6 +333,7 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 
 		case "stopped":
 			nb.running.Store(false)
+			nb.setLatestFrame(nil)
 			log.Printf("[native_bridge] 面捕已停止")
 			if nb.hub != nil {
 				nb.hub.Broadcast("tracking_status", map[string]interface{}{
