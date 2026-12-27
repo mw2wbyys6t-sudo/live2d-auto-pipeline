@@ -150,3 +150,73 @@ def test_disconnected_or_proximal_skin_is_not_restored_as_hand(start):
     refined = {"arms": arm.copy()}
     _restore_distal_hands({"arms": arm, "hands": patch}, refined, arm | patch, 40)
     assert "hands" not in refined
+
+
+@pytest.mark.parametrize("contrast,expected", [(4, 99), (120, 0)])
+def test_paired_hair_requires_matching_source_pixels(contrast, expected):
+    rgba = np.full((60, 80, 4), 100, np.uint8)
+    rgba[:, :40, :3] += contrast
+    parts = {k: np.zeros(rgba.shape[:2], bool)
+             for k in ("hair_front", "hair_back", "clothes_top", "clothes_bottom")}
+    parts["hair_front"][3:12, 25:45] = True
+    parts["hair_back"][12:45, 45:48] = True
+    parts["clothes_top"][12:35, 22:25] = True
+    parts["clothes_bottom"][35:45, 22:25] = True
+    before = np.sum(list(parts.values()), axis=0)
+    report = {}
+    vr._recover_paired_hair(parts, rgba, report)
+    assert report.get("paired_hair_pixels", 0) == expected
+    assert parts["hair_back"][:, :35].sum() == expected
+    np.testing.assert_array_equal(before, np.sum(list(parts.values()), axis=0))
+
+
+def test_arm_gap_requires_matching_arm_on_both_sides():
+    rgba = np.full((200, 20, 4), 220, np.uint8)
+    arm = np.zeros(rgba.shape[:2], bool)
+    arm[60:100, 5:15] = True
+    arm[80:83] = False
+    rgba[80:83, 10:15, :3] = 10
+    parts = {"arms": arm, "clothes_top": ~arm}
+    report = {}
+    vr._repair_arm_gaps(parts, rgba, report)
+    assert report["arm_gap_pixels"] == 15
+    assert arm[80:83, 5:10].all()
+    assert not arm[80:83, 10:15].any()
+    np.testing.assert_array_equal(parts["clothes_top"], ~arm)
+
+
+def test_separating_strands_keeps_shirt_fragments_covered():
+    rgba = np.full((120, 100, 4), 160, np.uint8)
+    parts = {key: np.zeros(rgba.shape[:2], bool)
+             for key in ("hair_front", "hair_back", "clothes_top", "neck")}
+    parts["hair_front"][5:21, 30:70] = True
+    parts["hair_back"][21:71, 70:75] = True
+    parts["clothes_top"][21:71, 25:30] = True
+    parts["clothes_top"][45:95, 31:69] = True
+    parts["clothes_top"][25:28, 30:32] = True
+    parts["clothes_top"][23:25, 80:82] = True
+    parts["neck"][35:45, 45:55] = True
+    fg = np.logical_or.reduce(list(parts.values()))
+    result, report = vr.refine(parts, rgba, fg, None, allow_prompts=False)
+    assert report["reassigned_shirt_fragments"] == 6
+    assert result["clothes_top"][23:25, 80:82].all()
+    np.testing.assert_array_equal(np.sum(list(result.values()), axis=0), fg)
+
+
+def test_thin_sleeve_extension_does_not_leave_a_floating_shirt_island():
+    rgba = np.full((120, 100, 4), 160, np.uint8)
+    parts = {key: np.zeros(rgba.shape[:2], bool)
+             for key in ("hair_front", "hair_back", "clothes_top", "neck", "arms")}
+    parts["hair_front"][5:21, 30:70] = True
+    parts["hair_back"][21:85, 75:80] = True
+    shirt = parts["clothes_top"]
+    shirt[21:85, 20:25] = True
+    shirt[45:65, 26:74] = True
+    shirt[65:82, 29] = True
+    shirt[78, 25:30] = True
+    parts["arms"][65:86, 30:34] = True
+    parts["neck"][35:45, 45:55] = True
+    fg = np.logical_or.reduce(list(parts.values()))
+    result, _ = vr.refine(parts, rgba, fg, None, allow_prompts=False)
+    assert not result["clothes_top"][78, 25:30].any()
+    np.testing.assert_array_equal(np.sum(list(result.values()), axis=0), fg)

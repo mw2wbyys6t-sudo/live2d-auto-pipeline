@@ -435,6 +435,71 @@ def _fill_attached(parts, rgba, fg, report):
     report["propagation_scope"] = "adjacent_pixels_not_independent_detection"
 
 
+def _repair_arm_gaps(parts, rgba, report):
+    """Reclaim short clothing intrusions bounded by matching arm pixels."""
+    if "arms" not in parts or "clothes_top" not in parts:
+        return
+    arm = parts["arms"]
+    length = min(32, max(3, round(arm.shape[0] * .025)))
+    closed = cv2.morphologyEx(arm.astype(np.uint8), cv2.MORPH_CLOSE,
+                              np.ones((length | 1, 1), np.uint8),
+                              borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    y, x = np.where(closed.astype(bool) & parts["clothes_top"] & ~arm)
+    if not y.size:
+        return
+    rgb = rgba[y, x, :3].astype(np.int16)
+    supported = np.ones(y.size, bool)
+    for direction in (-1, 1):
+        pending = np.ones(y.size, bool)
+        for step in range(1, length + 1):
+            row = np.clip(y + direction * step, 0, arm.shape[0] - 1)
+            hit = pending & arm[row, x]
+            delta = np.abs(rgb[hit] - rgba[row[hit], x[hit], :3])
+            supported[hit] &= delta.max(axis=1) <= 32
+            pending &= ~hit
+            if not pending.any():
+                break
+        supported &= ~pending
+    arm[y[supported], x[supported]] = True
+    parts["clothes_top"][y[supported], x[supported]] = False
+    report["arm_gap_pixels"] = int(supported.sum())
+
+
+def _recover_paired_hair(parts, rgba, report):
+    """Recover a disconnected lock only on near-symmetric frontal artwork."""
+    if not {"hair_front", "hair_back", "clothes_top"} <= parts.keys():
+        return
+    front, back = parts["hair_front"], parts["hair_back"]
+    rows, cols = np.where(front)
+    if not cols.size or back.sum() < 64:
+        return
+    axis2 = int(cols.min() + cols.max())
+    mirror = axis2 - np.arange(front.shape[1])
+    valid = (mirror >= 0) & (mirror < front.shape[1])
+    mirror = mirror.clip(0, front.shape[1] - 1)
+    if (front & front[:, mirror] & valid).sum() < .9 * cols.size:
+        return
+    y, x = np.where(back)
+    if min((2*x < axis2).sum(), (2*x > axis2).sum()) > .05 * x.size:
+        return
+    if y.max() - rows.max() < np.ptp(rows):
+        return
+    clothes = parts["clothes_top"] | parts.get("clothes_bottom", False)
+    match = back[:, mirror] & valid & clothes & ~back
+    y, x = np.where(match)
+    if x.size < .9 * back.sum():
+        return
+    delta = np.abs(rgba[y, x, :3].astype(np.int16) - rgba[y, mirror[x], :3]).max(axis=1)
+    if np.median(delta) > 12 or np.percentile(delta, 90) > 40:
+        return
+    match[y[delta > 80], x[delta > 80]] = False
+    for key in ("clothes_top", "clothes_bottom"):
+        if key in parts:
+            parts[key] &= ~match
+    back |= match
+    report["paired_hair_pixels"] = int(match.sum())
+
+
 def refine(parts, rgba, fg, raster, *, allow_prompts=True):
     if not parts or not fg.any():
         return parts, {}
@@ -461,7 +526,38 @@ def refine(parts, rgba, fg, raster, *, allow_prompts=True):
             resolved += int(np.count_nonzero(out[back] & out[front]))
             out[back] &= ~out[front]
     report["visibility_conflicts_resolved"] = resolved
+    _recover_paired_hair(out, rgba, report)
+    _repair_arm_gaps(out, rgba, report)
+    fragments = None
+    if report.get("paired_hair_pixels") and "neck" in out and out["neck"].any():
+        # Separating a lock can leave tiny disconnected shirt islands on
+        # the cheek and hair. Grow adjacent owners only through foreground.
+        shirt = out["clothes_top"]
+        collar = np.where(out["neck"])[0].min()
+        candidate = shirt.copy()
+        candidate[collar:] = False
+        if "arms" in out:
+            # Thin outline pixels attached to a sleeve can extend down the
+            # forearm and seed a large spurious fill at the waist.
+            width = max(3, min(9, round(shirt.shape[0] * .006) | 1))
+            thick = cv2.morphologyEx(shirt.astype(np.uint8), cv2.MORPH_OPEN,
+                                     np.ones((width, width), np.uint8))
+            candidate |= (shirt & ~_near(thick.astype(bool), 1)
+                          & _near(out["arms"], width) & ~_near(out["neck"], width))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (shirt & ~candidate).astype(np.uint8))
+        if count > 1:
+            small = stats[:, cv2.CC_STAT_AREA] < .01 * shirt.sum()
+            small[0] = False
+            nearby = np.unique(labels[_near(out["hair_back"] | out["neck"], 6)])
+            candidate |= small[labels] & np.isin(labels, nearby)
+        if candidate.sum() < .1 * shirt.sum():
+            fragments = candidate
+            shirt[fragments] = False
     _fill_attached(out, rgba, fg, report)
+    if fragments is not None:
+        shirt |= fragments & ~np.logical_or.reduce(list(out.values()))
+        report["reassigned_shirt_fragments"] = int((fragments & ~shirt).sum())
     report["unowned_after"] = int((fg & ~np.logical_or.reduce(list(out.values()))).sum())
     report["wall_seconds"] = round(perf_counter()-started, 4)
     return {k: m for k, m in out.items() if m.any()}, report

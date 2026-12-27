@@ -1,5 +1,11 @@
 # 审计执行日志
 
+## 后发、袖口与前臂分层
+
+Linux / Xvfb，CPU ISNet 前景、颜色分区。docs/assets/demo_input.png，600×900。LIVE2D_MODELS_DIR 指向本机权重目录。python -B ../studio-check/production.py contour，前序消融目录 paired、arm-gap、collar、strands、sleeve。python ../studio-check/compare-contour.py 退出 0，43 PNG 校验，PSD 回读 41 个像素层。对比 wrist，arm_lower_R 源掩码从两个连通域变为一个，上衣补全面积从 4012 降到 2992 像素。合成预览旧版 alpha>240 转为完全透明的像素为 0，新版 alpha>240 的 119127 个像素相对输入 RGB 平均绝对误差为 0。此统计不覆盖半透明边缘和动态变形。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，414 passed、4 subtests。日志在工作区 studio-check/contour-tests.log、compare-contour.log 和 contour.log。
+
+contour 全流程退出 0，41 网格，28 表情，候选 ZIP 通过 unzip -t。contour/validation/actions/body_with_physics/contact.jpg 抽查 0.600 秒未再见脸侧横向突起，腰侧大块残片缩小，仍有白边、腰线横缝和 1.200 秒肘部折角。37 帧的 9 项物理输出均变化。32 项待复核，真人重定向、桌宠未运行，未通过生产验收。
+
 ## 组合动作与物理响应复核
 
 Linux / Xvfb，复用 wrist/layers。python -B ../studio-check/rebuild.py physics-gate 退出 0，构建 40 网格、28 表情，验证与打包均 review_required。wrist/physics-gate-validation/quality-report.json 记录 32 项待复核、2 项未运行。body_with_physics 共 37 帧，8 项输出均有响应，自动检查无失败，但 actions/body_with_physics/contact.jpg 在 0.600 秒出现脸侧横向突出、腰侧残片，1.200 秒前臂异常，人工抽查不通过。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，409 passed，4 subtests。日志位于工作区 studio-check/physics-{gate,tests}.log。
