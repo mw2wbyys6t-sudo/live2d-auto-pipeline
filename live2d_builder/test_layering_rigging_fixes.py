@@ -67,9 +67,16 @@ def test_verify_reconstruction_reports_foreground_exact_match():
 
 
 def test_semantic_auto_prioritizes_custom_model_slot(monkeypatch):
+    monkeypatch.setenv("LIVE2D_CUSTOM_MODELS", "explicit-user-models")
     monkeypatch.setattr(SemanticSegmenter, "_custom_segmentation_available", staticmethod(lambda: True))
     seg = SemanticSegmenter(model_type="auto")
     assert seg.model_type == "custom"
+
+
+def test_semantic_auto_ignores_unconfigured_development_models(monkeypatch):
+    monkeypatch.delenv("LIVE2D_CUSTOM_MODELS", raising=False)
+    monkeypatch.setattr(SemanticSegmenter, "_custom_segmentation_available", staticmethod(lambda: True))
+    assert SemanticSegmenter(model_type="auto").model_type == "isnet"
 
 
 def test_head_assembly_bottom_excludes_long_hair():
@@ -99,6 +106,16 @@ def test_neck_band_weight_raised_cosine_endpoints():
     assert neck_band_weight(0.0, 0.0, 100.0) == 1.0
     assert neck_band_weight(100.0, 0.0, 100.0) == 0.0
     assert abs(neck_band_weight(50.0, 0.0, 100.0) - 0.5) < 1e-6
+
+
+def test_boot_cuffs_follow_their_own_lower_leg():
+    names = ["boot_cuff_R", "boot_cuff_L", "calf_L", "calf_R"]
+    mesh = {"vertices": [(0., 0.), (20., 0.), (10., 20.)], "indices": [(0, 1, 2)]}
+    tree = DeformerHierarchy().build(BoneHierarchy().build(names), dict.fromkeys(names, mesh))
+    for side, other in (("L", "R"), ("R", "L")):
+        entry = next(d for d in tree["deformers"] if d["name"] == "LegLowerRotation_" + side)
+        assert "boot_cuff_" + side in entry["targets"]
+        assert "boot_cuff_" + other not in entry["targets"]
 
 
 def test_skirt_hem_sway_binds_sided_layers():
@@ -241,7 +258,11 @@ def test_build_rig_spec_sorts_alphabetical_input_by_standard_order():
     uvs = {k: make_uv() for k in meshes}
     spec = build_rig_spec({"meshes": meshes, "parameters": [], "deformer_tree": {"deformers": []}}, uvs)
     order = {m.mesh_id: m.draw_order for m in spec.meshes}
-    assert order["hair_back"] < order["face"] < order["neck"] < order["arm_R"] < order["clothes_top"] < order["arm_lower_R"]
+    assert order["hair_back"] < order["neck"] < order["face"] < order["arm_R"] < order["clothes_top"] < order["arm_lower_R"]
+
+    explicit = ["hair_back", "face", "neck", "clothes_top", "arm_R", "arm_lower_R"]
+    manual_spec = build_rig_spec({"meshes": meshes, "parameters": [], "deformer_tree": {"deformers": []}, "layer_order": explicit}, uvs)
+    assert [mesh.mesh_id for mesh in manual_spec.meshes] == explicit
 
 
 def test_amodal_erodes_pale_fringe_on_dark_hair():

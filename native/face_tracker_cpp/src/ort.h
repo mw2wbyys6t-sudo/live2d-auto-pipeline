@@ -26,7 +26,7 @@ public:
     Session& operator=(const Session&) = delete;
 
     bool load(const std::wstring& model_path, int intra_threads, std::string& err);
-    bool ok() const { return sess_ != nullptr; }
+    bool ok() const { return sess_ != nullptr && mem_info_ != nullptr; }
 
     // 输入 H/W（从图读取；动态尺寸返回 0）
     int input_size() const { return input_size_; }

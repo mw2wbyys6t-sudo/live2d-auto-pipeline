@@ -4,11 +4,7 @@ Pygmalion Studio - Amodal Completion
 
 Fills in occluded regions (e.g. hair behind the face, clothes behind arms)
 so that extracted layers remain complete as standalone textures for Live2D
-rigging. Everything here is repo-owned: large holes use an isotropic diffusion
-(Laplace) fill, small holes use OpenCV Telea, and the last resort is a
-nearest-neighbour fill. There is deliberately **no** learned / pix2gestalt
-backend: the product decision is that occlusion completion stays on the
-diffusion/Telea + content-scoring route.
+rigging. Local LaMa refines the classical underpainting when installed.
 
 ``content_evidence`` scores each completion on six independent axes
 (boundary continuity, palette conformance, neighbour support, texture
@@ -90,6 +86,7 @@ class AmodalCompleter:
     #: 实际边界连续性见 last_completion_info；方法先验与内容证据（content_evidence）
     #: 分开记录，两者不可互相替代。
     COMPLETION_CONFIDENCE = {
+        "lama_onnx": 0.65,
         "laplace_harmonic": 0.40,
         "diffusion": 0.40,
         "telea": 0.60,
@@ -155,11 +152,71 @@ class AmodalCompleter:
 
     # ------------------------------------------------------------------ public
 
+    @staticmethod
+    def _skin_completion(rgb, known, occ, predicted):
+        """Reconstruct the underpainting below moving facial features.
+
+        The visible skin tone is fitted independently per portrait. Ink, hair
+        and other occluders must not become the boundary conditions of an
+        empty eye socket. Limit colour drift only inside the hidden mask.
+        """
+        if known.sum() < 96 or not occ.any():
+            return predicted, {}
+        yy, xx = np.where(known | occ)
+        roi = np.s_[yy.min():yy.max()+1, xx.min():xx.max()+1]
+        k = known[roi]
+        source = rgb[roi].astype(np.float32)
+        gen = predicted[roi].astype(np.float32)
+        y, x = np.indices(k.shape, dtype=np.float32)
+        y = y / max(1, k.shape[0]-1)
+        x = x / max(1, k.shape[1]-1)
+        inner = k & (x>.17) & (x<.83) & (y>.38) & (y<.89)
+        if inner.sum() < 64:
+            inner = k
+        median = np.median(source[inner], axis=0)
+        distances = np.linalg.norm(source-median, axis=-1)
+        cutoff = float(np.clip(3.5*np.median(distances[inner]), 27., 78.))
+        good = k & (distances < cutoff)
+        if good.sum() < 60 or good.sum() < .18 * k.sum():
+            return predicted, {}
+        # A robust low-order illumination field, followed by local residual
+        # correction, extrapolates across the forehead and eye openings.
+        basis = np.stack([np.ones_like(x), x, y, x*y, x*x, y*y], axis=-1)
+        A = basis[good]
+        b = source[good]
+        weights = np.ones(len(A), dtype=np.float32)
+        for _ in range(3):
+            sample = A.T*weights
+            fit = np.linalg.solve(sample@A+np.eye(6)*.025, sample@b)
+            resid = np.linalg.norm(A@fit - b, axis=1)
+            weights = np.minimum(1., 11./np.maximum(resid, 1e-6))
+        trend = basis@fit
+        low, high = np.percentile(b, [3,97], axis=0)
+        trend = np.clip(trend, low-5, high+5)
+        residual = (source-trend)*good[...,None]
+        for sigma in (max(1.2,min(k.shape)*.04), max(1.,min(k.shape)*.013)):
+            den = cv2.GaussianBlur(good.astype(np.float32), (0,0), sigma)
+            corr = cv2.GaussianBlur(residual, (0,0), sigma)
+            trend += corr / np.maximum(.16, den[...,None])
+            residual = (source-trend)*good[...,None]
+        error = np.linalg.norm(gen-trend, axis=2)
+        trust = np.clip((cutoff-error)/(.75*cutoff),0.,1.)[...,None]
+        result = predicted.copy()
+        fill = occ[roi]
+        result[roi][fill] = np.clip(trend*(1.-trust)+gen*trust,0.,255.)[fill].round().astype("uint8")
+        return result, {"basis": "robust_local_skin", "samples": int(good.sum()),
+                        "adjusted_pixels": int(((trust[...,0]<.99)&fill).sum()),
+                        "median_visible_rgb": median.tolist(),
+                        "generator_fraction": round(float(trust[...,0][fill].mean()),4)}
+
     def complete(
         self,
         image: Image.Image,
         visible_mask: np.ndarray,
         occluded_mask: np.ndarray,
+        *,
+        part: str = "",
+        strategy: str = "auto",
     ) -> Image.Image:
         """Fill in occluded regions of ``image``.
 
@@ -229,8 +286,8 @@ class AmodalCompleter:
         unknown = (~fill_known).astype(np.uint8) * 255
         self.last_method = "unknown"
 
-        # 补画只有三条自有路线：大洞扩散（调和填充）、小洞 Telea、无 cv2 时
-        # 最近邻兜底。没有任何学习式/外部补全后端。
+        # 先生成补画底色：大洞扩散（调和填充）、小洞 Telea、无 cv2 时
+        # 最近邻兜底。本地模型随后只修改遮挡区。
         if HAS_CV2 and fill_known.any():
             try:
                 # 裁到目标包围盒再补：unknown 现在覆盖整张画布，全图 Telea
@@ -256,7 +313,43 @@ class AmodalCompleter:
             rgb = self._simple_fill(rgb, occ, known=fill_known)
             self.last_method = "simple_fill"
 
+        from .neural import generate
+        reason = ""
+        candidates = {}
+        try:
+            prediction = None if strategy == "classical" else generate(arr[..., :3], fill_known, occ, rgb)
+            if prediction is not None:
+                # Evaluate only the actual visible colours and proposed fill.
+                ys,xs=np.nonzero(known|occ)
+                roi=np.s_[max(0,ys.min()-5):ys.max()+6,max(0,xs.min()-5):xs.max()+6]
+                for label, candidate in ((self.last_method,rgb),("lama_onnx",prediction)):
+                    patch=candidate[roi].copy()
+                    patch[known[roi]]=arr[roi][known[roi],:3]
+                    metrics=self.content_evidence(patch,known[roi],occ[roi])
+                    candidates[label]={k:metrics.get(k) for k in
+                        ("content_score","boundary_score","texture_score","palette_score","semantic_flags")}
+                prior=candidates[self.last_method]
+                learned=candidates["lama_onnx"]
+                if strategy != 'lama' and (prior['content_score'] or 0) > (learned['content_score'] or 0)+.025 and (
+                        prior['boundary_score'] or 0) >= (learned['boundary_score'] or 0):
+                    reason="local candidate has better measured continuity and content"
+                else:
+                    rgb = prediction
+                    self.last_method = "lama_onnx"
+            else:
+                reason = "classical requested" if strategy == "classical" else "weights unavailable or mask too small"
+        except Exception as exc:
+            reason = str(exc)
+            log.warning(f"LaMa unavailable, keeping {self.last_method}: {exc}")
         # Composite: keep original visible pixels bit-exact, take filled for occluded
+        if strategy == "lama" and self.last_method != "lama_onnx":
+            raise ValueError("LaMa 不可用或选区过小，请检查模型文件和选区")
+        correction = {}
+        if part == "face" and HAS_CV2:
+            try:
+                rgb, correction = self._skin_completion(arr[..., :3], known, occ, rgb)
+            except (ValueError, np.linalg.LinAlgError, cv2.error) as exc:
+                correction = {"error": str(exc)}
         out_rgb = arr[:, :, :3].copy()
         out_rgb[occ] = rgb[occ]
 
@@ -265,11 +358,14 @@ class AmodalCompleter:
         out_alpha[occ] = 255
         boundary_mae = self._boundary_rgb_mae(out_rgb, known, occ)
         method = self.last_method or "unknown"
-        is_learned = method == "pix2gestalt"
+        is_learned = method == "lama_onnx"
         self.last_completion_info = {
             "method": method,
             "method_prior": self.COMPLETION_CONFIDENCE.get(method, 0.0),
             "is_learned": is_learned,
+            "fallback_reason": reason,
+            "candidates": candidates,
+            "correction": correction,
             "filled_pixels": int(occ.sum()),
             "visible_pixels": int(known.sum()),
             "boundary_rgb_mae": boundary_mae,
@@ -281,7 +377,7 @@ class AmodalCompleter:
         }
         out = np.dstack([out_rgb, out_alpha])
 
-        evidence = self.content_evidence(rgb, vis, occ)
+        evidence = self.content_evidence(out_rgb, known, occ)
         evidence["method"] = self.last_method
         self.last_evidence = evidence
         return Image.fromarray(out, "RGBA")
@@ -598,12 +694,15 @@ class AmodalCompleter:
         # 需要几百轮才扩散到边界色。
         cur[fill] = original[~fill].mean(axis=0)
 
+        mask8 = fill.astype('uint8')*255
         for i in range(max_iters):
-            blurred = cv2.blur(cur, (3, 3))
-            prev = cur[fill].copy()
-            cur[fill] = blurred[fill]
-            cur[~fill] = original[~fill]  # 已知像素始终钉死
-            if i % 8 == 0 and np.abs(cur[fill] - prev).mean() < tol:
+            blurred = cv2.blur(cur, (3,3))
+            # OpenCV masks work per pixel, without Python-side gathers.
+            # Test the same mean absolute residual as the dense version.
+            if i % 8 == 0:
+                residual = sum(cv2.mean(cv2.absdiff(blurred,cur),mask=mask8)[:3])/3
+            cv2.copyTo(blurred,mask8,cur)
+            if i % 8 == 0 and residual<tol:
                 break
         return np.clip(cur, 0, 255).astype(np.uint8)
 

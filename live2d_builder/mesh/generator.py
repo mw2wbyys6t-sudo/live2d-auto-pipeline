@@ -111,9 +111,9 @@ class MeshGenerator:
     #: 长宽比（``longest² / (4√3·area)``，等边三角形 = 1）超过 ``SLIVER_AR``
     #: 且最长边长于 ``SLIVER_MIN_EDGE`` 的三角形沿最长边作红绿细分：共享边两侧
     #: 同时劈开，顶点落在原边上，覆盖面积逐位不变、不留 T 形接缝。
-    SLIVER_AR = 30.0
+    SLIVER_AR = 18.5
     SLIVER_MIN_EDGE = 8.0
-    SLIVER_MAX_ROUNDS = 6
+    SLIVER_MAX_ROUNDS = 8
 
     #: Exclude triangles whose doubled area is below this pixel-space tolerance.
     DEGENERATE_AREA2_EPSILON = 1e-8
@@ -280,12 +280,178 @@ class MeshGenerator:
 
         return self._build_delaunay(vertices, mask, w, h)
 
+    @staticmethod
+    def _feature_seeds(arr, mask, distance, bbox, step, name, joints, boundary):
+        """Select semantic anchors first, then high-contrast texture corners.
+
+        Reuse the interior point budget by suppressing regular samples in
+        populated cells. Spacing is measured in full canvas pixels.
+        """
+        x0, y0, x1, y1 = bbox
+        roi = np.s_[y0:y1+1, x0:x1+1]
+        local = mask[roi].astype(np.uint8)
+        dist = distance[roi]
+        height, width = local.shape
+        if min(height, width) < 3:
+            return [], {}
+        tag = name.lower()
+        face = tag.startswith(("eye", "brow", "iris", "irides", "mouth", "lip", "face"))
+        flowing = tag.startswith(("hair", "skirt", "ribbon", "clothes_bottom", "tail", "wing"))
+        limb = tag.startswith(("arm", "thigh", "calf", "leg", "hand", "boot", "cuff", "foot"))
+        density = 0.58 if face else 0.72 if flowing or limb else 1.0
+        spacing = max(1.4, step*density)
+        min_wall = max(1., min(.38*spacing, float(dist.max())*.6))
+        eligible = (dist>=min_wall) & (local>0)
+        selected = []
+        stats = {"landmarks": 0, "texture": 0, "centerline": 0}
+        border = np.asarray(boundary, dtype=float).reshape(-1, 2)
+
+        def accept(x, y, family, separation):
+            candidate = np.array([x+x0, y+y0], float)
+            if len(border) and ((border-candidate)**2).sum(1).min() < (.45*separation)**2:
+                return False
+            if selected and ((np.asarray(selected)-candidate)**2).sum(1).min() < separation**2:
+                return False
+            selected.append(tuple(map(float, candidate)))
+            stats[family] += 1
+            return True
+
+        if limb:
+            side = tag.rsplit("_", 1)[-1].upper()
+            chain = ("ArmBack", "ForearmBack", "Hand") if tag.startswith(
+                ("arm","cuff","hand")) else ("Leg", "Calf", "Foot")
+            for label in chain:
+                center = joints.get(f"{label}_{side}")
+                if center is None or not np.isfinite(center).all():
+                    continue
+                xx, yy = float(center[0])-x0, float(center[1])-y0
+                if xx < -step or xx >= width+step or yy < -step or yy >= height+step:
+                    continue
+                hw = max(2., min(.12*height, spacing*.68))
+                for dx, dy in ((0,0),(-hw,0),(hw,0),(0,-hw),(0,hw)):
+                    xi, yi = int(round(xx+dx)), int(round(yy+dy))
+                    r = int(max(2., hw*.6))
+                    sx, sy = max(0,xi-r), max(0,yi-r)
+                    if sx>=width or sy>=height or xi+r<0 or yi+r<0:
+                        continue
+                    y, x = np.where(eligible[sy:yi+r+1,sx:xi+r+1])
+                    if not len(x):
+                        continue
+                    j = np.argmin((x+sx-xi)**2+(y+sy-yi)**2)
+                    accept(x[j]+sx, y[j]+sy, "landmarks", max(1.2,.48*spacing))
+        if flowing or face:
+            # On elongated pieces, sample medials along the long axis and
+            # retain both the root and the tip even for smooth, flat colours.
+            vertical = height > width
+            response = dist if vertical else dist.T
+            edges = np.linspace(.08, .94, min(14,max(3,int(len(response)/spacing))))
+            for t in edges:
+                j = min(len(response)-1,int(t*len(response)))
+                u = int(np.argmax(response[j]))
+                if response[j,u] >= min_wall:
+                    accept(u if vertical else j, j if vertical else u, "centerline", .75*spacing)
+        budget = min(90, max(3, int(local.sum() / (step**2) * (.58 if face or flowing else .26))))
+        corners = cv2.goodFeaturesToTrack(
+            cv2.cvtColor(arr[roi][...,:3], cv2.COLOR_RGB2GRAY), maxCorners=budget,
+            qualityLevel=.035, minDistance=spacing, mask=eligible.astype(np.uint8), blockSize=3)
+        if corners is not None:
+            for x, y in corners.reshape(-1,2):
+                accept(x, y, "texture", spacing*.78)
+        return selected, stats
+
+    @staticmethod
+    def constrain_weights(mesh, skin, name, positions):
+        """Limit parent influence to the joint's connected neighbourhood.
+
+        Neither gaze dots nor rigid accessories borrow influence from the
+        torso. Variable-weight parts diffuse over triangle adjacency only.
+        """
+        names = list(skin.get("bone_names", []))
+        if not names or not len(mesh.get("vertices", [])):
+            return skin
+        points = np.asarray(mesh["vertices"], float)
+        owned = names[0]
+        tag = name.lower()
+        values = np.asarray(skin["weights"], float)
+        if values.shape != (len(points), len(names)):
+            raise ValueError(f"Invalid weight dimensions for {name}")
+        rigid = tag.startswith(("eye","iris","irides","hand","boot","foot","cuff","mouth",
+                                "lip","teeth","tongue","nose","tear","brow","ear","collar"))
+        bend = owned.startswith(("ArmBack_", "ForearmBack_", "Leg_", "Calf_"))
+        flow = tag.startswith(("hair","ribbon","skirt","tail","wing","clothes_bottom"))
+        if len(names)==1 or rigid:
+            return {"bone_names": [owned], "weights": [[1.0] for _ in points],
+                    "method": "owned_rigid"}
+        if len(names) != 2:
+            return skin
+        parent = names[1]
+        if (owned.endswith(("_L","_R")) and parent.endswith(("_L","_R"))
+                and parent[-1] != owned[-1]):
+            raise ValueError(f"Cross-side parent link {owned} -> {parent}")
+        assigned = np.nan_to_num(values[:,0], nan=1.)
+        pivot = positions.get(owned)
+        pinned = np.zeros(len(points),dtype=bool)
+        if bend and pivot is not None:
+            # The proximal ring follows the parent. Only the child moves
+            # beyond the transition band, even when two limbs cross.
+            along = np.linalg.norm(points - np.asarray(pivot), axis=1)
+            length = max(1.,float(np.percentile(along,94)))
+            t = np.clip(along / (.31*length), 0., 1.)
+            assigned = .52 + .48*t*t*(3.-2.*t)
+            pinned = (t>.96)|(t<.10)
+        elif flow:
+            span = np.ptp(points,axis=0)
+            axis = 1 if span[1] >= .4*span[0] else 0
+            dist = points[:,axis] - points[:,axis].min()
+            if axis == 0 and pivot is not None:
+                dist = abs(points[:,0]-float(pivot[0]))
+            t = np.clip(dist/max(1.,float(dist.max())),0.,1.)
+            assigned = .12+.88*t*t*(3.-2.*t)
+            pinned = (t<=.08)|(t>=.92)
+        elif not bend:
+            # Head/torso groups need their local parent for rigid turns.
+            assigned = np.clip(assigned, .55, 1.)
+        tri = np.asarray(mesh["indices"],int).reshape(-1,3)
+        if len(tri):
+            edges = np.vstack([tri[:,[0,1]],tri[:,[1,2]],tri[:,[2,0]]])
+            edges = np.unique(np.vstack([edges, edges[:,::-1]]),axis=0)
+            a,b = edges.T
+            inv = 1./np.maximum(1.,np.linalg.norm(points[a]-points[b],axis=1))
+            mass = np.bincount(a,weights=inv,minlength=len(assigned))
+            for _ in range(3):
+                average = np.bincount(a,weights=inv*assigned[b],minlength=len(assigned))
+                use = (mass>0)&~pinned
+                assigned[use] = .68*assigned[use]+.32*average[use]/mass[use]
+        assigned = np.clip(assigned,0.,1.)
+        return {"bone_names": names, "weights": np.stack([assigned,1.-assigned],axis=1).tolist(),
+                "method": "proximal_ring" if bend else "root_tip" if flow else "bounded_adjacency"}
+
+    @staticmethod
+    def topology_report(mesh, uncovered):
+        vertices = np.asarray(mesh["vertices"], dtype=np.float64).reshape(-1,2)
+        tri = np.asarray(mesh["indices"],dtype=int).reshape(-1,3)
+        edge_ids = np.sort(tri[:, [[0,1],[1,2],[2,0]]].reshape(-1,2), axis=1)
+        _, counts = np.unique(edge_ids, axis=0, return_counts=True)
+        check = MeshGenerator.validate_mesh_quality(vertices,tri)
+        return {"vertices": len(vertices), "triangles": len(tri),
+                "uncovered_pixels": int(uncovered),
+                "nonmanifold_edges": int((counts>2).sum()),
+                "duplicate_vertices": len(vertices)-len(np.unique(vertices.round(5),axis=0)),
+                "duplicate_triangles": len(tri)-len(np.unique(np.sort(tri,axis=1),axis=0)),
+                "unused_vertices": len(vertices)-len(np.unique(tri)),
+                "degenerate": int(check["degenerate_count"]),
+                "max_aspect_ratio": round(float(check["max_aspect_ratio"]),4),
+                "slivers": int((np.asarray(check["aspect_ratios"])>20).sum())}
+
     def generate_combined_mesh(
         self,
         image: Image.Image,
         grid_spacing: int = 20,
         contour_spacing: int = 12,
         full_coverage: Optional[bool] = None,
+        *,
+        layer_name: str = "",
+        joints: Optional[Dict] = None,
     ) -> Dict:
         """Generate a mesh combining dense contour boundary and interior grid.
 
@@ -321,14 +487,21 @@ class MeshGenerator:
         # triangles a square grid produces, so the texture samples more evenly
         # when the mesh deforms.
         ys, xs = np.where(mask > 0)
+        seeds, stats = [], {}
         if len(xs) > 0:
             x_min, x_max = int(xs.min()), int(xs.max())
             y_min, y_max = int(ys.min()), int(ys.max())
-            step = float(grid_spacing)
+            step = max(1.,float(grid_spacing))
             row_step = step * math.sqrt(3.0) / 2.0
             margin = self.INNER_MARGIN_FACTOR * step
             dist = cv2.distanceTransform(
                 np.asarray(mask).astype(np.uint8), cv2.DIST_L2, 3)
+            if layer_name and len(xs) > 80:
+                seeds, stats = self._feature_seeds(
+                    arr, mask, dist, (x_min, y_min, x_max, y_max), step,
+                    layer_name, joints or {}, vertices)
+                vertices.extend(seeds)
+            seed_points = np.asarray(seeds)
             row = 0
             y = y_min + row_step
             while y < y_max:
@@ -338,14 +511,15 @@ class MeshGenerator:
                 while x < x_max:
                     xi = int(round(x))
                     if (0 <= yi < h and 0 <= xi < w and mask[yi, xi] > 0
-                            and dist[yi, xi] >= margin):
+                            and dist[yi, xi] >= margin
+                            and (not seeds or ((seed_points - [x,y])**2).sum(1).min() > (.76*step)**2)):
                         vertices.append((float(x), float(y)))
                     x += step
                 y += row_step
                 row += 1
 
         mesh = self._build_delaunay(vertices, mask, w, h, keep_touching=full_coverage)
-        if int(mask.sum()) <= self.TINY_FEATURE_PIXELS:
+        if int(mask.sum()) <= self.TINY_FEATURE_PIXELS and not (seeds and len(mesh["indices"])>=4):
             # 五官这类小图层一律用四顶点面片，**不管 Delaunay 有没有出结果**。
             # 轮廓采样按 12px 间距取点，39×30 的眼睛只取到 6 个边界点，再经
             # 三角化+质心过滤后只有 9 个三角形：实测网格只盖住眼睛的 27%
@@ -361,9 +535,11 @@ class MeshGenerator:
                         f"{len(mesh['indices'])} tris)")
                 mesh = quad
         else:
-            mesh = self._relax_interior(mesh, mask)
+            mesh = self._relax_interior(mesh, mask, fixed=seeds)
         if full_coverage:
             mesh = self.complete_coverage(mesh, mask, w, h)
+        if layer_name:
+            mesh["sampling"] = stats
         return mesh
 
     # ------------------------------------------------------------------
@@ -645,7 +821,7 @@ class MeshGenerator:
                 result.append((p0[0] + dx * t, p0[1] + dy * t))
         return result
 
-    def _relax_interior(self, mesh: Dict, mask: np.ndarray) -> Dict:
+    def _relax_interior(self, mesh: Dict, mask: np.ndarray, fixed=()) -> Dict:
         """半权重 Laplacian 松弛：只移动内部顶点，边界钉死，绝不翻转三角形。
 
         边界顶点＝关联到"只被一个三角形使用的边"的顶点（即覆盖区域的轮廓），
@@ -674,6 +850,9 @@ class MeshGenerator:
             if cnt == 1:
                 boundary.add(i)
                 boundary.add(j)
+        if fixed:
+            pins = set(map(tuple,np.asarray(fixed).round(4)))
+            boundary.update(i for i,v in enumerate(verts.round(4)) if tuple(v) in pins)
         interior = [i for i in range(n) if i not in boundary and neighbors[i]]
         if not interior:
             return mesh
@@ -969,6 +1148,22 @@ class MeshGenerator:
         if int(self._gap_mask(mask, mesh).sum()):
             # 细分顶点落在原边上，像素中心恰好压在切分线上时会差一个像素。
             mesh = self._patch_gaps(mesh, mask, w, h, micro_only=True)
+        # A sliver running along an empty convex-hull chord is often covered
+        # entirely by neighbours. Remove it only if the raster remains covered.
+        verts, tris = self._mesh_arrays(mesh)
+        if len(tris):
+            poor = self._triangle_metrics(verts, tris)["aspect"] > 20
+            if poor.any() and (~poor).any():
+                candidate = {**mesh, "indices": tris[~poor].tolist()}
+                lost = self._gap_mask(mask, candidate)
+                if not lost.any():
+                    mesh = candidate
+                else:
+                    # Repair isolated gaps locally instead of creating a long
+                    # bridge across a transparent skirt / hair opening.
+                    repaired = self._patch_gaps(candidate, mask, w, h, micro_only=True)
+                    if not self._gap_mask(mask,repaired).any():
+                        mesh = repaired
         return self._compact(mesh, w, h)
 
     def _gap_seeds(self, gaps: np.ndarray) -> List[Tuple[float, float]]:
@@ -1297,6 +1492,18 @@ class MeshGenerator:
         verts, tris = self._mesh_arrays(mesh)
         if len(tris) == 0:
             return self._empty_mesh(w, h)
+        # Adjacent micro-patches and edge splits may independently place the
+        # exact same endpoint. Weld them before assigning weights and UVs.
+        _, first, mapping = np.unique(verts.round(5), axis=0, return_index=True,
+                                      return_inverse=True)
+        if len(first) < len(verts):
+            mapped = first[mapping.reshape(-1)[tris]]
+            ordered = np.sort(mapped, axis=1)
+            mapped = mapped[(ordered[:,0]!=ordered[:,1]) & (ordered[:,1]!=ordered[:,2])]
+            _, keep = np.unique(np.sort(mapped,axis=1), axis=0, return_index=True)
+            tris = mapped[np.sort(keep)]
+            if len(tris) == 0:
+                return self._empty_mesh(w,h)
         used, inverse = np.unique(tris.reshape(-1), return_inverse=True)
         kept = verts[used]
         return {

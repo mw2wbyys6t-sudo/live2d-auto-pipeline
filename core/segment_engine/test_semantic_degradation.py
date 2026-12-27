@@ -121,3 +121,48 @@ def test_layer_result_exposes_degradation(monkeypatch, tmp_path):
     monkeypatch.setattr(seg, "segment", lambda image: {})
     result = seg.layer(_image(), output_dir=str(tmp_path))
     assert result["degradation"]["kind"] == "backend_error"
+
+
+def test_original_transparent_silhouette_does_not_depend_on_foreground_prediction(monkeypatch):
+    from core.segment_engine import full_body, neural
+    seg = SemanticSegmenter(model_type="isnet")
+    rgba = np.zeros((96, 64, 4), np.uint8)
+    rgba[4:90, 12:53] = (36, 28, 24, 255)
+    rgba[22:55, 23:29] = 0  # Artist-supplied negative space must survive.
+    rgba[4, 12, 3] = 40      # Keep antialiased silhouette pixels as evidence.
+    expected = rgba[..., 3] > 10
+    monkeypatch.setattr(seg, "_segment_isnet", lambda _: pytest.fail("Cutout alpha must be authoritative"))
+    def split(image, foreground):
+        assert np.array_equal(foreground, expected)
+        return {"clothes_top": foreground.copy()}
+    monkeypatch.setattr(seg, "_fallback_color_segment", split)
+    monkeypatch.setattr(full_body, "refine_body", lambda parts, *args: parts)
+    monkeypatch.setattr(neural, "parse", lambda parts, *args: (parts, {"backend": "rules"}))
+    for name in ("refine_head", "refine_landmarks", "refine_neck"):
+        monkeypatch.setattr(neural, name, lambda parts, *args: parts)
+    result = seg.segment(Image.fromarray(rgba))
+    assert np.array_equal(result["clothes_top"], expected)
+    assert seg._last_fg_source == "source_alpha"
+    assert seg._last_was_fg_gated and not seg._last_was_fallback
+    assert seg._last_degradation is None
+
+
+@pytest.mark.parametrize("backend", ["isnet", "self_split", "custom"])
+def test_empty_alpha_is_rejected_before_any_backend(backend, monkeypatch):
+    seg = SemanticSegmenter(model_type=backend)
+    monkeypatch.setattr(seg, "_backend_runner", lambda: pytest.fail("Blank images must fail before model loading"))
+    with pytest.raises(ValueError, match="no visible foreground"):
+        seg.segment(Image.new("RGBA", (64, 96), (255, 0, 0, 0)))
+
+
+def test_composer_empty_output_is_a_recorded_failure(monkeypatch, tmp_path):
+    import json
+    from core.segment_engine.composer import LayerComposer
+    seg = SemanticSegmenter(model_type="isnet")
+    monkeypatch.setattr(seg, "segment", lambda image: {"face": np.ones((48, 64), dtype=bool)})
+    monkeypatch.setattr(LayerComposer, "compose", lambda *args, **kwargs: {})
+    result = seg.layer(_image(), output_dir=str(tmp_path))
+    assert result["success"] is False
+    assert result["layer_count"] == 0
+    assert result["error"]["code"] == "no_exported_layers"
+    assert json.loads((tmp_path / "layer_failure.json").read_text("utf-8"))["source_mask_count"] == 1

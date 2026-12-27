@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,8 @@ func latestGenerationPath(cfg *config.Config) string {
 // RecordLatestGeneration 在角色工作流成功后落盘最近一次生成记录（尽力而为，
 // 失败不影响主流程）。字段与 Python 端 _record_generation 对齐。
 func RecordLatestGeneration(cfg *config.Config, resp *models.GenerateImageResponse) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if cfg == nil || resp == nil {
 		return
 	}
@@ -56,7 +59,7 @@ func RecordLatestGeneration(cfg *config.Config, resp *models.GenerateImageRespon
 		"created_at":        time.Now().Format(time.RFC3339),
 	}
 	writeLatestGeneration(cfg, record)
-	appendGenerationHistory(cfg, record)
+	appendGenerationHistoryLocked(cfg, record)
 }
 
 // outputURLForPath 优先由 output 目录内的真实路径推导 Web URL；推导失败
@@ -69,14 +72,12 @@ func outputURLForPath(cfg *config.Config, path, fallback string) string {
 }
 
 func writeLatestGeneration(cfg *config.Config, record map[string]interface{}) {
-	b, err := json.MarshalIndent(record, "", "  ")
-	if err != nil {
+	if cfg == nil {
 		return
 	}
-	if err := os.MkdirAll(cfg.Output.BaseDir, 0o755); err != nil {
-		return
+	if err := writeWorkJSON(latestGenerationPath(cfg), record); err != nil {
+		log.Printf("preserving latest generation after record write failure: %v", err)
 	}
-	_ = os.WriteFile(latestGenerationPath(cfg), b, 0o644)
 }
 
 // OutputURLFor 把 output 目录内文件的绝对路径转换为可被 /output/* 静态路由
@@ -127,7 +128,8 @@ func GetLatestGeneration(cfg *config.Config) (map[string]interface{}, error) {
 	trash := generationTrashIndex(cfg)
 	if data, err := os.ReadFile(latestGenerationPath(cfg)); err == nil {
 		var record map[string]interface{}
-		if json.Unmarshal(data, &record) == nil && len(record) > 0 && recordFilesExist(record) && !trash.containsRecord(record) {
+		if json.Unmarshal(data, &record) == nil && len(record) > 0 && recordFilesExist(record) &&
+			latestRecordRuntimeReady(record) && !trash.containsRecord(record) {
 			enrichLatestGeneration(cfg, record)
 			return record, nil
 		}
@@ -147,14 +149,30 @@ func GetLatestGeneration(cfg *config.Config) (map[string]interface{}, error) {
 		"output_dir":   filepath.Dir(model3JSON),
 		"created_at":   time.Now().Format(time.RFC3339),
 	}
+	if known, ready := model3RuntimeReady(model3JSON); known {
+		record["runtime_ready"] = ready
+	}
 	enrichLatestGeneration(cfg, record)
 	return record, nil
+}
+
+// latestRecordRuntimeReady prevents a failed export from becoming the startup
+// model merely because latest_generation.json still points at its half-written
+// model3.json. Old records without runtime_ready remain compatible.
+func latestRecordRuntimeReady(record map[string]interface{}) bool {
+	if record == nil || strings.TrimSpace(stringField(record, "model3_json")) == "" {
+		return true
+	}
+	value, ok := record["runtime_ready"].(bool)
+	return !ok || value
 }
 
 // RecordLatestExport 在成功导出后把模型产物并入最近生成记录。
 // 这是「导出 → 预览 / 桌宠」的交接枢纽：预览页自动加载与桌宠部署的
 // model_dir 都来自这份记录，导出完成即立即可用。
 func RecordLatestExport(cfg *config.Config, model3JSON, outputDir string, runtimeReady bool) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if cfg == nil || model3JSON == "" {
 		return
 	}
@@ -179,7 +197,7 @@ func RecordLatestExport(cfg *config.Config, model3JSON, outputDir string, runtim
 	// 而 latest 里那份还可能挂着**上一个**作品的 model3 —— 预览/导出就被
 	// 标成已完成，点进去却是空作品。实测（2026-10-30 安装包）：
 	// /api/generations 报 6 条，左栏显示 7 件作品。
-	mergeIntoGenerationHistory(cfg, identity, map[string]interface{}{
+	mergeIntoGenerationHistoryLocked(cfg, identity, map[string]interface{}{
 		"model3_json":   model3JSON,
 		"output_dir":    outputDir,
 		"model_dir":     filepath.Dir(model3JSON),
@@ -189,6 +207,8 @@ func RecordLatestExport(cfg *config.Config, model3JSON, outputDir string, runtim
 }
 
 func RecordWorkExport(cfg *config.Config, workID, layersDir, model3JSON, outputDir string, runtimeReady bool) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if cfg == nil || model3JSON == "" || (workID == "" && layersDir == "") {
 		return
 	}
@@ -245,6 +265,12 @@ func exportIdentity(record map[string]interface{}) string {
 // mergeIntoGenerationHistory 把导出结果就地并进历史里的同一条记录。
 // 找不到对应条目时什么都不做（不新增、不猜测），宁可少更新也不要造出第二条。
 func mergeIntoGenerationHistory(cfg *config.Config, identity string, fields map[string]interface{}) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
+	mergeIntoGenerationHistoryLocked(cfg, identity, fields)
+}
+
+func mergeIntoGenerationHistoryLocked(cfg *config.Config, identity string, fields map[string]interface{}) {
 	if cfg == nil || identity == "" {
 		return
 	}
@@ -303,9 +329,7 @@ func ListExportedModels(cfg *config.Config) []map[string]interface{} {
 // 多作品切换，也不该让「打开软件 → 继续上一件作品」依赖扫描目录的运气。
 const (
 	generationsHistoryFileName = "generations_history.json"
-	// maxGenerationHistory 同时是历史文件的保留条数与列表接口的 limit 封顶。
-	// 旧值 50 会让 50 条以外的作品从文件里被裁掉、接口再怎么传 limit 也拿不回来，
-	// 放宽到 200 以支撑作品量大的项目（资源库等页面按 200 拉取）。
+	// API page size is bounded. Stored projects are retained without a count cap.
 	maxGenerationHistory   = 200
 	defaultGenerationLimit = 20
 )
@@ -332,7 +356,7 @@ func historyEntryKey(record map[string]interface{}) string {
 }
 
 // readGenerationHistory 读取历史；文件缺失或损坏都返回空列表（左栏降级为空，
-// 不是接口报错）。坏文件在下一次写入时被覆盖。
+// 不是接口报错）。写入方会保留损坏文件并报告错误。
 func readGenerationHistory(cfg *config.Config) []map[string]interface{} {
 	data, err := os.ReadFile(generationsHistoryPath(cfg))
 	if err != nil {
@@ -345,41 +369,42 @@ func readGenerationHistory(cfg *config.Config) []map[string]interface{} {
 	return history
 }
 
-// appendGenerationHistory 把一条记录插到最前，按 key 去重并封顶。
+// appendGenerationHistory 把一条记录插到最前，按 key 去重并保留旧作品。
 // 先写临时文件再 rename，避免进程中断留下半截 JSON 把整个历史弄失效。
 func appendGenerationHistory(cfg *config.Config, record map[string]interface{}) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
+	appendGenerationHistoryLocked(cfg, record)
+}
+
+func appendGenerationHistoryLocked(cfg *config.Config, record map[string]interface{}) {
 	if cfg == nil || record == nil {
 		return
 	}
 	key := historyEntryKey(record)
-	kept := make([]map[string]interface{}, 0, maxGenerationHistory)
+	history, err := readWorkRecords(generationsHistoryPath(cfg))
+	if err != nil {
+		log.Printf("[warn] 保留原作品记录，追加失败: %v", err)
+		return
+	}
+	kept := make([]map[string]interface{}, 0, len(history)+1)
 	kept = append(kept, record)
-	for _, item := range readGenerationHistory(cfg) {
+	for _, item := range history {
 		if key != "" && historyEntryKey(item) == key {
 			continue
 		}
 		kept = append(kept, item)
-		if len(kept) >= maxGenerationHistory {
-			break
-		}
 	}
 	writeGenerationHistory(cfg, kept)
 }
 
 func writeGenerationHistory(cfg *config.Config, history []map[string]interface{}) {
-	b, err := json.MarshalIndent(history, "", "  ")
-	if err != nil {
+	if _, err := readWorkRecords(generationsHistoryPath(cfg)); err != nil {
+		log.Printf("[warn] 保留损坏的作品记录: %v", err)
 		return
 	}
-	if err := os.MkdirAll(cfg.Output.BaseDir, 0o755); err != nil {
-		return
-	}
-	tmp := generationsHistoryPath(cfg) + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, generationsHistoryPath(cfg)); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeWorkRecords(generationsHistoryPath(cfg), history); err != nil {
+		log.Printf("[warn] 保存作品记录失败: %v", err)
 	}
 }
 
@@ -560,6 +585,13 @@ func findNewestModel3OutsideTrash(baseDir string, trash generationTrash) (string
 		if !strings.HasSuffix(name, ".model3.json") || trash.containsPath(path) {
 			return nil
 		}
+		// 导出失败时 moc3/model3 文件可能已经落盘，但 build_meta.json 会明确
+		// 写出 runtime_ready=false。最近作品只应回退到可部署产物，不能把刚失败
+		// 的半成品当成工作台首屏模型。没有 build_meta 或旧格式没有该字段时保留
+		// 兼容行为。
+		if known, ready := model3RuntimeReady(path); known && !ready {
+			return nil
+		}
 		if info, err := d.Info(); err == nil && info.ModTime().After(newestMod) {
 			newestMod = info.ModTime()
 			newest = path
@@ -573,6 +605,27 @@ func findNewestModel3OutsideTrash(baseDir string, trash generationTrash) (string
 		return "", fmt.Errorf("尚未有任何生成记录或可用的 Live2D 模型")
 	}
 	return newest, nil
+}
+
+// model3RuntimeReady 读取模型目录的官方内核验收结论。
+// 返回 known=false 表示旧产物没有可用的 build_meta 证据，应继续按文件扫描。
+func model3RuntimeReady(model3Path string) (known bool, ready bool) {
+	metaPath := filepath.Join(filepath.Dir(model3Path), "build_meta.json")
+	data, err := os.ReadFile(metaPath)
+	if err != nil {
+		return false, true
+	}
+	var meta struct {
+		Moc3 map[string]interface{} `json:"moc3"`
+	}
+	if json.Unmarshal(data, &meta) != nil || meta.Moc3 == nil {
+		return false, true
+	}
+	value, ok := meta.Moc3["runtime_ready"].(bool)
+	if !ok {
+		return false, true
+	}
+	return true, value
 }
 
 // ======================================================================
@@ -680,13 +733,18 @@ func syncLatestFields(cfg *config.Config, workID string, fields map[string]inter
 // UpdateGenerationMeta 修改作品名称 / 分类。指针为 nil 表示该字段不动，
 // 空串是合法值（清空分类）。返回更新后的完整记录。
 func UpdateGenerationMeta(cfg *config.Config, id string, name, category *string) (map[string]interface{}, error) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if cfg == nil {
 		return nil, fmt.Errorf("服务未就绪")
 	}
 	if id == "" {
 		return nil, fmt.Errorf("缺少作品 id")
 	}
-	history := readGenerationHistory(cfg)
+	history, err := readWorkRecords(generationsHistoryPath(cfg))
+	if err != nil {
+		return nil, err
+	}
 	for _, item := range history {
 		if item == nil || workIDFor(item) != id {
 			continue
@@ -699,7 +757,9 @@ func UpdateGenerationMeta(cfg *config.Config, id string, name, category *string)
 			item["category"] = strings.TrimSpace(*category)
 		}
 		item["updated_at"] = time.Now().Format(time.RFC3339)
-		writeGenerationHistory(cfg, history)
+		if err := writeWorkRecords(generationsHistoryPath(cfg), history); err != nil {
+			return nil, err
+		}
 		syncLatestFields(cfg, id, map[string]interface{}{
 			"name":     item["name"],
 			"category": item["category"],
@@ -735,6 +795,8 @@ func ResolveWorkID(cfg *config.Config, id, layersDir string) string {
 // AppendWorkModel 把一次成功导出的模型挂到作品下。同一模型（按 id 或 model3 路径）
 // 重复导出时原地替换，不会堆出多份。
 func AppendWorkModel(cfg *config.Config, workID string, entry map[string]interface{}) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if cfg == nil || workID == "" || entry == nil {
 		return
 	}

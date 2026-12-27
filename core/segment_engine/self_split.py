@@ -43,7 +43,10 @@
 
 from __future__ import annotations
 
-import resource
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 import sys
 import time
 from dataclasses import dataclass, field, replace
@@ -158,6 +161,20 @@ def _peak_rss_mb() -> float:
     「数值是否大于 1e6」猜单位，在 1.3GB 的进程上会猜错（1.3e6 KB 被当成字节，
     报成 1.3MB）。直接按平台判断，不做启发式。
     """
+    if resource is None:
+        import ctypes as ct
+        from ctypes import wintypes as win
+        class Counters(ct.Structure):
+            _fields_ = [("cb", win.DWORD), ("faults", win.DWORD),
+                        ("peak", ct.c_size_t), ("rest", ct.c_size_t * 7)]
+        stats = Counters()
+        stats.cb = ct.sizeof(stats)
+        query = ct.WinDLL("psapi").GetProcessMemoryInfo
+        query.argtypes = [win.HANDLE, ct.POINTER(Counters), win.DWORD]
+        query.restype = win.BOOL
+        if not query(win.HANDLE(-1), ct.byref(stats), stats.cb):
+            return 0.0
+        return stats.peak / (1024.0 * 1024.0)
     raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if sys.platform == "darwin":
         return raw / (1024.0 * 1024.0)

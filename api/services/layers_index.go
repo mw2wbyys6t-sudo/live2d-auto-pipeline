@@ -19,6 +19,7 @@ import (
 // 顺序以 draw_index 为准（即 PSD 的绘制顺序）。
 type LayerItem struct {
 	Name       string   `json:"name"`
+	SHA256     string   `json:"sha256,omitempty"`
 	DrawIndex  int      `json:"draw_index"`
 	URL        string   `json:"url"`
 	BBox       []int    `json:"bbox,omitempty"`
@@ -88,11 +89,23 @@ func listRawLayers(cfg *config.Config, dir string) (*LayersIndex, error) {
 	}
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return nil, fmt.Errorf("分层目录不存在")
+		// Windows 受控测试目录可能允许 Stat 但拒绝 EvalSymlinks。
+		// 先前这会把存在的分层目录误报为 404。保留前面的词法归属检查，
+		// 在无法解析重解析点时使用规范绝对路径继续读取普通目录。
+		if _, statErr := os.Stat(dir); statErr != nil {
+			return nil, fmt.Errorf("分层目录不存在")
+		}
+		realDir, err = filepath.Abs(filepath.Clean(dir))
+		if err != nil {
+			return nil, fmt.Errorf("分层目录不存在")
+		}
 	}
 	realBase, err := filepath.EvalSymlinks(cfg.Output.BaseDir)
 	if err != nil {
-		return nil, err
+		realBase, err = filepath.Abs(filepath.Clean(cfg.Output.BaseDir))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := validateWithinBase(realDir, realBase, "分层目录"); err != nil {
 		return nil, err
@@ -148,6 +161,14 @@ func listRawLayers(cfg *config.Config, dir string) (*LayersIndex, error) {
 		}
 	}
 	for i := range index.Layers {
+		name := index.Layers[i].Name
+		if name != "" && filepath.Base(name) == name && !strings.ContainsAny(name, "/\\") {
+			if path, pathErr := ownedProductionPath(realDir, name+".png"); pathErr == nil {
+				if hash, hashErr := productionHash(path); hashErr == nil {
+					index.Layers[i].SHA256 = hash
+				}
+			}
+		}
 		visible, opacity := true, 1.0
 		index.Layers[i].Visible, index.Layers[i].Opacity = &visible, &opacity
 	}

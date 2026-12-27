@@ -4,6 +4,7 @@ import { Box, Camera, Download, Loader2, Mic, Network, RefreshCw } from 'lucide-
 import { useWorkbench } from '../../../lib/workbench-context';
 import { usePreviewRuntime } from '../../../lib/preview-runtime';
 import StageHeader from '../StageHeader';
+import { PRIVATE_FIXTURES_ENABLED } from '../../../lib/private-fixtures';
 
 const ModelCanvas = dynamic(() => import('../../ModelCanvas'), {
   ssr: false,
@@ -15,13 +16,14 @@ const ModelCanvas = dynamic(() => import('../../ModelCanvas'), {
 });
 
 const BG_CLASS: Record<string, string> = {
-  transparent: 'bg-[repeating-conic-gradient(#ffffff_0%_25%,#f1ecf9_0%_50%)] bg-[length:20px_20px]',
+  transparent: 'bg-[repeating-conic-gradient(#191a2f_0%_25%,#141529_0%_50%)] bg-[length:20px_20px]',
   dark: 'bg-[#14101d]',
   light: 'bg-[#f4f2f8]',
   sky: 'bg-gradient-to-b from-sky-300 to-indigo-200',
 };
 
-export default function PreviewStage() {
+import CapturePanel from '../CapturePanel';
+export default function PreviewStage({mode}:{mode?:string}) {
   const { stage, current, setStage } = useWorkbench();
   const rt = usePreviewRuntime();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -34,18 +36,9 @@ export default function PreviewStage() {
   }, [active, setActive]);
 
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    // 待机开着也要跟随：视线本来就是待机的一部分，之前的 !rt.idle 让提示文案
-    // 里的「移动鼠标让视线跟随」永远失效。面捕/麦克风占用时不抢参数。
-    if (rt.trackingOn || rt.micOn) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    const y = ((e.clientY - rect.top) / rect.height) * 2 - 1;
-    rt.playerRef.current?.setParameters({
-      ParamEyeBallX: Math.max(-1, Math.min(1, x)),
-      ParamEyeBallY: Math.max(-1, Math.min(1, -y)),
-      ParamAngleX: Math.max(-30, Math.min(30, x * 20)),
-      ParamAngleY: Math.max(-30, Math.min(30, -y * 20)),
-    });
+    // Pointer gaze remains available during idle. The input mixer resolves
+    // camera, motion and pointer priorities independently for each parameter.
+    rt.playerRef.current?.setGazePoint(e.clientX, e.clientY);
   };
 
   const saveFrame = () => {
@@ -65,7 +58,7 @@ export default function PreviewStage() {
     link.click();
   };
 
-  const modelName =
+  const modelName = PRIVATE_FIXTURES_ENABLED && rt.modelUrl.startsWith("/nova/") ? "Nova · 示例模型" :
     rt.models.find((model) => model.model3_url === rt.modelUrl)?.name ||
     current?.characterId ||
     '当前作品模型';
@@ -86,6 +79,9 @@ export default function PreviewStage() {
         }
         actions={
           <>
+            {PRIVATE_FIXTURES_ENABLED && <button className="btn-soft shrink-0" onClick={()=>rt.setManualModelUrl(rt.modelUrl.startsWith('/nova/')?'':'/nova/Nova.model3.json')}>
+              {rt.modelUrl.startsWith('/nova/')?'退出示例':'试用 Nova'}
+            </button>}
             <button
               onClick={() => rt.setBindingsOverlay(!rt.bindingsOverlay)}
               title="显示变形器控制网格与绑定层级（数据来自 bindings.json）"
@@ -107,9 +103,12 @@ export default function PreviewStage() {
         }
       />
 
+      <div className="flex min-h-0 flex-1 gap-2">
+      {active&&mode==='debug'&&<CapturePanel/>}
       <div
         ref={containerRef}
         onPointerMove={onPointerMove}
+        onPointerLeave={() => rt.playerRef.current?.clearGazeTarget()}
         className={`stage-frame ${BG_CLASS[rt.bg] || BG_CLASS.dark}`}
       >
         {active && rt.modelUrl && (
@@ -162,7 +161,7 @@ export default function PreviewStage() {
               </span>
               {rt.trackingOn && (
                 <span className="flex items-center gap-1 rounded-md bg-mint-400/15 px-2 py-1 text-[10px] text-mint-600 backdrop-blur">
-                  <Camera className="h-3 w-3" /> 面捕
+                  <Camera className="h-3 w-3" /> {rt.trackingDetail}
                 </span>
               )}
               {rt.micOn && (
@@ -199,6 +198,9 @@ export default function PreviewStage() {
             <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-black/[0.08] bg-black/[0.03]">
               <Box className="h-6 w-6 text-haze-500" />
             </div>
+            {PRIVATE_FIXTURES_ENABLED && <button className="nova-cover" onClick={()=>rt.setManualModelUrl('/nova/Nova.model3.json')}>
+              <img alt="Nova 全身示例" src="/nova-source.png"/><span>加载可动示例 · Nova</span>
+            </button>}
             <p className="text-sm text-haze-200">当前作品还没有可加载的模型</p>
             <p className="mt-1 max-w-sm text-[11px] leading-relaxed text-haze-500">
               先在「导出」构建 Live2D 模型包；导出完成后会自动回填到本作品，预览页也就有了模型。
@@ -208,6 +210,7 @@ export default function PreviewStage() {
             </button>
           </div>
         )}
+      </div>
       </div>
     </div>
   );

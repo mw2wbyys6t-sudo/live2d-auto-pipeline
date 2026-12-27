@@ -234,6 +234,8 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 			Version       string             `json:"version,omitempty"`
 			HasCamera     bool               `json:"has_camera,omitempty"`
 			HasModel      bool               `json:"has_model,omitempty"`
+			LandmarkCount *int               `json:"landmark_count,omitempty"`
+			BlendshapeSource string          `json:"blendshape_source,omitempty"`
 			CameraID      uint32             `json:"camera_id,omitempty"`
 			Width         uint32             `json:"width,omitempty"`
 			Height        uint32             `json:"height,omitempty"`
@@ -284,6 +286,10 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 				}
 				if msg.Live2DParams != nil {
 					frameData["live2d_params"] = msg.Live2DParams
+				}
+				if msg.LandmarkCount != nil {
+					frameData["landmark_count"] = *msg.LandmarkCount
+					frameData["blendshape_source"] = msg.BlendshapeSource
 				}
 				if msg.Blendshapes != nil {
 					frameData["blendshapes"] = msg.Blendshapes

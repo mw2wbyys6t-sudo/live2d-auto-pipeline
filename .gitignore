@@ -36,6 +36,7 @@ npm-debug.log*
 
 # Models & large files
 *.onnx
+*.onnx_data
 *.pth
 *.bin
 *.safetensors
@@ -224,3 +225,4 @@ web/.debug-tests/
 /training/evaluation/
 /training/checkpoints/
 /training/reports/
+/models/custom/layering/

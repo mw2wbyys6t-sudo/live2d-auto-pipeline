@@ -44,12 +44,16 @@ SOURCE_SEMANTIC_FG_GATED = "semantic_fg_gated_color"
 SOURCE_SEMANTIC_HSV_FALLBACK = "semantic_hsv_fallback"
 #: 用户自定义分割模型。
 SOURCE_CUSTOM = "custom_segmentation"
+SOURCE_PORTRAIT = "portrait_schp_hybrid"
+SOURCE_MANUAL = "manual_edit"
 
 #: 允许支撑 Live2D 左右独立绑定的来源。其余来源只能用于预览。
 _RIG_CAPABLE_SOURCES = frozenset({
     SOURCE_SEMANTIC,
     SOURCE_SEMANTIC_FG_GATED,
     SOURCE_CUSTOM,
+    SOURCE_PORTRAIT,
+    SOURCE_MANUAL,
 })
 
 #: ``detected`` 层置信度的噪声下限。颜色/几何拆分没有检测器打分，只有少数
@@ -91,6 +95,8 @@ SOURCE_NOTES: Dict[str, str] = {
     SOURCE_SEMANTIC_FG_GATED: "学习式前景剪影 + 颜色启发式部件拆分",
     SOURCE_SEMANTIC_HSV_FALLBACK: "纯颜色启发式兜底（未获得前景模型）",
     SOURCE_CUSTOM: "自定义分割模型",
+    SOURCE_PORTRAIT: "SCHP 大类分割 + 局部几何和颜色细拆",
+    SOURCE_MANUAL: "用户精修像素，语义与动态质量需要重新验收",
 }
 
 #: 分层器返回的 ``method`` -> manifest ``source``。
@@ -107,6 +113,8 @@ _METHOD_TO_SOURCE: Dict[str, str] = {
     "semantic_fg_gated_color": SOURCE_SEMANTIC_FG_GATED,
     "semantic_hsv_fallback": SOURCE_SEMANTIC_HSV_FALLBACK,
     "custom_segmentation": SOURCE_CUSTOM,
+    "portrait_schp_hybrid": SOURCE_PORTRAIT,
+    "manual_edit": SOURCE_MANUAL,
 }
 
 
@@ -341,6 +349,7 @@ ALIASES: Dict[str, Tuple[str, Optional[str]]] = {
     "legwear": ("sock", None),
     "footwear": ("boot", None),
     "irides": ("eye_iris", None),
+    "irides_center": ("eye_iris", None),
     "eyewhite": ("eye_white", None),
     "eyelash": ("eyelash", None),
     "ears": ("ear", None),
@@ -539,6 +548,9 @@ class LayerEntry:
     joint_id: Optional[str] = None
     spine_postprocess: Optional[Dict[str, Any]] = None
     rgb_padding: int = 0
+    masks: Optional[Dict[str, Any]] = None
+    segmentation_evidence: Optional[Dict[str, Any]] = None
+    rest_opacity: float = 1.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -571,6 +583,10 @@ class LayerEntry:
             "status": self.status,
             "provenance": self.provenance,
             "source_mask": self.source_mask,
+            "rest_opacity": self.rest_opacity,
+            "visible": self.rest_opacity > 0.0,
+            **({"masks":self.masks} if self.masks else {}),
+            **({"segmentation_evidence":self.segmentation_evidence} if self.segmentation_evidence else {}),
             "parent_group": self.parent_group or self.group,
             "joint_id": self.joint_id,
             **({"spine_postprocess": dict(self.spine_postprocess)}
@@ -811,6 +827,9 @@ def build_manifest(
                 status=status,
                 provenance=provenance,
                 source_mask=str(layer.get("source_mask") or raw),
+                masks=layer.get("masks"),
+                rest_opacity=float(layer.get("rest_opacity",1.0)),
+                segmentation_evidence=layer.get("segmentation_evidence"),
                 spine_postprocess=layer.get("spine_postprocess"),
                 rgb_padding=int(layer.get("rgb_padding", 0)),
                 parent_group=str(layer.get("parent_group") or spec["group"]),
@@ -832,6 +851,8 @@ def build_manifest(
         extra_warnings.append(
             "未找到可用的前景分割模型，已退化为纯颜色启发式，结果仅供预览"
         )
+    elif source == SOURCE_PORTRAIT:
+        extra_warnings.append("模型仅判断上级类别，细部使用关键点、几何和色彩规则。支持度反映大类重合度，精细边界需在动态预览中检查。")
     elif source == SOURCE_CUSTOM:
         extra_warnings.append("部件由用户自定义分割模型产出")
 
@@ -1021,6 +1042,7 @@ def build_manifest(
         )
     quality_ready = (
         rig_ready
+        and source != SOURCE_MANUAL
         and geometry_ready
         and not manual_required
         and not completion_evidence_missing
@@ -1076,8 +1098,15 @@ def write_manifest(output_dir: str, manifest: LayerManifest) -> str:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     path = out / MANIFEST_FILENAME
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(manifest.to_dict(), handle, ensure_ascii=False, indent=2)
+    data = manifest.to_dict()
+    from core.character.semantic_graph import build_graph, write_graph
+    graph = build_graph(data)
+    write_graph(out / "semantic_graph.json", graph)
+    data["semantic_graph"] = "semantic_graph.json"
+    temp = path.with_suffix(".json.tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2, allow_nan=False)
+    temp.replace(path)
     return str(path.resolve())
 
 

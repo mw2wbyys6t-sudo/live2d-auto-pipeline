@@ -61,8 +61,8 @@ export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, 
   const focusTimeline = () => window.dispatchEvent(new CustomEvent('pygmalion:focus-animation-editor'));
 
   return (
-    <div className={`flex h-full items-center gap-1 border-b border-black/[0.08] bg-ink-900/60 px-2 backdrop-blur ${className}`}>
-      {WORKSPACE_MODES.map((item) => {
+    <div className={`studio-tabs flex h-full items-center gap-1 overflow-x-auto border-b border-black/[0.08] bg-ink-900/60 px-2 backdrop-blur ${className}`}>
+      {WORKSPACE_MODES.map((item,index) => {
         const Icon = MODE_ICONS[item.id];
         const active = mode === item.id;
         return (
@@ -75,7 +75,7 @@ export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, 
               active ? 'bg-black/[0.06] text-haze-100 ring-1 ring-inset ring-mint-500/30' : 'text-haze-500 hover:bg-black/[0.04] hover:text-haze-200'
             }`}
           >
-            <Icon className="h-3.5 w-3.5" />
+            <span className="font-mono">{index+1}</span><Icon className="h-3.5 w-3.5" />
             {item.label}
           </button>
         );
@@ -156,6 +156,7 @@ export default function Toolbar({ mode, onSwitchMode, onOpenExport, onOpenRail, 
       <TBtn icon={PanelLeft} label="作品" onClick={onOpenRail} title="打开作品库" className="min-[1700px]:hidden" />
       <TBtn icon={PanelRight} label="面板" onClick={onToggleRight} title="显示/收起右侧 dock（窄屏可用）" className="xl:hidden" />
       <Div />
+      <Link className="btn-soft shrink-0 text-xs" href="/pet">桌宠</Link>
       <button onClick={onOpenExport} aria-haspopup="dialog" className="btn-mint flex shrink-0 items-center gap-1 px-2.5 py-1 text-[11px]">
         <Download className="h-3.5 w-3.5" /> 导出
       </button>

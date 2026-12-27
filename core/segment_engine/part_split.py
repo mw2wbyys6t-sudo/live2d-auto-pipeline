@@ -362,6 +362,13 @@ def split_limb_parts(
             continue
 
         sides = split_mask_sides(mask, midline)
+        if len(sides)==2:
+            # Return small detached ink/antialias regions to their own side.
+            remaining=np.asarray(mask,bool) & ~(sides["L"]|sides["R"])
+            if remaining.any():
+                left=np.arange(width)[None,:]>=midline
+                sides["L"] |= remaining & left
+                sides["R"] |= remaining & ~left
         if not sides:
             result[name] = mask
             warnings.append(SplitNote(
@@ -849,6 +856,14 @@ def split_garment_details(
             if band is None or not band.any() or remainder is None or not remainder.any():
                 continue
 
+            if base == "collar":
+                if not _is_coherent(band):
+                    continue
+                face = part_masks.get("face")
+                if face is not None and face.any():
+                    chin = np.percentile(np.where(face)[0], 95)
+                    if np.median(np.where(band)[0]) < chin:
+                        continue
             if base == "skirt_hem":
                 halves = split_mask_sides(band, midline, min_side_ratio=0.25)
                 if len(halves) == 2:
@@ -1282,10 +1297,67 @@ def split_limb_segments(
             continue
 
         pivot, contact_width = pivot_info
-        upper, lower, record = plan_elbow_overlap(
-            key, source, upper, lower, cut_y,
-            pivot=pivot, contact_width=contact_width,
-        )
+        # A rounded proximal cap overlaps the elbow even when a wide
+        # sleeve rolls. Only copy pixels within the original arm silhouette.
+        from core.segment_engine.joint_seam import evaluate_elbow
+        record = None
+        if contact_width >= 20:
+            # Search on the limb crop, then verify on the original canvas.
+            rows, cols = np.where(source)
+            y0, y1 = max(0,int(rows.min())-4), int(rows.max())+5
+            x0, x1 = max(0,int(cols.min())-4), int(cols.max())+5
+            roi = np.s_[y0:y1,x0:x1]
+            limb = source[roi]
+            y,x = np.ogrid[y0:y0+limb.shape[0], x0:x0+limb.shape[1]]
+            for shift in (0,-.05,.05,-.1,.1,-.15,.15,.19,-.19):
+                alt = int(round(cut_y+exposed_h*shift))
+                joint = elbow_pivot(source,alt)
+                if not joint:
+                    continue
+                center, width = joint
+                dist = (x-center[0])**2 + (y-center[1])**2
+                for fraction,reach in ((.24,.28),(.21,.22),(.16,.32),(.3,.35),(.17,.15)):
+                    radius = int(width*fraction)
+                    candidate = limb & ((y>=alt) | (dist <= radius**2))
+                    overlap = min(int(reach*width),max(1,int(.21*exposed_h)))
+                    extended = limb & (y<alt+overlap)
+                    local = (center[0]-x0,center[1]-y0)
+                    trial = evaluate_elbow(key, extended, candidate, local, limb, overlap_px=overlap)
+                    if trial["status"] != "passed":
+                        continue
+                    au, al = np.zeros_like(source), np.zeros_like(source)
+                    au[roi], al[roi] = extended, candidate
+                    if not (_is_coherent(au) and _is_coherent(al)):
+                        continue
+                    check = evaluate_elbow(key,au,al,center,source,overlap_px=overlap)
+                    if check["status"] == "passed":
+                        upper,lower,record,cut_y = au,al,check,alt
+                        break
+                if record is not None:
+                    break
+        if record is None:
+            upper, lower, record = plan_elbow_overlap(
+                key, source, upper, lower, cut_y,
+                pivot=pivot, contact_width=contact_width,
+            )
+        # Wide sleeves can put the nominal pivot on a flare. Try nearby
+        # coherent sections, retaining the same seven-angle seam criteria.
+        if record["status"] != "passed" and contact_width >= 20:
+            for shift in (-.10, .08, -.16, .14, -.05, .045, .065, .095, .115, -.125, -.185):
+                alt = int(round(cut_y + shift * exposed_h))
+                joint = elbow_pivot(source, alt)
+                if not joint:
+                    continue
+                au, al = source.copy(), source.copy()
+                au[alt:] = False
+                al[:alt] = False
+                minimum = max(ARM_SEGMENT_MIN_PX, int(source.sum()*ARM_SEGMENT_MIN_RATIO))
+                if min(au.sum(), al.sum()) < minimum or not (_is_coherent(au) and _is_coherent(al)):
+                    continue
+                au, al, check = plan_elbow_overlap(key, source, au, al, alt, pivot=joint[0], contact_width=joint[1])
+                if check["status"] == "passed":
+                    upper, lower, record, cut_y = au, al, check, alt
+                    break
         side = key.rsplit("_", 1)[-1]
         result[f"arm_upper_{side}"] = upper
         result[f"arm_lower_{side}"] = lower
@@ -1425,6 +1497,7 @@ def refine_part_masks(
     part_masks: Dict[str, np.ndarray],
     image_rgb: Optional[np.ndarray] = None,
     joint_records: Optional[Dict[str, Dict]] = None,
+    detail: str = "high",
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
     """对已分好的部件做几何细化：刘海分束 / 后侧发再分束 / 手臂分段 / 裙内层。
 
@@ -1435,16 +1508,19 @@ def refine_part_masks(
     传入 ``image_rgb`` 时还会做 P1 眼/口细节拆分（瞳孔/高光/睫毛、牙齿/舌头/
     上下唇）；不传时行为与原来完全一致，便于旧调用方与单测零改动。
     """
-    result, warnings = split_hair_bangs_strands(part_masks)
-    result, more = split_hair_side_strands(result)
-    warnings.extend(more)
+    result, warnings = dict(part_masks), []
+    if detail == "high":
+        result, warnings = split_hair_bangs_strands(result)
+        result, more = split_hair_side_strands(result)
+        warnings.extend(more)
     result, more = split_limb_segments(result, joint_records=joint_records)
     warnings.extend(more)
     result, more = split_leg_segments(result)
     warnings.extend(more)
-    result, more = split_skirt_inner(result)
-    warnings.extend(more)
-    if image_rgb is not None:
+    if detail == "high":
+        result, more = split_skirt_inner(result)
+        warnings.extend(more)
+    if image_rgb is not None and detail == "high":
         result, more = split_eye_details(result, image_rgb)
         warnings.extend(more)
         result, more = split_mouth_details(result, image_rgb)
@@ -1596,6 +1672,20 @@ def split_eye_details(
                     "eye_detail_low_evidence", iris_key))
                 continue
             pupil = base & (lum <= thr)
+            # A peripheral dark arc is often the iris rim. If Otsu includes
+            # it, retry with the darkest central connected component.
+            ys,xs=np.where(iris)
+            rx,ry=max(1,np.ptp(xs)/2),max(1,np.ptp(ys)/2)
+            cy,cx=np.median(ys),np.median(xs)
+            if rx>=4 and ry>=3 and max(rx/ry,ry/rx)<2.3:
+                yy,xx=np.ogrid[:iris.shape[0],:iris.shape[1]]
+                central=((xx-cx)/rx)**2+((yy-cy)/ry)**2 < .62
+                inner=base & central & (lum<=min(thr,float(np.percentile(lum[base],28))))
+                choices=[p for p in _component_parts(inner) if p[1]>=.08*base_area]
+                if choices:
+                    best=max(choices,key=lambda p:p[1])[0]
+                    if _is_coherent(base & ~best):
+                        pupil=best
             pr = float(pupil.sum()) / max(1, base_area)
             if PUPIL_RATIO_RANGE[0] <= pr <= PUPIL_RATIO_RANGE[1]:
                 result.pop(iris_key, None)

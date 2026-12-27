@@ -105,7 +105,7 @@ export type StylePreset =
   | 'pixel'
   | 'cyberpunk';
 
-export type SegmentationMethod = 'kmeans' | 'semantic';
+export type SegmentationMethod = 'kmeans' | 'semantic' | 'semantic_auto' | 'portrait' | 'portrait_basic' | 'portrait_standard';
 
 export interface GenerationRequest {
   prompt: string;
@@ -234,6 +234,7 @@ export interface LayerInfo {
   height: number;
   thumbnailUrl?: string;
   imageUrl?: string;
+  sourceSHA256?: string;
   bounds: LayerBounds;
   groupId?: string;
   groupPath?: string;

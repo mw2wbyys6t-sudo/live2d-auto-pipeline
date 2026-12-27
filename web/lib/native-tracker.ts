@@ -11,6 +11,8 @@ import { apiClient, getBackendWsUrl } from './api-client';
 
 /** 一帧原生面捕数据（tracking_frame 的 data 字段）。 */
 export interface NativeTrackingFrame {
+  landmark_count?: number;
+  blendshape_source?: string;
   fps?: number;
   timestamp?: number;
   /** Live2D Cubism 参数（ParamAngleX 等），可直接喂给播放器。 */

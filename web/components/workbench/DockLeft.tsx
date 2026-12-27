@@ -1,3 +1,4 @@
+import {useState} from 'react';
 import { Plus } from 'lucide-react';
 import { useWorkbench } from '../../lib/workbench-context';
 import { usePreviewRuntime } from '../../lib/preview-runtime';
@@ -28,6 +29,9 @@ export default function DockLeft({ mode, className = '' }: { mode: WorkspaceMode
   const { current, works } = useWorkbench();
   const rt = usePreviewRuntime();
   const checks = useDebugChecks();
+  const [search,filter]=useState('');
+  const [mesh,choose]=useState('');
+  const tree=mode==='modeling'?rt.playerRef.current?.listArtMeshes()??[]:[];
 
   return (
     <aside className={`flex-col overflow-y-auto border-r border-black/[0.08] bg-ink-900/45 text-xs ${className}`} aria-label="左侧面板">
@@ -62,7 +66,15 @@ export default function DockLeft({ mode, className = '' }: { mode: WorkspaceMode
 
       {mode === 'modeling' && (
         <Grp title="结构树">
-          {current?.model3Url ? (
+          {tree.length>0?<div className="space-y-1">
+            <input className="field" placeholder="搜索网格或变形器" value={search} onChange={e=>filter(e.target.value)}/>
+            <button className="btn-soft w-full" onClick={()=>{choose('');rt.playerRef.current?.inspectMesh('');rt.setBindingsOverlay(true)}}>全部变形器 · {tree.length} 个网格</button>
+            {tree.filter(t=>(t.owner+' '+t.id).toLowerCase().includes(search.toLowerCase())).map(t=>
+              <button key={t.id} title={t.owner} aria-pressed={mesh===t.id} className="block w-full rounded px-2 py-1 text-left text-xs"
+                onClick={()=>{choose(t.id);rt.setBindingsOverlay(true);rt.playerRef.current?.inspectMesh(t.id)}}>
+                ◇ {t.id} <small className="float-right">{t.count} 点</small>
+              </button>)}
+          </div>:current?.model3Url ? (
             <ul className="space-y-1 text-[11px]">
               <li className="truncate text-haze-200" title={current.name}>Model · {current.name || '未命名作品'}</li>
               {(current.models || []).map((model) => (

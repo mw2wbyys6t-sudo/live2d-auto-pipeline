@@ -46,15 +46,15 @@ pub fn blendshapes_to_live2d(
     p.insert("ParamMouthOpenY".into(), clamp(get("jawOpen"), 0.0, 1.0));
     let smile = (get("mouthSmileLeft") + get("mouthSmileRight")) * 0.5;
     let frown = (get("mouthFrownLeft") + get("mouthFrownRight")) * 0.5;
-    p.insert("ParamMouthForm".into(), clamp(0.5 + (smile - frown) * 0.5, -1.0, 1.0));
+    p.insert("ParamMouthForm".into(), clamp(smile - frown, -1.0, 1.0));
 
     // 眉毛
     let brow_up_l = get("browInnerUp") * 0.5 + get("browOuterUpLeft") * 0.5;
     let brow_up_r = get("browInnerUp") * 0.5 + get("browOuterUpRight") * 0.5;
     let brow_dn_l = get("browDownLeft");
     let brow_dn_r = get("browDownRight");
-    p.insert("ParamBrowLY".into(), clamp(0.5 + (brow_up_l - brow_dn_l) * 0.5, -1.0, 1.0));
-    p.insert("ParamBrowRY".into(), clamp(0.5 + (brow_up_r - brow_dn_r) * 0.5, -1.0, 1.0));
+    p.insert("ParamBrowLY".into(), clamp(brow_up_l - brow_dn_l, -1.0, 1.0));
+    p.insert("ParamBrowRY".into(), clamp(brow_up_r - brow_dn_r, -1.0, 1.0));
 
     // 脸颊
     p.insert("ParamCheek".into(), clamp(get("cheekPuff"), 0.0, 1.0));
@@ -125,6 +125,20 @@ pub fn apply_deadzone(params: &mut HashMap<String, f32>, threshold: f32) {
 mod tests {
     use super::*;
     use crate::protocol::HeadRotation;
+
+    #[test]
+    fn signed_expression_ranges_have_a_neutral_zero() {
+        let mut bs = HashMap::new();
+        let neutral = blendshapes_to_live2d(&bs, None);
+        for name in ["ParamMouthForm", "ParamBrowLY", "ParamBrowRY"] {
+            assert_eq!(neutral[name], 0.0);
+        }
+        bs.insert("mouthFrownLeft".into(), 1.0);
+        bs.insert("mouthFrownRight".into(), 1.0);
+        bs.insert("browDownLeft".into(), 1.0);
+        assert_eq!(blendshapes_to_live2d(&bs, None)["ParamMouthForm"], -1.0);
+        assert_eq!(blendshapes_to_live2d(&bs, None)["ParamBrowLY"], -1.0);
+    }
 
     /// Live2D 约定：AngleX=左右转(yaw)、AngleY=上下抬(-pitch)。
     /// 早期 X/Y 互换会让转头变成点头，这条断言锁住语义。

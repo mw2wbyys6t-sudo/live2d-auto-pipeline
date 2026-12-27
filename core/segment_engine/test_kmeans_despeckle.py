@@ -59,7 +59,7 @@ def test_layer_composite_is_bit_identical(tmp_path):
     arr[ys, xs, :3] = (250, 240, 60)      # 120 个黄色噪点
     image = Image.fromarray(arr, "RGBA")
 
-    result = KMeansLayerer(k_clusters=4).layer(image, output_dir=str(tmp_path))
+    result = KMeansLayerer(k_clusters=3).layer(image, output_dir=str(tmp_path))
     composite = np.zeros((h, w, 4), dtype=np.uint8)
     for layer in result["layers"]:
         pixels = np.asarray(Image.open(layer["path"]).convert("RGBA"))

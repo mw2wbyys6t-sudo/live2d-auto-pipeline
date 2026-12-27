@@ -178,6 +178,9 @@ class BoneHierarchy:
         "eye_highlight_r": "Eyeball_R",
         "eye_highlight_left": "Eyeball_L",
         "eye_highlight_right": "Eyeball_R",
+        # A single observed lens follows the shared gaze axes. No second
+        # eyeball or bilateral skin/eyelid layer is created for this tag.
+        "irides_center": "Eyeball_L",
         "face_detail": "Face",
         "eyewear": "Face",
         "ear": "Ear_L",
@@ -210,7 +213,8 @@ class BoneHierarchy:
         "tooth_top": "Mouth",
         "tooth_bottom": "Mouth",
         "tongue": "Mouth",
-        "mouth": "Mouth",
+        "mouth": "Mouth", "lip_upper": "Mouth", "lip_lower": "Mouth",
+        "teeth": "Mouth", "tongue": "Mouth",
         # ---- 脖子与躯干 ----
         "neck": "Neck",
         "neck_shadow": "Neck",
@@ -265,6 +269,10 @@ class BoneHierarchy:
         "eye_l": "Eye_L",
         "eyeball_left": "Eyeball_L",
         "eyeball_l": "Eyeball_L",
+        "eyelash_upper_l": "Eyelash_L",
+        "eyelash_lower_l": "Eyelash_L",
+        "eyelash_upper_r": "Eyelash_R",
+        "eyelash_lower_r": "Eyelash_R",
         "eyelash_left": "Eyelash_L",
         "eyelash_l": "Eyelash_L",
         "eye_right": "Eye_R",
@@ -319,8 +327,8 @@ class BoneHierarchy:
         "foot": ("Foot_L", "Foot_R"),
         "boot_cuff": ("Foot_L", "Foot_R"),
         "footwear": ("Foot_L", "Foot_R"),
-        "eyewhite": ("Eyeball_L", "Eyeball_R"),
-        "eye_white": ("Eyeball_L", "Eyeball_R"),
+        "eyewhite": ("Eye_L", "Eye_R"),
+        "eye_white": ("Eye_L", "Eye_R"),
         "irides": ("Eyeball_L", "Eyeball_R"),
         "iris": ("Eyeball_L", "Eyeball_R"),
         "eye_iris": ("Eyeball_L", "Eyeball_R"),
@@ -1293,7 +1301,7 @@ class DeformerHierarchy:
          "parameters": ["ParamBodyAngleX", "ParamBodyAngleY",
                         "ParamBodySway", "ParamBreath"],
          "targets": ["clothes_top", "clothes_inner", "clothes_outer",
-                     "waistband", "chest", "body"]},
+                     "waistband", "waist", "chest", "body", "brooch"]},
         # 导出阶段把 clothes_top 沿 neck 下缘 + 12px 重叠裁成一个窄片，登记为
         # clothes_top_neck 并挂进这条带；原 clothes_top 的下片仍留在 BodySway。
         # 单独挂整件上衣曾让肩线跟头、与手臂撕开 112.4px；横向渐隐方案因为
@@ -1362,14 +1370,14 @@ class DeformerHierarchy:
          "rows": 2, "cols": 3,
          "type": "warp", "profile": "mouth",
          "parameters": ["ParamMouthOpenY", "ParamMouthForm", "ParamMouthSize"],
-         "targets": ["mouth", "mouth_open", "mouth_close"]},
+         "targets": ["mouth", "mouth_open", "mouth_close", "lip_lower", "lip_upper"]},
         # 口内：与嘴线同源、但**张得更深**，所以在嘴唇下方露出一条腔体。
         # 若挂在 MouthOpen 下（同样的 2.5×），它会永远正好被嘴唇盖住——等于没做。
         {"name": "MouthCavity", "parent": "Mouth", "under": "HeadRig",
          "rows": 2, "cols": 2,
          "type": "warp", "profile": "mouth_cavity",
          "parameters": ["ParamMouthOpenY"],
-         "targets": ["mouth_cavity", "mouth_inner"]},
+         "targets": ["mouth_cavity", "mouth_inner", "teeth", "tongue"]},
         # 闭眼：眼球整体**向上收拢**进上睫毛线里（``eye`` profile 的轴心取眼睛
         # 轮廓上沿）。眼睛下面已经画好了「闭眼图」（脸层肤色 + 原画上睫毛，见
         # LayerComposer._synthesize_eyelid），收拢后露出来就是闭眼的样子。
@@ -1389,7 +1397,7 @@ class DeformerHierarchy:
          "rows": 4, "cols": 4,
          "type": "warp", "profile": "eye",
          "parameters": ["ParamEyeLOpen"],
-         "targets": ["eyewhite_left", "irides_left", "eyelash_left",
+         "targets": ["eyewhite_left", "irides_left", "irides_center", "eyelash_left",
                      "eyelash_L", "eyelash_upper_L", "eyelash_lower_L",
                      "eye_pupil_L", "eye_pupil_left",
                      "eye_highlight_L", "eye_highlight_left",
@@ -1819,6 +1827,11 @@ class DeformerHierarchy:
                 for norm, original in original_by_norm.items():
                     if norm in claimed:
                         continue
+                    # Never let a broad accessory keyword on one limb steal
+                    # the opposite side before its explicit targets are visited.
+                    suffix = str(spec["name"])[-2:].lower()
+                    if suffix in ("_l", "_r") and norm.lower().endswith(("_l","_r")) and not norm.lower().endswith(suffix):
+                        continue
                     if exclusions and matches_keywords(original, exclusions):
                         continue
                     if matches_keywords(original, keywords):
@@ -1884,6 +1897,19 @@ class DeformerHierarchy:
                         "available_sample": sorted(available_norm)[:6],
                     })
                     continue
+            # ``under`` 引用的是已创建的变形器，而不是骨骼名。轻量 PNG 导入或
+            # 局部图层集可能没有 BodySway 这一级。此时继续创建 HeadRotationZ
+            # 会把一个永远无法编译的父链交给 moc3，整份产物被错误标成不可部署。
+            # 省略这一级并留下原因，子网格仍可用自己的键形驱动。
+            under = str(spec.get("under") or "")
+            if under and under not in self._by_name:
+                rotation_skipped.append({
+                    "name": spec["name"],
+                    "reason": f"父变形器 {under} 未创建（对应部件缺失）",
+                    "targets": [under],
+                    "available_sample": sorted(available_norm)[:6],
+                })
+                continue
             targets = _matched_targets(spec)
             # 空成员的父级 rotation 靠 under 链起作用：它要转的那棵子树没建出来时，
             # 建它只会得到一个「有参数、拨了没画面」的滑块，直接不建并留痕。

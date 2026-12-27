@@ -191,6 +191,7 @@ struct App {
         Params bs;
         HeadRotation head;
         bool has_face = false;
+        int landmark_count = 0;
 
         auto faces = yunet.detect(frame.rgb.data(), frame.width, frame.height, 0.5f);
         if (!faces.empty()) {
@@ -200,6 +201,10 @@ struct App {
                 std::vector<Point3> pts;
                 float score = 0;
                 if (mesh.infer(frame.rgb.data(), frame.width, frame.height, f, pts, score, err)) {
+                    // Mesh coordinates use independent x/w and y/h conventions.
+                    // Measure distances and angles in a common unit (frame width).
+                    for (auto& p : pts) p.y *= hf / wf;
+                    landmark_count = (int)pts.size();
                     bs = compute_blendshapes_468(pts);
                     estimate_head_rotation_468(pts, head, pitch_neutral);
                     // 仅在接近正视时慢速收敛中性值，避免侧脸/仰头污染标定。
@@ -216,12 +221,9 @@ struct App {
                 }
             }
             if (!mesh_ok && f.has_kps) {
-                // YuNet 顺序 [右眼,左眼,鼻,右嘴角,左嘴角] → [左眼,右眼,鼻,左嘴角,右嘴角]
-                Point3 le{f.kps[1][0] / wf, f.kps[1][1] / hf, 0};
-                Point3 re{f.kps[0][0] / wf, f.kps[0][1] / hf, 0};
-                Point3 nose{f.kps[2][0] / wf, f.kps[2][1] / hf, 0};
-                Point3 lm{f.kps[4][0] / wf, f.kps[4][1] / hf, 0};
-                Point3 rm{f.kps[3][0] / wf, f.kps[3][1] / hf, 0};
+                landmark_count = 5;
+                auto point = [&](int i) { return Point3{f.kps[i][0], f.kps[i][1], 0}; };
+                Point3 le = point(1), re = point(0), nose = point(2), lm = point(4), rm = point(3);
                 bs = compute_blendshapes_5pt(le, re, nose, lm, rm);
                 head = estimate_head_rotation_5pt(le, re, nose, lm, rm);
                 has_face = true;
@@ -247,7 +249,9 @@ struct App {
             system_clock::now().time_since_epoch()).count();
 
         json j = json{{"type", "frame"}, {"live2d_params", params},
-                      {"fps", fps}, {"timestamp_ms", ts}};
+                      {"fps", fps}, {"timestamp_ms", ts}, {"has_face", has_face},
+                      {"landmark_count", landmark_count},
+                      {"blendshape_source", has_face ? "landmark_geometry_approximation" : "none"}};
         if (has_face) {
             j["blendshapes"] = bs;
             j["head_rotation"] = json{{"pitch", head.pitch}, {"yaw", head.yaw}, {"roll", head.roll}};
@@ -319,6 +323,8 @@ static int selftest(const wchar_t* path) {
             json lm = json::array();
             for (const auto& p : pts) lm.push_back(json::array({p.x, p.y, p.z}));
             j["landmarks"] = lm;
+            j["blendshape_source"] = "landmark_geometry_approximation";
+            for (auto& p : pts) p.y *= (float)h / w;
             Params bs = compute_blendshapes_468(pts);
             j["blendshapes"] = bs;
             HeadRotation hr;
@@ -358,7 +364,8 @@ int main() {
 
     emit(json{{"type", "ready"}, {"version", VERSION},
               {"has_camera", Camera::count_devices() > 0},
-              {"has_model", app.yunet.ok()}});
+              {"has_model", app.yunet.ok()}, {"has_mesh", app.mesh.ok()},
+              {"landmark_count", app.mesh.ok() ? app.mesh.num_landmarks() : (app.yunet.ok() ? 5 : 0)}});
 
     // stdin 命令线程
     std::mutex qmu;

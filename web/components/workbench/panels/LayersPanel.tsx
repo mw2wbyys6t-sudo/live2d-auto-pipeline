@@ -4,12 +4,14 @@ import { useWorkbench } from '../../../lib/workbench-context';
 import { LAYER_PRESETS as PRESETS } from '../../../lib/catalog';
 import ImageUploader from '../../ImageUploader';
 import LayerList from './LayerList';
+import { PRIVATE_FIXTURES_ENABLED } from '../../../lib/private-fixtures';
 
 /**
  * 自动分层面板（草稿 s04 右栏「自动分层/选中层属性/导出 PSD」）。
  * showList=false 时省略部件列表（左 dock 已用 LayerList 复用呈现）。
  */
 export default function LayersPanel({ showList = true }: { showList?: boolean }) {
+  const [sampleError,setSampleError]=useState('');
   const {
     current,
     sourceUpload,
@@ -41,27 +43,56 @@ export default function LayersPanel({ showList = true }: { showList?: boolean })
     <div className="space-y-5">
       <section className="space-y-2">
         <div className="section-label">分层来源</div>
+        {PRIVATE_FIXTURES_ENABLED && <button className="btn-soft w-full" disabled={busy} onClick={async()=>{
+          try{
+            const r=await fetch('/nova-source.png');
+            if(!r.ok)throw Error('示例立绘读取失败');
+            setSourceFile(new File([await r.blob()],'Nova.png',{type:'image/png'}));
+            setSampleError('');
+          }catch(e){setSampleError(String(e));}
+        }}>载入 Nova 原画 · 重新拆层</button>}
+        {sampleError&&<p role="alert">{sampleError}</p>}
         <ImageUploader
           value={sourceUpload?.url || current?.imageUrl || null}
           onChange={setSourceFile}
           useExternalPreview
           label="拖入或点击上传立绘（不选则用当前作品主图）"
         />
-        <div className="flex gap-1 rounded-xl border border-black/[0.07] bg-ink-950/50 p-1">
-          {(['semantic', 'kmeans'] as const).map((method) => (
+        <div className="grid grid-cols-2 gap-1 rounded-xl border border-black/[0.07] bg-ink-950/50 p-1">
+          {(['semantic_auto', 'portrait', 'semantic', 'kmeans'] as const).map((method) => (
             <button
               key={method}
               onClick={() => setSegmentationMethod(method)}
               className={`flex-1 rounded-lg py-1.5 text-xs transition-colors ${
-                segmentation.method === method
+                segmentation.method === method || (method === 'portrait' && segmentation.method.startsWith('portrait_'))
                   ? 'bg-sakura-500/15 text-sakura-600 ring-1 ring-inset ring-sakura-500/30'
                   : 'text-haze-400 hover:bg-black/[0.04] hover:text-haze-200'
               }`}
             >
-              {method === 'semantic' ? '语义分层' : 'K-means 快速'}
+              {method === 'semantic_auto' ? 'AI 自动分层' : method === 'portrait' ? '人像精拆' : method === 'semantic' ? '自定义模型' : '颜色聚类'}
             </button>
           ))}
         </div>
+        {segmentation.method === 'semantic_auto' && <p className="text-[11px] leading-relaxed text-haze-400">使用本地前景模型、人像解析及部件细分生成候选图层。隐藏区域的补画与复杂发束需要逐项检查，可用 AI 选区继续精修。</p>}
+        {segmentation.method.startsWith('portrait') && (
+          <fieldset className="space-y-1.5" disabled={busy}>
+            <legend className="text-[11px] text-haze-300">拆分精度</legend>
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-ink-950/60 p-1">
+              {([['portrait_basic', '基础'], ['portrait_standard', '标准建模'], ['portrait', '高精度']] as const).map(([value, label]) => (
+                <button type="button" key={value} aria-pressed={segmentation.method === value}
+                  onClick={() => setSegmentationMethod(value)}
+                  className="rounded-md py-1.5 text-xs text-haze-300 transition-colors hover:bg-white/5 aria-pressed:bg-violet-400/25 aria-pressed:text-violet-200">
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] leading-relaxed text-haze-400">
+              {segmentation.method === 'portrait_basic' ? '保留左右眼及四肢整体，适合快速核对轮廓。'
+                : segmentation.method === 'portrait_standard' ? '拆分眼球、前后发和四肢关节，检查弯曲接缝。'
+                : '按可见结构细分瞳孔、高光、唇线、发束、衣领和袖口。'}
+            </p>
+          </fieldset>
+        )}
         <button onClick={() => void runSegmentation()} disabled={!canSegment || busy} className="btn-primary w-full py-2">
           {segmentation.running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Scissors className="h-4 w-4" />}
           {segmentation.running ? '正在分层…' : sourceUpload ? '对上传图片分层' : '重新分层当前立绘'}
@@ -146,12 +177,16 @@ export default function LayersPanel({ showList = true }: { showList?: boolean })
             </span>
           </div>
           <p className="text-haze-600">
+            {segmentation.manifest.parser && <span className="block">
+              {segmentation.manifest.parser==='schp-lip-20-int8'?'SCHP · 20 类人体解析':'规则分层'} · 修正 {segmentation.manifest.refinedPixels} 像素
+              <br/>LaMa 补画 {segmentation.manifest.learnedFills??0} 层
+            </span>}
             来源 {segmentation.manifest.source || '—'}
             {segmentation.manifest.qualityReady !== undefined && (
               <>
                 {' · '}
                 <span className={segmentation.manifest.qualityReady ? 'text-mint-600' : 'text-amber-600'}>
-                  质量门：{segmentation.manifest.qualityReady ? '通过' : (segmentation.manifest.geometryStatus || '待复核')}
+                  质量门：{segmentation.manifest.qualityReady ? '通过' : '待复核'} · 几何检查 {segmentation.manifest.geometryStatus || '待复核'}
                 </span>
               </>
             )}

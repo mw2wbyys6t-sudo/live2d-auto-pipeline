@@ -1,0 +1,80 @@
+from pathlib import Path
+
+import pytest
+
+from scripts.release_policy import audit_release, digest, validate_relative, write_inventory
+from scripts import release_policy
+
+
+def write(root, relative, data=b"ok"):
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_only_explicit_approved_models_are_allowed(tmp_path):
+    good = write(tmp_path, "models/parser.onnx")
+    expected = {"parser.onnx": digest(good)}
+    assert audit_release(tmp_path, model_hashes=expected)["models"] == ["parser.onnx"]
+    write(tmp_path, "models/unapproved/model.onnx")
+    with pytest.raises(ValueError, match="unapproved model"):
+        audit_release(tmp_path, model_hashes=expected)
+
+
+@pytest.mark.parametrize("group", [release_policy.ANIME_HEAD_RESOURCE_HASHES,
+                                   release_policy.FACE_MESH_RESOURCE_HASHES,
+                                   release_policy.SD15_RESOURCE_HASHES])
+def test_optional_groups_require_licenses_and_complete_payloads(tmp_path, group, monkeypatch):
+    for name in group:
+        if "license" in name.lower():
+            continue
+        path = write(tmp_path, "models/" + name)
+        monkeypatch.setitem(release_policy.OPTIONAL_MODEL_HASHES, name, digest(path))
+    with pytest.raises(ValueError, match="incomplete optional model bundle"):
+        audit_release(tmp_path, model_hashes={})
+    for name in group:
+        if "license" in name.lower():
+            path = write(tmp_path, "models/" + name)
+            monkeypatch.setitem(release_policy.OPTIONAL_MODEL_HASHES, name, digest(path))
+    assert audit_release(tmp_path, model_hashes={})["models"] == sorted(group)
+
+
+def test_hash_mismatch_and_missing_resources_fail(tmp_path):
+    write(tmp_path, "models/parser.onnx")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        audit_release(tmp_path, model_hashes={"parser.onnx": "0" * 64})
+    with pytest.raises(ValueError, match="missing runtime"):
+        audit_release(tmp_path, model_hashes={"absent.onnx": "0" * 64})
+
+
+@pytest.mark.parametrize("name", ["app/core/logs/old.log", "app/core/test_private.py",
+                                 "app/core/data.pt", "historical.png"])
+def test_development_assets_fail_without_deleting_them(tmp_path, name):
+    path = write(tmp_path, name)
+    with pytest.raises(ValueError):
+        audit_release(tmp_path, model_hashes={})
+    assert path.exists()
+
+
+@pytest.mark.parametrize("value", ["../a", "a/../b", "/abs", "C:/private", "a\\b", "a//b"])
+def test_unsafe_inventory_paths_fail(value):
+    with pytest.raises(ValueError):
+        validate_relative(value)
+
+
+def test_inventory_is_content_addressed_and_excludes_itself(tmp_path):
+    write(tmp_path, "app/core/module.py", b"# ordinary source\n")
+    first = write_inventory(tmp_path, model_hashes={})
+    second = audit_release(tmp_path, model_hashes={})
+    assert first == second
+    assert first["file_count"] == 1
+    assert (tmp_path / "release-manifest.json").is_file()
+
+
+@pytest.mark.parametrize("text", [b"path = 'C:/Users/Example/picture.png'",
+                                  b"key = 'sk-" + b"A" * 30 + b"'"])
+def test_own_source_is_scanned_for_workstation_paths_and_credentials(tmp_path, text):
+    write(tmp_path, "app/core/settings.py", text)
+    with pytest.raises(ValueError):
+        audit_release(tmp_path, model_hashes={})

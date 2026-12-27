@@ -50,10 +50,11 @@ def test_layer_writes_pngs_from_uint8_pixels(tmp_path):
     arr = np.zeros((96, 64, 4), dtype=np.uint8)
     arr[:48, :, :3] = (220, 40, 40)
     arr[48:, :, :3] = (40, 80, 220)
+    arr[44:52, :, :3] = (110, 150, 60)
     arr[..., 3] = 255
     image = Image.fromarray(arr, "RGBA")
 
-    result = KMeansLayerer(k_clusters=3).layer(image, output_dir=str(tmp_path))
+    result = KMeansLayerer(k_clusters=2).layer(image, output_dir=str(tmp_path))
     assert result["layer_count"] >= 2
     for layer in result["layers"]:
         assert layer["pixel_count"] > 0

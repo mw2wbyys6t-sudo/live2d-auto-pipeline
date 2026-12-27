@@ -278,6 +278,14 @@ class CubismModelSession:
             raise RuntimeError('No native model loaded')
         self._model.UpdateMotion(float(delta_seconds))
 
+    def set_scale(self, value: float):
+        """Frame the native viewport without modifying the rig or its motion."""
+        if self._model is None:
+            raise RuntimeError('No native model loaded')
+        if not math.isfinite(value) or not 0 < value <= 4:
+            raise ValueError('Invalid viewport scale')
+        self._model.SetScale(float(value))
+
     def update_physics(self, delta_seconds: float):
         if self._model is None:
             raise RuntimeError('No native model loaded')

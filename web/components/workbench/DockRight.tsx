@@ -1,3 +1,4 @@
+import {ImageCheck,RigCheck} from './Checks';
 import { Loader2 } from 'lucide-react';
 import { useWorkbench } from '../../lib/workbench-context';
 import { usePreviewRuntime } from '../../lib/preview-runtime';
@@ -20,7 +21,7 @@ function Grp({ id, title, meta, children }: { id?: string; title: string; meta?:
   );
 }
 
-const DisabledNote = () => <p className="mt-1 text-[10px] leading-relaxed text-haze-600">该分组为草稿排版占位，功能未接入，置灰不可点。</p>;
+
 
 interface DockRightProps {
   mode: WorkspaceMode;
@@ -71,11 +72,7 @@ export default function DockRight({ mode, viewMode, onOpenExport, className = ''
           </Grp>
           {pro && (
             <Grp title="质量检测">
-              <p className="text-[10px] leading-relaxed text-haze-600">
-                自动质量检测未接入：不会替你判定构图、手部或面部瑕疵，请人工查看左栏立绘与候选图。
-              </p>
-              <button disabled className="btn-ghost mt-1.5 w-full cursor-not-allowed py-1.5 opacity-50" title="未实现：质量检测未接入">运行检测</button>
-              <DisabledNote />
+              <ImageCheck key={current?.imageUrl} url={current?.imageUrl}/>
             </Grp>
           )}
         </>
@@ -83,7 +80,7 @@ export default function DockRight({ mode, viewMode, onOpenExport, className = ''
 
       {mode === 'layers' && (
         <>
-          <Grp id="dockgroup-autolayer" title="自动分层" meta="引擎：统一分层模型（自研）">
+          <Grp id="dockgroup-autolayer" title="自动分层" >
             <LayersPanel showList={false} />
             {layers.length > 0 && <p className="mt-1.5 text-[10px] tabular-nums text-haze-500">结果：{layers.length} 个部件（真实数量）</p>}
           </Grp>
@@ -100,7 +97,7 @@ export default function DockRight({ mode, viewMode, onOpenExport, className = ''
                 <p className="mt-1.5 text-[10px] leading-relaxed text-haze-600">使用蒙版加减选拆分为新层、向下合并相邻层、重命名或颜色修补。</p>
               </Grp>
               <Grp title="遮挡补全">
-                <p className="text-[10px] leading-relaxed text-haze-600">语义分层自动执行经典补全（Telea / Laplace）并记录 boundary_rgb_mae；学习式权重推理（pix2gestalt）暂未接入。</p>
+                <p className="text-[10px] leading-relaxed text-haze-600">内置精拆结合 SCHP 部件解析与 LaMa 局部补画。小面积遮挡或模型不可用时采用经典修复。具体方式记录在图层清单。</p>
               </Grp>
             </>
           )}
@@ -137,8 +134,9 @@ export default function DockRight({ mode, viewMode, onOpenExport, className = ''
                 <p className="mt-1.5 text-[10px] leading-relaxed text-haze-600">可编辑网格顶点、变形器层级与关键形状并重编译 .moc3。</p>
               </Grp>
               <Grp title="检查">
+                <RigCheck key={rt.modelUrl}/>
                 <p className="text-[10px] leading-relaxed text-haze-600">
-                  逐层结构检查未接入自动化：请在预览里手动验证变形、穿帮与物理摆动，未验证项不视为通过。
+                  九方向试姿 · 穿帮和摆动仍需目测。
                 </p>
               </Grp>
             </>

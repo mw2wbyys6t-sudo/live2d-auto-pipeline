@@ -271,8 +271,10 @@ def eye_track_keyforms(mesh: Dict[str, Any], vertices: List[List[float]],
 
     xs = [float(v[0]) for v in vertices]
     ys = [float(v[1]) for v in vertices]
-    amp_x = (max(xs) - min(xs)) * EYE_TRACK_AMPLITUDE
-    amp_y = (max(ys) - min(ys)) * EYE_TRACK_AMPLITUDE
+    span_x, span_y = (mesh.get("eye_track_spans") or {}).get(
+        hits[0], (max(xs) - min(xs), max(ys) - min(ys)))
+    amp_x = span_x * EYE_TRACK_AMPLITUDE
+    amp_y = span_y * EYE_TRACK_AMPLITUDE
 
     keys = [tuple(_key_times(parameters_by_id[pid])) for pid in EYE_TRACK_AXES]
     axes = tuple((pid, values) for pid, values in zip(EYE_TRACK_AXES, keys))
@@ -1601,6 +1603,131 @@ def _opacity_keyforms(name: str,
     return tuple(resolved), tuple(shapes)
 
 
+def _head_guard_members(members, entries, members_by_name, parents, head):
+    """Test the parent field on child geometry after eyelid compression too."""
+    samples = list(members)
+    for child in entries:
+        name = child.get("name")
+        profile = child.get("profile")
+        if profile not in {"eye","mouth"} or parents.get(name) != head:
+            continue
+        group = members_by_name.get(name)
+        if not group:
+            continue
+        bounds = _rest_rect(group)
+        for m in group:
+            if profile == "mouth":
+                for form in (-1.,-.7,.7,1.):
+                    for size in (-1.,0.,1.):
+                        for openness in (0.,1.):
+                            v = _mouth_deform(m.vertices, None, bounds,
+                                {"open":openness, "form":form, "size":size}, {})
+                            samples.append(replace(m,vertices=v))
+                continue
+            for openness in (0., .08, .24, .5):
+                closed = _eye_deform(m.vertices, None, bounds, {"open": openness-1.}, {})
+                samples.append(replace(m, vertices=closed))
+    return samples
+
+
+def _guard_warp_keys(grids, base, n_cols, n_rows, members, minimum=.14):
+    """Project unsafe warp keys onto signed-area constraints of the actual ArtMeshes.
+
+    Use the same two triangles per cell as the player. A correction touches only
+    lattice handles supporting offending faces. Preserve fixed handles (seams).
+    The conservative line search is a fallback for very narrow transition bands.
+    """
+    import numpy as np
+
+    if not members or len(grids) < 2:
+        return grids
+    tri = [np.asarray(m.vertices, dtype=np.float64)[np.asarray(m.triangles, dtype=np.intp)]
+           for m in members if len(m.triangles)]
+    if not tri:
+        return grids
+    points = np.concatenate(tri)
+    base = np.asarray(base, dtype=np.float64)
+    span = base[-1] - base[0]
+    if np.any(span < 1e-6):
+        return grids
+
+    def area(v):
+        u, w = v[..., 1, :] - v[..., 0, :], v[..., 2, :] - v[..., 0, :]
+        return u[..., 0] * w[..., 1] - u[..., 1] * w[..., 0]
+
+    valid = np.abs(area(points)) > 1e-6
+    points = points[valid]
+    if not len(points):
+        return grids
+    cells = np.array([n_cols - 1, n_rows - 1])
+    uv = (points - base[0]) * cells / span
+    # These members are inside their own enclosing box at rest.
+    inside = np.all((uv >= -1e-5) & (uv <= cells + 1e-5), axis=(1, 2))
+    points, uv = points[inside], uv[inside]
+    if not len(points):
+        return grids
+    cell = np.minimum(cells-1, np.maximum(0, np.floor(uv).astype(np.intp)))
+    x, y = (uv-cell).transpose(2, 0, 1)
+    first = cell[..., 1] * n_cols + cell[..., 0]
+    far = x+y >= 1.0
+    ids = np.stack([first + np.where(far, n_cols+1, 0), first+1, first+n_cols], -1)
+    weights = np.stack([np.abs(1-x-y), np.where(far, 1-y, x), np.where(far, 1-x, y)], -1)
+    ref = area(points)
+
+    def sample(displacement):
+        return points + (displacement[ids] * weights[..., None]).sum(axis=2)
+
+    def unsafe(ratios):
+        return (ratios < minimum) | (ratios > 3.65)
+
+    # All poses in a key share handles. Work on local support before attenuating.
+    result = []
+    for grid in grids:
+        delta = np.asarray(grid.points, dtype=np.float64) - base
+        if not delta.any():
+            result.append(grid)
+            continue
+        active = np.linalg.norm(delta, axis=1) > 1e-6
+        moved = sample(delta)
+        ratio = area(moved) / ref
+        if not unsafe(ratio).any():
+            result.append(grid)
+            continue
+        for _ in range(12):
+            bad = np.where(unsafe(ratio))[0]
+            if not len(bad):
+                break
+            # Project the worst face first. Its signed-area gradient w.r.t. the
+            # grid is the barycentric sum of its three vertex gradients.
+            i = bad[np.argmax(np.maximum(minimum-ratio[bad], ratio[bad]-3.65))]
+            a, b, c = moved[i]
+            diff = np.array([b-c, c-a, a-b])
+            grad = np.stack([diff[:, 1], -diff[:, 0]], axis=1) / ref[i]
+            dg = np.zeros_like(delta)
+            np.add.at(dg, ids[i].reshape(-1),
+                      (grad[:, None, :] * weights[i, ..., None]).reshape(-1, 2))
+            dg[~active] = 0
+            norm2 = float(np.sum(dg*dg))
+            if norm2 < 1e-12:
+                break
+            change = (np.clip(ratio[i], minimum+.12, 3.45) - ratio[i]) * dg / norm2
+            delta += change * min(1.0, 3.0/max(1e-9, float(np.max(np.abs(change)))))
+            moved = sample(delta)
+            ratio = area(moved) / ref
+        if unsafe(ratio).any():
+            lo, hi = 0.0, 1.0
+            dm = moved - points
+            for _ in range(12):
+                mid = (hi+lo)/2
+                if unsafe(area(points + dm*mid) / ref).any():
+                    hi = mid
+                else:
+                    lo = mid
+            delta *= lo
+        result.append(DeformerGrid(grid.key_value, (base+delta).tolist()))
+    return result
+
+
 def _profile_grids(profile: str,
                    param_ids: Sequence[str],
                    rect: tuple,
@@ -2090,6 +2217,14 @@ def build_deformers(specs: List[MeshSpec],
                 axes, grids = _profile_grids(
                     profile, param_ids, rect, n_cols, n_rows, mesh_rect,
                     parameters_by_id or {}, options)
+                if grids and profile in {"neck_band", "skirt_sway", "hair_sway", "head", "head_xy", "torso", "lift", "lift_lean", "elbow_bend", "mouth_cavity", "mouth"}:
+                    guards = members
+                    if profile in {"head", "head_xy"}:
+                        guards = _head_guard_members(covering, entries, members_by_name,
+                                                      parents, name)
+                    grids = _guard_warp_keys(grids, _lattice(rect, n_cols, n_rows),
+                                             n_cols, n_rows, guards,
+                                             minimum=.38 if profile=="neck_band" else .14)
                 if not grids:
                     missing = [pid for pid in param_ids
                                if pid not in (parameters_by_id or {})]
@@ -2309,7 +2444,8 @@ def _clip_mesh(mesh: Dict[str, Any],
     index_of: Dict[Any, int] = {}
 
     def add(point) -> int:
-        key = point[0]
+        # A source vertex on a cut and an intersection can have identical geometry.
+        key = tuple(round(float(x), 6) for x in point[1])
         existing = index_of.get(key)
         if existing is not None:
             return existing
@@ -2338,10 +2474,21 @@ def _clip_mesh(mesh: Dict[str, Any],
         for i in range(1, len(polygon) - 1):
             b, c = add(polygon[i]), add(polygon[i + 1])
             if len({first, b, c}) == 3:
-                triangles.append([first, b, c])
+                ax, ay = out_v[first]
+                bx, by = out_v[b]
+                cx, cy = out_v[c]
+                if abs((bx-ax)*(cy-ay)-(by-ay)*(cx-ax)) > 1e-4:
+                    triangles.append([first, b, c])
     if not triangles:
         return None
 
+    used = sorted({i for t in triangles for i in t})
+    if len(used) != len(out_v):
+        remap = {old: i for i, old in enumerate(used)}
+        out_v = [out_v[i] for i in used]
+        out_normals = [out_normals[i] for i in used]
+        out_weights = [out_weights[i] for i in used]
+        triangles = [[remap[i] for i in t] for t in triangles]
     result: Dict[str, Any] = {
         "vertices": out_v,
         "vertices_norm": (out_normals if normals is not None
@@ -2584,6 +2731,54 @@ def _strip_elbow_duplicate_axes(
     )
 
 
+def _add_projection(specs, deformers, params_by_id):
+    """Project a foreshortened limb, translating its distal joint as a rigid unit.
+
+    A linear keyform shortens only the bone direction.  The lower segment's
+    rotation remains centred on its own joint and the whole subtree follows
+    the translated joint.  Reject incomplete chains and hand-authored keyforms.
+    """
+    by_id = {d.deformer_id:d for d in deformers}
+    for side in ("L","R"):
+        for part, layer, distal, fraction in (
+                ("Leg","thigh","LegLowerRotation",.76),
+                ("Arm","arm_upper","ForearmRotation",.48)):
+            pid = f"Param{part}{side}Depth"
+            upper = by_id.get(f"{part}Rotation_{side}")
+            lower = by_id.get(f"{distal}_{side}")
+            parent = lower.parent_deformer_id if lower else ""
+            if (pid not in params_by_id or not isinstance(upper,RotationDeformerSpec)
+                    or not isinstance(lower,RotationDeformerSpec)
+                    or parent not in (upper.deformer_id, f"ShoulderLift_{side}")):
+                continue
+            index = next((i for i,m in enumerate(specs) if m.mesh_id == f"{layer}_{side}"
+                          and m.deformer_id == parent and not m.keyform_shapes), None)
+            if index is None:
+                continue
+            sx,sy = upper.keyforms[0].origin
+            ex,ey = lower.keyforms[0].origin
+            dx,dy = ex-sx, ey-sy
+            norm2 = dx*dx+dy*dy
+            if norm2 < 25:
+                continue
+            mesh = specs[index]
+            shape = []
+            for x,y in mesh.vertices:
+                t = ((x-sx)*dx + (y-sy)*dy)/norm2
+                shape.append([x-fraction*dx*t,y-fraction*dy*t])
+            specs[index] = replace(mesh, keyform_parameter_id=pid, keyform_shapes=[
+                KeyformShape(key_value=0.,vertices=mesh.vertices),
+                KeyformShape(key_value=1.,vertices=shape)])
+            span = max(norm2**.5*4,100.)
+            base = _lattice((ex-span,ey-span,ex+span,ey+span),2,2)
+            offset = [[x-fraction*dx,y-fraction*dy] for x,y in base]
+            name = f"{part}Depth_{side}"
+            deformers[deformers.index(lower)] = replace(lower,parent_deformer_id=name)
+            deformers.append(WarpDeformerSpec(deformer_id=name,rows=1,cols=1,
+                parameter_id=pid,grids=[DeformerGrid(0.,base),DeformerGrid(1.,offset)],
+                parent_deformer_id=parent))
+
+
 def build_rig_spec(
     builder_result: Dict[str, Any],
     atlas_uvs: Dict[str, Dict[str, float]],
@@ -2628,9 +2823,9 @@ def build_rig_spec(
     try:
         from core.segment_engine.composer import LayerComposer
 
-        _order_index = {
-            part: idx for idx, part in enumerate(LayerComposer.STANDARD_LAYER_ORDER)
-        }
+        explicit_order = builder_result.get("layer_order")
+        _order_index = {part: idx for idx, part in enumerate(
+            explicit_order if explicit_order is not None else LayerComposer.STANDARD_LAYER_ORDER)}
 
         def _mesh_order_key(item):
             name = item[0]
@@ -2646,6 +2841,18 @@ def build_rig_spec(
     except Exception:
         pass
 
+    eye_track_spans = {}
+    for source_name, source_mesh in meshes.items():
+        if not source_name.lower().startswith(("irides", "iris", "eye_iris")):
+            continue
+        coords = source_mesh.get("vertices")
+        if coords is None or not len(coords):
+            continue
+        for owner in (source_mesh.get("weights") or {}).get("bone_names", []):
+            if owner in ("Eyeball_L", "Eyeball_R"):
+                eye_track_spans[owner] = tuple(
+                    max(float(v[j]) for v in coords)-min(float(v[j]) for v in coords)
+                    for j in (0, 1))
     for order, (name, mesh) in enumerate(meshes.items()):
         width = float(mesh.get("width") or 0)
         height = float(mesh.get("height") or 0)
@@ -2703,7 +2910,8 @@ def build_rig_spec(
             continue
 
         if MESH_KEYFORMS_ENABLED:
-            eye_axes, eye_shapes = eye_track_keyforms(mesh, vertices, params_by_id)
+            eye_axes, eye_shapes = eye_track_keyforms(
+                dict(mesh, eye_track_spans=eye_track_spans), vertices, params_by_id)
             if name not in body_rot_covered:
                 eye_axes, eye_shapes = with_body_follow(
                     eye_axes, eye_shapes, vertices, params_by_id,
@@ -2858,6 +3066,33 @@ def build_rig_spec(
             name for name in keyformed
             if any(mesh.mesh_id == name and mesh.keyform_shapes for mesh in specs)
         ]
+    # Keep the original skeletal influence table alongside Cubism keyforms.
+    # A split piece has interpolated weights and its own topology.
+    for i, item in enumerate(specs):
+        weights = meshes.get(item.mesh_id, {}).get("weights") or {}
+        if weights.get("bone_names") and len(weights.get("weights", [])) == len(item.vertices):
+            specs[i] = replace(item, skinning=weights)
+    _add_projection(specs, deformer_specs, params_by_id)
+    # Full-body motion needs a common translation. A pure translation warp
+    # preserves the arm/leg rotations and can be edited as two standard axes.
+    controls = {d.deformer_id for d in deformer_specs if d.is_keyformed}
+    if ({"BodyRotationZ", "LegRotation_L", "LegRotation_R",
+            "LegLowerRotation_L", "LegLowerRotation_R"} <= controls
+            and {"ParamMoveX", "ParamMoveY"} <= set(params_by_id)
+            and "RootTravel" not in controls):
+        span = max(height, width)
+        rect = (width*.5-span, height*.5-span, width*.5+span, height*.5+span)
+        base = _lattice(rect, 2, 2)
+        axes = (("ParamMoveX", (-1., 0., 1.)), ("ParamMoveY", (-1., 0., 1.)))
+        travel = []
+        for i, (ix, iy) in enumerate(_band_indices([3, 3])):
+            dx, dy = (ix-1)*height*.25, (iy-1)*height*.25
+            travel.append(DeformerGrid(float(i), [[x+dx, y+dy] for x,y in base]))
+        deformer_specs = [replace(d, parent_deformer_id="RootTravel")
+                          if not d.parent_deformer_id else d for d in deformer_specs]
+        specs = [m if m.deformer_id else replace(m,deformer_id="RootTravel") for m in specs]
+        deformer_specs.append(WarpDeformerSpec(deformer_id="RootTravel", rows=1, cols=1,
+                                               axes=axes, grids=travel))
     warps = [d for d in deformer_specs if isinstance(d, WarpDeformerSpec)]
     rotations = [d for d in deformer_specs if isinstance(d, RotationDeformerSpec)]
     if deformer_specs:
@@ -2870,6 +3105,7 @@ def build_rig_spec(
     if static:
         log.info(f"rotation 变形器为静态姿态（条目里没有参数绑定）：{static}")
 
+    specs = _attach_eye_clipping(specs)
     return RigSpec(
         meshes=specs,
         parameters=params,
@@ -2880,6 +3116,24 @@ def build_rig_spec(
         uncompiled_deformers=uncompiled,
         static_deformers=static,
     )
+
+
+def _attach_eye_clipping(meshes):
+    """Use the completed sclera aperture to constrain each moving eye detail."""
+    ids = {mesh.mesh_id for mesh in meshes}
+    sources = {}
+    for side, aliases in (("left", ("left", "L")), ("right", ("right", "R"))):
+        candidates = [f"{base}_{suffix}" for base in ("eyewhite", "eye_white") for suffix in aliases]
+        sources[side] = next((name for name in candidates if name in ids), None)
+    result = []
+    for mesh in meshes:
+        name = mesh.mesh_id
+        side = "left" if name.endswith(("_left", "_L")) else "right" if name.endswith(("_right", "_R")) else None
+        if (side and sources[side] and not mesh.masks and
+                name.startswith(("irides_", "iris_", "eye_iris_", "eye_pupil_", "eye_highlight_"))):
+            mesh = replace(mesh, masks=(sources[side],))
+        result.append(mesh)
+    return result
 
 
 def _references(manifest: Path) -> dict:

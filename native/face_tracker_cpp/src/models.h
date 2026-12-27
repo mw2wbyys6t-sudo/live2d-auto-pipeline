@@ -36,7 +36,8 @@ private:
 class FaceMesh {
 public:
     bool load(const std::wstring& path, std::string& err);
-    bool ok() const { return sess_.ok(); }
+    bool ok() const { return sess_.ok() && size_ > 0 && size_ <= 1024 &&
+                             lm_out_ >= 0 && score_out_ >= 0 && num_landmarks_ >= 468; }
     int num_landmarks() const { return num_landmarks_; }
 
     // 对检测框做 ROI 裁剪 + 推理，输出归一化 (x/w, y/h, z/w) 关键点。

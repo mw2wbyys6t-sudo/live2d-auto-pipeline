@@ -51,6 +51,11 @@ class WebGateTests(unittest.TestCase):
     def test_complete_export(self):
         self.check()
 
+    def test_private_character_fixtures_are_rejected(self):
+        self.write('web/out/nova/character.png', 'private fixture')
+        with self.assertRaisesRegex(ValueError, 'Private development fixtures'):
+            gate.validate_export(self.root)
+
     def test_missing_required_pages(self):
         for name in ("help.html", "voice.html", "pet.html", "characters/[id].html"):
             with self.subTest(name=name):

@@ -1,13 +1,7 @@
 package services
 
-// 自研统一分层模型硬阻断回归测试。
-//
-// 依据：用户 2026-12-13 定夺 —— 自动分层（method != "kmeans"）缺权重 / 未登记 /
-// 推理失败时必须直接报错，不再静默回退内置 SemanticSegmenter；kmeans 属于
-// 另一用户可选功能，行为保持不变。本文件钉死：
-//  1. bridgeSegmentScript 常量脚本里硬阻断分支存在且内置语义回退已删除；
-//  2. extractCustomModelBlocked 能从 CombinedOutput 合并的错误文本中提取标记文案；
-//  3. （本机 Python 可用时）SegmentImage 走真实桥接，未登记模型必须报错且不留图层。
+// Explicit custom engines must report missing models. Built-in AI is a separate
+// user-selectable method and does not change custom engine selection semantics.
 
 import (
 	"bytes"
@@ -26,9 +20,7 @@ import (
 	"live2d-api/config"
 )
 
-// TestBridgeSegmentScript_HardBlockBranches 用字符串断言锁定脚本策略。
-// 这是不依赖本机 Python 环境的最小可归因回归：任何恢复回退分支
-// （重新 import SemanticSegmenter）或删除阻断文案的改动都会在这里失败。
+// Keep the explicit custom branch distinct from the built-in AI branch.
 func TestBridgeSegmentScript_HardBlockBranches(t *testing.T) {
 	s := bridgeSegmentScript
 	required := []string{
@@ -46,9 +38,11 @@ func TestBridgeSegmentScript_HardBlockBranches(t *testing.T) {
 			t.Errorf("bridgeSegmentScript 缺少关键片段 %q（硬阻断策略被改动？）", frag)
 		}
 	}
-	// 内置语义分层回退必须彻底消失：脚本里不允许再出现 SemanticSegmenter。
-	if strings.Contains(s, "SemanticSegmenter") {
-		t.Errorf("bridgeSegmentScript 仍包含内置 SemanticSegmenter 回退分支，违反硬阻断策略")
+	builtin := strings.Index(s, `elif method == "semantic_auto":`)
+	custom := strings.Index(s, "if custom_seg is None:")
+	engine := strings.Index(s, "from core.segment_engine.semantic import SemanticSegmenter")
+	if builtin < 0 || engine < builtin || custom < engine || strings.Contains(s[custom:], "SemanticSegmenter") {
+		t.Errorf("built-in AI must be explicit and must not silently replace a requested custom engine")
 	}
 	// 旧的「custom segmentation model failed 后继续走内置」告警必须消失。
 	if strings.Contains(s, "[warn] custom segmentation model failed:") {

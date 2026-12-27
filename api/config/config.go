@@ -39,6 +39,23 @@ type Config struct {
 	NativeTracker NativeTrackerConfig `json:"native_tracker"`
 }
 
+// OptionalDataRoot is shared by the installer and Python workers so optional
+// dependencies remain discoverable in development and desktop layouts.
+func (c *Config) OptionalDataRoot() string {
+	root := c.DataDir
+	if root == "" {
+		root = os.Getenv("LIVE2D_DATA_DIR")
+	}
+	if root == "" {
+		root = filepath.Join(c.Output.BaseDir, ".runtime-data")
+	}
+	path, err := filepath.Abs(root)
+	if err != nil {
+		return root
+	}
+	return path
+}
+
 type ServerConfig struct {
 	Host               string        `json:"host"`
 	Port               int           `json:"port"`

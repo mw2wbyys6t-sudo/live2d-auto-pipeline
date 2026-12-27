@@ -2,6 +2,7 @@
 import importlib.util
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
@@ -33,6 +34,12 @@ class PruneReleaseTreeTests(unittest.TestCase):
         bundle.prune_release_tree(self.root)
         self.assertFalse(removed.exists(), "未清理 test_ 前缀的测试模块")
 
+    def test_offline_resolution_preserves_cached_wheels(self):
+        wheel = self.write("wheels/example.whl")
+        req = self.write("requirements.txt")
+        bundle.download_wheels(req, wheel.parent, offline=True)
+        self.assertEqual(wheel.read_bytes(), b"x")
+
     def test_test_directories_are_removed(self):
         self.write("pkg/tests/test_api.py")
         self.write("pkg/tests/helpers.py")
@@ -48,6 +55,35 @@ class PruneReleaseTreeTests(unittest.TestCase):
         self.write("pkg/__pycache__/mod.cpython-312.pyc")
         bundle.prune_release_tree(self.root)
         self.assertFalse((self.root / "pkg/__pycache__").exists(), "未清理字节码缓存")
+
+    def test_pinned_resource_copy_verifies_content(self):
+        source = self.write("source/weights.onnx")
+        target = self.root / "models/sam2/weights.onnx"
+        digest = bundle.sha256_file(source)
+        record = {}
+        bundle.copy_pinned_resource(source, target, digest, record)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        self.assertEqual(record, {"sam2/weights.onnx": digest})
+
+    def test_pinned_resource_rejection_preserves_source_and_destination(self):
+        source = self.write("source/weights.onnx")
+        target = self.write("models/sam2/weights.onnx")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            bundle.copy_pinned_resource(source, target, "0" * 64, {})
+        self.assertEqual(source.read_bytes(), b"x")
+        self.assertEqual(target.read_bytes(), b"x")
+
+    def test_sam_resources_copy_only_the_approved_inventory(self):
+        from scripts.release_policy import SAM2_RESOURCE_HASHES
+        hashes = {}
+        for name in SAM2_RESOURCE_HASHES:
+            hashes[name] = bundle.sha256_file(self.write("models/sam2/" + name))
+        private = self.write("models/sam2/private-experiment.onnx")
+        target = self.root / "release/models"
+        with patch.object(bundle, "ROOT", self.root), patch.dict(SAM2_RESOURCE_HASHES, hashes, clear=True):
+            bundle.copy_sam2_resources(target, self.root / "cache", True, {})
+        self.assertEqual({p.name for p in (target / "sam2").iterdir()}, set(hashes))
+        self.assertTrue(private.is_file())
 
 
 if __name__ == "__main__":

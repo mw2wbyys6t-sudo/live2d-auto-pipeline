@@ -3,11 +3,14 @@ import { useWorkbench } from '../../../lib/workbench-context';
 import { promptExcerpt } from '../../../lib/workbench';
 import StageHeader from '../StageHeader';
 import { useEffect, useState } from 'react';
+import {usePreviewRuntime} from '../../../lib/preview-runtime';
 import ArtworkEditor from '../ArtworkEditor';
 import type { PaintTool } from '../../../lib/paint-editor';
+import { PRIVATE_FIXTURES_ENABLED } from '../../../lib/private-fixtures';
 
 export default function GenerateStage({ onWritePrompt }: { onWritePrompt?: () => void }) {
   const { current, currentProject, refreshProject, generation, setStage, setInspector, generate, retryGenerate } = useWorkbench();
+  const preview=usePreviewRuntime();
   const imageUrl = current?.imageUrl || '';
   const [editing, setEditing] = useState(false);
   const [initialTool, setInitialTool] = useState<PaintTool>('brush');
@@ -183,12 +186,12 @@ export default function GenerateStage({ onWritePrompt }: { onWritePrompt?: () =>
                 )}
               </div>
             )}
-            <div className="ring-gradient mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-sakura-500/20 to-iris-500/20">
-              <Wand2 className="h-7 w-7 text-sakura-600" />
-            </div>
-            <p className="text-sm font-medium text-haze-200">还没有作品</p>
+            {PRIVATE_FIXTURES_ENABLED && <button className="nova-cover" onClick={()=>{preview.setManualModelUrl('/nova/Nova.model3.json');setStage('preview');}}>
+              <img src="/nova-source.png" alt="Nova · 星图信使"/>
+              <span>试用可动模型 · Nova</span>
+            </button>}
             <p className="mt-1.5 text-xs leading-relaxed text-haze-500">
-              在右侧写一句中文描述（例如「一位穿水手服的粉发少女，日系动漫风格」），点「开始生成」。
+              在角色设定中写一句中文描述（例如「一位穿水手服的粉发少女，日系动漫风格」），点「开始生成」。
             </p>
             <button onClick={() => (onWritePrompt ? onWritePrompt() : setInspector('prompt'))} className="btn-soft mt-4">
               <Wand2 className="h-3.5 w-3.5" /> 去写提示词

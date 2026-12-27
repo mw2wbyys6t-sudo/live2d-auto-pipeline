@@ -41,7 +41,9 @@ export interface BindingsMesh {
   opacity: number;
   texture: number;
   deformer: string;
+  masks?: string[];
   keyforms?: BindingsKeyforms;
+  skinning?: {bone_names:string[]; weights:number[][]; method?:string};
 }
 
 /** warp 变形器：控制点网格，按参数插值后把顶点搬位置（格内三角形分片线性）。 */

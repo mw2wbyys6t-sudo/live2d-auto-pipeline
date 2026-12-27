@@ -26,7 +26,7 @@ const ROUTE_TABS: InspectorTab[] = ['prompt', 'layers', 'params', 'export'];
 /** 各模式的诚实提示（原文沿用旧版 Workbench，搬进 .chead 芯片行，不删除）。 */
 const MODE_NOTES: Record<WorkspaceMode, string> = {
   creation: '选择立绘后点击「手工修图」，可使用画笔、橡皮和选区工具，保留原图。',
-  layers: '自研统一分层模型已有管线接入入口，当前未确认取得清单与权重，可运行性待验证。分层产物可进入自动绑定管线。',
+  layers: '内置精拆适合正面单人立绘。检查图层边缘与遮挡后进入绑定。自研模型需另配权重。',
   modeling: '从导出面板构建模型后，可在参数面板编辑绑定。手工版本与原模型分开保存，预览效果需单独验证。',
   animation: '在下方时间轴编辑参数关键帧，预览并导出动作。草稿按作品和模型分别保存。',
   debug: '检查模型、网格、参数、动作与物理状态，切换输入源可排查驱动冲突。外部宿主需要单独验证。',
@@ -242,7 +242,7 @@ export default function Workbench() {
   const modeLabel = WORKSPACE_MODES.find((item) => item.id === mode)?.label ?? '';
 
   return (
-    <div className="app-bg grid h-screen w-full grid-cols-[minmax(0,1fr)] grid-rows-[30px_36px_minmax(0,1fr)_26px] overflow-hidden font-sans text-haze-300 lg:grid-cols-[188px_minmax(0,1fr)]">
+    <div className="studio-dark app-bg grid h-screen w-full grid-cols-[minmax(0,1fr)] grid-rows-[36px_44px_minmax(0,1fr)_26px] overflow-hidden font-sans text-haze-300 lg:grid-cols-[76px_minmax(0,1fr)]">
       <Head>
         <title>{`${APP_NAME} · 工作台`}</title>
       </Head>
@@ -277,7 +277,7 @@ export default function Workbench() {
       <div className="col-start-1 row-start-3 flex min-h-0 min-w-0 lg:col-start-2">
         {/* 作品栏在超宽屏内联，其余宽度走抽屉；入口按钮在工具栏。 */}
         <WorkpieceRail className="hidden min-[1700px]:flex" />
-        <DockLeft mode={mode} className="hidden w-[200px] shrink-0 lg:flex" />
+        <DockLeft mode={mode} className="hidden w-[224px] shrink-0 lg:flex" />
 
         <div className="flex min-w-0 flex-1 flex-col">
           {/* .chead：模式 / 项目 / 进度 + 各模式的诚实提示（文案沿用旧版）。 */}
@@ -330,7 +330,7 @@ export default function Workbench() {
               <LayersStage />
             </StageShell>
             <StageShell active={stage === 'preview'}>
-              <PreviewStage />
+              <PreviewStage mode={mode} />
             </StageShell>
 
             <dialog
@@ -368,7 +368,7 @@ export default function Workbench() {
           mode={mode}
           viewMode={viewMode}
           onOpenExport={() => setExportOpen(true)}
-          className="hidden w-[236px] shrink-0 xl:flex"
+          className="hidden w-[268px] shrink-0 xl:flex"
         />
       </div>
 

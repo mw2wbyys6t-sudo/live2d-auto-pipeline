@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from drivers.live2d_runtime.probe_display import create_surface
 from drivers.live2d_runtime.native import (
     CubismModelSession,
     package_sha256,
@@ -73,7 +74,7 @@ def verify(manifest, evidence_dir=None):
     try:
         pygame.display.init()
         pygame.display.gl_set_attribute(pygame.GL_ALPHA_SIZE, 8)
-        pygame.display.set_mode((view_w, view_h), pygame.OPENGL | pygame.DOUBLEBUF)
+        create_surface(pygame, (view_w, view_h))
         pygame.display.set_caption('Live2D controlled pixel verification')
         sdk.init(); initialized = True
         sdk.glInit(); gl_ready = True

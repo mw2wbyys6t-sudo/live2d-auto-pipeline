@@ -81,6 +81,10 @@ class LayerComposer:
         # 历史顺序把 face_base 排在 eyebrows/eyes 之后：那时 face 层里复制了眼睛
         # 像素，谁在前都看不出来。脸层被清成纯皮肤后（见 FACE_PARTS），顺序立刻
         # 显形——实测眼睛被脸盖成几块碎片。
+        "neck",
+        # Neck completion extends beneath the jaw. Keeping it behind both face
+        # aliases prevents inferred skin from covering the chin at rest and
+        # during head rotation. Explicit caller-supplied orders remain valid.
         "face_base",
         "face",
         # 19 类的耳朵（52 层里排在脸之后、五官之前）
@@ -101,7 +105,7 @@ class LayerComposer:
         "eye_iris_L", "eye_iris_R", "eye_iris_left", "eye_iris_right",
         # split_eye_details 输出的是 L/R 后缀，两套命名都要登记：
         # 未登记的层会排到最后，被画到头发和衣服之上。
-        "irides_left", "irides_right",
+        "irides_left", "irides_right", "irides_center",
         "irides_L", "irides_R",
         # P1 眼细节（split_eye_details）：瞳孔在虹膜之前/同层，高光压在最上层。
         "eye_pupil_left", "eye_pupil_right",
@@ -133,7 +137,6 @@ class LayerComposer:
         "hair_front", "hair_bangs",
         # 19 类的头饰：帽子压在头发之上。
         "headwear",
-        "neck",
         # 上臂排在衣服/短袖之下：抬臂 ±160° 时圆弧肩球藏在袖口后，不出现平切缝或压住袖面。
         "arms",
         "arm_L",
@@ -145,21 +148,13 @@ class LayerComposer:
         "topwear",
         "clothes_inner",
         "waistband",
+        "waist",
         "collar",
         # 19 类的颈饰：围巾/领带压在领口之上
         "neckwear",
+        "brooch",
         "sleeve_L",
         "sleeve_R",
-        # 小臂/袖口/手排在上衣之上：内弯 90° 时自然叠在胸前，同时盖住上臂圆弧肘球。
-        "arm_lower_L",
-        "arm_lower_R",
-        "cuff_L",
-        "cuff_R",
-        "hands",
-        "hand_L",
-        "hand_R",
-        # 19 类的手套/袖套：压在手臂与手之上
-        "handwear",
         # 腿部与袜/靴排在裙子之后：踢腿/屈膝时大腿根部藏于裙下，避免大腿压穿裙面。
         "legs",
         "leg_L",
@@ -188,6 +183,16 @@ class LayerComposer:
         "skirt_hem",
         # 19 类的下装：保留兼容
         "bottomwear",
+        # 小臂/袖口/手排在上衣之上：内弯 90° 时自然叠在胸前，同时盖住上臂圆弧肘球。
+        "arm_lower_L",
+        "arm_lower_R",
+        "cuff_L",
+        "cuff_R",
+        "hands",
+        "hand_L",
+        "hand_R",
+        # 19 类的手套/袖套：压在手臂与手之上
+        "handwear",
         # 19 类的耳饰：与配饰同层
         "earwear",
         "accessories",
@@ -233,7 +238,7 @@ class LayerComposer:
         # split_limb_parts 会把 19 类的 ``eyes`` 按中线改成 ``eye_white_L/R``；
         # 若随后眼白/瞳孔拆分失败，导出的就是这两个带大写后缀的名字。
         "eye_white_L", "eye_white_R",
-        "eyewhite_left", "eyewhite_right", "irides_left", "irides_right",
+        "eyewhite_left", "eyewhite_right", "irides_left", "irides_right", "irides_center",
         "eyelash_left", "eyelash_right", "eyelash_L", "eyelash_R",
         "eyelash_upper_L", "eyelash_upper_R", "eyelash_lower_L", "eyelash_lower_R",
         "eyelash_upper_left", "eyelash_upper_right", "eyelash_lower_left", "eyelash_lower_right",
@@ -324,12 +329,14 @@ class LayerComposer:
     #: 必须**向外**偏：动漫脸两只眼睛本来就靠得近，若把椭圆正对眼睛中心放、
     #: 半径又开到一整个眼宽，两块会连成一条横跨鼻梁的硬边色带（实测 86x30 的
     #: 一条带子）。所以中心外移、半径收小，左右两块各自成团。
-    CHEEK_RADIUS_X = 0.58
-    CHEEK_RADIUS_Y = 0.42
+    # 颊部是独立的淡入层。半径与峰值需要同时保证小尺寸立绘在官方
+    # Cubism 像素验收里有足够的可见变化，同时保持边缘柔和。
+    CHEEK_RADIUS_X = 0.72
+    CHEEK_RADIUS_Y = 0.50
     CHEEK_OUTWARD = 0.45
     CHEEK_CENTER_DY = 0.55
     #: 腮红最大不透明度（0..255）。半透明才像腮红，实心会像贴了两块色块。
-    CHEEK_ALPHA = 120
+    CHEEK_ALPHA = 150
     #: 腮红颜色 = 肤色 + 这个偏移（R 抬、G/B 压 -> 暖粉）。
     CHEEK_TINT = (18, -16, -12)
 
@@ -382,6 +389,71 @@ class LayerComposer:
 
     # ------------------------------------------------------------------ public
 
+    @staticmethod
+    def _restore_edges(masks, rgba, report):
+        """Recover discarded source pixels only within a local part neighbourhood."""
+        import cv2
+        alpha = rgba[..., 3]
+        if not masks or (alpha <= 8).mean() < .10:
+            return
+        owner = np.zeros(alpha.shape, np.int32)
+        names = list(masks)
+        for idx, key in enumerate(names, 1):
+            owner[masks[key] & (alpha > 10)] = idx
+        missing = (owner == 0) & (alpha > 10)
+        if not missing.any() or not owner.any():
+            return
+        distance, labels = cv2.distanceTransformWithLabels(
+            (owner==0).astype('uint8'), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        lookup = np.zeros(int(labels.max())+1, np.int32)
+        lookup[labels[owner>0]] = owner[owner>0]
+        near = missing & (distance <= max(3, min(18, round(min(alpha.shape)*.014))))
+        # Preserve detached ornaments supported by the actual transparent
+        # source, but never pull in unrelated distant background components.
+        remaining = missing & ~near
+        if remaining.any():
+            n, cc, stats, _ = cv2.connectedComponentsWithStats(remaining.astype("uint8"))
+            for comp in range(1, n):
+                x, y, w, h, count = stats[comp]
+                if count < 4 or count > .004*owner.size:
+                    continue
+                r = np.s_[y:y+h, x:x+w]
+                component = cc[r] == comp
+                if distance[r][component].max() < .06 * min(alpha.shape):
+                    near[r] |= component
+        target = lookup[labels[near]]
+        ys, xs = np.nonzero(near)
+        for idx in np.unique(target):
+            if idx:
+                sel = target==idx
+                masks[names[idx-1]][ys[sel],xs[sel]] = True
+        report['local_recovery'] = {'assigned':int((target>0).sum()),
+            'unassigned_above_10':int((missing & ~near & (alpha>10)).sum())}
+
+    @staticmethod
+    def _sclera_base(layer, mask, detail):
+        """Continue visible sclera under the gaze disc, using only sclera colour."""
+        import cv2
+        if not mask.any() or not detail.any():
+            return layer
+        yy,xx = np.nonzero(mask|detail)
+        box=np.s_[yy.min():yy.max()+1,xx.min():xx.max()+1]
+        visible=mask[box]
+        patch=layer[box]
+        valid=visible & (patch[...,3]>200)
+        if valid.sum()<8:
+            return layer
+        lum=patch[...,:3].mean(2)
+        white=valid & (lum>=np.percentile(lum[valid],45))
+        if np.median(lum[white])<135:
+            return layer
+        unknown=(~white).astype('uint8')
+        filled=cv2.inpaint(np.ascontiguousarray(patch[...,:3]),unknown,3,cv2.INPAINT_TELEA)
+        over=detail[box] & ~visible
+        patch[over,:3]=filled[over]
+        patch[over,3]=255
+        return layer
+
     def compose(
         self,
         part_masks: Dict[str, np.ndarray],
@@ -392,6 +464,8 @@ class LayerComposer:
         skeleton_evidence: Optional[Dict] = None,
         orphan_assign: bool = False,
         underlay: bool = False,
+        portrait_info: Optional[Dict] = None,
+        portrait_raster=None,
     ) -> Dict[str, Dict]:
         """Extract, complete, and save per-part RGBA layers.
 
@@ -427,9 +501,17 @@ class LayerComposer:
             and np.asarray(mask).dtype.kind == "f"
         }
         part_masks, split_warnings = split_limb_parts(part_masks, (w, h))
-        part_masks, eye_warnings = split_eye_parts(part_masks, img_arr)
+        detail = (portrait_info or {}).get("detail", "high")
+        eye_warnings, hair_warnings = [], []
+        if detail != "basic":
+            part_masks, eye_warnings = split_eye_parts(part_masks, img_arr)
         part_masks, hair_warnings = split_hair_parts(part_masks)
-        part_masks, derived_parts = split_garment_details(part_masks, (w, h))
+        if (portrait_info or {}).get("garment") == "trousers" and "clothes_bottom" in part_masks:
+            # Rigid hip panel follows the waist. Leg panels remain independent.
+            part_masks["waist"] = part_masks.get("waist", False) | part_masks.pop("clothes_bottom")
+        derived_parts = []
+        if detail == "high":
+            part_masks, derived_parts = split_garment_details(part_masks, (w, h))
         # 几何细化（刘海分束 / 后侧发再分束 / 手臂分段 / 裙内层）必须排在
         # split_garment_details 之后：裙摆、腰带、袖口已经切走，剩余面积才是
         # 细化阈值的真实分母。深度前后拆分仍排在最后，作用于细化后的外层。
@@ -441,8 +523,10 @@ class LayerComposer:
             if key in part_masks
         }
         joint_records: Dict[str, Dict] = {}
-        part_masks, refine_warnings = refine_part_masks(
-            part_masks, img_arr, joint_records=joint_records)
+        refine_warnings = []
+        if detail != "basic":
+            part_masks, refine_warnings = refine_part_masks(
+                part_masks, img_arr, joint_records=joint_records, detail=detail)
         depth_warnings: List[str] = []
         if depth_map is not None:
             part_masks, depth_warnings = split_depth_parts(part_masks, depth_map)
@@ -504,6 +588,10 @@ class LayerComposer:
         if derived_parts:
             log.info(f"Derived garment layers: {derived_parts}")
 
+        portrait = bool(portrait_info) and not spine_postprocess
+        if portrait:
+            self._restore_edges(part_masks, img_arr, portrait_info)
+            (out/"masks").mkdir(exist_ok=True)
         occlusion_map = self.generate_occlusion_map(part_masks)
 
         # 脸底层要"掏掉"的五官区域（见 FACE_PARTS 的说明）。先并起来再统一补。
@@ -512,7 +600,8 @@ class LayerComposer:
             m = part_masks.get(name)
             if m is not None:
                 face_features |= np.asarray(m, dtype=bool)
-        if face_features.any() and self.FEATURE_ERASE_MARGIN > 0:
+        actual_features = face_features.copy()
+        if face_features.any() and self.FEATURE_ERASE_MARGIN > 0 and not portrait:
             face_features = self._dilate(face_features, self.FEATURE_ERASE_MARGIN)
         # 脸层必须**包住**五官：分割给出的脸掩码只是"可见皮肤"，描线/箔发压住的那几行
         # 不在里面，于是五官层（amodal 之后还会往被遮方向长）跑到了脸外面
@@ -532,6 +621,8 @@ class LayerComposer:
             silhouette |= np.asarray(_m, dtype=bool)
         for _name in list(part_masks):
             head = _name.split("_")[0]
+            if portrait and head in self.EYE_DETAIL_PARTS:
+                continue
             if head in self.EYE_DETAIL_PARTS:
                 radius = self.EYE_DETAIL_CLOSE
             elif head in ("hair", "bangs") and self.HAIR_DETAIL_CLOSE > 0:
@@ -547,9 +638,17 @@ class LayerComposer:
             if mask.shape != (h, w):
                 log.warning(f"Skipping part '{part}': mask shape {mask.shape} != image {(h, w)}")
                 continue
+            raw_mask = mask.copy()
             if part in self.FACE_PARTS:
                 # 脸层不许有洞：五官补切扣掉的像素在导出前补回来（见 _fill_holes）。
                 mask = self._fill_holes(mask)
+                if portrait:
+                    raw_mask &= ~actual_features
+                    mask &= ~actual_features
+                    for front in ("hair_front","hair_front_left","hair_front_right","hair_bangs"):
+                        if front in part_masks:
+                            mask &= ~part_masks[front]
+                    raw_mask &= mask
             if not mask.any():
                 log.debug(f"Skipping empty part '{part}'")
                 continue
@@ -574,7 +673,19 @@ class LayerComposer:
                 if other in part_masks:
                     front = np.asarray(part_masks[other], dtype=bool)
                     occluded_mask |= front & completion_domain
-            occluded_mask &= ~mask  # only pixels we don't already own
+            occluded_mask &= ~mask
+            if portrait:
+                occluded_mask &= img_arr[...,3] >= 250
+                if part == 'neck' and 'face' in part_masks and portrait_info.get("jaw"):
+                    jaw=portrait_info['jaw']
+                    left,right,_=jaw['extent']
+                    yy,xx=np.ogrid[:h,:w]
+                    extended=(xx>=left)&(xx<=right)&(yy>=jaw['chin'][1]-.42*jaw['scale'])
+                    occluded_mask |= extended & part_masks['face'] & (img_arr[...,3]>=250) & ~mask
+                    occluded_by = list(dict.fromkeys([*occluded_by,'face']))
+                if part in self.FACE_PARTS:
+                    occluded_mask |= actual_features & (img_arr[...,3]>=250)
+                    occluded_by=list(dict.fromkeys([*occluded_by,*(p for p in self.FACE_FEATURE_PARTS if p in part_masks)]))
             if spine_postprocess:
                 occluded_mask = spine_fills[part]
                 occluded_by = list(dict.fromkeys(
@@ -614,6 +725,7 @@ class LayerComposer:
                         original_image,
                         visible_mask=mask,
                         occluded_mask=occluded_mask,
+                        **({"part": "face"} if portrait and part in self.FACE_PARTS else {}),
                     )
                     completed_arr = np.array(completed_layer)
                     layer_arr = self._extract_layer(img_arr, soft_masks.get(part, mask))
@@ -637,7 +749,17 @@ class LayerComposer:
                 layer_arr[mask] = locked[mask]
                 layer_arr[~(mask | occluded_mask)] = 0
 
-            if part in self.FACE_PARTS and face_features.any():
+            if portrait and part.startswith('eyewhite_'):
+                side=part.split('_')[-1]
+                detail=np.zeros_like(mask)
+                for k in ('irides_'+side,'eye_pupil_'+side[0].upper(),'eye_highlight_'+side[0].upper()):
+                    if k in part_masks:
+                        detail |= part_masks[k]
+                layer_arr=self._sclera_base(layer_arr,mask,detail & (img_arr[...,3]>=250))
+            if portrait:
+                Image.fromarray(raw_mask & (img_arr[...,3]>0)).save(out/'masks'/f'{part}.source.png')
+                Image.fromarray(occluded_mask if completed else np.zeros_like(mask)).save(out/'masks'/f'{part}.fill.png')
+            if part in self.FACE_PARTS and face_features.any() and not (portrait and completed):
                 layer_arr = self._erase_features(layer_arr, mask, face_features)
 
             if spine_postprocess:
@@ -772,6 +894,8 @@ class LayerComposer:
 
         # 垫底层放在部件循环和合成层之后：它不是被检测/拆出来的部件，不走
         # 遮挡补画；但要在来源记账之前登记，才会被标成 derived 并留下校验和。
+        if portrait:
+            self._finish_portrait_joints(layers,img_arr,portrait_info)
         if underlay:
             self._add_underlay(layers, original_image, out)
 
@@ -806,6 +930,41 @@ class LayerComposer:
                 final = np.asarray(image.convert("RGBA"))
             occupied = final[..., 3] > 0
             altered = occupied & np.any(final != img_arr, axis=2)
+            if portrait:
+                src=out/'masks'/f'{name}.source.png'
+                fill=out/'masks'/f'{name}.fill.png'
+                if name not in part_masks or not src.exists() or name in synthesized:
+                    Image.fromarray(np.zeros_like(occupied)).save(src)
+                    Image.fromarray(np.zeros_like(occupied)).save(fill)
+                with Image.open(src) as saved:
+                    source_mask=np.asarray(saved,dtype=bool)
+                with Image.open(fill) as saved:
+                    inferred=np.asarray(saved,dtype=bool)
+                extra=occupied & ~inferred & (~source_mask | altered)
+                # A pixel replaced by a joint underlay is no longer copied
+                # from the source. The three ownership masks are disjoint.
+                source_mask = source_mask & occupied & ~inferred & ~extra
+                Image.fromarray(source_mask).save(src)
+                from .neural import source_evidence
+                evidence = source_evidence(name,source_mask,portrait_info,portrait_raster)
+                if evidence:
+                    info["segmentation_evidence"] = evidence
+                    provenance[name]["segmentation_evidence"] = evidence
+                    info["confidence"] = evidence["mean_support"]
+                    if evidence["supported_pixels"] and not info.get("provenance"):
+                        info["provenance"] = ("traced_contour" if evidence.get("scope")=="jaw_and_skin"
+                                              else "schp_guided_geometry")
+                        info["status"] = "derived"
+                        info["derived"] = True
+                    if (evidence["support_fraction"] < .25 or
+                            evidence.get("landmark_box_coverage", 1) < .35):
+                        info["status"] = "manual_required"
+                        info.setdefault("split_warnings",[]).append("上级语义区域与图层重合不足，请检查边界和归属")
+                Image.fromarray(extra).save(out/'masks'/f'{name}.derived.png')
+                info['masks']={'source':f'masks/{name}.source.png','fill':f'masks/{name}.fill.png',
+                               'derived':f'masks/{name}.derived.png','derived_pixels':int(extra.sum()),
+                               'fill_pixels':int(inferred.sum()),'source_pixels':int(source_mask.sum())}
+                provenance[name]['masks']=info['masks']
             runs = []
             for y in np.flatnonzero(altered.any(axis=1)):
                 xs = np.flatnonzero(altered[y])
@@ -910,6 +1069,61 @@ class LayerComposer:
             info["size"] = (bbox[2] - bbox[0] + 1, bbox[3] - bbox[1] + 1)
             info["pixel_count"] = int(vis.sum())
             info["mean_color"] = tuple(int(c) for c in arr[vis, :3].mean(axis=0))
+
+    def _finish_portrait_joints(self, layers, rgba, report):
+        """Seat hip sockets under trousers and lock shared elbow pixels.
+
+        Only pixels already behind an opaque limb are allowed. The overlap
+        uses real garment/skin texels, so rest compositing remains identical.
+        """
+        waist = self._layer_array(layers, "waist")
+        if waist is not None:
+            waist = waist.copy()
+        updates = {}
+        for side in ("L", "R"):
+            upper,lower = f"arm_upper_{side}", f"arm_lower_{side}"
+            a,b = self._layer_array(layers,upper),self._layer_array(layers,lower)
+            if a is not None and b is not None:
+                overlap = (a[...,3]>0)&(b[...,3]>0)
+                different = overlap & np.any(a!=b,axis=2)
+                if different.any():
+                    # Keep a single visible owner on antialiased contours.
+                    a,b=a.copy(),b.copy()
+                    near = different & (rgba[...,3]==255)
+                    a[near]=b[near]=rgba[near]
+                    a[different & ~near]=0
+                    for name,arr in ((upper,a),(lower,b)):
+                        self._write_updated_layer(layers,name,arr)
+                    updates[upper]={"matched_elbow":int(near.sum()),
+                                    "single_owner":int((different&~near).sum())}
+                    joint = layers[upper].get("joint")
+                    if joint:
+                        joint["post_cap_overlap_px"]=int(((a[...,3]>0)&(b[...,3]>0)).sum())
+            if waist is None:
+                continue
+            thigh = self._layer_array(layers,f"thigh_{side}")
+            if thigh is None:
+                continue
+            mask = thigh[...,3]>128
+            rows = np.flatnonzero(mask.sum(1)>max(4,mask.sum(1).max()*.32))
+            if len(rows)<12:
+                continue
+            y = int(rows[0])
+            xs = np.where(mask[y:y+min(10,len(rows))])[1]
+            x0,x1 = int(xs.min()),int(xs.max())
+            radius = max(4,(x1-x0)*.5)
+            x = (x0+x1)*.5
+            if not (waist[max(0,y-12):y+2,x0:x1+1,3]>0).any():
+                continue
+            yy,xx=np.ogrid[:mask.shape[0],:mask.shape[1]]
+            patch=(((xx-x)/(radius*1.08))**2+((yy-y)/(radius*1.05))**2<=1)
+            patch &= (waist[...,3]==0)&(thigh[...,3]==255)&(rgba[...,3]==255)
+            waist[patch]=rgba[patch]
+            updates[f"hip_{side}"]={"underlap_pixels":int(patch.sum()),"seam":[round(x),y]}
+        if waist is not None and any(k.startswith('hip_') for k in updates):
+            self._write_updated_layer(layers,'waist',waist)
+        if updates:
+            report["joint_repairs"]=updates
 
     def synthesize_limb_joint_caps(
         self,
@@ -1022,7 +1236,10 @@ class LayerComposer:
                             r = float(np.clip((tx1 - tx0) * 0.50 + 2.0, 14.0, 28.0))
                             changed += _paint_disk(u_arr, tcx, uy0 + 4.0, r, s_col, clip=shirt_mask)
                     # 2) Elbow ball centered at upper/lower seam (full disk hidden behind arm_lower at rest)
-                    if l_arr is not None:
+                    # A verified elbow overlap already contains real pixels.
+                    # Do not paint a second synthetic disk over its seam.
+                    seam = layers[u_name].get("joint") or layers.get(l_name, {}).get("joint") or {}
+                    if l_arr is not None and seam.get("status") != "passed":
                         l_mask = l_arr[..., 3] > 16
                         if l_mask.any():
                             l_ys, _ = np.nonzero(l_mask)
@@ -1093,7 +1310,22 @@ class LayerComposer:
                                 kx = ((t_span[0] + t_span[1]) / 2.0 + (c_span[0] + c_span[1]) / 2.0) / 2.0
                                 kw = max(t_span[1] - t_span[0], c_span[1] - c_span[0])
                                 r = float(np.clip(kw * 0.50 + 2.0, 16.0, 36.0))
-                                changed += _paint_disk(th_arr, kx, float(ky), r, k_col)
+                                # A cap may only extend into pixels already owned
+                                # by the calf. Preserve its actual texture and AA
+                                # instead of adding a flat disk to the silhouette.
+                                support = ca_arr
+                                if 1 < cy0 - ty1 <= 4:
+                                    # Repair only a narrow missing cut row between
+                                    # touching limb columns, using the calf texels.
+                                    support = ca_arr.copy()
+                                    columns = th_mask[ty1] & ca_mask[cy0]
+                                    for row in range(ty1 + 1, cy0):
+                                        support[row, columns] = ca_arr[cy0, columns]
+                                knee_clip = support[..., 3] > 16
+                                empty = th_arr[..., 3] == 0
+                                changed += _paint_disk(th_arr, kx, float(ky), r, k_col, clip=knee_clip)
+                                introduced = empty & (th_arr[..., 3] > 0)
+                                th_arr[introduced] = support[introduced]
                     if changed > 0:
                         self._write_updated_layer(layers, th_name, th_arr)
                         updated.append(th_name)
@@ -1470,7 +1702,9 @@ class LayerComposer:
         interior = self._erode_mask(mask, 2)
         if interior.sum() < max(8, int(area * 0.12)):
             interior = self._erode_mask(mask, 1)
-        if interior.sum() >= max(8, int(area * 0.08)):
+        ink_y,ink_x=np.where(mask)
+        line_shape = np.ptp(ink_y)+1 < .24*(np.ptp(ink_x)+1)
+        if not line_shape and interior.sum() >= max(8, int(area * 0.08)):
             line = np.median(mouth[mask][:, :3], axis=0).astype(np.float32)
             # 墨线多为近黑：往暖红抬，得到"口腔内侧"而不是第二条黑线。
             warm = np.array([140.0, 56.0, 56.0], dtype=np.float32)
@@ -1689,7 +1923,14 @@ class LayerComposer:
 
             arr = np.array(Image.open(info["path"]).convert("RGBA"))
             visible = arr[..., 3] > 0
-            fill = ellipse & ~visible
+            # Runtime has no eyelid stencil for these inferred pixels. Extend
+            # only behind a confirmed opaque foreground hair occluder.
+            occluded = np.zeros_like(visible)
+            for key, item in layers.items():
+                if key.startswith(("hair_front", "hair_bangs")) and item.get("path"):
+                    with Image.open(item["path"]) as hair:
+                        occluded |= np.asarray(hair.convert("RGBA"))[..., 3] >= 250
+            fill = ellipse & ~visible & occluded
             if int(fill.sum()) < 20:
                 continue
             arr[fill, :3] = iris_colour

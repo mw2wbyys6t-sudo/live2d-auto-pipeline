@@ -83,7 +83,8 @@ def run(manifest_path: str, frames: int, dt: float, mode: str = "update") -> dic
 
     pygame.display.init()
     pygame.display.gl_set_attribute(pygame.GL_ALPHA_SIZE, 8)
-    pygame.display.set_mode((64, 64), pygame.OPENGL | pygame.DOUBLEBUF)
+    from drivers.live2d_runtime.probe_display import create_surface
+    create_surface(pygame, (64, 64))
     sdk.init()
     sdk.glInit()
     session = CubismModelSession(64, 64)

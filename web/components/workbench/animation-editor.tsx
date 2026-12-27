@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { performanceClip, bake } from '../../lib/studio-tools';
+import { useRef, useEffect, useMemo, useState } from 'react';
 import { editFrame, encodeClip, readClip, type Clip, type Frame } from '../../lib/animation-editor';
 import { parseMotion, sampleCurve } from '../../lib/live2d-motion';
 import { apiClient } from '../../lib/api-client';
@@ -17,7 +18,7 @@ function Numeric({ label, value, change }: { label: string; value: number; chang
 }
 
 export default function AnimationEditor({ storageKey, className }: { storageKey: string; className: string }) {
-  const { playerRef, modelUrl, active, params, reloadNonce } = usePreviewRuntime();
+  const { trackingOn,toggleTracking,playerRef, modelUrl, active, params, reloadNonce } = usePreviewRuntime();
   const [clip, setClip] = useState<Clip>({ duration: 3, loop: false, tracks: [] });
   const [selected, select] = useState('');
   const [parameter, setParameter] = useState('');
@@ -35,6 +36,54 @@ export default function AnimationEditor({ storageKey, className }: { storageKey:
   const ids = Object.keys(values).filter(id => !tracks.some(t => t.id === id));
   const id = ids.includes(parameter) ? parameter : ids[0];
 
+  const [extracting,setExtracting]=useState(false);
+  const pending=useRef<AbortController|null>(null);
+  useEffect(()=>()=>pending.current?.abort(),[modelUrl]);
+  async function importVideo(file:File){
+    const controller=new AbortController();
+    pending.current=controller;
+    setExtracting(true);play(null);report('加载本地姿态模型…');
+    try{
+      const {extractMotion}=await import('../../lib/video-retarget');
+      let faceReport='';
+      const clip=await extractMotion(file,Object.keys(values),report,controller.signal,player?.getRetargetRig(),e=>{
+        faceReport=e.faceError || ('表情识别 '+e.faceFrames+'/'+e.sampled+' 帧 · 写入 '+e.faceChannels+' 条表情轨道'+
+          (e.smallFaceFrames?' · 远景小脸，请复核眼口':''));
+      });
+      if(!controller.signal.aborted){
+        if(tracks.length&&!window.confirm('替换当前时间轴？请确认已保存原动作。')){report('已保留原动作');return;}
+        change(clip,0,clip.tracks[0].id);
+        report('共 '+clip.tracks.length+' 条轨道 · '+clip.duration.toFixed(2)+' 秒 · '+faceReport+' · 未保存');
+      }
+    }catch(e){report(controller.signal.aborted?'已取消提取':String(e));}
+    finally{setExtracting(false);}
+  }
+  const capture=useRef<{time:number;values:Record<string,number>}[]>([]);
+  const [recording,record]=useState(false);
+  const [strength,intensity]=useState(.8);
+  const curves=useMemo(()=>motion?Array.from(motion.curves,([id,curve])=>{
+    const y=Array.from({length:121},(_,i)=>sampleCurve(curve,duration*i/120,motion.beziersRestricted));
+    const min=Math.min(...y),span=Math.max(...y)-min;
+    return {id,points:y.map((v,i)=>i*5+','+(span?29-25*(v-min)/span:16)).join(' ')};
+  }):[],[motion,duration]);
+  useEffect(()=>{
+    if(!recording) return;
+    const startTime=performance.now();
+    const receive=(e:Event)=>{
+      const time=(performance.now()-startTime)/1000;
+      const list=capture.current;
+      if(list.length && time-list[list.length-1].time<1/60)return;
+      list.push({time:list.length?time:0,values:{...(e as CustomEvent).detail}});
+      if(list.length>=3600){window.removeEventListener('studio:face-frame',receive);record(false);attempt(()=>replace(bake(list)));return;}
+      if(list.length%10===0)report('面捕录制 '+time.toFixed(1)+' 秒');
+    };
+    window.addEventListener('studio:face-frame',receive);
+    return ()=>window.removeEventListener('studio:face-frame',receive);
+  },[recording]);
+  function replace(next:Clip){
+    if(tracks.length&&!window.confirm('替换时间轴内容？请先保存需要保留的动作。'))return;
+    change(next,0,next.tracks[0].id);
+  }
   function attempt(action: () => void) {
     try { action(); } catch (error) { report(String(error)); }
   }
@@ -104,7 +153,7 @@ export default function AnimationEditor({ storageKey, className }: { storageKey:
   }, [start, active, duration, loop]);
 
   useEffect(() => {
-    if (!player || !motion) return;
+    if (!player || !motion || recording) return;
     const sample: Record<string, number> = {};
     for (const [key, curve] of motion.curves) {
       sample[key] = sampleCurve(curve, time, motion.beziersRestricted);
@@ -115,11 +164,23 @@ export default function AnimationEditor({ storageKey, className }: { storageKey:
       const timer = window.setInterval(apply, 100);
       return () => window.clearInterval(timer);
     }
-  }, [motion, time, player, reloadNonce, playing]);
+  }, [motion, time, player, reloadNonce, playing,recording]);
 
   return <section aria-label="动画时间轴" className={`max-h-[35vh] shrink-0 space-y-2 overflow-auto border-t bg-ink-900/50 px-3 py-2 text-xs [&_button:disabled]:opacity-40 [&_button:hover]:text-iris-600 ${className}`}>
     <div className="flex flex-wrap items-center gap-3">
       <strong>时间轴</strong>
+      {extracting?<button onClick={()=>pending.current?.abort()}>取消提取</button>:
+       <label className="btn-soft cursor-pointer" title="离线提取，60 秒内单人全身视频">
+         视频转动作<input aria-label="视频转动作" className="sr-only" type="file" accept="video/*" disabled={!player||recording||extracting}
+           onChange={e=>{const file=e.target.files?.[0];e.target.value='';if(file)void importVideo(file);}}/>
+       </label>}
+      {['转头微笑','舞步'].map(kind=><button key={kind} disabled={!player||recording} onClick={()=>attempt(()=>replace(performanceClip(kind,Object.keys(values),strength)))}>{kind}</button>)}
+      <label>幅度 {Math.round(strength*100)}% <input type="range" min=".1" max="1" step=".05" value={strength} onChange={e=>intensity(+e.target.value)}/></label>
+      <button disabled={recording} onClick={()=>void toggleTracking()}>{trackingOn?'停用面捕':'启用面捕'}</button>
+      <button disabled={extracting||(!recording&&(!trackingOn||!player))} onClick={()=>{
+        if(recording){record(false);attempt(()=>replace(bake(capture.current)));return;}
+        play(null);capture.current=[];record(true);report('等待原生面捕帧');
+      }}>{recording?'停止并写入':'录制面捕'}</button>
       <button disabled={!motion || !player} onClick={() => play(playing ? null : time >= duration ? 0 : time)}>{playing ? '暂停' : '播放'}</button>
       <button onClick={() => { play(null); seek(0); }}>回起点</button>
       <Numeric label="时长 (秒)" value={duration} change={v => change({ ...clip, duration: v })} />
@@ -137,6 +198,18 @@ export default function AnimationEditor({ storageKey, className }: { storageKey:
       <button disabled={!motion} onClick={() => attempt(download)}>导出 motion3.json</button>
       <button disabled={!motion || packing || !current?.modelDir || modelUrl !== current.model3Url} title="仅可将动作写入当前作品已构建的模型包" onClick={() => void pack()}>{packing ? '打包中…' : '随模型导出'}</button>
       <span role="status">{message}</span>
+    </div>
+    <div className="max-h-32 overflow-auto">
+      {curves.map(c=><div className="studio-row" key={c.id}>
+        <button aria-pressed={selected===c.id} onClick={()=>select(c.id)}>{c.id}</button>
+        <svg viewBox="0 0 600 32" preserveAspectRatio="none" onClick={e=>{
+          const rect=e.currentTarget.getBoundingClientRect();play(null);select(c.id);
+          seek(duration*Math.max(0,Math.min(1,(e.clientX-rect.left)/rect.width)));
+        }}>
+          <polyline points={c.points} fill="none" stroke="#ac9aff" strokeWidth="1.5"/>
+          <path d={'M'+time*600/duration+' 0v32'} stroke="#ff91b1" strokeWidth="2"/>
+        </svg>
+      </div>)}
     </div>
     <div className="flex items-center gap-3">
       <span className="w-32 shrink-0 tabular-nums">{time.toFixed(3)} / {duration} 秒</span>

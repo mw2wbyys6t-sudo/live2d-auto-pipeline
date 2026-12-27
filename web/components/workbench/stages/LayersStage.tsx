@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { Download, Layers, Loader2, RotateCcw, Scissors, Upload } from 'lucide-react';
 import { useWorkbench } from '../../../lib/workbench-context';
 import StageHeader from '../StageHeader';
+import { EvidenceBar, EvidenceOverlay, useEvidence } from '../layer-evidence';
 import LayerEditEditor from '../layer-edit-editor';
+import Link from 'next/link';
 
 type CanvasBg = 'checker' | 'dark' | 'light';
 
@@ -32,7 +34,14 @@ export default function LayersStage() {
   const [fitZoom, setFitZoom] = useState(1);
   const [mode, setMode] = useState<'composite' | 'solo' | 'original'>('composite');
   const [exploded, setExploded] = useState(false);
+  const evidence = useEvidence(selectedLayer);
+  const [inspect, setInspect] = useState<'source'|'fill'|'derived'|null>(null);
+  const [maskCount, setMaskCount] = useState<number|null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [loadedDir, setLoadedDir] = useState<string>();
+  useEffect(() => {
+    if (editorOpen) setLoadedDir(current?.layersDir);
+  }, [editorOpen, current?.layersDir]);
   const frameRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLDetailsElement>(null);
 
@@ -46,8 +55,8 @@ export default function LayersStage() {
     return () => window.removeEventListener('pygmalion:open-layer-editor', onOpen);
   }, [current?.layersDir, layers.length]);
 
-  const width = current?.width || 1024;
-  const height = current?.height || 1024;
+  const width = current?.width || layers[0]?.width || 1024;
+  const height = current?.height || layers[0]?.height || 1024;
   const zoom = zoomOverride ?? fitZoom;
 
   // 分层图是整幅画布：默认按画框大小收缩，避免一进页面就被裁掉一半。
@@ -106,6 +115,7 @@ export default function LayersStage() {
         }
         actions={
           <>
+            {current?.productionJob&&<Link className="btn-ghost text-xs" href={'/production?job='+encodeURIComponent(current.productionJob)}>返回生产任务</Link>}
             <div className="flex overflow-hidden rounded-[10px] border border-black/[0.08] bg-ink-950/60">
               {(['checker', 'dark', 'light'] as CanvasBg[]).map((item) => (
                 <button
@@ -123,7 +133,7 @@ export default function LayersStage() {
               {(['composite', 'solo', 'original'] as const).map((item) => (
                 <button
                   key={item}
-                  onClick={() => setMode(item)}
+                  onClick={() => {setMode(item); setInspect(null);}}
                   disabled={item === 'solo' ? !selectedLayer : item === 'original' ? !originalUrl : false}
                   aria-pressed={mode === item}
                   className={`px-2 py-1 text-[10px] transition-colors disabled:opacity-40 ${mode === item ? 'bg-sakura-500/15 text-sakura-600' : 'text-haze-500 hover:text-haze-200'}`}
@@ -133,7 +143,7 @@ export default function LayersStage() {
               ))}
             </div>
             <button
-              onClick={() => setExploded((value) => !value)}
+              onClick={() => {setExploded((value) => !value); setInspect(null);}}
               disabled={mode !== 'composite'}
               aria-pressed={exploded && mode === 'composite'}
               className={`btn px-2.5 py-1.5 disabled:opacity-40 ${exploded && mode === 'composite' ? 'border border-iris-500/40 bg-iris-500/10 text-iris-600' : 'btn-ghost'}`}
@@ -162,6 +172,10 @@ export default function LayersStage() {
         }
       />
 
+      <EvidenceBar info={evidence} active={inspect} count={maskCount} onChange={kind=>{
+        setInspect(kind); setMaskCount(null);
+        if(kind){setMode('solo');setExploded(false);}
+      }} />
       {current?.layersDir && layers.length > 0 && (
         <details
           ref={editorRef}
@@ -170,7 +184,10 @@ export default function LayersStage() {
           className="shrink-0 max-h-[70vh] overflow-auto"
         >
           <summary className="cursor-pointer text-xs text-sakura-600">打开手工图层编辑</summary>
-          <LayerEditEditor layers={layers} dir={current.layersDir} width={width} height={height} />
+          {loadedDir === current.layersDir && (
+            <LayerEditEditor key={JSON.stringify([loadedDir, width, height])}
+              layers={layers} dir={current.layersDir} width={width} height={height} originalUrl={originalUrl} workId={current.id} />
+          )}
         </details>
       )}
       <div ref={frameRef} className={`stage-frame ${BG_CLASS[bg]}`} style={{ display: 'block', overflow: 'auto' }}>
@@ -235,6 +252,10 @@ export default function LayersStage() {
                   }}
                 />
               ))}
+              {mode === 'solo' && selectedLayer && evidence.entry?.masks && inspect && (
+                <EvidenceOverlay info={evidence} kind={inspect} x={selectedLayer.offsetX*zoom}
+                  y={selectedLayer.offsetY*zoom} onCount={setMaskCount}/>
+              )}
               {mode === 'solo' && !selectedLayer && <p className="p-4 text-xs text-haze-500">请在图层列表选择要单独查看的图层。</p>}
               {mode === 'composite' && visibleLayers.length === 0 && <p className="p-4 text-xs text-haze-500">当前图层均已隐藏。</p>}
             </div>

@@ -13,6 +13,7 @@ export type StageId = 'generate' | 'layers' | 'preview' | 'export';
 export type InspectorTab = 'prompt' | 'layers' | 'params' | 'export';
 
 export interface Workpiece {
+  productionJob?: string;
   id: string;
   /** 用户起的作品名（用于区分多个作品/模型）；为空时前端退回显示提示词摘要 */
   name: string;
@@ -88,6 +89,7 @@ export function workFromRecord(record: GenerationRecord | LatestGeneration): Wor
   if (!id) return null;
   return {
     id,
+    productionJob: record.production_job,
     name: record.name || '',
     category: record.category || '',
     models: Array.isArray(record.models) ? record.models : [],
@@ -250,7 +252,7 @@ export function settleGenerationSteps(steps: GenerationStep[], result: Generatio
 // ---------- 图层 ----------
 
 export function toLayerInfo(
-  entries: Array<{ name: string; url?: string; visible?: boolean; opacity?: number; bbox?: number[]; size?: number[] }>,
+  entries: Array<{ name: string; url?: string; sha256?: string; visible?: boolean; opacity?: number; bbox?: number[]; size?: number[] }>,
   width = 1024,
   height = 1024,
 ): LayerInfo[] {
@@ -266,6 +268,7 @@ export function toLayerInfo(
     width,
     height,
     imageUrl: entry.url || '',
+    sourceSHA256: entry.sha256,
     bounds: entry.bbox?.length === 4
       ? { x: entry.bbox[0], y: entry.bbox[1], width: entry.size?.[0] ?? entry.bbox[2] - entry.bbox[0] + 1, height: entry.size?.[1] ?? entry.bbox[3] - entry.bbox[1] + 1 }
       : { x: 0, y: 0, width, height },

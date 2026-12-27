@@ -322,7 +322,7 @@ func TestExportStagePythonCodeSharesBuildCallWithLegacyPath(t *testing.T) {
 		`summary["mesh_count"] = len(result.get("meshes") or {})`,
 		`print(json.dumps(summary, ensure_ascii=False, default=str))`,
 	} {
-		if !strings.Contains(string(legacyRaw), frag) {
+		if !strings.Contains(strings.ReplaceAll(string(legacyRaw), "\r\n", "\n"), frag) {
 			t.Fatalf("片段清单过期，旧脚本已无: %s", frag)
 		}
 		if !strings.Contains(code, frag) {

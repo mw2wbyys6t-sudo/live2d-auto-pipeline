@@ -65,6 +65,7 @@ export default function MenuBar({ viewMode, onViewModeChange, onOpenExport, onOp
         { label: '打开角色库', href: '/characters' },
         { label: '打开资源中心', href: '/resources' },
         { label: '打开任务中心', href: '/tasks' },
+        { label: '打开批量生产工作台', href: '/production' },
         { label: '打开导出对话框…', onClick: onOpenExport },
       ],
     },

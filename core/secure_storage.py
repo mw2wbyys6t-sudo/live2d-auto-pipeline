@@ -419,7 +419,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     storage = SecureStorage()
-    test_key = "sk-test-v8-abcdefghijklmnopqrstuvwx1234"
+    test_key = "sk-test-v8-" + "example" * 6
 
     print("=== Secure Storage v0.9.0 Test ===")
     print(f"PBKDF2 iterations: {SecureStorage.PBKDF2_ITERATIONS}")

@@ -210,6 +210,7 @@ func main() {
 				c.Header("Vary", "Origin")
 				c.Header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE")
 				c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+				c.Header("Access-Control-Expose-Headers", "X-Cubism-Renderer, X-Cubism-Pixel-Format, X-Cubism-Frame, X-Cubism-Render-Ms")
 				c.Header("Access-Control-Allow-Credentials", "true")
 			}
 		}
@@ -386,6 +387,8 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		h.RegisterArtworkRoutes(api)
 		h.RegisterManualLayerRoutes(api)
 		h.RegisterRigRoutes(api)
+		h.RegisterProductionRoutes(api)
+		h.RegisterCubismPreviewRoutes(api)
 		api.POST("/deploy/desktop", h.DeployDesktop)
 		api.GET("/deploy/desktop/status", h.DesktopStatus)
 
@@ -412,6 +415,7 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.POST("/tracking/start", h.StartTracking)
 		api.POST("/tracking/stop", h.StopTracking)
 		api.GET("/tracking/status", h.TrackingStatus)
+		api.GET("/tracking/face.task", h.FaceLandmarkerModel)
 
 		// 跨页面流水线接力 v0.10.1：最近生成 / 真实分层 / 图片上传
 		api.GET("/projects", h.ListProjects)
@@ -445,6 +449,7 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		api.POST("/settings/test", h.TestProvider)
 		api.GET("/gpu", h.GetGPUStatus)
 		api.POST("/import/psd", h.ImportPSD)
+		api.POST("/import/model", h.ImportCubismArchive)
 		api.POST("/import/pngs", h.ImportPNGs)
 
 		// 可选重模型按需下载：清单/状态、开始、取消（断点续传+SHA256）
@@ -747,9 +752,9 @@ const securityCSP = "default-src 'self'; " +
 
 // securityPermissionsPolicy 锁定浏览器端能力面。
 //
-// camera=(self) 允许同源页面使用 getUserMedia —— 面捕必须；
-// 麦克风与地理位置保持关闭。
-const securityPermissionsPolicy = "camera=(self), microphone=(), geolocation=()"
+// Same-origin camera and microphone still require explicit browser permission.
+// Both are used by opt-in local tracking and lip synchronization.
+const securityPermissionsPolicy = "camera=(self), microphone=(self), geolocation=()"
 
 // securityHeadersMiddleware 设置统一安全响应头（桌面版与内嵌 UI 共用）。
 func securityHeadersMiddleware() gin.HandlerFunc {
@@ -770,6 +775,8 @@ func securityHeadersMiddleware() gin.HandlerFunc {
 // 单图上传 25MB，PSD 与 PNG 批量导入 500MB（批量另有聚合总量校验）。
 func requestBodyLimit(cfg *config.Config, urlPath string) int64 {
 	switch {
+	case strings.HasSuffix(urlPath, "/import/model"):
+		return 129 << 20
 	case strings.HasSuffix(urlPath, "/import/psd"), strings.HasSuffix(urlPath, "/import/pngs"):
 		return 500 << 20
 	case strings.HasSuffix(urlPath, "/upload"):

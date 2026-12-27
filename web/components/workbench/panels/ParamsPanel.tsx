@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { Camera, CameraOff, Loader2, Mic, MicOff, RefreshCw, Sparkles } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Camera, CameraOff, Loader2, Mic, MicOff, RefreshCw, Sparkles, Upload } from 'lucide-react';
+import { apiClient } from '../../../lib/api-client';
 import { useWorkbench } from '../../../lib/workbench-context';
 import { usePreviewRuntime } from '../../../lib/preview-runtime';
 import { EXPRESSIONS, PREVIEW_BACKGROUNDS as BACKGROUNDS } from '../../../lib/catalog';
@@ -9,6 +10,21 @@ export default function ParamsPanel({ showParams = true }: { showParams?: boolea
   const { current, setStage } = useWorkbench();
   const rt = usePreviewRuntime();
   const [tick, setTick] = useState(0);
+  const importInput = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
+  const [importMessage, setImportMessage] = useState('');
+  const importModel = async (file?: File) => {
+    if (!file || importing) return;
+    setImporting(true); setImportMessage(''); rt.setError(null);
+    try {
+      if (file.size > 128 * 1024 * 1024) throw Error('请选择不超过 128 MiB 的模型 ZIP');
+      const result = await apiClient.importCubismModel(file);
+      await rt.refreshModels();
+      rt.setManualModelUrl(result.models[0].model3_url);
+      setImportMessage(`已导入 ${result.models.length} 个模型并通过包结构与 Core 一致性检查。请继续检查动作和视觉质量。`);
+    } catch (error) { rt.setError(error instanceof Error ? error.message : '模型包导入失败'); }
+    finally { setImporting(false); if (importInput.current) importInput.current.value = ''; }
+  };
 
   // 播放器是命令式实例，指标只能轮询读取（没有响应式通知）。
   useEffect(() => {
@@ -21,6 +37,7 @@ export default function ParamsPanel({ showParams = true }: { showParams?: boolea
   const triangleCount = rt.playerRef.current?.triangleCount ?? 0;
   const hasMesh = rt.playerRef.current?.hasMeshGeometry ?? false;
   const paramsCount = rt.playerRef.current?.paramsCount ?? 0;
+  const nativeRenderer = rt.playerRef.current?.rendererBackend === 'cubism_native';
 
   const currentModel = (current?.model3Url || '').split('?')[0];
   const modelValue = (rt.manualModelUrl || currentModel).split('?')[0];
@@ -75,6 +92,12 @@ export default function ParamsPanel({ showParams = true }: { showParams?: boolea
           )}
           {!currentModel && rt.models.length === 0 && <option value="">暂无已导出模型</option>}
         </select>
+        <input ref={importInput} type="file" accept=".zip" className="hidden" aria-label="选择 Live2D 模型 ZIP" onChange={event => void importModel(event.target.files?.[0])} />
+        <button disabled={importing} onClick={() => importInput.current?.click()} className="btn-soft flex w-full items-center justify-center gap-2 py-2">
+          {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+          {importing ? '正在校验并导入…' : '导入 Live2D 模型 ZIP'}
+        </button>
+        {importMessage && <p role="status" className="text-[11px] leading-5 text-mint-500">{importMessage}</p>}
         {!currentModel && (
           <button onClick={() => setStage('export')} className="btn-ghost w-full py-2">
             当前作品还没有模型 —— 去导出
@@ -171,6 +194,8 @@ export default function ParamsPanel({ showParams = true }: { showParams?: boolea
 
       <section className="card p-2.5">
         <div className="grid grid-cols-2 gap-y-1 text-[11px]">
+          <span className="text-haze-500">渲染器</span>
+          <span className="text-right text-haze-200">{nativeRenderer ? '本机 Cubism Core' : rt.usesBindings ? '可编辑网格' : '图层预览'}</span>
           <span className="text-haze-500">帧率</span>
           <span className="text-right tabular-nums text-haze-200">{fps.toFixed(0)} FPS</span>
           <span className="text-haze-500">图层 / 参数</span>
@@ -178,7 +203,7 @@ export default function ParamsPanel({ showParams = true }: { showParams?: boolea
             {layersLoaded} / {paramsCount}
           </span>
           <span className="text-haze-500">三角面</span>
-          <span className="text-right tabular-nums text-haze-200">{triangleCount.toLocaleString()}</span>
+          <span className="text-right tabular-nums text-haze-200">{nativeRenderer ? '由原生内核管理' : triangleCount.toLocaleString()}</span>
           <span className="text-haze-500">网格几何</span>
           <span className={`text-right ${hasMesh ? 'text-mint-600' : 'text-amber-600'}`}>
             {hasMesh ? '就绪' : '缺失'}
@@ -194,6 +219,7 @@ export default function ParamsPanel({ showParams = true }: { showParams?: boolea
         </div>
         <span className="hidden">{tick}</span>
       </section>
+      {nativeRenderer && <p className="text-[11px] leading-5 text-haze-400">标准 MOC3 使用本机 Cubism Core 渲染。参数、动作和物理可用，编译后的网格保持只读。帧率按实际收到的渲染帧统计。</p>}
 
       {showParams && <ManualParams />}
 

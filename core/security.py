@@ -355,7 +355,7 @@ if __name__ == "__main__":
         (validate_path("../../etc/passwd"), False, "Double dot traversal"),
         (sanitize_prompt("hello; rm -rf /"), "hello; rm -rf /", "Prompt text kept as-is (no shell)"),
         (sanitize_filename('bad:file/name?.png'), "bad_file_name_.png", "Bad filename chars"),
-        (redact_sensitive("sk-abcdefghijklmnopqrstuvwx1234"), "sk-abcdefg***REDACTED***", "API key redacted"),
+        (redact_sensitive("sk-" + "x" * 40), "sk-xxxxxxxx***REDACTED***", "API key redacted"),
     ]
     all_pass = True
     for test_result, expected_ok, desc in tests:

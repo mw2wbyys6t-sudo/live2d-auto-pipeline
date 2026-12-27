@@ -225,7 +225,7 @@ func gpuDiagnosticCheck(gpu map[string]interface{}, err error) models.Diagnostic
 	case !available:
 		row.OK = false
 		row.Detail += " → cpu"
-		row.Issues = noteIf("未检测到可用独立显卡，分层按 CPU 运行")
+		row.Issues = noteIf("硬件枚举未确认可用显卡，当前分层推荐 CPU。此结果不能用于判断显卡是否存在。")
 	case device == "cpu":
 		row.OK = false
 		row.Detail += " → cpu"

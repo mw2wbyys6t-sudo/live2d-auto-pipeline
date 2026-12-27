@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import dynamic from 'next/dynamic';
-import type { ModelCanvasHandle } from '../ModelCanvas';
+import type { Live2DPlayer } from '../../lib/live2d-player';
 import { defaultPetSettings, desktopInvoke, followPet, stepPet, type PetSettings, type PetSurface } from '../../lib/pet-runtime';
 const ModelCanvas = dynamic(() => import('../ModelCanvas'), { ssr: false });
 interface Cursor { x: number; y: number; width: number; height: number; windowX: number; windowY: number; left: number; top: number; right: number; bottom: number }
 export default function PetRuntime({ model }: { model: string }) {
-  const canvas = useRef<ModelCanvasHandle>(null);
+  const canvas = useRef<Live2DPlayer|null>(null);
   const host = useRef<HTMLDivElement>(null);
   const [mounted, setMounted] = useState(false);
   const [error, setError] = useState('');
@@ -66,10 +66,11 @@ export default function PetRuntime({ model }: { model: string }) {
         const ignore = settings.current.passThrough && !dragging.current && !hit.current;
         if (ignore !== pass) { await desktopInvoke('pet_passthrough', { enabled: ignore }); pass = ignore; }
         if (settings.current.tracking) {
-          const x = Math.max(-1, Math.min(1, point.x / point.width * 2 - 1));
-          const y = Math.max(-1, Math.min(1, 1 - point.y / point.height * 2));
-          canvas.current?.setParameters({ ParamAngleX: x * 25, ParamAngleY: y * 20, ParamEyeBallX: x, ParamEyeBallY: y });
-        }
+          const rect = host.current?.getBoundingClientRect();
+          if (rect) canvas.current?.setGazePoint(
+            rect.left + point.x / Math.max(1, point.width) * rect.width,
+            rect.top + point.y / Math.max(1, point.height) * rect.height);
+        } else canvas.current?.clearGazeTarget();
       } catch (e) { if (!stopped) setError(String(e)); }
       if (!stopped) timer = setTimeout(() => void poll(), 40);
     };
@@ -87,11 +88,9 @@ export default function PetRuntime({ model }: { model: string }) {
     const el = host.current?.querySelector('canvas');
     if (!p || !el) return;
     if (p.x < 0 || p.y < 0 || p.x >= p.width || p.y >= p.height) { hit.current = false; return; }
-    const gl = el.getContext('webgl2') || el.getContext('webgl');
-    if (!gl) return;
-    const pixel = new Uint8Array(4);
-    gl.readPixels(Math.floor(p.x / p.width * el.width), Math.max(0, el.height - 1 - Math.floor(p.y / p.height * el.height)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-    hit.current = pixel[3] > 12;
+    const rect = el.getBoundingClientRect();
+    hit.current = Boolean(canvas.current?.hitTestPoint(
+      rect.left + p.x / p.width * rect.width, rect.top + p.y / p.height * rect.height));
   };
   if (!mounted) return null;
   return createPortal(<div ref={host} style={{ position: 'fixed', inset: 0, zIndex: 2147483647, background: 'transparent', userSelect: 'none' }}
@@ -113,12 +112,15 @@ export default function PetRuntime({ model }: { model: string }) {
       const point = cursor.current;
       if (point) { dragging.current = false; jumpFloor.current = point.windowY; velocity.current = { vx: 0, vy: -480 }; }
       if (!settings.current.touch) return;
-      const r = e.currentTarget.getBoundingClientRect();
-      const head = (e.clientY - r.top) / r.height < .45;
-      canvas.current?.setParameters(head ? { ParamAngleZ: -15, ParamEyeLOpen: .35, ParamEyeROpen: .35 } : { ParamBodyAngleZ: 10, ParamMouthOpenY: .7 });
+      const part = canvas.current?.hitTestPoint(e.clientX, e.clientY)?.part;
+      if (!part) return;
+      const head = /head|hair|face|eye|brow|ear/i.test(part);
+      canvas.current?.setInputSource('touch',
+        head ? { ParamAngleZ: -15, ParamEyeLOpen: .35, ParamEyeROpen: .35 } : { ParamBodyAngleZ: 10, ParamMouthOpenY: .7 },
+        { priority: 80, ttl: 0.4, fadeIn: 0.1, fadeOut: 0.35 });
     }}>
     <style>{`body > #__next { visibility: hidden !important; }`}</style>
-    <ModelCanvas ref={canvas} modelUrl={model} onFrame={sample} onLoaded={() => { canvas.current?.player?.setIdle(true); }} onError={setError} />
+    <ModelCanvas onReady={player=>{canvas.current=player;}} modelUrl={model} onFrame={sample} onLoaded={() => { canvas.current?.setIdle(true); }} onError={setError} />
     {error && <div role="alert" style={{ position: 'absolute', bottom: 0, background: '#221d2b', color: 'white', padding: 8 }}>{error}</div>}
   </div>, document.body);
 }

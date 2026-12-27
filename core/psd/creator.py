@@ -300,6 +300,7 @@ class PSDCreator:
                 layer = self._PixelLayer.frompil(img, parent, name=layer_name)
                 if manifest:
                     layer.visible = bool(manifest_by_id[layer_name].get("visible", True))
+                    layer.opacity = round(float(manifest_by_id[layer_name].get("rest_opacity", 1.)) * 255)
                 if layer_states is not None:
                     layer.visible = layer_states[idx]["visible"]
                     layer.opacity = round(layer_states[idx]["opacity"] * 255)

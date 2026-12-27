@@ -54,17 +54,21 @@ std::vector<Face> YuNet::detect(const uint8_t* rgb, int w, int h, float conf_thr
     if (!sess_.ok() || w <= 0 || h <= 0) return faces;
     const int s = size_;
 
-    // 1. 缩放到模型输入（不保持宽高比，与 OpenCV 示例一致）
-    std::vector<uint8_t> resized((size_t)s * s * 3);
-    bilinear_resize_rgb(rgb, w, h, resized.data(), s, s);
+    // Preserve the aspect ratio when converting the camera to a square.
+    const float ratio = (float)s / std::max(w, h);
+    const int rw = std::max(1, std::min(s, (int)std::round(w * ratio)));
+    const int rh = std::max(1, std::min(s, (int)std::round(h * ratio)));
+    const int px = (s - rw) / 2, py = (s - rh) / 2;
+    std::vector<uint8_t> resized((size_t)rw * rh * 3);
+    bilinear_resize_rgb(rgb, w, h, resized.data(), rw, rh);
 
     // 2. NCHW BGR 0..255（blobFromImage 默认参数）
     std::vector<float> input((size_t)3 * s * s);
     for (int c = 0; c < 3; ++c) {
         int src_c = 2 - c;
-        for (int y = 0; y < s; ++y)
-            for (int x = 0; x < s; ++x)
-                input[((size_t)c * s + y) * s + x] = resized[((size_t)y * s + x) * 3 + src_c];
+        for (int y = 0; y < rh; ++y)
+            for (int x = 0; x < rw; ++x)
+                input[((size_t)c * s + y + py) * s + x + px] = resized[((size_t)y * rw + x) * 3 + src_c];
     }
 
     // 3. 推理
@@ -83,7 +87,7 @@ std::vector<Face> YuNet::detect(const uint8_t* rgb, int w, int h, float conf_thr
     };
 
     // 4. 逐 stride 解码（对齐 OpenCV face_detect.cpp）
-    const float scale_x = (float)w / s, scale_y = (float)h / s;
+    const float scale_x = (float)w / rw, scale_y = (float)h / rh;
     const int strides[3] = {8, 16, 32};
     for (int stride : strides) {
         int cols = s / stride, rows = s / stride;
@@ -107,18 +111,19 @@ std::vector<Face> YuNet::detect(const uint8_t* rgb, int w, int h, float conf_thr
                 float bw = std::exp(bbox[base + 2]) * sf;
                 float bh = std::exp(bbox[base + 3]) * sf;
                 Face f;
-                f.x = (cx - bw / 2) * scale_x;
-                f.y = (cy - bh / 2) * scale_y;
+                if (cx < px || cy < py || cx >= px + rw || cy >= py + rh) continue;
+                f.x = (cx - px - bw / 2) * scale_x;
+                f.y = (cy - py - bh / 2) * scale_y;
                 f.w = bw * scale_x;
                 f.h = bh * scale_y;
                 f.confidence = score;
-                if (f.w < 20.0f || f.h < 20.0f) continue;
+                if (!std::isfinite(f.w) || !std::isfinite(f.h) || f.w < 16.0f || f.h < 16.0f) continue;
 
                 if (kps) {
                     int kb = idx * 10;
                     for (int n = 0; n < 5; ++n) {
-                        f.kps[n][0] = (kps[kb + 2 * n] + c) * sf * scale_x;
-                        f.kps[n][1] = (kps[kb + 2 * n + 1] + r) * sf * scale_y;
+                        f.kps[n][0] = ((kps[kb + 2 * n] + c) * sf - px) * scale_x;
+                        f.kps[n][1] = ((kps[kb + 2 * n + 1] + r) * sf - py) * scale_y;
                     }
                     f.has_kps = true;
                 }
@@ -143,20 +148,22 @@ std::vector<Face> YuNet::detect(const uint8_t* rgb, int w, int h, float conf_thr
 // ─────────────────── FaceMesh（478/468 点） ───────────────────
 
 bool FaceMesh::load(const std::wstring& path, std::string& err) {
+    lm_out_ = score_out_ = -1;
+    num_landmarks_ = size_ = 0;
     if (!sess_.load(path, 2, err)) return false;
     size_ = sess_.input_size();
     if (size_ <= 0) { err = "网格模型输入尺寸未知"; return false; }
     // 按形状识别输出：3 维 = landmarks，其余 = score
     for (size_t i = 0; i < sess_.output_shapes().size(); ++i) {
         const auto& sh = sess_.output_shapes()[i];
-        if (sh.size() == 3) {
+        if (sh.size() == 3 && (sh[1] == 478 || sh[1] == 468) && sh[2] == 3) {
             lm_out_ = (int)i;
-            num_landmarks_ = sh[1] > 0 ? (int)sh[1] : 478;
-        } else {
+            num_landmarks_ = (int)sh[1];
+        } else if (sh.size() == 1 || (sh.size() == 2 && sh[1] == 1)) {
             score_out_ = (int)i;
         }
     }
-    if (lm_out_ < 0 || score_out_ < 0) { err = "网格模型输出结构不符"; return false; }
+    if (!ok()) { err = "网格模型输出结构不符"; return false; }
     return true;
 }
 
@@ -164,7 +171,7 @@ bool FaceMesh::infer(const uint8_t* rgb, int w, int h, const Face& det,
                      std::vector<Point3>& points, float& score, std::string& err) {
     points.clear();
     score = 0;
-    if (!sess_.ok()) { err = "网格模型未加载"; return false; }
+    if (!ok()) { err = "网格模型未加载"; return false; }
 
     // ── ROI：detection_to_roi 规则 ──
     // 正方形（长边 ×1.5），绕眼线旋转至水平。
@@ -220,13 +227,18 @@ bool FaceMesh::infer(const uint8_t* rgb, int w, int h, const Face& det,
     const float* lm = outs[lm_out_];
     float logit = outs[score_out_][0];
     score = 1.0f / (1.0f + std::exp(-logit));  // 原始输出是 logit
-    if (score < 0.5f) return false;
+    if (!std::isfinite(score) || score < 0.5f) return false;
 
     // ── 逆映射回原图 + 归一化（x/w, y/h, z 与 x 同尺度 → z/w） ──
     points.resize(num_landmarks_);
     const float z_scale = side / out;
     for (int i = 0; i < num_landmarks_; ++i) {
         float lx = lm[i * 3], ly = lm[i * 3 + 1], lz = lm[i * 3 + 2];
+        if (!std::isfinite(lx) || !std::isfinite(ly) || !std::isfinite(lz)) {
+            points.clear();
+            err = "网格点坐标无效";
+            return false;
+        }
         points[i].x = (i00 * lx + i01 * ly + i02) / w;
         points[i].y = (i10 * lx + i11 * ly + i12) / h;
         points[i].z = lz * z_scale / w;

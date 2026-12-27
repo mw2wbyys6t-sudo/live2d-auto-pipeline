@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from drivers.live2d_runtime.native import CubismModelSession
+from drivers.live2d_runtime.probe_display import create_surface
 
 
 def _parse_param(text: str) -> tuple[str, float]:
@@ -39,7 +40,7 @@ def probe(manifest: str, params=(), width: int = 400, height: int = 500,
     try:
         pygame.display.init()
         pygame.display.gl_set_attribute(pygame.GL_ALPHA_SIZE, 8)
-        pygame.display.set_mode((width, height), pygame.OPENGL | pygame.DOUBLEBUF)
+        create_surface(pygame, (width, height))
         pygame.display.set_caption("Live2D offscreen render probe")
         sdk.init()
         initialized = True

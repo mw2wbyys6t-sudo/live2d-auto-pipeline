@@ -6,11 +6,11 @@ import { STAGES, activeStepLabel, overallProgress, stageReady } from '../../lib/
 export type WorkspaceMode = 'creation' | 'layers' | 'modeling' | 'animation' | 'debug';
 
 export const WORKSPACE_MODES: { id: WorkspaceMode; label: string; stage: 'generate' | 'layers' | 'preview'; hint: string }[] = [
-  { id: 'creation', label: '角色创作', stage: 'generate', hint: '生成与导入立绘' },
-  { id: 'layers', label: '图层', stage: 'layers', hint: '查看与调整分层' },
-  { id: 'modeling', label: '建模', stage: 'preview', hint: '自动绑定管线与模型预览' },
-  { id: 'animation', label: '动画', stage: 'preview', hint: '已有动作与表情播放' },
-  { id: 'debug', label: '调试', stage: 'preview', hint: '参数驱动与运行信息' },
+  { id: 'creation', label: '创作', stage: 'generate', hint: '生成与导入立绘' },
+  { id: 'layers', label: '分层', stage: 'layers', hint: '查看与调整分层' },
+  { id: 'modeling', label: '绑定与物理', stage: 'preview', hint: '自动绑定管线与模型预览' },
+  { id: 'animation', label: '动作与表情', stage: 'preview', hint: '已有动作与表情播放' },
+  { id: 'debug', label: '面捕与调试', stage: 'preview', hint: '参数驱动与运行信息' },
 ];
 
 interface StageBarProps {

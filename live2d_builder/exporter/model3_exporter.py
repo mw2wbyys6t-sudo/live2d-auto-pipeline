@@ -161,6 +161,11 @@ class Model3Exporter:
             motions=None,
         )
         param_list = self._params.export_cubism_params()
+        declared = {item["Id"] for item in param_list}
+        for item in (builder_result.get("parameters") or {}).get("cubism_params",[]):
+            if item.get("Id") and item["Id"] not in declared:
+                param_list.append(dict(item))
+                declared.add(item["Id"])
 
         model3: Dict[str, Any] = {
             "Version": 3,
@@ -541,6 +546,12 @@ class Model3Exporter:
                     uvs.append([u, v])
                 entry["uvs"] = uvs
                 entry["texture_page"] = int(rect.get("page") or 0)
+            for key in ("quality","weights","sampling"):
+                if key in mesh:
+                    entry[key] = mesh[key]
+            if "quality" in entry and "uvs" in entry:
+                entry["quality"]["uv_out_of_range"] = sum(
+                    not (0 <= u <= 1 and 0 <= v <= 1) for u,v in entry["uvs"])
             mesh_export[name] = entry
         path = out_dir / f"{character_name}.meshes.json"
         path.write_text(

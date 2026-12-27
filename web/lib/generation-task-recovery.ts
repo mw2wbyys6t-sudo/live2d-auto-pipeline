@@ -59,7 +59,7 @@ export function buildGenerationPayload(req: GenerationRequest) {
     height: req.height,
     seed: req.seed ?? 0,
     character_id: req.characterId,
-    use_semantic: req.segmentationMethod === 'semantic' || req.characterConsistency,
+    use_semantic: req.segmentationMethod !== 'kmeans' || req.characterConsistency,
     export_live2d: true,
     deploy_desktop: false,
     // 引擎留空即不传：后端按优先级自动选择，保持旧行为。

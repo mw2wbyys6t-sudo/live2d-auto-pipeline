@@ -12,7 +12,7 @@ import (
 // modelsSvc 返回可选模型下载器（构造时已用 HfCache 初始化；兜底惰性重建）。
 func (h *Handler) modelsSvc() *services.ModelDownloader {
 	if h.modelDL == nil {
-		h.modelDL = services.NewModelDownloader(h.cfg.Python.HfCache)
+		h.modelDL = services.NewModelDownloader(h.cfg.Python.HfCache, h.cfg.Python.ModelsDir)
 	}
 	return h.modelDL
 }
@@ -28,13 +28,14 @@ func (h *Handler) ListOptionalModels(c *gin.Context) {
 // StartOptionalModel POST /api/models/optional/download {"name": "..."}
 func (h *Handler) StartOptionalModel(c *gin.Context) {
 	var req struct {
-		Name string `json:"name" binding:"required"`
+		Name            string `json:"name" binding:"required"`
+		AcceptedLicense string `json:"accepted_license"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "缺少 name 参数"})
 		return
 	}
-	if err := h.modelsSvc().Start(req.Name); err != nil {
+	if err := h.modelsSvc().StartWithLicense(req.Name, req.AcceptedLicense); err != nil {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: err.Error()})
 		return
 	}

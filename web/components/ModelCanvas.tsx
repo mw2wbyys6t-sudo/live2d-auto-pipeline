@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Live2DPlayer } from '../lib/live2d-player';
 import type { ParamMap, Model3Json } from '../types';
 
@@ -35,6 +35,7 @@ const ModelCanvas = forwardRef<ModelCanvasHandle, ModelCanvasProps>(function Mod
 ) {
   const containerRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<Live2DPlayer | null>(null);
+  const [loading, setLoading] = useState(false);
   const onReadyRef = useRef(onReady);
   const onLoadedRef = useRef(onLoaded);
   const onFrameRef = useRef(onFrame);
@@ -97,6 +98,8 @@ const ModelCanvas = forwardRef<ModelCanvasHandle, ModelCanvasProps>(function Mod
       autoStart: false,
     });
     playerRef.current = player;
+    player.onRuntimeError(message => onErrorRef.current?.(message));
+    player.setWireframe(wireframe);
     if (onFrameRef.current) {
       player.onFrame(onFrameRef.current);
     }
@@ -112,22 +115,29 @@ const ModelCanvas = forwardRef<ModelCanvasHandle, ModelCanvasProps>(function Mod
   useEffect(() => {
     if (!modelUrl || !playerRef.current) return;
     let cancelled = false;
+    setLoading(true);
     playerRef.current
       .loadModel(modelUrl)
       .then(() => {
         if (!cancelled) {
+          setLoading(false);
           playerRef.current?.start();
           onLoadedRef.current?.();
         }
       })
       .catch((err) => {
         if (cancelled) return;
+        setLoading(false);
         onErrorRef.current?.(err instanceof Error ? err.message : '模型加载失败');
       });
     return () => {
       cancelled = true;
     };
   }, [modelUrl]);
+
+  useEffect(() => {
+    playerRef.current?.setWireframe(wireframe);
+  }, [wireframe]);
 
   useEffect(() => {
     if (!containerRef.current || !playerRef.current) return;
@@ -153,6 +163,11 @@ const ModelCanvas = forwardRef<ModelCanvasHandle, ModelCanvasProps>(function Mod
       }}
     >
       {/* 画布由播放器在挂载效应里创建并插入（见上方注释），React 不持有它。 */}
+      {loading && <div role="status" className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-[#141529]/70">
+        <span className="rounded-xl border border-violet-400/20 bg-[#202038] px-4 py-3 text-xs text-violet-100">
+          正在读取模型并启动渲染器…
+        </span>
+      </div>}
     </div>
   );
 });

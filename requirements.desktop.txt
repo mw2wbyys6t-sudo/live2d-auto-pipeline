@@ -24,6 +24,7 @@
 # 版本号单一真源见 core/version.py。
 
 # ===== 核心 =====
+pip>=25.3
 Pillow>=13.0.0
 numpy>=2.4.6
 requests>=2.34.2

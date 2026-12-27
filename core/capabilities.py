@@ -5,13 +5,13 @@ mediapipe、ASR、TTS、diffusers 等重能力不进包，由应用内按需下�
 site-packages / 用户缓存。本模块只做「可导入性」探测 + 给出 pip 安装计划，
 不自行联网安装（安装由 Go 后端以受控子进程执行，便于进度/失败跟踪）。
 
-注意：分层不再使用 SAM/SAM2+GroundingDINO（相关能力组与后端已移除），
-默认走 KMeans + ISNet/自有颜色与语义分层，因此这里没有「学习式分层」组。
+内置 ONNX 分层、头部细化和人工提示选区独立于这些按需依赖。
 """
 
 from __future__ import annotations
 
 import importlib.util
+import sys
 from typing import Dict, List
 
 # 能力组 → 探测模块 + pip 包名（用于按需下载）。
@@ -25,7 +25,7 @@ GROUPS: Dict[str, Dict[str, object]] = {
         "optional": True,
     },
     "mediapipe": {
-        "label": "MediaPipe Python 面捕备选（生产面捕走 Rust 子进程）",
+        "label": "MediaPipe Python 面捕（学习式表情系数，另有原生面捕）",
         "probe": ["mediapipe"],
         "pip": ["mediapipe"],
         "optional": True,
@@ -43,9 +43,9 @@ GROUPS: Dict[str, Dict[str, object]] = {
         "optional": True,
     },
     "diffusion": {
-        "label": "高级扩散生成管线（diffusers/accelerate，未接线）",
-        "probe": ["diffusers"],
-        "pip": ["diffusers", "accelerate"],
+        "label": "本机 SD 1.5 生成式局部补画运行时",
+        "probe": ["torch", "torchvision", "diffusers", "transformers", "accelerate", "safetensors"],
+        "pip": ["torch==2.14.1", "torchvision==0.29.1", "diffusers==0.43.0", "transformers==5.19.0", "accelerate==1.16.0", "safetensors==0.8.0"],
         "optional": True,
     },
 }
@@ -61,7 +61,13 @@ def _importable(module: str) -> bool:
 def group_status(name: str) -> Dict[str, object]:
     spec = GROUPS[name]
     probes: List[str] = spec["probe"]  # type: ignore[assignment]
-    present = {m: _importable(m) for m in probes}
+    from core.optional_runtime import activate, package_directory
+    previous = sys.path[:]
+    try:
+        activate(name)
+        present = {m: _importable(m) for m in probes}
+    finally:
+        sys.path[:] = previous
     installed = all(present.values())
     partial = any(present.values()) and not installed
     return {
@@ -72,6 +78,7 @@ def group_status(name: str) -> Dict[str, object]:
         "modules": present,
         "pip_spec": spec["pip"],
         "optional": True,
+        "package_directory": str(package_directory(name) or ""),
     }
 
 
@@ -79,8 +86,8 @@ def report() -> Dict[str, object]:
     """返回全部能力组状态，供 /api/capabilities 使用。"""
     return {
         "capabilities": [group_status(g) for g in GROUPS],
-        "note": "重型能力按需下载，不进基础包；主链路（KMeans / ISNet 前景 + "
-                "颜色启发式，或自有的 self_split 边缘/连通域拆分）无需这些依赖。",
+        "note": "可选运行时安装到应用自己的可写目录。模型文件与依赖分别校验，"
+                "离线完整版已包含 SD 1.5 补画模型。内置分层无需这些可选依赖。",
     }
 
 

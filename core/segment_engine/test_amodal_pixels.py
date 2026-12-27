@@ -196,9 +196,27 @@ def test_feature_order_has_no_duplicates_or_unregistered_names():
     order = LayerComposer.STANDARD_LAYER_ORDER
     assert len(order) == len(set(order))
     assert set(LayerComposer.FACE_FEATURE_PARTS) <= set(order)
-    for back, front in (("face", "eyewhite_left"), ("eyewhite_left", "irides_left"),
+    for back, front in (("neck", "face_base"), ("neck", "face"),
+                        ("face", "eyewhite_left"), ("eyewhite_left", "irides_left"),
                         ("irides_L", "eye_pupil_L"), ("eye_pupil_L", "eye_highlight_L"),
                         ("mouth_cavity", "tongue"), ("tongue", "teeth"),
                         ("teeth", "lip_upper"), ("lip_upper", "mouth"),
                         ("eyebrow_L", "hair_bangs")):
         assert order.index(back) < order.index(front)
+
+
+@pytest.mark.parametrize("face_name", ["face", "face_base"])
+def test_completed_neck_stays_behind_jaw_pixels(face_name):
+    """The hidden neck extension must remain covered by the visible jaw."""
+    neck = np.zeros((48, 48, 4), dtype=np.uint8)
+    neck[18:43, 16:32] = (230, 170, 145, 255)
+    face = np.zeros_like(neck)
+    face[5:29, 8:40] = (250, 208, 188, 255)
+    face[27:29, 16:32] = (65, 38, 45, 255)
+    composer = LayerComposer(device="cpu")
+    layers = {face_name: {"image": face}, "neck": {"image": neck}}
+    ordered = composer.reorder_layers(layers)
+    pixels = composer._alpha_over([v["image"] for v in ordered.values()], 48, 48)
+    np.testing.assert_array_equal(pixels[18:29, 16:32], face[18:29, 16:32])
+    np.testing.assert_array_equal(pixels[29:43, 16:32], neck[29:43, 16:32])
+    assert list(composer.reorder_layers(layers, [face_name, "neck"])) == [face_name, "neck"]

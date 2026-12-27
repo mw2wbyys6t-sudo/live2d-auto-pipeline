@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, XCircle, Copy, RefreshCw, FolderOpen, Download, Ban } from 'lucide-react';
-import { apiClient, type DiagnosticsReport, type OptionalModel } from '../lib/api-client';
+import { apiClient, type DiagnosticsReport, type OptionalModel, type CapabilityGroup } from '../lib/api-client';
 import { APP_NAME } from '../lib/brand';
 
 /**
  * 环境自检页（P2）：逐条绿/红展示解释器、脚本目录、产物可写、面捕三件套、
- * 回环绑定；提供「复制诊断信息」与日志目录指引。只读，不触发生成。
+ * 回环绑定，提供诊断信息、日志目录与按需依赖安装。
  */
 export default function HealthPage() {
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
@@ -15,6 +15,10 @@ export default function HealthPage() {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [acceptedLicenses, setAcceptedLicenses] = useState<Record<string, boolean>>({});
+  const [capabilities, setCapabilities] = useState<CapabilityGroup[]|null>(null);
+  const [capabilityError,setCapabilityError] = useState('');
+  const [installing,setInstalling] = useState('');
 
   // 失败必须落到界面上：此前这里没有 try/catch，Promise.all 一旦被超时/断网
   // 拒绝，setLoading(false) 永远不执行，页面就一直停在「正在检查…」——
@@ -24,9 +28,10 @@ export default function HealthPage() {
     setLoadError('');
     // 两个请求互不依赖：一个失败不该把另一个的结果一起吞掉，更不能让
     // setLoading(false) 被跳过（那就是此前「永远正在检查…」的根因）。
-    const [r, m] = await Promise.allSettled([
+    const [r, m, capabilitiesResult] = await Promise.allSettled([
       apiClient.getDiagnostics(),
       apiClient.listOptionalModels(),
+      apiClient.getCapabilities(),
     ]);
     if (r.status === 'fulfilled') {
       setReport(r.value);
@@ -37,6 +42,8 @@ export default function HealthPage() {
       setLoadError(r.reason instanceof Error ? r.reason.message : '诊断请求失败');
     }
     if (m.status === 'fulfilled') setModels(m.value);
+    if (capabilitiesResult.status==='fulfilled') {setCapabilities(capabilitiesResult.value);setCapabilityError('');}
+    else setCapabilityError(capabilitiesResult.reason instanceof Error?capabilitiesResult.reason.message:'可选运行时探测失败');
     setLoading(false);
   };
 
@@ -61,16 +68,45 @@ export default function HealthPage() {
     return () => clearInterval(id);
   }, [models]);
 
+  useEffect(()=>{
+    const running=capabilities?.filter(item=>item.job_status==='running')||[];
+    if(!running.length)return;
+    let cancelled=false;
+    const timer=setTimeout(()=>{
+      void Promise.all(running.map(async item=>({group:item.group,status:await apiClient.capabilityInstallStatus(item.group)})))
+        .then(async states=>{
+          if(cancelled)return;
+          setCapabilityError('');
+          if(states.some(item=>item.status?.status!=='running')){
+            const result=await apiClient.getCapabilities();if(!cancelled)setCapabilities(result);
+          }else setCapabilities(previous=>previous?.map(item=>({...item}))||null);
+        }).catch(error=>{if(!cancelled){
+          setCapabilityError(error instanceof Error?error.message:'运行时状态读取失败，将重试');
+          setCapabilities(previous=>previous?.map(item=>({...item}))||null);
+        }});
+    },3000);
+    return()=>{cancelled=true;clearTimeout(timer);};
+  },[capabilities]);
+
+  const installRuntime=async(group:string)=>{
+    setInstalling(group);setCapabilityError('');
+    try{
+      await apiClient.installCapability(group);
+      setCapabilities(previous=>previous?.map(item=>item.group===group?{...item,job_status:'running',job_error:undefined}:item)||null);
+    }catch(error){setCapabilityError(error instanceof Error?error.message:'运行时安装失败');}
+    finally{setInstalling('');}
+  };
+
   useEffect(() => {
     void load();
   }, []);
 
   // 后端拒绝（例如降级模式不支持在线下载）时必须把原因显示出来：
   // 早先这里把异常吞掉，用户点了「下载」却毫无反应。
-  const startModel = async (name: string) => {
+  const startModel = async (model: OptionalModel) => {
     setActionError('');
     try {
-      await apiClient.startOptionalModel(name);
+      await apiClient.startOptionalModel(model.name, acceptedLicenses[model.name] ? model.license : undefined);
     } catch (e) {
       setActionError(e instanceof Error ? e.message : '下载失败');
     }
@@ -140,7 +176,7 @@ export default function HealthPage() {
           <div>
             <h2 className="text-xl font-bold text-haze-100">运行环境检查</h2>
             <p className="mt-1 text-sm text-haze-400">
-              逐项核对本机解释器、产物目录、面捕组件与图像上游，全部通过即可正常生成与导出。
+              核对本机环境，管理可选运行时与模型。每项功能还需要检查对应模型和输入素材。
             </p>
           </div>
           <button
@@ -207,7 +243,23 @@ export default function HealthPage() {
           )}
         </div>
 
-        {/* 可选重模型按需下载（断点续传 + 取消，落 %APPDATA%；清单为空时不渲染） */}
+        <section className="rounded-xl border border-iris-400/20 bg-ink-800/80 p-4 space-y-3" aria-label="可选运行时管理">
+          <h3 className="text-sm font-medium">可选运行时</h3>
+          <p className="text-xs text-haze-400">依赖安装在应用的可写目录，安装时需要联网。SD 1.5 补画还需要下方模型，默认运行时使用 CPU。</p>
+          {capabilities?.map(item=><div key={item.group} className="space-y-1 rounded-lg bg-black/[0.03] p-3 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <span>{item.label}</span>
+              {item.job_status==='running'?<span className="text-iris-300">正在安装…</span>:item.installed?<span className="text-mint-600">依赖已检测到</span>:
+                <button className="btn-primary shrink-0" disabled={!!installing||capabilities.some(group=>group.job_status==='running')} onClick={()=>void installRuntime(item.group)}>{installing===item.group?'正在启动…':item.job_status==='failed'?'重试安装':'安装运行时'}</button>}
+            </div>
+            <p className="break-all text-[11px] text-haze-500">{Object.entries(item.modules).filter(([,ready])=>!ready).map(([name])=>name).join('、')||'所需模块可定位，实际加载结果以任务执行为准'}</p>
+            {item.job_error&&<p role="alert" className="text-rose-600">{item.job_error}</p>}
+            {item.job_tail&&<details><summary>安装日志</summary><pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all">{item.job_tail}</pre></details>}
+          </div>)}
+          {capabilityError&&<p role="alert" className="text-xs text-rose-600">{capabilityError}</p>}
+        </section>
+
+        {/* 可选重模型按需下载，断点续传并逐文件校验。 */}
         {models && models.length > 0 && (
           <div className="rounded-xl border border-black/[0.07] bg-ink-800/80 p-4 space-y-3">
             <p className="text-sm font-medium">可选增强模型（默认不下载）</p>
@@ -223,7 +275,7 @@ export default function HealthPage() {
                   </div>
                   {m.state === 'ready' ? (
                     <span className="flex items-center gap-1 text-xs text-mint-600 shrink-0">
-                      <CheckCircle2 className="w-4 h-4" /> 已就绪
+                      <CheckCircle2 className="w-4 h-4" /> {m.verified ? '已校验' : '已就绪'}
                     </span>
                   ) : m.state === 'downloading' ? (
                     <button
@@ -232,19 +284,23 @@ export default function HealthPage() {
                     >
                       <Ban className="w-3.5 h-3.5" /> 取消
                     </button>
-                  ) : m.state === 'error' ? (
-                    // 后端已明确说明拿不到这个模型（如降级模式不支持在线下载）：
-                    // 再摆一个「下载」按钮只会让用户点了没反应。
-                    <span className="text-xs text-rose-600 shrink-0">不可用</span>
                   ) : (
                     <button
-                      onClick={() => startModel(m.name)}
-                      className="flex shrink-0 items-center gap-1 rounded-[10px] border border-sakura-500/40 bg-sakura-500/15 px-3 py-1.5 text-xs text-sakura-600 hover:bg-sakura-500/25"
+                      onClick={() => startModel(m)}
+                      disabled={!!m.license && !acceptedLicenses[m.name]}
+                      className="flex shrink-0 items-center gap-1 rounded-[10px] border border-sakura-500/40 bg-sakura-500/15 px-3 py-1.5 text-xs text-sakura-600 hover:bg-sakura-500/25 disabled:opacity-40"
                     >
-                      <Download className="w-3.5 h-3.5" /> 下载
+                      <Download className="w-3.5 h-3.5" /> {m.state === 'error' ? '重试' : '下载'}
                     </button>
                   )}
                 </div>
+                {m.license && m.state !== 'ready' && m.state !== 'downloading' && (
+                  <label className="flex items-start gap-2 text-xs text-haze-400">
+                    <input type="checkbox" checked={!!acceptedLicenses[m.name]}
+                      onChange={(event) => setAcceptedLicenses((previous) => ({ ...previous, [m.name]: event.target.checked }))} />
+                    <span>我已阅读并接受 <a className="text-iris-300 underline" href={m.license_url} target="_blank" rel="noreferrer">{m.license}</a> 的许可与使用限制。</span>
+                  </label>
+                )}
                 {m.state === 'downloading' && (
                   <div>
                     <div className="h-1.5 overflow-hidden rounded-full bg-black/[0.08]">
@@ -283,8 +339,8 @@ export default function HealthPage() {
             （出问题时把 live2d.log 与下方诊断信息一并反馈）
           </p>
           <p className="text-[11px] text-haze-500 leading-relaxed">
-            首次安装若弹 SmartScreen「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」
-            （本包未做代码签名，非病毒）；WebView2 缺失会引导在线安装。
+            未签名安装包可能触发 SmartScreen 提示。运行前请核对下载来源与发布校验值。
+            WebView2 缺失时会引导安装。
           </p>
           <button
             onClick={copyDiagnostics}

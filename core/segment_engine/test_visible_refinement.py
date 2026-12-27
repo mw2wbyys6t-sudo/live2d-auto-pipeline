@@ -1,0 +1,120 @@
+"""Visibility regression tests. No model file or reference character required."""
+import cv2
+import numpy as np
+import pytest
+
+from core.segment_engine import visible_refinement as vr
+from core.segment_engine.compact_features import resolve_head
+
+
+def _silhouette():
+    image = np.zeros((210, 164, 4), dtype=np.uint8)
+    cv2.ellipse(image, (82, 57), (54, 43), 0, 0, 360, (53, 166, 137, 255), -1)
+    for x in (64, 101):
+        cv2.circle(image, (x, 67), 8, (253, 193, 15, 255), -1)
+    image[97:130, 23:141] = [32, 52, 134, 255]
+    image[105:152, 58:107] = [32, 52, 134, 255]
+    image[143:152, 58:107] = [61, 75, 96, 255]
+    for x in (23, 116):
+        image[123:159, x:x+25] = [56, 139, 181, 255]
+        image[148:155, x:x+25] = 0
+        image[146:159, x+5:x+20] = [47, 170, 129, 255]
+        image[156:169, x:x+25] = [47, 170, 129, 255]
+    for x in (58, 87):
+        image[152:193, x:x+20] = [77, 115, 161, 255]
+        image[183:193, x:x+20] = [42, 61, 81, 255]
+    return image, image[..., 3] > 10
+
+
+def test_anatomy_uses_actual_gaps_and_rejects_closed_silhouette():
+    image, fg = _silhouette()
+    original = fg.copy()
+    parts, info = vr.refine({"legs": fg}, image, fg, None)
+    assert "bilateral_branches" in info
+    assert "compact_head" in info
+    assert np.array_equal(original, fg)
+    assert np.array_equal(np.sum(list(parts.values()), axis=0), fg.astype(int))
+    assert {"arms", "legs", "hands", "footwear", "clothes_bottom", "clothes_top", "face"} <= parts.keys()
+    assert parts["irides_left"][67, 64] and parts["irides_right"][67, 101]
+    assert not parts["legs"][:152].any()
+    assert "mouth" not in parts
+    closed = fg.copy()
+    closed[152:193, 78:87] = True
+    assert vr._bilateral_branches(closed) is None
+
+
+def test_single_aperture_does_not_grow_human_features():
+    image, fg = _silhouette()
+    image[54:80, 50:115] = [53, 166, 137, 255]
+    cv2.circle(image, (82, 67), 12, (255, 210, 0, 255), -1)
+    assert resolve_head(image, fg, 82, 97) is None
+    cv2.circle(image, (82, 67), 5, (255,255,255,255), -1)
+    parts, info = vr.refine({"hair_front": fg, "mouth": fg}, image, fg, None)
+    assert info["compact_head"]["needs_review"]
+    assert "irides_center" in parts
+    assert parts["irides_center"][67, 82] and not parts["face"][67, 82]
+    assert not set(parts) & {"mouth", "nose", "eyes_left", "hair_front", "hair_back"}
+    from core.segment_engine.layer_manifest import resolve_part
+    assert resolve_part("irides_center") == ("eye_iris", "eye_iris", None)
+
+
+def test_propagation_does_not_cross_a_gap_or_grow_fine_ink():
+    fg = np.ones((15, 12), dtype=bool)
+    fg[:, 7] = False
+    image = np.zeros((*fg.shape, 4), np.uint8)
+    skin, iris = np.zeros_like(fg), np.zeros_like(fg)
+    skin[:, 0] = True
+    iris[:, -2] = True
+    recovered, info = vr.refine({"face": skin, "irides_right": iris}, image, fg, None)
+    assert info["propagated"] > 0 and info["unowned_after"] > 0
+    assert info["propagated_by_layer"] == {"face": info["propagated"]}
+    assert np.array_equal(iris, recovered["irides_right"])
+    assert not recovered["face"][:, 7:].any()
+    assert skin.sum() == 15
+
+
+def test_overlaps_resolved_prior_to_amodal_completion():
+    fg = np.ones((32, 32), bool)
+    nose = np.zeros_like(fg)
+    nose[10, 10] = True
+    parts = {"face": fg, "nose": nose}
+    out, info = vr.refine(parts, np.zeros((*fg.shape, 4), np.uint8), fg, None)
+    assert info["visibility_conflicts_resolved"] == 1
+    assert out["nose"][10,10] and not out["face"][10,10]
+    assert parts["face"].all()
+
+
+def test_prompt_budget_skip_and_unavailable_are_explicit(monkeypatch):
+    fg = np.ones((50, 40), dtype=bool)
+    rgba = np.zeros((*fg.shape, 4), np.uint8)
+    seen = fg.copy()
+    seen[:, 20:] = False
+    def absent(*_):
+        raise FileNotFoundError("SAM unavailable")
+    monkeypatch.setattr(vr, "_LocalPrompts", absent)
+    raster = np.zeros_like(fg, dtype=np.uint8), np.ones_like(fg, dtype=float)
+    _, info = vr.refine({"clothes_top": seen}, rgba, fg, raster, allow_prompts=False)
+    assert "prompted" not in info
+    _, info = vr.refine({"clothes_top": seen}, rgba, fg, raster)
+    assert info["prompted"]["state"] == "unavailable"
+    with pytest.raises(ValueError, match="aligned"):
+        vr.refine({"clothes_top": seen[:-1]}, rgba, fg, raster)
+
+
+def test_reject_mismatched_arm_seed_even_with_high_model_score(monkeypatch):
+    fg = np.ones((65, 92), dtype=bool)
+    image = np.zeros((*fg.shape, 4), np.uint8)
+    arm = np.zeros_like(fg)
+    arm[25:41, 17:27] = True
+    other = np.flip(arm, 1)
+    class Proposals:
+        calls = 1
+        def __init__(self, *_):
+            pass
+        def candidates(self, seed):
+            yield other, .99, (71, 31)
+    monkeypatch.setattr(vr, "_LocalPrompts", Proposals)
+    raster = np.zeros_like(fg), np.zeros_like(fg, dtype=float)
+    parts, report = vr.refine({"arms": arm}, image, fg, raster)
+    assert not (parts["arms"] & other).any()
+    assert not report["prompted"]["accepted"]

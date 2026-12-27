@@ -15,6 +15,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/voice': '语音',
   '/resources': '资源中心',
   '/tasks': '任务中心',
+  '/production': '批量生产',
   '/generate': '生成',
   '/layers': '分层',
   '/live2d': 'Live2D 预览',
@@ -26,7 +27,7 @@ const PAGE_TITLES: Record<string, string> = {
 };
 
 /** 工作区与旧编辑入口自带外壳，继续保留原有路由。 */
-const BARE_ROUTES = new Set(['/studio', '/generate', '/layers', '/live2d', '/preview', '/export']);
+const BARE_ROUTES = new Set(['/studio', '/generate', '/layers', '/live2d', '/preview', '/export', '/production']);
 
 function resolveTitle(pathname: string): string {
   if (pathname.startsWith('/characters/')) return '角色编辑';

@@ -65,3 +65,56 @@ func TestManualLayerVersionRoundTrip(t *testing.T) {
 		t.Fatal("unsafe name accepted")
 	}
 }
+
+func TestManualLayerUnchangedReferencePreservesBytesAndRejectsStaleSource(t *testing.T) {
+	base := t.TempDir()
+	source := filepath.Join(base, "source")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var encoded bytes.Buffer
+	img := image.NewNRGBA(image.Rect(0, 0, 3, 4))
+	img.SetNRGBA(1, 2, color.NRGBA{R: 122, G: 44, B: 71, A: 187})
+	if err := png.Encode(&encoded, img); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(source, "face.png")
+	if err := os.WriteFile(path, encoded.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Output.BaseDir = base
+	index, err := ListLayers(cfg, source)
+	if err != nil || len(index.Layers) != 1 || len(index.Layers[0].SHA256) != 64 {
+		t.Fatalf("missing source hash %v %+v", err, index)
+	}
+	req := ManualLayersRequest{LayersDir: source, CanvasWidth: 3, CanvasHeight: 4, Layers: []ManualLayer{{Name: "renamed", SourceName: "face", SourceSHA256: index.Layers[0].SHA256, Visible: true, Opacity: .7}}}
+	result, err := SaveManualLayers(cfg, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(filepath.Join(result.LayersDir, "renamed.png"))
+	if err != nil || !bytes.Equal(saved, encoded.Bytes()) {
+		t.Fatal("unchanged PNG bytes were reencoded")
+	}
+	if err = os.WriteFile(path, append(encoded.Bytes(), []byte("changed")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = SaveManualLayers(cfg, req); err == nil {
+		t.Fatal("changed source accepted")
+	}
+	if err = os.WriteFile(path, encoded.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []ManualLayer{
+		{Name: "safe", SourceName: "../face", SourceSHA256: index.Layers[0].SHA256, Opacity: 1},
+		{Name: "safe", SourceName: "unknown", SourceSHA256: index.Layers[0].SHA256, Opacity: 1},
+		{Name: "safe", SourceName: "face", SourceSHA256: "wrong", Opacity: 1},
+		{Name: "safe", SourceName: "face", SourceSHA256: index.Layers[0].SHA256, PNG: base64.StdEncoding.EncodeToString(encoded.Bytes()), Opacity: 1},
+	} {
+		req.Layers = []ManualLayer{invalid}
+		if _, err = SaveManualLayers(cfg, req); err == nil {
+			t.Fatalf("invalid reference accepted %+v", invalid)
+		}
+	}
+}

@@ -37,7 +37,8 @@ def main(argv: list[str]) -> int:
         # LoadModelJson 需要活动 GL 上下文，与 verify.py 的建立顺序一致
         pygame.display.init()
         pygame.display.gl_set_attribute(pygame.GL_ALPHA_SIZE, 8)
-        pygame.display.set_mode((64, 64), pygame.OPENGL | pygame.DOUBLEBUF)
+        from drivers.live2d_runtime.probe_display import create_surface
+        create_surface(pygame, (64, 64))
         # 实测：不 init 直接调用会崩溃
         sdk.init()
         sdk.glInit()

@@ -70,6 +70,8 @@ def _mesh_entry(mesh, off_x: float, off_y: float) -> Dict[str, Any]:
         # 图集页号：前端要把每个网格贴到正确的贴图上，缺了它整张脸会贴错页。
         "texture": int(mesh.texture_index),
         "deformer": str(mesh.deformer_id or ""),
+        **({"masks": list(mesh.masks)} if mesh.masks else {}),
+        **({"skinning": mesh.skinning} if getattr(mesh, "skinning", None) else {}),
     }
     axes = _axes_of(mesh)
     if axes and mesh.keyform_shapes:

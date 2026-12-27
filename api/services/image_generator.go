@@ -74,10 +74,19 @@ func (g *ImageGenerator) GenerateWithCharacter(req models.GenerateRequest) (*mod
 	// 优先使用 workflow.py 新工作流
 	resp, err := g.generateWithWorkflow(req)
 	if err == nil {
-		if resp.Fallback && strings.TrimSpace(req.Provider) != "local_placeholder" {
-			return nil, ErrNoImageEngine
-		}
 		return resp, nil
+	}
+	// 离线安装包必须在没有云端 Key、ComfyUI 或 SD WebUI 时仍能完成一次
+	// 可见的端到端操作。Python 工作流会优先尝试真实引擎，失败时返回
+	// ErrNoImageEngine。此时对自动选择模式显式重试本地占位提供方，让响应
+	// 带上 Fallback 标记并保留真实失败原因，而不是把用户留在“生成失败”。
+	if (strings.TrimSpace(req.Provider) == "" || strings.TrimSpace(req.Provider) == "auto") &&
+		errors.Is(err, ErrNoImageEngine) {
+		fallbackReq := req
+		fallbackReq.Provider = "local_placeholder"
+		if fallbackResp, fallbackErr := g.generateWithWorkflow(fallbackReq); fallbackErr == nil {
+			return fallbackResp, nil
+		}
 	}
 
 	if strings.TrimSpace(req.Provider) != "local_placeholder" {

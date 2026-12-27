@@ -11,6 +11,8 @@ exit /b 1
 call "%VCVARS%" >nul
 cd /d "%~dp0"
 if not exist build mkdir build
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0download_deps.ps1" -Offline
+if errorlevel 1 goto :deps_fail
 
 cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 /MT /D_CRT_SECURE_NO_WARNINGS ^
    /I third_party /I src ^
@@ -19,15 +21,10 @@ cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 /MT /D_CRT_SECURE_NO_WARNINGS ^
    /link /SUBSYSTEM:CONSOLE mfplat.lib mfuuid.lib mfreadwrite.lib mf.lib ole32.lib user32.lib shell32.lib
 if errorlevel 1 goto :build_fail
 
-REM onnxruntime.dll must sit next to the exe (dynamic loading).
-if exist build\onnxruntime.dll goto :done
-if not exist C:\Python314\Lib\site-packages\onnxruntime\capi\onnxruntime.dll goto :dll_warn
-copy /y C:\Python314\Lib\site-packages\onnxruntime\capi\onnxruntime.dll build\ >nul
-echo [ok] onnxruntime.dll copied from local pip package
 goto :done
-:dll_warn
-echo [warn] build\onnxruntime.dll missing - run download_deps.ps1
-goto :done
+:deps_fail
+echo [error] Missing or incompatible dependency. Run download_deps.ps1 first.
+exit /b 1
 :build_fail
 echo [error] build failed
 exit /b 1

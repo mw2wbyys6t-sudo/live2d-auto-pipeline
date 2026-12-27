@@ -53,10 +53,10 @@ class ProviderRouter:
         # OpenAI Images API 兼容端点（官方/one-api 等网关/本地自建），
         # 使任意外部生成大模型都能接入上游路由。
         self.register_provider("openai", OpenAICompatProvider)
-        # 离线占位图：**只保留注册，不进默认顺序**。它画的是几何图形，曾经作为
-        # 兜底让「没配图像服务也能跑完主链路」，但代价是新用户第一次点生成就
-        # 拿到一张假立绘（哪怕界面上标了「占位图」）。现在没引擎就如实失败，
-        # 要跑离线链路请显式 --provider local_placeholder。
+        # 离线占位图不参与正常优先级，但会在 auto_fallback=True 且所有真实引擎
+        # 失败时接住主链路。结果带 local_placeholder 标记，界面和历史记录都能
+        # 明确告诉用户这不是 AI 生成图，同时保证安装后无密钥、断网也能继续做
+        # 分层、PSD 和 Live2D 导出。
         self.register_provider("local_placeholder", LocalPlaceholderProvider)
 
     # 统一的路由优先级：本机引擎优先，其次才是云端（付费 Key / 免费兜底）。
@@ -154,6 +154,8 @@ class ProviderRouter:
             providers_to_try = [provider]
         else:
             providers_to_try = self.effective_priority()
+        if auto_fallback and "local_placeholder" not in providers_to_try:
+            providers_to_try = list(providers_to_try) + ["local_placeholder"]
 
         last_error = None
         temp_files = set()

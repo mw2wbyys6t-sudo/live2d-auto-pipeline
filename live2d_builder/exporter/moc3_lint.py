@@ -32,6 +32,8 @@ class LintIssue:
 #   art_mesh.position_index_counts = 唯一顶点数 -> uv 段每条记录占 2 个浮点数
 #   art_mesh.vertex_counts         = 索引条目数 -> position_index 段每条记录占 1 个索引
 _RANGE_RULES = (
+    ("drawable_mask.art_mesh_indices", "art_mesh.mask_begin_indices",
+     "art_mesh.mask_counts", 1),
     ("uv.xys", "art_mesh.uv_begin_indices",
      "art_mesh.position_index_counts", 2),
     ("position_index.indices", "art_mesh.position_index_begin_indices",
@@ -43,6 +45,7 @@ _RANGE_RULES = (
 
 # (被引用数组, 持索引的 section)
 _REF_RULES = (
+    ("art_mesh.ids", "drawable_mask.art_mesh_indices"),
     ("part.ids", "art_mesh.parent_part_indices"),
     ("art_mesh.ids", "draw_order_group_object.indices"),
     # keyform_binding_index 里的条目引用的是 binding 编号，不是参数编号：

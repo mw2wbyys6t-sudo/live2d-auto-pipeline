@@ -9,6 +9,7 @@ const NAV_ITEMS = [
   { href: '/voice', label: '语音', icon: Mic },
   { href: '/resources', label: '资源中心', icon: Package },
   { href: '/tasks', label: '任务中心', icon: ListChecks },
+  { href: '/production', label: '批量生产', icon: Package },
 ];
 
 /**
@@ -18,7 +19,7 @@ const NAV_ITEMS = [
 export default function SideNav({ className = '', compact = false }: { className?: string; compact?: boolean }) {
   return (
     <nav
-      aria-label="全局导航"
+      aria-label="全局导航" data-studio-nav=""
       className={`${compact ? '' : 'hidden lg:flex '}flex-col overflow-y-auto border-r border-black/[0.08] bg-ink-900/60 py-2 text-xs ${className}`}
     >
       <div className="flex min-h-0 flex-1 flex-col gap-0.5 px-1.5">

@@ -48,12 +48,15 @@ func TestGenerationRequiresExplicitPlaceholder(t *testing.T) {
 				}
 				resp, err := NewImageGenerator(cfg).GenerateWithCharacter(models.GenerateRequest{Prompt: "test", Provider: provider})
 				explicit := provider == "local_placeholder"
-				wantSuccess := explicit || scenario == "partial" || scenario == "real"
+				// A successful workflow response that identifies the local placeholder
+				// is usable in automatic mode too. Only an actual no-engine failure
+				// remains an error when the test workflow cannot produce any image.
+				wantSuccess := explicit || scenario == "partial" || scenario == "real" || scenario == "placeholder"
 				if wantSuccess {
 					if err != nil || resp == nil || !resp.Success {
 						t.Fatalf("expected success, got %+v, %v", resp, err)
 					}
-					if resp.Fallback != (explicit && scenario != "partial" && scenario != "real") {
+					if resp.Fallback != (scenario == "placeholder" || (explicit && scenario != "partial" && scenario != "real")) {
 						t.Fatalf("unexpected fallback: %+v", resp)
 					}
 					if resp.Incomplete != (scenario == "partial") {
@@ -62,7 +65,7 @@ func TestGenerationRequiresExplicitPlaceholder(t *testing.T) {
 				} else if err == nil || resp != nil {
 					t.Fatalf("expected failure, got %+v, %v", resp, err)
 				}
-				if !explicit && (scenario == "no_engine" || scenario == "placeholder") && !errors.Is(err, ErrNoImageEngine) {
+				if !explicit && scenario == "no_engine" && !errors.Is(err, ErrNoImageEngine) {
 					t.Fatalf("expected ErrNoImageEngine, got %v", err)
 				}
 				if !explicit && scenario == "failure" && !strings.Contains(err.Error(), "upstream failed") {

@@ -54,6 +54,9 @@ func TestSecurityHeadersForFaceCapture(t *testing.T) {
 	if strings.Contains(pp, "camera=()") {
 		t.Errorf("Permissions-Policy 不得完全禁用 camera\n  实际: %s", pp)
 	}
+	if !strings.Contains(pp, "microphone=(self)") || !strings.Contains(pp, "geolocation=()") {
+		t.Errorf("local lip sync requires same-origin microphone permission, with geolocation disabled: %s", pp)
+	}
 
 	if strings.Contains(csp, "frame-ancestors 'self'") {
 		t.Errorf("frame-ancestors 不得放宽为 'self'（防嵌入必须保持 none）\n  CSP: %s", csp)

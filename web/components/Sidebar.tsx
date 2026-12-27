@@ -18,6 +18,7 @@ const NAV_ITEMS: NavItem[] = [
   { href: '/voice', label: '语音', icon: Mic },
   { href: '/resources', label: '资源中心', icon: Boxes, match: (p) => p === '/resources' || p === '/models' },
   { href: '/tasks', label: '任务中心', icon: ListTodo },
+  { href: '/production', label: '批量生产', icon: Boxes },
   { href: '/settings', label: '设置', icon: Settings, match: (p) => p === '/settings' || p === '/health' },
 ];
 

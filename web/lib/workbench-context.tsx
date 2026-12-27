@@ -87,6 +87,9 @@ export interface SegmentationManifest {
   missing: string[];
   manualRequired?: string[];
   derivedParts?: string[];
+  parser?: string;
+  learnedFills?: number;
+  refinedPixels?: number;
   geometryStatus?: string;
   geometryReasons?: string[];
   warnings: string[];
@@ -430,7 +433,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [segmentation, setSegmentation] = useState<SegmentationState>({
     running: false,
     importing: false,
-    method: 'semantic',
+    method: 'semantic_auto',
     importPreset: 'default',
     error: null,
     manifest: null,
@@ -836,9 +839,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     function applyManualLayers(event: Event) {
-      const { sourceDir, layersDir } = (event as CustomEvent).detail ?? {};
+      const { sourceDir, layersDir, workId } = (event as CustomEvent).detail ?? {};
       if (!sourceDir || typeof layersDir !== 'string' || !layersDir) return;
-      setWorks(prev => prev.map(work => work.id === current?.id && work.layersDir === sourceDir
+      setWorks(prev => prev.map(work => work.id === (workId || current?.id) && work.layersDir === sourceDir
         ? { ...work, layersDir, models: [], model3Json: '', model3Url: '', modelDir: '', psdPath: '', psdUrl: '' }
         : work));
     }
@@ -1434,6 +1437,9 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
           missing: result.missing_required || [],
           manualRequired: result.manual_required,
           derivedParts: result.derived_parts,
+          parser: result.parsing?.backend,
+          learnedFills: result.learned_fills,
+          refinedPixels: Object.values(result.parsing?.changed ?? {}).reduce((a,b)=>a+b,0),
           geometryStatus: result.geometry_quality?.status,
           geometryReasons: result.geometry_quality?.reasons,
           warnings: result.warnings || [],

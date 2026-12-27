@@ -5,9 +5,9 @@ Pygmalion Studio - Semantic Segmentation Engine
 Segments an anime character image into the 17 standard Live2D parts using an
 ISNet/anime-segmentation foreground model plus colour heuristics, or the
 repo-owned edge/connected-component splitter
-(:mod:`core.segment_engine.self_split`), or rembg. No SAM / SAM2 /
-GroundingDINO backend exists any more: the product decision is that layering
-only uses KMeans + ISNet/own semantic-and-colour separation.
+(:mod:`core.segment_engine.self_split`), or rembg. Local promptable SAM 2.1
+correction is provided separately by :mod:`core.segment_engine.prompted`.
+It accepts source-coordinate points and boxes and reports mask candidates.
 
 The standard parts (see :attr:`SemanticSegmenter.STANDARD_PARTS`):
     hair_back, hair_front, face, eyebrows, eyes_left, eyes_right, nose,
@@ -165,9 +165,8 @@ class SemanticSegmenter:
         默认路径只有「KMeans + ISNet/自有颜色与语义分层」：ISNet 给前景剪影，
         部件由颜色启发式拆分（``semantic_fg_gated_color``）；ISNet 权重不在时
         同一条路径退化为 ``semantic_hsv_fallback``（实测 35 层，含眼/嘴），比
-        自有的 ``self_split``（20 层、缺眼嘴）更完整，所以 ``auto`` 不切到
-        ``self_split``——它只在用户显式点名时使用。用户登记在 ``models/custom``
-        的自研统一分层模型存在时，``auto`` 优先探测并选中它。
+        ``self_split`` 只在用户显式点名时使用。用户通过
+        ``LIVE2D_CUSTOM_MODELS`` 指定模型目录后，``auto`` 才探测并选中它。
 
         Raises:
             ValueError: 传入已移除的后端名（``sam2_gd`` / ``l2d_sam`` /
@@ -181,8 +180,8 @@ class SemanticSegmenter:
                 f"'rembg' / 'custom'。")
         if model_type != "auto":
             return model_type
-        if self._custom_segmentation_available():
-            log.info("auto 后端命中已登记的自研统一分层模型（models/custom）")
+        if os.environ.get("LIVE2D_CUSTOM_MODELS", "").strip() and self._custom_segmentation_available():
+            log.info("auto selected an explicitly configured segmentation engine")
             return "custom"
         return "isnet"
 
@@ -287,6 +286,11 @@ class SemanticSegmenter:
                 cannot be loaded. That backend never degrades into the colour
                 fallback below.
         """
+        self._parsing = {}
+        self._portrait_raster = None
+        self._anchors = None
+        if image.convert("RGBA").getchannel("A").getextrema()[1] <= 10:
+            raise ValueError("Source image has no visible foreground pixels")
         if self.model_type.startswith("custom"):
             return self._segment_custom(image)
 
@@ -303,9 +307,18 @@ class SemanticSegmenter:
         self._last_was_fallback = False
         self._last_was_fg_gated = False
         self._last_fg_synthesised = False
+        self._last_fg_source = "none"
         self._last_degradation = None
         runner = self._backend_runner()
-        if runner is None:
+        if self.model_type == "isnet" and self._alpha_carries_silhouette(image):
+            # A supplied cutout is direct evidence of the visible silhouette.
+            # Foreground models can erase flat-colour, dark-skinned or robotic
+            # characters. Keep the artist's alpha and run the same part parser.
+            foreground = img_arr[..., 3] > 10
+            if foreground.any():
+                masks = [{"label": "foreground", "segmentation": foreground}]
+                self._last_fg_source = "source_alpha"
+        elif runner is None:
             log.warning(f"Unknown model_type '{self.model_type}'; falling back")
             self._last_degradation = {
                 "kind": "unknown_backend",
@@ -356,6 +369,14 @@ class SemanticSegmenter:
             # 把前景**传进**颜色分割：不传的话背景会被当成头发/衣服参与
             # 发色采样和腰线定位（实测腰线被背景带偏到腿上），最后虽然还会
             # 与前景求交，但内部边界已经错了，腿/裙摆这类分层会整体串位。
+            # For original cutouts respect the artist's silhouette, including
+            # negative space between sleeves and body that ISNet can close.
+            if image.mode == "RGBA" and fg is not None and self._last_fg_source != "source_alpha":
+                alpha = np.asarray(image.getchannel("A"))
+                opaque = alpha > 80
+                if (.05 < opaque.mean() < .85 and (alpha <= 8).mean() > .12
+                        and (opaque & fg).sum() > .45 * opaque.sum()):
+                    fg = opaque
             parts = self._fallback_color_segment(image, fg)
             if fg is not None and fg.any():
                 parts = {
@@ -391,6 +412,50 @@ class SemanticSegmenter:
         if not clean:
             self._last_was_fallback = True
             return self._fallback_color_segment(image)
+        if self._last_was_fg_gated:
+            from .full_body import refine_body
+            clean = refine_body(clean, img_arr, fg)
+            from .neural import parse, refine_head, refine_landmarks, refine_neck
+            try:
+                clean, self._parsing = parse(clean, img_arr, fg)
+                self._portrait_raster = self._parsing.pop("_raster",None)
+                clean = refine_head(clean, img_arr, fg, getattr(self,"_anchors",None))
+            except Exception as exc:
+                self._parsing = {"backend":"rules", "reason":str(exc)}
+                log.warning(f"SCHP failed: {exc}")
+            try:
+                from .head_parse import refine as refine_anime_head
+                clean, self._parsing['head_parser'] = refine_anime_head(clean, img_arr, fg, self._anchors)
+            except Exception as exc:
+                self._parsing['head_parser'] = {"state":"failed", "reason":str(exc)}
+                log.warning(f"Anime head refinement unavailable: {exc}")
+            try:
+                clean = refine_landmarks(clean, img_arr, fg, self._anchors, self._parsing)
+                if self.model_type == 'isnet' and self._portrait_raster is not None:
+                    contour = {}
+                    clean = refine_neck(clean,img_arr,fg,self._anchors,self._parsing,contour)
+                    self._portrait_raster = (*self._portrait_raster,contour)
+            except Exception as exc:
+                self._parsing['landmark_error'] = str(exc)
+                log.warning(f"Face detail refinement unavailable: {exc}")
+            if self.model_type == "isnet" and fg is not None:
+                from .visible_refinement import refine as refine_visible
+                try:
+                    clean, self._parsing["visible_refinement"] = refine_visible(
+                        clean, img_arr, fg, self._portrait_raster,
+                        allow_prompts=getattr(self, "_request_detail", "high") == "high")
+                    recovered = self._parsing["visible_refinement"].get("compact_head")
+                    if recovered:
+                        # Do not use superseded human landmarks to generate
+                        # jewellery or a second, unobserved eye on a lens.
+                        self._anchors = None
+                        for key in ("landmark_box", "jaw", "landmarks"):
+                            self._parsing.pop(key, None)
+                        if self._portrait_raster is not None:
+                            self._portrait_raster = self._portrait_raster[:2]
+                except (ValueError, RuntimeError, OSError, ArithmeticError) as exc:
+                    self._parsing["visible_refinement"] = {"state": "failed", "reason": str(exc)}
+                    log.warning(f"Visible-part refinement unavailable: {exc}")
         return clean
 
     def layer(
@@ -403,6 +468,7 @@ class SemanticSegmenter:
         skeleton_evidence: Optional[Dict] = None,
         orphan_assign: bool = False,
         underlay: bool = False,
+        portrait_detail: str = "high",
     ) -> Dict:
         """Segment ``image`` into Live2D parts and export RGBA layer PNGs.
 
@@ -442,7 +508,27 @@ class SemanticSegmenter:
 
         # 1. Run segmentation -> boolean masks per part
         t0 = time.time()
-        masks = self.segment(image)
+        if portrait_detail not in {"basic", "standard", "high"}:
+            raise ValueError("portrait_detail must be basic, standard, or high")
+        self._request_detail = portrait_detail
+        try:
+            masks = self.segment(image)
+        finally:
+            self._request_detail = "high"
+        if self.model_type == "isnet" and getattr(self, "_parsing", None):
+            self._parsing["detail"] = portrait_detail
+            if portrait_detail == "high" and self._parsing.get("jaw") and not spine_postprocess:
+                from .neural import split_neckwear
+                try:
+                    split_neckwear(masks,np.asarray(image),self._parsing)
+                except (ValueError, IndexError, ArithmeticError) as exc:
+                    self._parsing["ornament_error"] = str(exc)
+            if portrait_detail == "basic":
+                for side in ("left", "right"):
+                    for key in ("eyewhite_"+side, "irides_"+side, "eyelash_upper_"+side[0].upper(),
+                                "eyelash_lower_"+side[0].upper()):
+                        if key in masks:
+                            masks["eyes_"+side] = masks.get("eyes_"+side,False) | masks.pop(key)
         is_fallback = getattr(self, "_last_was_fallback", False)
         if self.model_type.startswith("custom"):
             # 用户训练的分层模型：如实标成独立方法，别和内置语义后端混为一谈。
@@ -456,7 +542,9 @@ class SemanticSegmenter:
         elif getattr(self, "_last_was_fg_gated", False):
             # 部件仍来自颜色启发式，只是剪影由学习式前景掩码裁出，比纯 HSV
             # 回退准，但不是部件级学习分割——如实单独标注，不冒充 "semantic"。
-            method = "semantic_fg_gated_color"
+            method = ("portrait_schp_hybrid" if getattr(self,"_portrait_raster",None) is not None
+                      else "semantic_alpha_gated_color" if self._last_fg_source == "source_alpha"
+                      else "semantic_fg_gated_color")
         elif is_fallback:
             method = "semantic_hsv_fallback"
         else:
@@ -483,6 +571,8 @@ class SemanticSegmenter:
             from core.segment_engine.composer import LayerComposer
             composer = LayerComposer(device=self.device)
             composed = composer.compose(masks, image, str(out), depth_map=depth_map,
+                                        portrait_info=getattr(self, "_parsing", None) if self.model_type=="isnet" else None,
+                                        portrait_raster=getattr(self, "_portrait_raster", None),
                                         spine_postprocess=spine_postprocess,
                                         skeleton_evidence=skeleton_evidence,
                                         orphan_assign=orphan_assign,
@@ -490,9 +580,11 @@ class SemanticSegmenter:
             ordered = composer.reorder_layers(composed)
         except Exception as exc:
             log.warning(f"LayerComposer failed ({exc}); falling back to direct mask export")
+            self._last_degradation = {"kind":"composer_error", "detail":str(exc)}
             ordered = self._direct_mask_export(masks, image, out)
 
         # 3. Convert to KMeans-compatible layer list
+        self._portrait_raster = None
         exported_layers: List[Dict] = []
         for idx, (part_name, info) in enumerate(ordered.items()):
             exported_layers.append({
@@ -541,15 +633,29 @@ class SemanticSegmenter:
             pass
 
         elapsed = time.time() - t0
-        log.success(
+        success = bool(exported_layers)
+        error = None if success else {
+            "code": "no_exported_layers",
+            "message": "No visible layers survived composition. Review the source masks and image scale.",
+            "source_mask_count": len(masks),
+        }
+        if error:
+            import json
+            (out / "layer_failure.json").write_text(
+                json.dumps({**error, "method": method,
+                            "degradation": getattr(self, "_last_degradation", None)},
+                           ensure_ascii=False, indent=2), encoding="utf-8")
+        (log.success if success else log.warning)(
             f"Semantic layering complete: {len(exported_layers)} layers "
             f"(method={method}) in {elapsed:.2f}s -> {out}"
         )
 
         return {
-            "success": True,
+            "success": success,
+            "error": error,
             "method": method,
             "layers": exported_layers,
+            "postprocess": {"parsing": getattr(self, "_parsing", None)},
             "output_dir": str(out),
             "preview_path": str(preview_path),
             "composite_preview": str(composite_preview_path),
@@ -561,6 +667,7 @@ class SemanticSegmenter:
             "eyebrow_evidence": getattr(self, "_eyebrow_evidence", None),
             # 真实降级原因（模型缺失 / 推理异常 / OOM 重试 / 无掩码）。
             "degradation": getattr(self, "_last_degradation", None),
+            "foreground_source": self._last_fg_source,
             # 自有拆分的证据（部件像素/连通域数/归属率/耗时/峰值内存）；其它
             # 后端为 None。
             "self_split": getattr(self, "_self_split_report", None),
@@ -1173,6 +1280,7 @@ class SemanticSegmenter:
                 union |= seg
         anchors = face_detect.detect_face(image, union if union.any() else None)
         if anchors is not None:
+            self._anchors = anchors
             self._last_face_source = anchors.source
             return anchors.box
         self._last_face_source = face_detect.SOURCE_NONE
@@ -1259,11 +1367,18 @@ class SemanticSegmenter:
         skin = fg & (R > 150) & (G > 95) & (B > 75) & (R > G + 8) & (R > B)
 
         # ---------- 脸框 + 五官锚点（YuNet 5 点关键点优先）----------
-        anchors = face_detect.detect_face(rgb, fg)
+        # Ignore arbitrary RGB values underneath transparent pixels. Prefer
+        # confident upper-body detections over a jacket mistaken for a face.
+        matte = np.where(fg[..., None], rgb, 245).astype(np.uint8)
+        crop_height = max(32, int(h*.44))
+        anchors = face_detect.detect_face(matte[:crop_height], fg[:crop_height] if fg is not None else None)
+        if anchors is None or anchors.source != "yunet":
+            anchors = face_detect.detect_face(rgb, fg)
         if anchors is None:
             anchors = face_detect.estimate_anchors_from_box(
                 (int(w * 0.38), int(h * 0.18), int(w * 0.62), int(h * 0.42))
             )
+        self._anchors = anchors
         self._last_face_source = anchors.source
         fx0, fy0, fx1, fy1 = anchors.box
         face_h = max(1, fy1 - fy0)
@@ -1276,6 +1391,15 @@ class SemanticSegmenter:
         # 这里**不能**用「脸的肤色区域 & 非肤色」：眼睛和嘴在严格肤色掩码里
         # 是「洞」，但这些洞在拓扑上不封闭（外侧紧挨头发），填洞填不上，五官
         # 会整体消失。改为以脸内肤色中位色为参考做距离变换，直接把墨线取出来。
+        if anchors.source == "yunet":
+            # Estimate the local complexion at the cheeks, not the outfit.
+            cheek = (np.abs(yy - anchors.nose[1]) < .055*face_h) & in_face & fg
+            cheek &= (np.abs(xx-face_cx) < .32*face_w) & (np.abs(xx-face_cx) > .12*face_w)
+            if cheek.sum() > 24:
+                tone = np.median(rgb[cheek],axis=0)
+                if tone[0] > tone[2]+6 and tone[0] < 175:
+                    close = np.max(np.abs(rgb.astype('float32')-tone),axis=2)<38
+                    skin |= close & fg & (yy < fy1 + face_h*.4)
         skin_ref = self._skin_reference(rgb, skin, in_face)
         ink = self._ink_mask(rgb, skin_ref)
         # 容差肤色：脸的阴影渐变也算皮肤，否则按列扫描五官时会被切碎

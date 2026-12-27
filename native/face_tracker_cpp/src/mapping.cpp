@@ -60,41 +60,52 @@ static inline float get(const Params& bs, const char* k) {
 Params compute_blendshapes_468(const std::vector<Point3>& points) {
     Params bs = zero_blendshapes();
     if (points.size() < 468) return bs;
-    auto pt = [&](size_t i) { return points[i]; };
+    // Use a roll-aligned, square-pixel frame. A tilted head otherwise looks
+    // like an asymmetric smile and drives the irises vertically.
+    const Point3 a = points[33], b = points[263];
+    const float span = dist2d(a, b);
+    if (span < 1e-6f) return bs;
+    const float cosine = (b.x - a.x) / span, sine = (b.y - a.y) / span;
+    auto pt = [&](size_t i) {
+        const auto& p = points[i];
+        float dx = p.x - a.x, dy = p.y - a.y;
+        return Point3{dx * cosine + dy * sine, dy * cosine - dx * sine, p.z};
+    };
 
     // 参考尺度：外眼角间距 (33 ↔ 263)
     float ref_scale = dist2d(pt(33), pt(263));
     if (ref_scale < 1e-6f) return bs;
 
-    // 眨眼 (159/145 左, 386/374 右)
-    float left_open = dist2d(pt(159), pt(145));
-    float right_open = dist2d(pt(386), pt(374));
-    float eye_open_ref = ref_scale * 0.18f;
-    bs["eyeBlinkLeft"] = clamp01(1.0f - normalize(left_open, eye_open_ref));
-    bs["eyeBlinkRight"] = clamp01(1.0f - normalize(right_open, eye_open_ref));
+    // MediaPipe's anatomical left is on the right of an unmirrored frame.
+    const float left_open = dist2d(pt(386), pt(374));
+    const float right_open = dist2d(pt(159), pt(145));
+    const float left_width = std::max(dist2d(pt(362), pt(263)), 1e-6f);
+    const float right_width = std::max(dist2d(pt(33), pt(133)), 1e-6f);
+    auto blink = [](float ratio) { return clamp01((0.245f - ratio) / 0.21f); };
+    bs["eyeBlinkLeft"] = blink(left_open / left_width);
+    bs["eyeBlinkRight"] = blink(right_open / right_width);
 
-    // 眼球注视（虹膜 468-477）
-    if (points.size() > 477) {
-        Point3 left_iris = pt(468), right_iris = pt(473);
-        Point3 left_eye_center = pt(168), right_eye_center = pt(362);
-        float lx = (left_iris.x - left_eye_center.x) / ref_scale;
-        float rx = (right_iris.x - right_eye_center.x) / ref_scale;
-        float look_x = (lx + rx) * 5.0f;
-        if (look_x > 0.0f) {
-            bs["eyeLookOutLeft"] = clamp01(look_x);
-            bs["eyeLookInRight"] = clamp01(look_x);
-        } else {
-            bs["eyeLookInLeft"] = clamp01(-look_x);
-            bs["eyeLookOutRight"] = clamp01(-look_x);
-        }
-        float ly = (left_iris.y - left_eye_center.y) / ref_scale;
-        if (ly > 0.0f) {
-            bs["eyeLookDownLeft"] = clamp01(ly * 5.0f);
-            bs["eyeLookDownRight"] = clamp01(ly * 5.0f);
-        } else {
-            bs["eyeLookUpLeft"] = clamp01(-ly * 5.0f);
-            bs["eyeLookUpRight"] = clamp01(-ly * 5.0f);
-        }
+    if (points.size() >= 478) {
+        // Iris centre relative to BOTH corners and the local eyelids. Suppress
+        // gaze while the lids are closed, when iris landmarks are unreliable.
+        float sx = 0, sy = 0, total = 0;
+        auto eye = [&](int iris, int outer, int inner, int top, int bottom,
+                       float width, float blink_amount) {
+            const float weight = clamp01((0.85f - blink_amount) * 2.0f);
+            const float cx = (pt(outer).x + pt(inner).x) * 0.5f;
+            const float cy = (pt(top).y + pt(bottom).y) * 0.5f;
+            sx += weight * (pt(iris).x - cx) / width;
+            sy += weight * (cy - pt(iris).y) / width;
+            total += weight;
+        };
+        eye(468, 33, 133, 159, 145, right_width, bs["eyeBlinkRight"]);
+        eye(473, 263, 362, 386, 374, left_width, bs["eyeBlinkLeft"]);
+        const float gaze_x = sx / std::max(total, 0.5f) * 5.0f;
+        const float gaze_y = sy / std::max(total, 0.5f) * 8.0f;
+        bs["eyeLookOutLeft"] = bs["eyeLookInRight"] = clamp01(gaze_x);
+        bs["eyeLookInLeft"] = bs["eyeLookOutRight"] = clamp01(-gaze_x);
+        bs["eyeLookUpLeft"] = bs["eyeLookUpRight"] = clamp01(gaze_y);
+        bs["eyeLookDownLeft"] = bs["eyeLookDownRight"] = clamp01(-gaze_y);
     }
 
     // 张嘴 (13 上唇, 14 下唇)
@@ -103,7 +114,8 @@ Params compute_blendshapes_468(const std::vector<Point3>& points) {
 
     // 微笑 (61 左嘴角, 291 右嘴角)
     Point3 mouth_center = pt(13);
-    Point3 left_corner = pt(61), right_corner = pt(291);
+    mouth_center.y = (pt(13).y + pt(14).y) * 0.5f;
+    Point3 left_corner = pt(291), right_corner = pt(61);
     bs["mouthSmileLeft"] = clamp01((mouth_center.y - left_corner.y) / (ref_scale * 0.15f));
     bs["mouthSmileRight"] = clamp01((mouth_center.y - right_corner.y) / (ref_scale * 0.15f));
 
@@ -122,16 +134,18 @@ Params compute_blendshapes_468(const std::vector<Point3>& points) {
             bs["mouthPucker"] = clamp01(1.0f - mouth_width / width_ref) * 0.5f;
     }
 
-    // 眉毛 (105/334 内眉, 70/300 外眉)
-    Point3 lb_in = pt(105), rb_in = pt(334), lb_out = pt(70), rb_out = pt(300);
-    Point3 le_top = pt(159), re_top = pt(386);
-    float brow_ref = ref_scale * 0.2f;
-    bs["browInnerUp"] = normalize(dist2d(lb_in, le_top) + dist2d(rb_in, re_top), brow_ref * 2.0f);
-    bs["browOuterUpLeft"] = normalize(dist2d(lb_out, le_top), brow_ref);
-    bs["browOuterUpRight"] = normalize(dist2d(rb_out, re_top), brow_ref);
-    float baseline_brow = ref_scale * 0.18f;
-    bs["browDownLeft"] = clamp01(1.0f - dist2d(lb_in, le_top) / baseline_brow) * 0.5f;
-    bs["browDownRight"] = clamp01(1.0f - dist2d(rb_in, re_top) / baseline_brow) * 0.5f;
+    // Vertical separation from the corners, not distance to the upper lid.
+    // Blinks should not lift the brows. Values straddle a neutral position.
+    auto brow = [&](int outer, int inner, int arch) {
+        const float gap = (pt(outer).y + pt(inner).y) * 0.5f - pt(arch).y;
+        return clampf((gap / ref_scale - 0.208f) / 0.135f, -1.0f, 1.0f);
+    };
+    const float bl = brow(263, 362, 334), br = brow(33, 133, 105);
+    bs["browInnerUp"] = clamp01((bl + br) * 0.5f);
+    bs["browOuterUpLeft"] = clamp01(bl);
+    bs["browOuterUpRight"] = clamp01(br);
+    bs["browDownLeft"] = clamp01(-bl);
+    bs["browDownRight"] = clamp01(-br);
 
     // 下巴左右 (152 ↔ 1)
     Point3 chin = pt(152), nose_tip = pt(1);
@@ -141,17 +155,12 @@ Params compute_blendshapes_468(const std::vector<Point3>& points) {
     else
         bs["jawLeft"] = clamp01(-jaw_offset * 3.0f);
 
-    // 脸颊鼓气 (205/425)
-    bs["cheekPuff"] = normalize(dist2d(pt(205), pt(425)), ref_scale * 1.3f);
-
-    // 眯眼 (159↔233, 386↔463)
-    float squint_ref = ref_scale * 0.25f;
-    bs["eyeSquintLeft"] = clamp01(1.0f - normalize(dist2d(pt(159), pt(233)), squint_ref)) * 0.7f;
-    bs["eyeSquintRight"] = clamp01(1.0f - normalize(dist2d(pt(386), pt(463)), squint_ref)) * 0.7f;
-
-    // 睁大眼睛
-    bs["eyeWideLeft"] = clamp01((left_open / eye_open_ref - 1.0f) * 2.0f);
-    bs["eyeWideRight"] = clamp01((right_open / eye_open_ref - 1.0f) * 2.0f);
+    // A static cheek span cannot identify an air puff reliably. Leave
+    // unsupported controls at neutral instead of constantly inflating cheeks.
+    bs["eyeSquintLeft"] = bs["eyeBlinkLeft"] * (1 - bs["eyeBlinkLeft"]);
+    bs["eyeSquintRight"] = bs["eyeBlinkRight"] * (1 - bs["eyeBlinkRight"]);
+    bs["eyeWideLeft"] = clamp01((left_open / left_width - 0.30f) * 6.0f);
+    bs["eyeWideRight"] = clamp01((right_open / right_width - 0.30f) * 6.0f);
 
     // 鼻子皱缩 (97/326)
     float nose_ref = ref_scale * 0.15f;
@@ -181,19 +190,7 @@ Params compute_blendshapes_468(const std::vector<Point3>& points) {
     else
         bs["mouthLeft"] = clamp01(-asymmetry * 5.0f);
 
-    // 上唇上提 / 下唇下降
-    float upper_up = (nose_tip.y - pt(13).y) / ref_scale;
-    float lower_down = (pt(14).y - chin.y) / ref_scale;
-    float upper_val = clamp01(upper_up * 8.0f - 0.5f);
-    float lower_val = clamp01(-lower_down * 8.0f + 0.5f);
-    bs["mouthUpperUpLeft"] = upper_val;
-    bs["mouthUpperUpRight"] = upper_val;
-    bs["mouthLowerDownLeft"] = lower_val;
-    bs["mouthLowerDownRight"] = lower_val;
-
-    // 下巴前伸
-    bs["jawForward"] = clamp01((chin.z - nose_tip.z) * 10.0f + 0.5f);
-
+    // No tongue, jaw protrusion or lip-roll estimate from a static face mesh.
     return bs;
 }
 
@@ -269,6 +266,7 @@ HeadRotation estimate_head_rotation_5pt(Point3 left_eye, Point3 right_eye, Point
     HeadRotation out;
     float eye_dy = right_eye.y - left_eye.y;
     float eye_dx = right_eye.x - left_eye.x;
+    if (eye_dx < 0) { eye_dx = -eye_dx; eye_dy = -eye_dy; }
     out.roll = degrees(std::atan2(eye_dy, eye_dx));
 
     float eye_mid_x = (left_eye.x + right_eye.x) * 0.5f;
@@ -316,12 +314,12 @@ Params blendshapes_to_live2d(const Params& bs, const HeadRotation* head) {
     p["ParamMouthOpenY"] = clamp01(g("jawOpen"));
     float smile = (g("mouthSmileLeft") + g("mouthSmileRight")) * 0.5f;
     float frown = (g("mouthFrownLeft") + g("mouthFrownRight")) * 0.5f;
-    p["ParamMouthForm"] = clampf(0.5f + (smile - frown) * 0.5f, -1.0f, 1.0f);
+    p["ParamMouthForm"] = clampf(smile - frown, -1.0f, 1.0f);
 
     float brow_up_l = g("browInnerUp") * 0.5f + g("browOuterUpLeft") * 0.5f;
     float brow_up_r = g("browInnerUp") * 0.5f + g("browOuterUpRight") * 0.5f;
-    p["ParamBrowLY"] = clampf(0.5f + (brow_up_l - g("browDownLeft")) * 0.5f, -1.0f, 1.0f);
-    p["ParamBrowRY"] = clampf(0.5f + (brow_up_r - g("browDownRight")) * 0.5f, -1.0f, 1.0f);
+    p["ParamBrowLY"] = clampf(brow_up_l - g("browDownLeft"), -1.0f, 1.0f);
+    p["ParamBrowRY"] = clampf(brow_up_r - g("browDownRight"), -1.0f, 1.0f);
 
     p["ParamCheek"] = clamp01(g("cheekPuff"));
 

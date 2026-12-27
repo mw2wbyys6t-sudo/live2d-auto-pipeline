@@ -103,6 +103,8 @@ class MeshSpec:
     # 见 tools/probe_multiband_axis_order.py）。给出时 keyform_shapes 必须按展平序
     # index = Σ_j i_j·Π_{m<j}k_m 排列，且 keyform_parameter_id 可留空。
     keyform_axes: Sequence[Sequence] = ()
+    skinning: Optional[dict] = None
+    masks: Sequence[str] = ()
 
     @property
     def effective_part_id(self) -> str:
@@ -278,6 +280,28 @@ class RigSpec:
             if mesh.deformer_id and mesh.deformer_id not in deformer_ids:
                 raise UnsupportedRig(
                     f"{mesh.mesh_id}: 引用了不存在的变形器 {mesh.deformer_id}")
+        mesh_ids = {mesh.mesh_id for mesh in self.meshes}
+        mask_graph = {mesh.mesh_id: tuple(mesh.masks) for mesh in self.meshes}
+        for mesh in self.meshes:
+            if len(set(mesh.masks)) != len(mesh.masks):
+                raise UnsupportedRig(f"{mesh.mesh_id}: 裁剪来源重复")
+            if any(mask not in mesh_ids for mask in mesh.masks):
+                raise UnsupportedRig(f"{mesh.mesh_id}: 裁剪来源不存在")
+        visiting, done = set(), set()
+
+        def visit_mask(name):
+            if name in visiting:
+                raise UnsupportedRig(f"{name}: 裁剪来源存在循环")
+            if name in done:
+                return
+            visiting.add(name)
+            for source in mask_graph[name]:
+                visit_mask(source)
+            visiting.remove(name)
+            done.add(name)
+
+        for name in mesh_ids:
+            visit_mask(name)
         self._validate_deformers(param_by_id, part_ids)
         _validate_parameters(self.parameters)
 
@@ -712,6 +736,67 @@ def apply_deformer_offsets(spec: RigSpec) -> RigSpec:
     return replace(spec, meshes=meshes, deformers=deformers)
 
 
+def _subdivide_rotation_keyforms(spec: RigSpec, max_error_px: float = 0.125) -> RigSpec:
+    """Bound the pivot drift caused by Core's linear translation interpolation.
+
+    Core interpolates the stored angle and translation independently. The
+    translation ``(I - R(angle)) * pivot`` is curved even when angle and pivot
+    vary linearly. Three keys at -160/0/160 degrees can therefore separate a
+    limb by hundreds of pixels between its keys. Add keys without changing the
+    authored angle, pivot, scale or opacity curves.
+
+    For a segment with angular change a (radians), pivot radius r and pivot
+    displacement d, the second derivative of that translation is bounded by
+    a*a*r + 2*abs(a)*d. Linear interpolation error on n subdivisions is at most
+    that bound / (8*n*n). Measure the bound in local model pixels, including
+    the parent-warp origin convention used by the binary writer.
+    """
+    if not math.isfinite(max_error_px) or max_error_px <= 0:
+        raise ValueError("max_error_px must be finite and positive")
+    types = {d.deformer_id: d for d in spec.deformers}
+    parameters = {p.parameter_id: p for p in spec.parameters}
+    deformers = []
+    changed = False
+    for deformer in spec.deformers:
+        if not isinstance(deformer, RotationDeformerSpec) or not deformer.is_keyformed:
+            deformers.append(deformer)
+            continue
+        parent = types.get(deformer.parent_deformer_id)
+        rect = reference_rect(parent, parameters) if isinstance(parent, WarpDeformerSpec) else None
+        x0, y0 = (rect[0], rect[1]) if rect is not None else (0.0, 0.0)
+        keys = [deformer.keyforms[0]]
+        for left, right in zip(deformer.keyforms, deformer.keyforms[1:]):
+            angle = math.radians(float(right.angle) - float(left.angle))
+            radius = max(math.hypot(float(k.origin[0]) - x0,
+                                    float(k.origin[1]) - y0) for k in (left, right))
+            distance = math.hypot(float(right.origin[0]) - float(left.origin[0]),
+                                  float(right.origin[1]) - float(left.origin[1]))
+            curvature = angle * angle * radius + 2.0 * abs(angle) * distance
+            if not math.isfinite(curvature):
+                raise UnsupportedRig(f"{deformer.deformer_id}: rotation interpolation exceeds numeric limits")
+            pieces = max(1, math.ceil(math.sqrt(curvature / (8.0 * max_error_px))))
+            if len(keys) + pieces > 16384:
+                raise UnsupportedRig(f"{deformer.deformer_id}: rotation requires more than 16384 precision keys")
+            for index in range(1, pieces):
+                t = index / pieces
+                def blend(a, b):
+                    return float(a) + (float(b) - float(a)) * t
+                keys.append(RotationKeyform(
+                    key_value=blend(left.key_value, right.key_value),
+                    angle=blend(left.angle, right.angle),
+                    origin=tuple(blend(a, b) for a, b in zip(left.origin, right.origin)),
+                    scale=blend(left.scale, right.scale),
+                    opacity=blend(left.opacity, right.opacity),
+                    reflect_x=left.reflect_x, reflect_y=left.reflect_y))
+            keys.append(right)
+        if len(keys) != len(deformer.keyforms):
+            changed = True
+            deformers.append(replace(deformer, keyforms=keys))
+        else:
+            deformers.append(deformer)
+    return replace(spec, deformers=deformers) if changed else spec
+
+
 def compile_static_rig(spec: RigSpec) -> Moc3Container:
     """编译模型：静态几何 + 可选的参数形变键型。"""
     spec.validate()
@@ -719,6 +804,7 @@ def compile_static_rig(spec: RigSpec) -> Moc3Container:
     # 空间基准，后面的规则（含 deformer_space_map 的逐级归一）就都作用在同一个
     # 坐标系里，不需要各分支各自记账。
     spec = apply_deformer_offsets(spec)
+    spec = _subdivide_rotation_keyforms(spec)
     # 表序规范化必须发生在**任何槽位被算出来之前**：warps/rotations 两张子表、
     # deformer.ids、deformer.parent_deformer_indices、art_mesh.parent_deformer_indices
     # 全部从这一份 spec.deformers 取索引，一起搬走才不会新旧索引混用。
@@ -1300,8 +1386,15 @@ def _write_meshes(doc: Moc3Container, meshes: List[MeshSpec],
     doc.set("art_mesh.vertex_counts", index_entry_counts)
     doc.set("art_mesh.uv_begin_indices", uv_begin)
     doc.set("art_mesh.position_index_begin_indices", index_begin)
-    doc.set("art_mesh.mask_begin_indices", [0] * count)
-    doc.set("art_mesh.mask_counts", [0] * count)
+    mesh_slots = {mesh.mesh_id: index for index, mesh in enumerate(meshes)}
+    mask_indices, mask_begins = [], []
+    for mesh in meshes:
+        mask_begins.append(len(mask_indices))
+        mask_indices.extend(mesh_slots[name] for name in mesh.masks)
+    doc.counts[ms.CountIdx.DRAWABLE_MASKS] = len(mask_indices)
+    doc.set("art_mesh.mask_begin_indices", mask_begins)
+    doc.set("art_mesh.mask_counts", [len(mesh.masks) for mesh in meshes])
+    doc.set("drawable_mask.art_mesh_indices", mask_indices)
 
 
 def _write_geometry(doc: Moc3Container, uv: List[float], indices: List[int],

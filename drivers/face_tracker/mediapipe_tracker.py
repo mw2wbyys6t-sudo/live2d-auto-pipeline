@@ -7,6 +7,7 @@ coefficients. Gracefully degrades when mediapipe or a webcam is unavailable.
 """
 
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -81,6 +82,8 @@ def _find_face_landmarker_model() -> Optional[str]:
         Path.cwd().parent / "models" / _FACE_LANDMARKER_MODEL,
         Path(sys.executable).resolve().parent.parent / "models" / _FACE_LANDMARKER_MODEL,
     ]
+    candidates[:0] = [Path(base) / _FACE_LANDMARKER_MODEL
+                      for base in os.environ.get("LIVE2D_MODELS_DIR", "").split(os.pathsep) if base]
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
@@ -100,8 +103,42 @@ class _TasksFace:
 
 
 class _TasksResult:
-    def __init__(self, faces) -> None:
+    def __init__(self, faces, blendshapes=None, region=None) -> None:
         self.multi_face_landmarks = faces or None
+        self.face_blendshapes = blendshapes or []
+        self.region = region
+
+
+def _restore_crop(face, region, size):
+    """Map a square crop back to the source. Depth is normalized by width."""
+    x, y, side = region
+    w, h = size
+    for point in face.landmark:
+        point.x = (point.x * side + x) / w
+        point.y = (point.y * side + y) / h
+        point.z *= side / w
+    return face
+
+
+def _learned_blendshapes(categories):
+    """Validate Tasks scores and adapt its 51 shared names to the ARKit contract.
+
+    MediaPipe includes _neutral and does not predict tongueOut. The latter
+    remains zero and is listed separately in tracking provenance.
+    """
+    values = {}
+    for category in categories or []:
+        name = getattr(category, "category_name", None)
+        if name not in ARKIT_BLENDSHAPES:
+            continue
+        score = getattr(category, "score", None)
+        if (name in values or isinstance(score, bool) or not isinstance(score, (int, float))
+                or not math.isfinite(score) or not 0 <= score <= 1):
+            return None
+        values[name] = float(score)
+    if set(values) != set(ARKIT_BLENDSHAPES) - {"tongueOut"}:
+        return None
+    return {name: values.get(name, 0.0) for name in ARKIT_BLENDSHAPES}
 
 
 class _TasksFaceMesh:
@@ -129,25 +166,75 @@ class _TasksFaceMesh:
             num_faces=1,
             min_face_detection_confidence=min_detection_confidence,
             min_tracking_confidence=min_tracking_confidence,
-            output_face_blendshapes=False,
+            output_face_blendshapes=True,
         )
         self._mp = mp
         self._landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+        self._new_roi_tracker = lambda: mp_vision.FaceLandmarker.create_from_options(options)
+        self._roi_tracker = None
+        self._detector = None
+        self._yunet_path = Path(model_path).with_name("face_detection_yunet_2023mar.onnx")
         self._timestamp_ms = 0
 
-    def process(self, rgb) -> _TasksResult:
+    def _face_region(self, rgb):
+        h, w = rgb.shape[:2]
+        if min(w, h) < 48 or not self._yunet_path or not self._yunet_path.is_file():
+            return None
+        if self._detector is None:
+            self._detector = cv2.FaceDetectorYN.create(str(self._yunet_path), "", (640, 640), .5, .3)
+        scale = 640 / max(w, h)
+        rw, rh = max(1, round(w*scale)), max(1, round(h*scale))
+        x0, y0 = (640-rw)//2, (640-rh)//2
+        padded = np.zeros((640, 640, 3), np.uint8)
+        padded[y0:y0+rh, x0:x0+rw] = cv2.resize(rgb, (rw, rh))[..., ::-1]
+        _, boxes = self._detector.detect(padded)
+        if boxes is None or not len(boxes):
+            return None
+        x, y, bw, bh = map(float, max(boxes, key=lambda b: b[-1])[:4])
+        if not all(math.isfinite(v) for v in (x, y, bw, bh)) or min(bw, bh)/scale < 14:
+            return None
+        side = min(w, h, round(max(bw, bh)*3.2/scale))
+        cx, cy = (x+bw/2-x0)/scale, (y+bh/2-y0)/scale
+        if not (0 <= cx < w and 0 <= cy < h):
+            return None
+        return max(0, min(w-side, round(cx-side/2))), max(0, min(h-side, round(cy-side/2))), side
+
+    def process(self, rgb, timestamp_ms=None) -> _TasksResult:
         image = self._mp.Image(
             image_format=self._mp.ImageFormat.SRGB,
             data=np.ascontiguousarray(rgb),
         )
         # VIDEO 模式要求时间戳单调递增；同一毫秒内多次调用时自增 1。
-        now_ms = int(time.time() * 1000)
+        if timestamp_ms is not None and (type(timestamp_ms) is not int or timestamp_ms < 0):
+            raise ValueError("Video timestamps must be nonnegative integer milliseconds")
+        now_ms = int(time.monotonic() * 1000) if timestamp_ms is None else timestamp_ms
         self._timestamp_ms = now_ms if now_ms > self._timestamp_ms else self._timestamp_ms + 1
         result = self._landmarker.detect_for_video(image, self._timestamp_ms)
         faces = [_TasksFace(lms) for lms in (result.face_landmarks or [])]
-        return _TasksResult(faces)
+        if not faces and self._yunet_path:
+            try:
+                region = self._face_region(rgb)
+                if region:
+                    # Never feed two coordinate systems into one temporal tracker.
+                    if self._roi_tracker is None:
+                        self._roi_tracker = self._new_roi_tracker()
+                    x, y, side = region
+                    local = cv2.resize(rgb[y:y+side, x:x+side], (384, 384))
+                    image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=local)
+                    detail = self._roi_tracker.detect_for_video(image, self._timestamp_ms)
+                    if detail.face_landmarks:
+                        mapped = [_restore_crop(_TasksFace(lms), region, rgb.shape[1::-1])
+                                  for lms in detail.face_landmarks]
+                        return _TasksResult(mapped, detail.face_blendshapes, region)
+            except Exception as exc:
+                log.warning("Small face recovery disabled for this session: %s", exc)
+                self._yunet_path = None
+        return _TasksResult(faces, getattr(result, "face_blendshapes", None))
 
     def close(self) -> None:
+        if self._roi_tracker is not None:
+            self._roi_tracker.close()
+            self._roi_tracker = None
         try:
             self._landmarker.close()
         except Exception:
@@ -290,6 +377,8 @@ class FaceTracker:
             results = self._face_mesh.process(rgb)
 
             if not results.multi_face_landmarks:
+                self._last_landmarks = None
+                self._last_blendshapes = {name: 0.0 for name in ARKIT_BLENDSHAPES}
                 return None
 
             face = results.multi_face_landmarks[0]
@@ -298,8 +387,19 @@ class FaceTracker:
                 points.append((lm.x, lm.y, lm.z))
 
             self._last_landmarks = {"points": points, "image_size": (w, h)}
+            if getattr(results, "region", None):
+                self._last_landmarks["face_crop"] = results.region
             self._frame_time = time.time()
-            self._compute_blendshapes(points, w, h)
+            scores = getattr(results, "face_blendshapes", [])
+            learned = _learned_blendshapes(scores[0]) if scores else None
+            if learned is not None:
+                self._last_blendshapes = learned
+                self._last_landmarks.update(blendshape_source="mediapipe_tasks_learned",
+                                            predicted_blendshapes=51, unsupported_blendshapes=["tongueOut"])
+            else:
+                self._compute_blendshapes(points, w, h)
+                self._last_landmarks.update(blendshape_source="landmark_geometry_approximation",
+                                            predicted_blendshapes=None)
             return self._last_landmarks
 
         except Exception as e:

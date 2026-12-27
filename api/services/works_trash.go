@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"live2d-api/config"
@@ -27,6 +28,14 @@ import (
 //
 // 可删的只有「这件作品独有、且在产物目录内」的分层目录、PSD 与导出模型。
 const generationsTrashFileName = "generations_trash.json"
+
+// Serialize record transactions across generation, manual editing and trash.
+// Atomic replacement protects readers while this lock prevents lost updates.
+var workRecordsMu sync.Mutex
+
+// File operations are replaceable in package tests to exercise disk failures.
+var workRecordCreateTemp = os.CreateTemp
+var workRecordRename = os.Rename
 
 // PurgeCandidate 一条待清理路径。Reason 非空表示受保护、不会被删。
 type PurgeCandidate struct {
@@ -96,18 +105,35 @@ func readWorkRecords(path string) ([]map[string]interface{}, error) {
 }
 
 func writeWorkRecords(path string, items []map[string]interface{}) error {
-	b, err := json.MarshalIndent(items, "", "  ")
+	return writeWorkJSON(path, items)
+}
+
+func writeWorkJSON(path string, value interface{}) error {
+	b, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return fmt.Errorf("序列化作品记录失败: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("创建作品记录目录失败: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	file, err := workRecordCreateTemp(filepath.Dir(path), ".work-records-*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建作品记录临时文件失败: %w", err)
+	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
+	if _, err := file.Write(b); err != nil {
+		file.Close()
 		return fmt.Errorf("写入作品记录失败: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return fmt.Errorf("同步作品记录失败: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := workRecordRename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("替换作品记录失败: %w", err)
 	}
@@ -123,6 +149,8 @@ func withoutIndex(items []map[string]interface{}, index int) []map[string]interf
 
 // TrashWork 把作品移入回收站：只动记录，不碰磁盘产物，所以随时可以原样恢复。
 func TrashWork(cfg *config.Config, id string) error {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if cfg == nil {
 		return fmt.Errorf("服务未就绪")
 	}
@@ -187,6 +215,8 @@ func ListTrash(cfg *config.Config) []map[string]interface{} {
 
 // RestoreWork 把作品从回收站放回历史（保持在最前）。
 func RestoreWork(cfg *config.Config, id string) (map[string]interface{}, error) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if cfg == nil {
 		return nil, fmt.Errorf("服务未就绪")
 	}
@@ -252,6 +282,13 @@ func ownershipPaths(record map[string]interface{}) []string {
 		for _, field := range []string{"model3_json", "model_dir"} {
 			if value := stringField(model, field); strings.TrimSpace(value) != "" {
 				out = append(out, value)
+			}
+		}
+	}
+	if versions, ok := record["layer_versions"].([]interface{}); ok {
+		for _, value := range versions {
+			if version, ok := value.(map[string]interface{}); ok {
+				out = append(out, ownershipPaths(version)...)
 			}
 		}
 	}
@@ -476,6 +513,8 @@ func PlanPurge(cfg *config.Config, id string) (*PurgePlan, error) {
 
 // PurgeWork 永久删除：必须 confirm=true，且只删 PlanPurge 判定为可删的路径。
 func PurgeWork(cfg *config.Config, id string, confirm bool) (*PurgePlan, error) {
+	workRecordsMu.Lock()
+	defer workRecordsMu.Unlock()
 	if !confirm {
 		return nil, fmt.Errorf("永久删除必须二次确认（confirm=true）")
 	}

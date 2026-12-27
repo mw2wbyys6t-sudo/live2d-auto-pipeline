@@ -804,7 +804,7 @@ export class APIClient {
     }
   }
 
-  /** 可选重模型清单 + 下载/就绪状态（当前清单为空，后端不再提供额外重模型）。 */
+  /** 可选增强模型清单及经过文件校验的下载状态。 */
   async listOptionalModels(): Promise<OptionalModel[] | null> {
     try {
       const res = await this.request<unknown>('/api/models/optional', undefined, 15_000);
@@ -815,10 +815,10 @@ export class APIClient {
     }
   }
 
-  async startOptionalModel(name: string) {
+  async startOptionalModel(name: string, acceptedLicense?: string) {
     return this.request<unknown>('/api/models/optional/download', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, accepted_license: acceptedLicense }),
     });
   }
 
@@ -827,6 +827,22 @@ export class APIClient {
       method: 'POST',
       body: JSON.stringify({ name }),
     });
+  }
+
+  async getCapabilities(): Promise<CapabilityGroup[] | null> {
+    const response = await this.request<unknown>('/api/capabilities', undefined, 65_000);
+    return extractData<{capabilities?:CapabilityGroup[]}>(response)?.capabilities ?? null;
+  }
+
+  async installCapability(group: string) {
+    return this.request<unknown>('/api/capabilities/download', {
+      method:'POST', body:JSON.stringify({group}),
+    });
+  }
+
+  async capabilityInstallStatus(group: string) {
+    const response=await this.request<unknown>(`/api/capabilities/${encodeURIComponent(group)}`);
+    return extractData<{status:string;error?:string;tail?:string}>(response);
   }
 
   /** 环境自检（P2）：解释器/脚本目录/产物可写/面捕三件套/回环绑定。 */
@@ -1022,7 +1038,7 @@ export class APIClient {
 
   async segmentImage(
     imagePath = '',
-    method: 'semantic' | 'kmeans' = 'semantic',
+    method: 'semantic' | 'semantic_auto' | 'kmeans' | 'portrait' | 'portrait_basic' | 'portrait_standard' = 'semantic_auto',
     projectId?: string,
   ): Promise<SegmentResult> {
     // Segmentation runs a real model (ISNet foreground on CPU ≈ 1~2s plus the
@@ -1087,6 +1103,10 @@ export class APIClient {
   }
 
   // ---------- external asset import ----------
+
+  async importCubismModel(file: File): Promise<CubismImportResult> {
+    return this.uploadMultipart<CubismImportResult>('/api/import/model', file, 'file', 5 * 60_000);
+  }
 
   /**
    * 导入外部 PSD：提取像素图层为整幅画布 PNG；preset 控制保留的部件范围。
@@ -1311,6 +1331,21 @@ export interface OptionalModel {
   downloaded_mb: number;
   total_mb: number;
   message?: string;
+  license?: string;
+  license_url?: string;
+  verified?: boolean;
+}
+
+export interface CapabilityGroup {
+  group:string;
+  label:string;
+  installed:boolean;
+  partial:boolean;
+  modules:Record<string,boolean>;
+  package_directory?:string;
+  job_status?:'running'|'done'|'failed';
+  job_tail?:string;
+  job_error?:string;
 }
 
 /** 原生面捕状态（GET /api/tracking/status） */
@@ -1325,6 +1360,7 @@ export interface TrackingStatus {
 }
 
 export interface LatestGeneration {
+  production_job?: string;
   character_id: string;
   image_path: string;
   image_url: string;
@@ -1407,6 +1443,7 @@ export interface LayerEdit {
 
 export interface LayerIndexEntry {
   name: string;
+  sha256?: string;
   draw_index: number;
   url: string;
   bbox?: number[];
@@ -1536,6 +1573,8 @@ export interface SegmentResult {
   missing_required?: string[];
   manual_required?: string[];
   derived_parts?: string[];
+  parsing?: {backend:string;changed?:Record<string,number>};
+  learned_fills?: number;
   geometry_quality?: {
     version?: string;
     status?: string;
@@ -1577,6 +1616,17 @@ export interface ExportedModelInfo {
   model3_url: string;
   name: string;
   mod_time?: string;
+}
+
+export interface CubismImportResult {
+  ok: boolean;
+  models: Array<{ name: string; work_id: string; model3_json: string; model3_url: string;
+    output_dir: string; core_consistency: boolean; texture_count: number; runtime_ready: false; qualified: false }>;
+  file_count: number;
+  expanded_bytes: number;
+  source_sha256: string;
+  source_url: string;
+  validation_scope: string;
 }
 
 /**

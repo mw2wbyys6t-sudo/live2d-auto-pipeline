@@ -20,30 +20,29 @@ import (
 // 绝不写只读安装目录；下载支持 HTTP Range 断点续传、SHA256 校验、取消。
 // sha256 为空表示该条目尚未人工核实哈希，跳过校验但在状态里标注 unverified。
 type OptionalComponent struct {
-	Name        string `json:"name"`
-	URL         string `json:"url"`
-	SHA256      string `json:"sha256,omitempty"`
-	RelPath     string `json:"rel_path"`
-	SizeHintMB  int    `json:"size_hint_mb"`
-	Note        string `json:"note"`
-	RequiresPkg string `json:"requires_pkg"`
+	Name        string              `json:"name"`
+	URL         string              `json:"url"`
+	SHA256      string              `json:"sha256,omitempty"`
+	RelPath     string              `json:"rel_path"`
+	SizeHintMB  int                 `json:"size_hint_mb"`
+	Note        string              `json:"note"`
+	RequiresPkg string              `json:"requires_pkg"`
+	Files       []OptionalModelFile `json:"files,omitempty"`
+	License     string              `json:"license,omitempty"`
+	LicenseURL  string              `json:"license_url,omitempty"`
 }
 
-// optionalRegistry 重模型清单。URL 为官方源；哈希在发布前由构建脚本核实回填。
-//
-// 当前清单留空：重型学习式分层后端已移除，分层只走 ISNet / 自有颜色与语义
-// 启发式，权重随包内置，没有需要应用内额外下载的重模型。
-// 下载器机制（断点续传 / SHA256 / 取消，ADR-010）保留，将来加条目即可复用。
-var optionalRegistry = []OptionalComponent{}
+// optionalRegistry contains pinned optional bundles with per-file SHA-256 values.
+var optionalRegistry = optionalModelCatalog()
 
 // DownloadState 单个组件的下载状态（前端轮询展示）。
 type DownloadState struct {
-	State     string  `json:"state"` // idle/downloading/ready/error/cancelled
-	Progress  float64 `json:"progress"`
+	State        string  `json:"state"` // idle/downloading/ready/error/cancelled
+	Progress     float64 `json:"progress"`
 	DownloadedMB float64 `json:"downloaded_mb"`
-	TotalMB   float64 `json:"total_mb"`
-	Message   string  `json:"message,omitempty"`
-	UpdatedAt string  `json:"updated_at"`
+	TotalMB      float64 `json:"total_mb"`
+	Message      string  `json:"message,omitempty"`
+	UpdatedAt    string  `json:"updated_at"`
 }
 
 type downloadJob struct {
@@ -52,17 +51,21 @@ type downloadJob struct {
 
 // ModelDownloader 管理可选模型的后台下载生命周期。
 type ModelDownloader struct {
-	mu      sync.Mutex
-	baseDir string
-	states  map[string]DownloadState
-	jobs    map[string]*downloadJob
+	mu       sync.Mutex
+	baseDir  string
+	readRoots []string
+	states   map[string]DownloadState
+	jobs     map[string]*downloadJob
+	verified map[string]productionFingerprintFile
 }
 
-func NewModelDownloader(hfCacheDir string) *ModelDownloader {
+func NewModelDownloader(hfCacheDir string, bundledRoots ...string) *ModelDownloader {
 	return &ModelDownloader{
-		baseDir: hfCacheDir,
-		states:  map[string]DownloadState{},
-		jobs:    map[string]*downloadJob{},
+		baseDir:  hfCacheDir,
+		readRoots: append([]string(nil), bundledRoots...),
+		states:   map[string]DownloadState{},
+		jobs:     map[string]*downloadJob{},
+		verified: map[string]productionFingerprintFile{},
 	}
 }
 
@@ -76,9 +79,13 @@ func (m *ModelDownloader) List() []map[string]interface{} {
 		if st.State == "" {
 			st = DownloadState{State: "idle"}
 		}
-		// 已落盘即视为 ready（覆盖重启后无内存状态的情况）。
-		if st.State != "downloading" && m.isReady(c) {
-			st.State = "ready"
+		if st.State != "downloading" {
+			if m.isReady(c) {
+				st.State, st.Progress = "ready", 100
+			} else if st.State == "ready" {
+				st.State, st.Progress = "error", 0
+				st.Message = "模型文件缺失或校验失败，请重新下载"
+			}
 		}
 		total := st.TotalMB
 		if total <= 0 {
@@ -88,7 +95,7 @@ func (m *ModelDownloader) List() []map[string]interface{} {
 			"name":          c.Name,
 			"url":           c.URL,
 			"rel_path":      c.RelPath,
-			"size_hint_mb": c.SizeHintMB,
+			"size_hint_mb":  c.SizeHintMB,
 			"note":          c.Note,
 			"requires_pkg":  c.RequiresPkg,
 			"state":         st.State,
@@ -96,6 +103,9 @@ func (m *ModelDownloader) List() []map[string]interface{} {
 			"downloaded_mb": st.DownloadedMB,
 			"total_mb":      total,
 			"message":       st.Message,
+			"license":       c.License,
+			"license_url":   c.LicenseURL,
+			"verified":      st.State == "ready" && (c.SHA256 != "" || len(c.Files) > 0),
 		})
 	}
 	return out
@@ -109,17 +119,42 @@ func (m *ModelDownloader) Status(name string) DownloadState {
 	if st.State == "" {
 		st = DownloadState{State: "idle"}
 	}
-	if st.State != "downloading" && m.isReadyLocked(name) {
-		st.State = "ready"
+	if st.State != "downloading" {
+		if m.isReadyLocked(name) {
+			st.State, st.Progress = "ready", 100
+		} else if st.State == "ready" {
+			st.State, st.Progress = "error", 0
+			st.Message = "模型文件缺失或校验失败，请重新下载"
+		}
 	}
 	return st
 }
 
 func (m *ModelDownloader) isReady(c OptionalComponent) bool {
-	if m.baseDir == "" {
-		return false
+	return m.componentRoot(c) != ""
+}
+
+func (m *ModelDownloader) componentRoot(c OptionalComponent) string {
+	for _, root := range append([]string{m.baseDir}, m.readRoots...) {
+		if root != "" && m.readyAtRoot(c, root) { return root }
 	}
-	p := filepath.Join(m.baseDir, filepath.FromSlash(c.RelPath))
+	return ""
+}
+
+func (m *ModelDownloader) readyAtRoot(c OptionalComponent, root string) bool {
+	if len(c.Files) > 0 {
+		for _, file := range c.Files {
+			if !m.verifiedModelFileAt(root, filepath.Join(c.RelPath, filepath.FromSlash(file.File)), file.SHA256, file.Size) {
+				return false
+			}
+		}
+		return true
+	}
+	if c.SHA256 != "" {
+		return m.verifiedModelFileAt(root, c.RelPath, c.SHA256, 0)
+	}
+	p, err := modelPathAt(root, c.RelPath)
+	if err != nil { return false }
 	st, err := os.Stat(p)
 	return err == nil && st.Size() > 0
 }
@@ -135,13 +170,23 @@ func (m *ModelDownloader) isReadyLocked(name string) bool {
 
 // Start 后台启动下载（幂等：已在跑/已就绪直接返回）。
 func (m *ModelDownloader) Start(name string) error {
+	return m.StartWithLicense(name, "")
+}
+
+func (m *ModelDownloader) StartWithLicense(name, acceptedLicense string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := findComponent(name)
 	if !ok {
 		return fmt.Errorf("未知模型: %s", name)
 	}
+	if c.License != "" && acceptedLicense != c.License {
+		return fmt.Errorf("请阅读并接受 %s 模型许可后下载", c.License)
+	}
 	if _, busy := m.jobs[name]; busy {
+		if m.states[name].State == "cancelled" {
+			return fmt.Errorf("下载正在停止，请稍后重试")
+		}
 		return nil
 	}
 	if m.isReady(c) {
@@ -166,8 +211,9 @@ func (m *ModelDownloader) Cancel(name string) {
 	defer m.mu.Unlock()
 	if job, ok := m.jobs[name]; ok {
 		job.cancel()
-		delete(m.jobs, name)
-		m.states[name] = DownloadState{State: "cancelled", Message: "已取消，已下载部分保留以便断点续传", UpdatedAt: time.Now().Format(time.RFC3339)}
+		st := m.states[name]
+		st.State, st.Message, st.UpdatedAt = "cancelled", "已取消，已下载部分保留以便断点续传", time.Now().Format(time.RFC3339)
+		m.states[name] = st
 	}
 }
 
@@ -182,6 +228,21 @@ func findComponent(name string) (OptionalComponent, bool) {
 
 // runDownload 断点续传 + 流式写盘 + SHA256 校验。
 func (m *ModelDownloader) runDownload(ctx context.Context, c OptionalComponent) {
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.jobs, c.Name)
+		if ctx.Err() != nil {
+			st := m.states[c.Name]
+			st.State = "cancelled"
+			st.Message = "已取消，已下载部分保留以便断点续传"
+			m.states[c.Name] = st
+		}
+	}()
+	if len(c.Files) > 0 {
+		m.runBundleDownload(ctx, c)
+		return
+	}
 	final := filepath.Join(m.baseDir, filepath.FromSlash(c.RelPath))
 	tmp := final + ".part"
 	_ = os.MkdirAll(filepath.Dir(final), 0o755)
@@ -205,6 +266,10 @@ func (m *ModelDownloader) runDownload(ctx context.Context, c OptionalComponent) 
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		m.fail(c.Name, fmt.Errorf("下载服务器返回 HTTP %d", resp.StatusCode))
+		return
+	}
 
 	// 服务器忽略 Range（200 而非 206）时从头重写，避免拼接损坏。
 	mode := os.O_CREATE | os.O_WRONLY
@@ -258,6 +323,13 @@ func (m *ModelDownloader) runDownload(ctx context.Context, c OptionalComponent) 
 			return
 		}
 	}
+	if err := f.Close(); err != nil {
+		m.fail(c.Name, err)
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	// 完整文件哈希校验（仅当提供了期望 SHA256；空=未核实，跳过）。
 	if c.SHA256 != "" {
@@ -278,7 +350,6 @@ func (m *ModelDownloader) runDownload(ctx context.Context, c OptionalComponent) 
 		return
 	}
 	m.mu.Lock()
-	delete(m.jobs, c.Name)
 	m.states[c.Name] = DownloadState{State: "ready", Progress: 100, DownloadedMB: mb(written), TotalMB: float64(c.SizeHintMB), Message: "已下载完成", UpdatedAt: time.Now().Format(time.RFC3339)}
 	m.mu.Unlock()
 }
@@ -301,7 +372,6 @@ func hashFile(path string) (string, error) {
 func (m *ModelDownloader) fail(name string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.jobs, name)
 	msg := err.Error()
 	if len(msg) > 200 {
 		msg = msg[:200]
@@ -314,4 +384,3 @@ func (m *ModelDownloader) update(name string, st DownloadState) {
 	defer m.mu.Unlock()
 	m.states[name] = st
 }
-

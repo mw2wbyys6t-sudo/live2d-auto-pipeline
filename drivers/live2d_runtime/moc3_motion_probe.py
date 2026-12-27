@@ -115,7 +115,8 @@ def run(manifest_path: str, group: str, frames: int, dt: float,
 
     pygame.display.init()
     pygame.display.gl_set_attribute(pygame.GL_ALPHA_SIZE, 8)
-    pygame.display.set_mode((64, 64), pygame.OPENGL | pygame.DOUBLEBUF)
+    from drivers.live2d_runtime.probe_display import create_surface
+    create_surface(pygame, (64, 64))
     import live2d.v3 as sdk
     sdk.init()
     sdk.glInit()

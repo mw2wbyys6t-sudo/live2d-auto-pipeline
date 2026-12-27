@@ -5,6 +5,8 @@ probe_gpu 只依赖注入的 collector，判定逻辑因此在无 GPU 的 CI 上
 """
 
 import json
+import csv
+import io
 import subprocess
 import sys
 import time
@@ -45,7 +47,7 @@ def diagnostics_row(probe: Optional[Dict[str, Any]], error: Optional[BaseExcepti
     if not probe.get("available"):
         row["ok"] = False
         row["detail"] = f"{summary} → cpu"
-        row["issues"] = ["未检测到可用独立显卡，分层按 CPU 运行"]
+        row["issues"] = ["硬件枚举未确认可用显卡，当前分层推荐 CPU。此结果不能用于判断显卡是否存在。"]
     elif device == "cpu":
         row["ok"] = False
         row["detail"] = f"{summary} → cpu"
@@ -94,22 +96,47 @@ def parse_wmi_adapters(raw: str) -> List[Dict[str, Any]]:
 
 
 def _default_adapter_collector() -> List[Dict[str, Any]]:
-    if not _IS_WINDOWS:
-        return []
-    try:
-        completed = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", _WMI_QUERY],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=8,
-        )
-    except Exception:
-        return []
-    if completed.returncode != 0:
-        return []
-    return parse_wmi_adapters(completed.stdout)
+    rows = []
+    if _IS_WINDOWS:
+        try:
+            completed = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", _WMI_QUERY],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=8,
+            )
+            if completed.returncode == 0:
+                rows = parse_wmi_adapters(completed.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # Restricted Windows accounts may be unable to query WMI while the driver
+    # and CUDA work normally. This read-only driver query needs no elevation.
+    if not any(_vendor_of(row["name"]) == "NVIDIA" for row in rows):
+        try:
+            completed = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=4,
+            )
+            if completed.returncode == 0:
+                rows.extend(parse_nvidia_adapters(completed.stdout))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return rows
+
+
+def parse_nvidia_adapters(raw: str) -> List[Dict[str, Any]]:
+    rows = []
+    for fields in csv.reader(io.StringIO(raw)):
+        if len(fields) != 3 or _vendor_of(fields[0]) != "NVIDIA":
+            continue
+        name, driver, memory = (value.strip() for value in fields)
+        try:
+            vram = int(memory) * 1024 * 1024
+        except ValueError:
+            vram = None
+        rows.append({"name": name, "driver_version": driver or None,
+                     "vram_bytes": vram, "enumeration_source": "nvidia-smi"})
+    return rows
 
 
 def collect_runtime(

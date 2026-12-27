@@ -40,6 +40,8 @@ type Handler struct {
 	settings        *services.SettingsService
 	generationTasks *services.GenerationTaskStore
 	projectSvc      *services.ProjectService
+	production      *services.ProductionQueue
+	cubismPreview   *services.CubismPreviewManager
 	// generateCharacter 是生成器调用的最小注入点；生产环境固定走
 	// imageGenerator.GenerateWithCharacter，测试可用确定性结果覆盖失败分支。
 	generateCharacter func(models.GenerateRequest) (*models.GenerateImageResponse, error)
@@ -65,7 +67,7 @@ func NewHandler(cfg *config.Config, imageGenerator *services.ImageGenerator, cac
 		charSvc:        services.NewCharacterService(cfg),
 		chatSvc:        services.NewChatService(cfg),
 		wsHub:          services.NewWSHubWithOrigins(cfg.Server.AllowedOrigins, cfg.Server.Port),
-		modelDL:        services.NewModelDownloader(cfg.Python.HfCache),
+		modelDL:        services.NewModelDownloader(cfg.Python.HfCache, cfg.Python.ModelsDir),
 		capMgr:         services.NewCapabilityManager(cfg),
 		startTime:      time.Now(),
 	}
@@ -1964,6 +1966,12 @@ func (h *Handler) TrackingStatus(c *gin.Context) {
 
 // ShutdownNativeBridge 彻底关闭面捕子进程（供 main.go 退出信号处理调用）。
 func (h *Handler) ShutdownNativeBridge() {
+	if h.cubismPreview != nil {
+		h.cubismPreview.Close()
+	}
+	if h.production != nil {
+		h.production.Close()
+	}
 	h.nativeBridge.Shutdown()
 }
 

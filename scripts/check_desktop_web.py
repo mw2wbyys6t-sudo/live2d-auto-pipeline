@@ -60,6 +60,10 @@ def validate_export(root: Path) -> dict:
             route = route[:-6]
         required.add(route + ".html")
     files = inventory(out)
+    private = [name for name in files
+               if name.lower() == 'nova-source.png' or name.lower().startswith('nova/')]
+    if private:
+        raise ValueError('Private development fixtures found in production export: ' + ', '.join(private))
     manifest = root / "web/.next/build-manifest.json"
     if not manifest.is_file():
         raise ValueError("缺少 Next 生产资源清单 build-manifest.json")

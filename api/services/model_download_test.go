@@ -4,19 +4,14 @@ import (
 	"testing"
 )
 
-// 清单只读、未知组件报错、空缓存目录拒绝启动、取消幂等。
-//
-// 清单当前为空（重型学习式分层后端已移除，没有随包外下载的重模型），
-// 此时 List() 必须返回空数组而不是 nil —— 接口直接把它序列化成 JSON 数组，
-// nil 会变成 null，前端按数组渲染会崩。
 func TestModelDownloaderListAndGuards(t *testing.T) {
 	m := NewModelDownloader("") // 空 HfCache：未配置可写目录
 	list := m.List()
 	if list == nil {
 		t.Fatal("清单为空时必须返回空数组（JSON []），不能是 nil")
 	}
-	if len(list) != 0 {
-		t.Fatalf("当前可选模型清单应为空，实得 %d 项: %v", len(list), list)
+	if len(list) != 1 || list[0]["name"] != "sd15-inpaint" || list[0]["license"] != "CreativeML-OpenRAIL-M" {
+		t.Fatalf("缺少固定版本和许可的补画模型清单: %v", list)
 	}
 
 	if err := m.Start("nonexistent-model"); err == nil {
@@ -28,6 +23,15 @@ func TestModelDownloaderListAndGuards(t *testing.T) {
 	st := m.Status("nonexistent-model")
 	if st.State != "idle" {
 		t.Errorf("未下载状态应为 idle，实得 %q", st.State)
+	}
+}
+
+func TestModelDownloaderEmptyCatalogIsArray(t *testing.T) {
+	saved := optionalRegistry
+	optionalRegistry = nil
+	defer func() { optionalRegistry = saved }()
+	if list := NewModelDownloader("").List(); list == nil || len(list) != 0 {
+		t.Fatalf("empty catalog must be an array: %v", list)
 	}
 }
 

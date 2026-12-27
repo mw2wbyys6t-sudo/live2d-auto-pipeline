@@ -190,12 +190,17 @@ if _data:
     sys.pycache_prefix = os.path.join(_data, "pycache")
 else:
     sys.dont_write_bytecode = True
+_optional_data = os.environ.get("LIVE2D_OPTIONAL_DATA_DIR", "").strip() or _data
+if _optional_data:
+    _common = os.path.join(_optional_data, "capabilities", "common", "site-packages")
+    if os.path.isdir(_common) and _common not in sys.path:
+        sys.path.append(_common)
 '''
 
 # 冒烟校验：required 缺失即失败；optional 缺失只告警（按需下载/机型相关）。
 SMOKE_REQUIRED = ["PIL", "numpy", "scipy", "sklearn", "cv2", "psd_tools",
                   "onnxruntime", "core.version", "live2d_builder.pipeline",
-                  "live2d_builder.exporter.bindings_recompile", "py_moc3"]
+                  "live2d_builder.exporter.bindings_recompile", "moc3"]
 # 注意：torch / torchvision / transformers 刻意**不在**这两个列表里。
 # 它们不随包分发（见 requirements.desktop.txt 与 core/capabilities.py 的设计
 # 契约），由应用内按需下载，缺失是**预期状态** —— 留在 optional 里只会让每次
@@ -519,6 +524,9 @@ def download_wheels(requirements: Path, wheels_dir: Path, offline: bool) -> None
         if have == want:
             print(f"  [复用] wheel 缓存 {wheels_dir}（{len(cached)} 个）")
             return
+        if offline:
+            print(f"  [离线] 保留 {len(cached)} 个本地 wheel，由 pip --no-index 核对当前依赖")
+            return
         print(f"  [重建] 依赖清单已变更（缓存标记 {have[:12] or '缺失'} ≠ "
               f"{want[:12]}），丢弃 {len(cached)} 个旧 wheel 重新下载")
         for whl in cached:
@@ -545,7 +553,7 @@ def install_wheels(requirements: Path, wheels_dir: Path, site_packages: Path) ->
     resolved = resolved_requirements(requirements, wheels_dir)
     run([sys.executable, "-m", "pip", "install", "--no-index",
          "--find-links", wheels_dir, "--target", site_packages,
-         "--no-cache-dir", "--upgrade", *pip_common_args(), "-r", str(resolved)])
+         "--no-cache-dir", "--no-compile", "--upgrade", *pip_common_args(), "-r", str(resolved)])
 
 
 RELEASE_EXCLUDED_DIRS = frozenset({
@@ -712,6 +720,51 @@ def copy_binary(src: Path, dest: Path, label: str) -> None:
     print(f"    [bin ] {label} → {dest.name}  {human(dest.stat().st_size)}")
 
 
+def copy_pinned_resource(src: Path, dest: Path, expected: str, record: dict) -> None:
+    """Verify an approved local resource without deleting a rejected source."""
+    if src.is_symlink() or not src.is_file() or sha256_file(src) != expected:
+        raise ValueError(f"Runtime resource missing or digest mismatch: {src.name}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    if sha256_file(dest) != expected:
+        raise ValueError(f"Runtime resource copy verification failed: {src.name}")
+    record[dest.parent.name + "/" + dest.name] = expected
+
+
+def copy_sam2_resources(models_dir: Path, cache: Path, offline: bool, record: dict) -> None:
+    try:
+        from scripts.release_policy import SAM2_RESOURCE_HASHES
+    except ModuleNotFoundError:
+        from release_policy import SAM2_RESOURCE_HASHES
+    revision = "b9034919d2d898944252ac8984061e0efa48ed21"
+    base = "https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX/resolve/" + revision + "/"
+    for name, expected in SAM2_RESOURCE_HASHES.items():
+        source = ROOT / "models" / "sam2" / name
+        if not source.is_file():
+            if name == "provenance.json":
+                raise ValueError("Missing checked-in SAM 2.1 provenance record")
+            url = ("https://raw.githubusercontent.com/facebookresearch/sam2/main/LICENSE" if name == "LICENSE-SAM2.txt"
+                   else base + ("onnx/" if ".onnx" in name else "") + name)
+            source = download(url, cache / "sam2" / name, offline=offline)
+        copy_pinned_resource(source, models_dir / "sam2" / name, expected, record)
+    print("    [sam2] 4 model resources, 3 configs, license and provenance verified")
+
+
+def copy_anime_head_resources(models_dir: Path, record: dict) -> bool:
+    try:
+        from scripts.release_policy import ANIME_HEAD_RESOURCE_HASHES
+    except ModuleNotFoundError:
+        from release_policy import ANIME_HEAD_RESOURCE_HASHES
+    source = ROOT / "models"
+    if not (source / "anime-head.onnx").is_file():
+        print("    [head] Optional head parser absent. Existing segmentation remains available.")
+        return False
+    for name, expected in ANIME_HEAD_RESOURCE_HASHES.items():
+        copy_pinned_resource(source / name, models_dir / name, expected, record)
+    print("    [head] Anime head parser, license and export provenance verified")
+    return True
+
+
 def smoke_test(bundle: Path) -> dict:
     """用随包解释器校验导入，并返回实测到的 onnxruntime provider 列表。"""
     py = bundle / "python" / "python.exe"
@@ -721,10 +774,19 @@ def smoke_test(bundle: Path) -> dict:
     if platform.system() != "Windows":
         print("  [跳过] 非 Windows 宿主，无法执行 win_amd64 解释器")
         return {}
-    probes = SMOKE_REQUIRED + SMOKE_OPTIONAL
+    full = (bundle / "models/sd15-inpaint").is_dir()
+    required = SMOKE_REQUIRED + (["torch", "torchvision", "diffusers", "transformers",
+                                 "accelerate", "safetensors", "OpenGL.GL", "live2d.v3",
+                                 "mediapipe.tasks.python.vision"] if full else [])
+    probes = list(dict.fromkeys(required + SMOKE_OPTIONAL))
     code = (
         "import importlib, json\n"
-        f"mods = {json.dumps(probes)}\n"
+        + ("from core.optional_runtime import activate\n"
+           "root = activate('diffusion')\n"
+           "assert root is not None and root.name == 'diffusion-packages'\n"
+           "from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler\n"
+           if full else "")
+        + f"mods = {json.dumps(probes)}\n"
         "res = {}\n"
         "for m in mods:\n"
         "    try:\n"
@@ -744,6 +806,9 @@ def smoke_test(bundle: Path) -> dict:
     # （core.version、live2d_builder.pipeline），不加这两个开关，解释器会把
     # __pycache__ 写进**随包的 app/** —— 实测一次装配留下 10 个目录 / 34 个 .pyc。
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    for key in ("LIVE2D_DATA_DIR", "LIVE2D_OPTIONAL_DATA_DIR", "LIVE2D_DIFFUSION_PACKAGES"):
+        env.pop(key, None)
+    env["HF_HUB_OFFLINE"] = "1"
     proc = subprocess.run([str(py), "-B", "-c", code], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=900, env=env)
     line = ""
@@ -757,7 +822,7 @@ def smoke_test(bundle: Path) -> dict:
     res = json.loads(line)
     providers = res.pop("__ORT_PROVIDERS__", None)
     failed_required = []
-    for m in SMOKE_REQUIRED:
+    for m in required:
         if res.get(m) != "ok":
             failed_required.append(f"{m}: {res.get(m)}")
     for m in SMOKE_OPTIONAL:
@@ -765,7 +830,7 @@ def smoke_test(bundle: Path) -> dict:
             print(f"    [warn] 可选模块不可用 {m}: {res.get(m)}")
     if failed_required:
         sys.exit("❌ 必装模块导入失败：\n  " + "\n  ".join(failed_required))
-    print(f"    [ok  ] 必装 {len(SMOKE_REQUIRED)} 项全部可导入")
+    print(f"    [ok  ] 必装 {len(required)} 项全部可导入")
 
     # GPU 运行时闸门：Windows 基础包必须带 DmlExecutionProvider。
     # onnxruntime 与 onnxruntime-directml 共用 onnxruntime/ 目录，任何把 CPU 版
@@ -808,6 +873,8 @@ def main() -> int:
     ap.add_argument("--isnet-anime-onnx", default="",
                     help="本地 isnet-anime.onnx 权重路径（默认优先用 models/rembg/"
                          "isnet-anime.onnx，其次联网下载）")
+    ap.add_argument("--sd15-inpaint-dir", type=Path,
+                    help="显式加入已下载的固定版本 SD 1.5 补画模型及许可证，仍逐文件校验 SHA256")
     ap.add_argument("--skip-download", action="store_true",
                     help="完全离线：只用缓存中已有的下载物")
     ap.add_argument("--no-smoke-test", action="store_true", help="不跑随包解释器冒烟")
@@ -881,6 +948,11 @@ def main() -> int:
         wheels_dir = cache / "wheels"
         download_wheels(requirements, wheels_dir, offline)
         install_wheels(requirements, wheels_dir, site_packages)
+        if args.sd15_inpaint_dir:
+            full_requirements = ROOT / "requirements.desktop.diffusion.txt"
+            full_cache = cache / "diffusion" / "wheels"
+            download_wheels(full_requirements, full_cache, offline)
+            install_wheels(full_requirements, full_cache, python_dir / "Lib/diffusion-packages")
         print(f"    [site] site-packages = {human(dir_size(site_packages))}")
 
     # ---- 3) Python 工程源码树 ----
@@ -932,9 +1004,14 @@ def main() -> int:
         # C++ 版面捕的 478 点网格（含虹膜）：缺失时原生链路只能回退 YuNet 5 点。
         mesh_src = ROOT / "models" / "face" / "face_landmark_478.onnx"
         if mesh_src.is_file() and mesh_src.stat().st_size > 0:
-            shutil.copy2(mesh_src, models_dir / "face_landmark_478.onnx")
-            print(f"    [onnx] models/face_landmark_478.onnx "
-                  f"{human((models_dir / 'face_landmark_478.onnx').stat().st_size)}")
+            from release_policy import OPTIONAL_MODEL_HASHES
+            expected = OPTIONAL_MODEL_HASHES.get("face_landmark_478.onnx")
+            if expected:
+                copy_pinned_resource(mesh_src, models_dir / "face_landmark_478.onnx", expected, record)
+                copy_pinned_resource(mesh_src.with_name("LICENSE-face478.txt"), models_dir / "LICENSE-face478.txt",
+                                     OPTIONAL_MODEL_HASHES["LICENSE-face478.txt"], record)
+            else:
+                print("    [info] 478-point ONNX is user-configurable and has no approved release digest")
         else:
             print("    [warn] 缺少 models/face/face_landmark_478.onnx："
                   "原生面捕将回退 5 点，建议补齐后再打包")
@@ -961,8 +1038,27 @@ def main() -> int:
         verify_hash(isnet, hashes.get("isnet-anime-onnx", ""),
                     "isnet-anime-onnx", record)
         shutil.copy2(isnet, rembg_dir / ISNET_ANIME_NAME)
+        for filename, url, expected in (
+            ("schp.onnx", "https://huggingface.co/pirocheto/schp-lip-20/resolve/7c0028fe34dcd8bd534ffa291a9086cdc856e4a9/onnx/schp-lip-20-int8-static.onnx",
+             "871c9e209dc67d6be61c73dcc79cb49e638fcf5bbc35a19b4c7429eba0bfc046"),
+            ("lama.onnx", "https://huggingface.co/sapienkit/LaMa-ONNX/resolve/0153b00d76c01058d825296ee162b46ff75ce05d/lama_fp32.onnx",
+             "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"),
+        ):
+            path = download_any((url,), cache / filename, offline=offline)
+            verify_hash(path, expected, filename, record)
+            shutil.copy2(path, models_dir / filename)
+        copy_sam2_resources(models_dir, cache, offline, record)
+        copy_anime_head_resources(models_dir, record)
+        if args.sd15_inpaint_dir:
+            from release_policy import SD15_RESOURCE_HASHES
+            for relative, expected in SD15_RESOURCE_HASHES.items():
+                _, name = relative.split("/", 1)
+                copy_pinned_resource(args.sd15_inpaint_dir / name, models_dir / relative, expected, record)
         print(f"    [onnx] models/rembg/{ISNET_ANIME_NAME}  "
               f"{human((rembg_dir / ISNET_ANIME_NAME).stat().st_size)}")
+
+    # Only individually approved runtime assets may enter a release. Never
+    # recursively copy a development model directory into an installer.
 
     # ---- 5) 冒烟 + BUILD-INFO ----
     print("[5/5] 冒烟校验与 BUILD-INFO")
@@ -1008,6 +1104,13 @@ def main() -> int:
     }
     (dest / "BUILD-INFO.json").write_text(
         json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    sys.path.insert(0, str(ROOT))
+    from scripts.release_policy import write_inventory
+    try:
+        release_inventory = write_inventory(dest)
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))
+    print(f"  [audit] {release_inventory['file_count']} resources verified")
 
     print("-" * 68)
     print(" 体积：")

@@ -130,3 +130,56 @@ func TestModelScansExcludeAllTrashOwnershipPaths(t *testing.T) {
 		t.Fatalf("models = %v", models)
 	}
 }
+
+func TestModelScansSkipExplicitlyUnreadyMoc3(t *testing.T) {
+	cfg := historyTestConfig(t)
+	ready := filepath.Join(cfg.Output.BaseDir, "ready", "ready.model3.json")
+	failed := filepath.Join(cfg.Output.BaseDir, "failed", "failed.model3.json")
+	for _, path := range []string{ready, failed} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta := func(path string, value bool) {
+		t.Helper()
+		data := []byte(`{"moc3":{"runtime_ready":` + map[bool]string{true: "true", false: "false"}[value] + `}}`)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(path), "build_meta.json"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta(ready, true)
+	meta(failed, false)
+	newer := time.Now().Add(time.Hour)
+	if err := os.Chtimes(failed, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	path, err := findNewestModel3(cfg.Output.BaseDir)
+	if err != nil || path != ready {
+		t.Fatalf("newest = %q, err = %v", path, err)
+	}
+}
+
+func TestLatestRecordSkipsExplicitlyUnreadyModel(t *testing.T) {
+	cfg := historyTestConfig(t)
+	ready := filepath.Join(cfg.Output.BaseDir, "ready", "ready.model3.json")
+	failed := filepath.Join(cfg.Output.BaseDir, "failed", "failed.model3.json")
+	for _, path := range []string{ready, failed} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(failed), "build_meta.json"), []byte(`{"moc3":{"runtime_ready":false}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeLatestGeneration(cfg, map[string]interface{}{"model3_json": failed, "runtime_ready": false})
+	latest, err := GetLatestGeneration(cfg)
+	if err != nil || stringField(latest, "model3_json") != ready {
+		t.Fatalf("latest = %v, err = %v", latest, err)
+	}
+}

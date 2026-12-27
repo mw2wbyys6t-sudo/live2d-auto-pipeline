@@ -276,6 +276,8 @@ def validate_psd_roundtrip(filepath: str, manifest: Dict[str, Any],
             errors.append(f"group mismatch for layer {layer.name}: expected {expected_name}, got {group_name}")
         if layer.visible != bool(expected.get("visible", True)):
             errors.append(f"layer visibility mismatch: {layer.name}")
+        if layer.opacity != round(float(expected.get("rest_opacity", 1.)) * 255):
+            errors.append(f"layer opacity mismatch: {layer.name}")
         source = source_by_id.get(layer.name)
         if source:
             try:

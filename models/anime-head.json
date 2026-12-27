@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "source": "https://github.com/siyeong0/Anime-Face-Segmentation",
+  "revision": "7107bfc64610cec5b9e64a2c16a4f011b5f513e5",
+  "license": "MIT",
+  "weight_source_sha256": "96c2a509b3eb1b2083b5384bbc30808dc205f370c513ee930e644edc0ea4688d",
+  "file": "anime-head.onnx",
+  "sha256": "85e7862ce5c241877b59e778c07f2d20685408ef39033f045e44448c28463a61",
+  "bytes": 6209246,
+  "export": {
+    "torch": "2.14.1+cpu",
+    "opset": 17,
+    "dtype": "float32",
+    "normalization": "RGB / 255, 512x512 bilinear",
+    "classes": [
+      "background",
+      "hair",
+      "eyes",
+      "mouth",
+      "face",
+      "skin",
+      "clothes"
+    ],
+    "changes": [
+      "Skip redundant ImageNet download before loading complete state dict",
+      "Export inference graph to ONNX without changing parameters"
+    ]
+  },
+  "comparisons": [
+    {
+      "seed": 1234,
+      "maximum_absolute_error": 6.717443466186523e-05,
+      "mean_absolute_error": 5.820178898829909e-07,
+      "label_agreement": 1.0,
+      "onnx_seconds": 0.3377
+    },
+    {
+      "seed": 5678,
+      "maximum_absolute_error": 8.469820022583008e-05,
+      "mean_absolute_error": 6.987099254729401e-07,
+      "label_agreement": 0.9999961853027344,
+      "onnx_seconds": 0.2415
+    }
+  ],
+  "limitations": [
+    "Trained for anime head crops, not a full-body part parser",
+    "Dataset licensing and composition are not documented by the upstream repository",
+    "Coarse classes do not distinguish eyelids, pupils, front/back hair or accessories"
+  ]
+}

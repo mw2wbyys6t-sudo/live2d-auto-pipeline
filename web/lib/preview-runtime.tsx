@@ -80,6 +80,7 @@ export interface PreviewRuntimeValue {
   playMotion: (group: string) => void;
 
   trackingOn: boolean;
+  trackingDetail: string;
   micOn: boolean;
   toggleTracking: () => Promise<void>;
   toggleMic: () => Promise<void>;
@@ -103,7 +104,7 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
   const [manualModelUrl, setManualModelUrl] = useState('');
   const [reloadNonce, setReloadNonce] = useState(0);
   const [models, setModels] = useState<ExportedModelInfo[]>([]);
-  const [bg, setBg] = useState<PreviewBackground>('light');
+  const [bg, setBg] = useState<PreviewBackground>('transparent');
   const [idle, setIdle] = useState(true);
   const [params, setParams] = useState<ParamMap>(INITIAL_PARAMS);
   const [fps, setFps] = useState(0);
@@ -115,6 +116,7 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
   const [usesBindings, setUsesBindings] = useState(false);
   const [bindingsOverlay, setBindingsOverlayState] = useState(false);
   const [trackingOn, setTrackingOn] = useState(false);
+  const [trackingDetail, setTrackingDetail] = useState('等待画面');
   const [micOn, setMicOn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState(false);
@@ -199,20 +201,41 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const stopNativeTracking = useCallback(() => {
-    trackingSessionRef.current = 0;
+    playerRef.current?.clearInputSource('camera');
+    ++trackingSessionRef.current;
+    setTrackingDetail('等待画面');
     lastReadoutRef.current = 0;
     const tracker = nativeSessionRef.current;
     nativeSessionRef.current = null;
     if (tracker) void tracker.stop();
   }, []);
 
+  const neutral=useRef<Record<string,number>>({});
+  useEffect(()=>{
+    const calibrate=(e:Event)=>{neutral.current=(e as CustomEvent).detail;};
+    window.addEventListener('studio:neutral',calibrate);
+    return ()=>window.removeEventListener('studio:neutral',calibrate);
+  },[]);
   const startNativeTracking = useCallback(async () => {
     const session = ++trackingSessionRef.current;
     const tracker = await openNativeTracking({
       onFrame: (frame) => {
-        const p = frame.live2d_params;
+        const p = {...frame.live2d_params};
         if (!p || Object.keys(p).length === 0) return;
-        playerRef.current?.setParameters(p);
+        if(trackingSessionRef.current!==session) return;
+        const count = frame.landmark_count;
+        setTrackingDetail(count === 0 ? '未识别人脸' : count === 5 ? '5 点 · 基础头姿' :
+          count ? count + ' 点 · 几何估计' : '原生面捕');
+        if (count === 0) {
+          playerRef.current?.clearInputSource('camera');
+          return;
+        }
+        window.dispatchEvent(new CustomEvent('studio:raw-pose',{detail:{...p}}));
+        for(const key of ['ParamAngleX','ParamAngleY','ParamAngleZ']){
+          if(Number.isFinite(p[key]))p[key]=Math.max(-30,Math.min(30,p[key]-(neutral.current[key]||0)));
+        }
+        playerRef.current?.setInputSource('camera', p, { priority: 65, ttl: 0.3 });
+        window.dispatchEvent(new CustomEvent('studio:face-frame',{detail:p}));
         const now = performance.now();
         if (now - lastReadoutRef.current > 100) {
           lastReadoutRef.current = now;
@@ -229,6 +252,7 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const stopMic = useCallback(() => {
+    playerRef.current?.clearInputSource('microphone');
     audioCtxRef.current?.close().catch(() => undefined);
     audioCtxRef.current = null;
     // 只关 AudioContext 不释放设备：必须显式停轨，否则系统麦克风指示灯常亮。
@@ -249,15 +273,16 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
       setTrackingOn(false);
       return;
     }
+    const requestedSession = trackingSessionRef.current + 1;
     try {
       await startNativeTracking();
+      if (trackingSessionRef.current !== requestedSession) return;
       setTrackingOn(true);
       setError(null);
     } catch (err) {
+      if (trackingSessionRef.current !== requestedSession) return;
       stopNativeTracking();
       setTrackingOn(false);
-      // 启动途中用户主动停止（会话令牌已清零）：不是错误。
-      if (trackingSessionRef.current === 0) return;
       setError(err instanceof Error ? err.message : '面捕启动失败');
     }
   }, [trackingOn, startNativeTracking, stopNativeTracking]);
@@ -285,7 +310,7 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
         let sum = 0;
         for (let i = 0; i < data.length; i++) sum += data[i];
         const level = Math.min(1, (sum / data.length / 255) * 2);
-        playerRef.current?.setParameters({ ParamMouthOpenY: level });
+        playerRef.current?.setInputSource('microphone', { ParamMouthOpenY: level }, { priority: 75, ttl: 0.15 });
         setParams((prev) => ({ ...prev, ParamMouthOpenY: level }));
         requestAnimationFrame(readMouth);
       };
@@ -335,7 +360,7 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
       setBindingsOverlay,
       syncPlayerDiagnostics,
       playMotion,
-      trackingOn,
+      trackingOn, trackingDetail,
       micOn,
       toggleTracking,
       toggleMic,
@@ -369,7 +394,7 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
       setBindingsOverlay,
       syncPlayerDiagnostics,
       playMotion,
-      trackingOn,
+      trackingOn, trackingDetail,
       micOn,
       toggleTracking,
       toggleMic,

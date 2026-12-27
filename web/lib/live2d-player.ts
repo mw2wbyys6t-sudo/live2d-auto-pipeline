@@ -10,6 +10,12 @@ import {
   Assets,
   WRAP_MODES,
 } from 'pixi.js';
+import { retargetRig, type RetargetRig } from './video-retarget';
+import { GazeController, type GazeTarget } from './gaze-controller';
+import { ParameterMixer, type InputOptions } from './parameter-mixer';
+import { hitGeometry } from './mesh-hit-test';
+import { MeshClipping } from './mesh-clipping';
+import { NativePreview } from './native-preview';
 import type { Model3Json, ParameterDef } from '../types';
 import {
   STANDARD_PARAMS,
@@ -187,16 +193,17 @@ const DEFORMER_PARENT_FALLBACK: Record<string, string> = {
 /**
  * Browser-side Live2D player using PixiJS.
  *
- * 两种渲染模式：
- * - **绑定模式**（有 `FileReferences.Bindings`）：按导出期的真实美术网格、
- *   多轴键形与 warp 变形器逐帧摆顶点，参数与官方内核用的是同一份绑定表；
- * - **预览层兜底**（老产物没有 bindings.json）：每层一张整画布平面 + 手写启发
- *   形变，只能看个大概。兜底保留是为了旧包还能打开，不是为了替代前者。
+ * Editable bindings evaluate exported ArtMeshes in the browser. Standard MOC3
+ * packages use an isolated local Cubism Core renderer. Legacy preview-only
+ * packages retain their explicitly declared full-canvas layer approximation.
  */
 export class Live2DPlayer {
   private app: Application | null = null;
   /** Bumped on destroy(); stale async loads check this and bail out. */
   private _generation = 0;
+  private motionRig?:RetargetRig;
+
+  getRetargetRig(){return this.motionRig;}
   private readonly canvas: HTMLCanvasElement;
   private readonly options: Live2DPlayerOptions;
   private root: Container | null = null;
@@ -209,6 +216,11 @@ export class Live2DPlayer {
   private canvasSize: { width: number; height: number } | null = null;
   private params: Map<string, number> = new Map();
   private targetParams: Map<string, number> = new Map();
+  private mixer = new ParameterMixer();
+  private inputClock = 0;
+  private inputBase = new Map<string, number>();
+  private gaze = new GazeController();
+  private textureAlpha = new WeakMap<object, { alpha: Uint8Array | null; width: number; height: number }>();
   /** 参数清单：模型声明优先，缺失时退回标准表（供 UI / 校验页读取）。 */
   private resolvedParams: ParameterDef[] = STANDARD_PARAMS.map((p) => ({ ...p }));
   /** 可安全夹取的区间；只收可信来源，未知参数保持不夹取。 */
@@ -253,6 +265,10 @@ export class Live2DPlayer {
   private overlayTick = 0;
   /** 当前适配缩放：覆盖层要把局部坐标换算到屏幕坐标。 */
   private fitScale = 1;
+  private clipping: MeshClipping | null = null;
+  private nativePreview: NativePreview | null = null;
+  private runtimeError: ((message: string) => void) | null = null;
+  private wireframeEnabled = false;
 
   constructor(canvas: HTMLCanvasElement, options: Live2DPlayerOptions = {}) {
     this.canvas = canvas;
@@ -268,6 +284,7 @@ export class Live2DPlayer {
       this.params.set(p.id, p.default);
       this.targetParams.set(p.id, p.default);
     }
+    this.mixer.configure(this.resolvedParams);
   }
 
   async loadModel(modelUrl: string): Promise<void> {
@@ -333,6 +350,7 @@ export class Live2DPlayer {
     if (this.overlayEnabled) {
       this.setBindingsOverlay(true);
     }
+    if (this.wireframeEnabled) this.setWireframe(true);
 
     if (this.options.autoStart) {
       this.start();
@@ -345,6 +363,10 @@ export class Live2DPlayer {
    */
   private clearScene(): void {
     this.stop();
+    this.nativePreview?.destroy();
+    this.nativePreview = null;
+    this.clipping?.destroy();
+    this.clipping = null;
     if (this.root) {
       this.root.destroy({ children: true });
       this.root = null;
@@ -359,6 +381,7 @@ export class Live2DPlayer {
     this.overlay = null;
     this.overlayTick = 0;
     this.canvasSize = null;
+    this.motionRig=undefined;
     this.params.clear();
     this.targetParams.clear();
     this.expressions.clear();
@@ -367,6 +390,11 @@ export class Live2DPlayer {
     this.expressionTargetWeight = 0;
     this.expressionBase.clear();
     this.externalHold.clear();
+    this.mixer.clear();
+    this.inputBase.clear();
+    this.inputClock = 0;
+    this.gaze.reset();
+    this.textureAlpha = new WeakMap();
     this.motionGroups.clear();
     this.motion = null;
     this.motionFade = null;
@@ -401,28 +429,34 @@ export class Live2DPlayer {
     const cx = (app.renderer.width / (this.options.resolution || 1)) / 2;
     const cy = (app.renderer.height / (this.options.resolution || 1)) / 2;
 
-    // 绑定模式优先：只有它能让参数真的驱动几何。预览层兜底在老产物（无
-    // bindings.json）上仍可用，但那是整画布平面的近似形变，不是模型本身。
+    // Editable exports retain direct mesh editing. Ordinary model3 packages
+    // are evaluated by the installed native Core below.
     const bindingsFile = model3.FileReferences.Bindings;
     if (bindingsFile) {
-      try {
-        await this.loadBindingsModel(model3, baseUrl, bindingsFile, cx, cy, generation);
-        if (generation !== this._generation) return;
-        if (this.artMeshes.length > 0) {
-          this._fitLayers();
-          return;
-        }
-        // eslint-disable-next-line no-console
-        console.warn('bindings.json 里没有可用网格，退回预览层渲染');
-      } catch (err) {
-        // eslint-disable-next-line no-console
-        console.warn('绑定渲染初始化失败，退回预览层渲染:', err);
-      }
+      await this.loadBindingsModel(model3, baseUrl, bindingsFile, cx, cy, generation);
+      if (generation !== this._generation) return;
+      if (!this.artMeshes.length) throw Error('绑定文件没有可用网格，请检查模型包');
+      this._fitLayers();
+      return;
     }
 
-    // Prefer per-layer preview textures (full-canvas PNGs that stack into a
-    // coherent character and can be deformed per part). Fall back to the
-    // packed atlas textures when no PreviewLayers manifest exists.
+    if (model3.FileReferences.Moc) {
+      const native = new NativePreview(modelUrl, message => this.runtimeError?.(message));
+      this.nativePreview = native;
+      const metadata = await native.open();
+      if (generation !== this._generation || !this.root) { native.destroy(); return; }
+      this.params.clear(); this.targetParams.clear();
+      this.model3 = { ...model3, Parameters: metadata.parameters.map(parameter => ({
+        Id: parameter.id, Min: parameter.min, Max: parameter.max, Value: parameter.default,
+      })) };
+      this._applyModelParameters(this.model3);
+      this.root.addChild(native.sprite);
+      native.resize(cx * 2, cy * 2);
+      return;
+    }
+
+    // Preview-only legacy packages explicitly declare their source layers.
+    // Packed atlas pages are never displayed as a substitute character.
     const preview = model3.PreviewLayers;
     if (preview && preview.length > 0) {
       const ordered = [...preview].sort((a, b) => (a.Z ?? 0) - (b.Z ?? 0));
@@ -470,42 +504,7 @@ export class Live2DPlayer {
       return;
     }
 
-    const textures = model3.FileReferences.Textures || [];
-    if (textures.length === 0) {
-      throw new Error('模型清单既没有 PreviewLayers 也没有可用的图集贴图');
-    }
-    const failedTextures: string[] = [];
-    for (let i = 0; i < textures.length; i++) {
-      const texUrl = textures[i].startsWith('http')
-        ? textures[i]
-        : baseUrl + textures[i];
-      try {
-        const tex = (await Assets.load(texUrl)) as Texture;
-        if (generation !== this._generation || !this.app || !this.root) {
-          return;
-        }
-        const entry = this.createMeshLayer(tex, textures[i], i, cx, cy);
-        this.root.addChild(entry.mesh);
-        this.layers.push(entry);
-      } catch (err) {
-        failedTextures.push(textures[i]);
-        // eslint-disable-next-line no-console
-        console.warn(`Failed to load texture ${texUrl}:`, err);
-      }
-    }
-    if (textures.length > 0 && this.layers.length === 0) {
-      throw new Error(
-        `全部 ${textures.length} 张模型图集贴图加载失败：${failedTextures.slice(0, 5).join(', ')}`,
-      );
-    }
-    if (failedTextures.length > 0) {
-      // eslint-disable-next-line no-console
-      console.warn(
-        `部分模型图集加载失败（${failedTextures.length}/${textures.length}）：${failedTextures.join(', ')}`,
-      );
-    }
-
-    this._fitLayers();
+    throw new Error('模型包缺少 .moc3、可编辑绑定或旧版预览图层，无法渲染');
   }
 
   /**
@@ -534,6 +533,7 @@ export class Live2DPlayer {
     }
     if (!Array.isArray(doc.meshes) || doc.meshes.length === 0) return;
 
+    this.motionRig=retargetRig(doc);
     const canvasW = doc.canvas?.width || 1;
     const canvasH = doc.canvas?.height || 1;
     const halfW = canvasW / 2;
@@ -608,6 +608,7 @@ export class Live2DPlayer {
       root.addChild(entry.mesh);
       this.artMeshes.push(entry);
     }
+    this.clipping = new MeshClipping(root, this.artMeshes, doc.meshes);
   }
 
   /** 一条 meshes 记录 -> 一个可逐帧改顶点的 Pixi Mesh。 */
@@ -691,6 +692,10 @@ export class Live2DPlayer {
       }
     }
     if (maxW <= 0 || maxH <= 0) return;
+    if(this.motionRig?.limbs.ArmL&&this.motionRig.limbs.ArmR){
+      maxW=Math.max(maxW,this.motionRig.reach*2.15);
+      maxH*=1.07;
+    }
     const fit = Math.min(viewW / maxW, viewH / maxH) * 0.95;
     this.fitScale = fit;
     for (const l of this.layers) {
@@ -710,7 +715,8 @@ export class Live2DPlayer {
   setBindingsOverlay(enabled: boolean): void {
     this.overlayEnabled = enabled;
     if (!enabled) {
-      if (this.overlay) this.overlay.visible = false;
+      if (this.overlay) this.overlay.visible = this.wireframeEnabled;
+      if (this.wireframeEnabled) this.drawBindingsOverlay();
       return;
     }
     const overlay = this.ensureOverlay();
@@ -722,6 +728,15 @@ export class Live2DPlayer {
   get bindingsOverlayVisible(): boolean {
     return this.overlayEnabled;
   }
+
+  setWireframe(enabled: boolean): void {
+    this.wireframeEnabled = enabled;
+    const overlay = this.ensureOverlay();
+    if (overlay) overlay.visible = enabled || this.overlayEnabled;
+    this.drawBindingsOverlay();
+  }
+
+  get clippingGroups(): number { return this.clipping?.count ?? 0; }
 
   private ensureOverlay(): Graphics | null {
     if (!this.root) return null;
@@ -739,12 +754,19 @@ export class Live2DPlayer {
    * 重绘覆盖层。控制点已经是「画布中心为原点」的局部坐标，这里只做
    * ``屏幕中心 + 局部坐标 × fitScale`` 的换算，与网格变换保持一致。
    */
+  private selectedMesh = '';
+  listArtMeshes(){
+    return this.artMeshes.map(m=>({id:m.id,owner:m.deformerId,count:m.positions.length/2}));
+  }
+  inspectMesh(id:string){
+    this.selectedMesh=id;
+    this.setBindingsOverlay(true);
+  }
   private drawBindingsOverlay(): void {
     const g = this.overlay;
     const app = this.app;
     if (!g || !app || !app.renderer) return;
     g.clear();
-    if (this.warps.size === 0 && this.rotations.size === 0) return;
 
     const res = this.options.resolution || 1;
     const cx = (app.renderer.width / res) / 2;
@@ -753,6 +775,42 @@ export class Live2DPlayer {
     const toScreen = (x: number, y: number): [number, number] =>
       [cx + x * fit, cy + y * fit];
 
+    if (this.wireframeEnabled) {
+      g.lineStyle(.65, 0xad9aff, .7);
+      for (const entry of this.artMeshes) {
+        if (entry.mesh.alpha < .04 || !entry.mesh.visible) continue;
+        const indices = entry.geometry.getIndex().data;
+        const v = entry.positions;
+        for (let i = 0; i < indices.length; i += 3) {
+          const a = Number(indices[i]) * 2, b = Number(indices[i + 1]) * 2, c = Number(indices[i + 2]) * 2;
+          g.moveTo(...toScreen(v[a], v[a + 1]));
+          g.lineTo(...toScreen(v[b], v[b + 1]));
+          g.lineTo(...toScreen(v[c], v[c + 1]));
+          g.lineTo(...toScreen(v[a], v[a + 1]));
+        }
+      }
+      if (!this.overlayEnabled) return;
+    }
+    if (!this.overlayEnabled) return;
+
+    const selected=this.artMeshes.find(m=>m.id===this.selectedMesh);
+    if(selected){
+      const indices=selected.geometry.getIndex().data;
+      const v=selected.positions;
+      g.lineStyle(1,0xa490ff,.85);
+      for(let i=0;i<indices.length;i+=3){
+        const a=Number(indices[i])*2,b=Number(indices[i+1])*2,c=Number(indices[i+2])*2;
+        g.moveTo(...toScreen(v[a],v[a+1]));
+        g.lineTo(...toScreen(v[b],v[b+1]));
+        g.lineTo(...toScreen(v[c],v[c+1]));
+        g.lineTo(...toScreen(v[a],v[a+1]));
+      }
+      g.lineStyle(0);
+      g.beginFill(0xffb5cb,.9);
+      for(let i=0;i<v.length;i+=2)g.drawCircle(...toScreen(v[i],v[i+1]),1.55);
+      g.endFill();
+      return;
+    }
     const centers = new Map<string, { x: number; y: number }>();
 
     for (const [id, warp] of this.warps) {
@@ -971,6 +1029,7 @@ export class Live2DPlayer {
   private _applyModelParameters(model3: Model3Json | null): void {
     this.resolvedParams = resolveParameters(model3);
     this.bounds = resolveBounds(model3);
+    this.mixer.configure(this.resolvedParams);
     for (const p of this.resolvedParams) {
       this.params.set(p.id, p.default);
       this.targetParams.set(p.id, p.default);
@@ -978,6 +1037,8 @@ export class Live2DPlayer {
   }
 
   setParameter(name: string, value: number): void {
+    if (!Number.isFinite(value)) return;
+    this.restoreFrameInputs();
     this.targetParams.set(name, clampToBounds(value, this.bounds.get(name)));
   }
 
@@ -992,8 +1053,9 @@ export class Live2DPlayer {
     params: Record<string, number>,
     holdSeconds: number = EXTERNAL_HOLD_SECONDS,
   ): void {
+    this.restoreFrameInputs();
     for (const [k, v] of Object.entries(params)) {
-      if (typeof v !== 'number') continue;
+      if (!Number.isFinite(v)) continue;
       // 手动保持的参数优先：鼠标视线、面捕、麦克风都不能把它按回去。
       if (this.externalHold.get(k) === Infinity && holdSeconds !== Infinity) continue;
       this.targetParams.set(k, clampToBounds(v, this.bounds.get(k)));
@@ -1006,6 +1068,89 @@ export class Live2DPlayer {
   clearParameterHolds(): void {
     this.externalHold.clear();
     this.physics?.reset();
+  }
+
+  setInputSource(name: string, params: Record<string, number>, options: InputOptions = {}): void {
+    this.mixer.publish(name, params, this.inputClock, options);
+  }
+
+  clearInputSource(name: string): void {
+    this.mixer.release(name, this.inputClock);
+  }
+
+  get inputDiagnostics() { return this.mixer.diagnostics; }
+  setGazeTarget(target: GazeTarget): void { this.gaze.setTarget(target); }
+  clearGazeTarget(): void { this.gaze.clear(); }
+
+  /** Semantic hit testing follows the current vertices and alpha, including physics. */
+  hitTestPoint(clientX: number, clientY: number): { part: string } | null {
+    const rect = this.canvas.getBoundingClientRect();
+    if (!this.app || rect.width <= 0 || rect.height <= 0 || this.fitScale <= 0) return null;
+    const rw = this.app.renderer.width / (this.options.resolution || 1);
+    const rh = this.app.renderer.height / (this.options.resolution || 1);
+    if (this.nativePreview) {
+      return this.nativePreview.hit((clientX - rect.left) / rect.width * rw,
+        (clientY - rect.top) / rect.height * rh) ? { part: 'body' } : null;
+    }
+    const x = ((clientX - rect.left) / rect.width * rw - rw / 2) / this.fitScale;
+    const y = ((clientY - rect.top) / rect.height * rh - rh / 2) / this.fitScale;
+    for (let i = this.artMeshes.length - 1; i >= 0; i--) {
+      const entry = this.artMeshes[i];
+      if (!entry.mesh.visible) continue;
+      const texture = (entry.mesh.material as MeshMaterial).texture;
+      const key = texture.baseTexture;
+      let pixels = this.textureAlpha.get(key);
+      if (!pixels) {
+        pixels = { alpha: null, width: texture.baseTexture.width, height: texture.baseTexture.height };
+        try {
+          const source = (key.resource as unknown as { source?: CanvasImageSource }).source;
+          if (source) {
+            const image = document.createElement('canvas');
+            image.width = pixels.width; image.height = pixels.height;
+            const context = image.getContext('2d', { willReadFrequently: true });
+            if (context) {
+              context.drawImage(source, 0, 0);
+              const rgba = context.getImageData(0, 0, image.width, image.height).data;
+              pixels.alpha = new Uint8Array(image.width * image.height);
+              for (let j = 0; j < pixels.alpha.length; j++) pixels.alpha[j] = rgba[j * 4 + 3];
+            }
+          }
+        } catch { /* Cross-origin textures retain conservative triangle hit testing. */ }
+        this.textureAlpha.set(key, pixels);
+      }
+      if (hitGeometry({
+        positions: entry.positions, indices: entry.geometry.getIndex().data as unknown as ArrayLike<number>,
+        uvs: entry.geometry.getBuffer('aTextureCoord').data as unknown as ArrayLike<number>,
+        ...pixels, opacity: entry.mesh.alpha,
+      }, x, y)) return { part: entry.id };
+    }
+    return null;
+  }
+
+  /** Convert CSS coordinates using the rendered eye centers and current fit. */
+  setGazePoint(clientX: number, clientY: number): void {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const eyes = this.artMeshes.filter(m => /(?:irides|iris|eyes|eyewhite)(?:[_-]|$)/i.test(m.id));
+    let centerX = 0, centerY = 0, points = 0;
+    for (const eye of eyes) for (let i = 0; i < eye.positions.length; i += 2) {
+      centerX += eye.positions[i]; centerY += eye.positions[i + 1]; points++;
+    }
+    const viewW = (this.app?.renderer.width ?? rect.width) / (this.options.resolution || 1);
+    const viewH = (this.app?.renderer.height ?? rect.height) / (this.options.resolution || 1);
+    const cx = rect.left + rect.width * (0.5 + (points ? centerX / points * this.fitScale / viewW : 0));
+    const cy = rect.top + rect.height * (0.5 + (points ? centerY / points * this.fitScale / viewH : -0.18));
+    const focal = Math.max(60, Math.min(rect.width, rect.height) * 0.55);
+    this.setGazeTarget({
+      x: Math.atan((clientX - cx) / focal) / (Math.PI / 3),
+      y: -Math.atan((clientY - cy) / focal) / (Math.PI / 3),
+    });
+  }
+
+  private restoreFrameInputs(): void {
+    this.restoreExpressionBase();
+    for (const [id, value] of this.inputBase) this.targetParams.set(id, value);
+    this.inputBase.clear();
   }
 
   setExpression(name: string): void {
@@ -1305,7 +1450,8 @@ export class Live2DPlayer {
       this.targetParams.set(
         id, weight >= 1 ? target : targetNow + (target - targetNow) * weight);
       const now = this.params.get(id) ?? target;
-      this.params.set(id, weight >= 1 ? target : now + (target - now) * weight);
+      if (!this.mixer.controls(id, this.inputClock))
+        this.params.set(id, weight >= 1 ? target : now + (target - now) * weight);
     });
     if (playback && playback.finished) this.motion = null;
   }
@@ -1395,7 +1541,7 @@ export class Live2DPlayer {
   }
 
   get fps(): number {
-    return this._fps;
+    return this.nativePreview?.fps ?? this._fps;
   }
 
   get modelMeta(): Model3Json | null {
@@ -1405,11 +1551,15 @@ export class Live2DPlayer {
   // --- Validation introspection (used by the Validate tab) ---
 
   get layersLoaded(): number {
-    return this.artMeshes.length || this.layers.length;
+    return this.nativePreview?.metadata?.drawable_count || this.artMeshes.length || this.layers.length;
   }
 
   get hasMeshGeometry(): boolean {
-    return this.artMeshes.length > 0 || this.layers.length > 0;
+    return !!this.nativePreview?.metadata?.drawable_count || this.artMeshes.length > 0 || this.layers.length > 0;
+  }
+
+  get rendererBackend(): 'cubism_native' | 'bindings' | 'legacy_preview' {
+    return this.nativePreview ? 'cubism_native' : this.artMeshes.length ? 'bindings' : 'legacy_preview';
   }
 
   /** 当前是否跑在真实绑定（美术网格 + 键形 + 变形器）模式。 */
@@ -1441,6 +1591,7 @@ export class Live2DPlayer {
   resize(width: number, height: number): void {
     if (!this.app) return;
     this.app.renderer.resize(width, height);
+    this.nativePreview?.resize(width, height);
     // re-center layers and recompute fit scale for the new viewport.
     for (const layer of this.layers) {
       layer.baseX = width / 2;
@@ -1493,7 +1644,9 @@ export class Live2DPlayer {
   }
 
   private update(deltaFrames: number): void {
-    const dt = deltaFrames / 60;
+    const dt = Math.max(0, Math.min(0.05, deltaFrames / 60));
+    this.inputClock += dt;
+    this.restoreFrameInputs();
     // 帧首先撤掉上一帧的物理输出（内核 LoadParameters 语义）：物理输出只服务
     // 当帧渲染，不回流成下一帧的混合基准。必须在动作/表情写入**之前**做。
     if (this.physics) this.physics.restoreOutputs(this.physicsListeners());
@@ -1507,6 +1660,14 @@ export class Live2DPlayer {
     // 直接写回），这样次级运动总是滞后于主动作，和内核一致。
     this.updateMotion(dt);
     this.stepProceduralIdle(dt);
+    const gazeValues = this.gaze.step(dt);
+    if (gazeValues) this.setInputSource('gaze', gazeValues, { priority: 55, ttl: 0.12, fadeIn: 0 });
+    const excluded = new Set([...this.externalHold.keys()]);
+    const mixed = this.mixer.sample(this.targetParams, this.inputClock, excluded);
+    for (const [id, value] of mixed) {
+      this.inputBase.set(id, this.targetParams.get(id) ?? this.paramDefault(id));
+      this.targetParams.set(id, value);
+    }
     this.updateExpression(dt);
 
     // lerp toward targets
@@ -1518,15 +1679,22 @@ export class Live2DPlayer {
 
     this.stepPhysics(dt);
 
-    if (this.artMeshes.length > 0) {
+    if (this.nativePreview) {
+      this.nativePreview.request(this.getAllParameters());
+    } else if (this.artMeshes.length > 0) {
       this.updateArtMeshes();
+      if (this.clipping && this.app) {
+        const res = this.options.resolution || 1;
+        this.clipping.update(this.app.renderer, this.app.renderer.width / res / 2,
+          this.app.renderer.height / res / 2, this.fitScale);
+      }
     } else {
       this.updatePreviewLayers();
     }
 
     // 绑骨线：每两帧重绘一次。控制网格随参数实时变形，30fps 足够顺滑，
     // 又不会把 Graphics 的重建开销压到每个渲染帧上。
-    if (this.overlayEnabled) {
+    if (this.overlayEnabled || this.wireframeEnabled) {
       this.overlayTick++;
       if (this.overlayTick % 2 === 0) this.drawBindingsOverlay();
     }
@@ -1762,6 +1930,8 @@ export class Live2DPlayer {
   onFrame(callback: () => void): void {
     this.frameCallbacks.push(callback);
   }
+
+  onRuntimeError(callback: (message: string) => void): void { this.runtimeError = callback; }
 
   offFrame(callback: () => void): void {
     const idx = this.frameCallbacks.indexOf(callback);

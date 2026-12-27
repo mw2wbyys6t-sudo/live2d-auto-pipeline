@@ -496,6 +496,10 @@ class Motion3Builder:
             else:
                 group = idle_group_index(parameter_id)
                 amplitude = idle_amplitude(parameter_id)
+                # Neutral-only channels belong to expressions and lip sync. A
+                # constant idle curve overrides those controls and cannot move.
+                if not self.full_range and amplitude == 0:
+                    continue
                 if self.full_range:
                     # 扫掠诊断只关心「打满键形两端」，因此统一用同一组无相位偏移的
                     # 谐波：相位一错开，采样网格就不再落在极值点上，量到的行程会比

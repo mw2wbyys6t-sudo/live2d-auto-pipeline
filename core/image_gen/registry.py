@@ -35,8 +35,8 @@ class ProviderSpec:
 
 
 #: 顺序即 ``ProviderRouter.PRIORITY``（本机引擎优先，其次云端）。
-#: ``local_placeholder`` 只注册、不进默认顺序（它是离线占位图，
-#: 显式选择才生效），因此排在最后。
+#: ``local_placeholder`` 只注册、不进正常优先顺序，由路由器在真实引擎全部
+#: 失败且允许自动回退时追加。
 PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
     ProviderSpec(
         name="comfyui",

@@ -1,0 +1,77 @@
+import math
+
+import pytest
+
+from core.production.action_matrix import action_definitions, sample
+from core.production.pipeline import ACTION_NAMES
+
+
+def test_all_renderable_actions_have_finite_continuous_inputs():
+    definitions = action_definitions()
+    assert set(definitions) == set(ACTION_NAMES) - {"desktop_pet", "human_retarget", "save_reload", "export_reimport"}
+    for curves in definitions.values():
+        for points in curves.values():
+            assert points[0][0] == 0 and points[-1][0] == 1
+            assert all(math.isfinite(sample(points, i/100)) for i in range(101))
+            assert sample(points, -1) == points[0][1]
+            assert sample(points, 2) == points[-1][1]
+
+
+def test_sampling_retains_endpoints_without_overshoot():
+    points = [(0, -1), (.5, 1), (1, 0)]
+    assert sample(points, .5) == 1
+    assert sample(points, .25) == 0
+    assert all(-1 <= sample(points, i/100) <= 1 for i in range(101))
+
+
+def test_pointer_motion_profiles_are_distinct():
+    definitions = action_definitions()
+    def speed(name):
+        curve = definitions[name]["ParamEyeBallX"]
+        return max(abs(sample(curve, i/100) - sample(curve, (i-1)/100)) for i in range(1, 101))
+    assert speed("pointer_fast") > speed("pointer_continuous") > speed("pointer_slow")
+
+
+def test_motion_checks_measure_actual_uncommanded_outputs_and_edges():
+    import numpy as np
+    from core.production.action_matrix import _edge_contacts, _physics_response
+    alpha = np.zeros((20, 10), dtype=bool)
+    alpha[0, -1] = True
+    assert set(_edge_contacts(alpha)) == {"right", "top"}
+    targets = [("Hair", "x"), ("Skirt", "y"), ("Hair", "z")]
+    frames = [{"input_parameters": {"z": v}, "evaluated_parameters": {"x": 0, "y": v, "z": v}} for v in [0, 1]]
+    assert _physics_response("hair_physics", targets, frames) == {"x": 0}
+    assert _physics_response("clothes_physics", targets, frames) == {"y": 1}
+
+
+def test_malformed_human_motion_cannot_be_reported_as_execution(tmp_path):
+    import json
+    from core.production.action_matrix import _motion_frames
+    path = tmp_path/"motion.json"
+    path.write_text(json.dumps({"Meta": {"Duration": 0}}))
+    with pytest.raises(ValueError, match="duration"):
+        _motion_frames(path, {}, 15)
+
+
+@pytest.mark.parametrize("seconds,fps,count", [(4.133333333333334, 15, 63), (60, 60, 3601), (1.01, 30, 32)])
+def test_retarget_reads_through_the_terminal_pose(tmp_path, seconds, fps, count):
+    import json
+    from core.production.action_matrix import _motion_frames
+    path = tmp_path/"capture.motion3.json"
+    curve = {"Target": "Parameter", "Id": "x", "Segments": [0, -1, 0, seconds, 1]}
+    path.write_text(json.dumps({"Meta": {"Duration": seconds}, "Curves": [curve]}))
+    frames = _motion_frames(path, {"x"}, fps)
+    assert len(frames) == count
+    assert (frames[0]["x"], frames[-1]["x"]) == (-1, 1)
+    assert frames[1]["x"] == pytest.approx(-1+2/(seconds*fps))
+
+
+@pytest.mark.parametrize("segments", [[0,0,0,1,float("nan")], [0,0,0,0,1], [0,0,0,3,1]])
+def test_invalid_keyframes_fail_before_clamping(tmp_path, segments):
+    import json
+    from core.production.action_matrix import _motion_frames
+    path = tmp_path/"invalid.json"
+    curve = {"Target": "Parameter", "Id": "x", "Segments": segments}
+    path.write_text(json.dumps({"Meta": {"Duration": 2}, "Curves": [curve]}))
+    with pytest.raises(ValueError, match="finite"):
+        _motion_frames(path, {"x"}, 15)

@@ -162,6 +162,7 @@ class Live2DBuilder:
         layer_opacity: Optional[Dict[str, float]] = None,
         joints: Optional[Dict[str, Dict]] = None,
         postprocess: Optional[Dict[str, Any]] = None,
+        layer_order: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Run the full build pipeline.
 
@@ -180,6 +181,10 @@ class Live2DBuilder:
             dict with paths to all generated files and intermediate data.
         """
         t0 = time.time()
+        if layer_order is not None:
+            if len(layer_order) != len(layers) or len(set(layer_order)) != len(layer_order) or set(layer_order) != set(layers):
+                raise ValueError("Explicit layer order must contain every input layer exactly once")
+            layers = {name: layers[name] for name in layer_order}
         if postprocess is not None:
             self.spine_postprocess = postprocess.get("enabled") is True
             self.exporter._atlas.rgb_padding = 6 if self.spine_postprocess else 0
@@ -258,6 +263,21 @@ class Live2DBuilder:
         # Step 5: Parameters
         log.step(5, self.TOTAL_STEPS, "Configuring parameters")
         param_defs = self._setup_parameters()
+        if {"thigh_L", "thigh_R", "calf_L", "calf_R"} <= set(self._meshes):
+            for pid in ("ParamMoveX", "ParamMoveY"):
+                if pid not in param_defs["defaults"]:
+                    param_defs["defaults"][pid] = 0.
+                    param_defs["cubism_params"].append(
+                        {"Id":pid, "Value":0., "Min":-1., "Max":1.})
+                    param_defs["count"] += 1
+        for part, proximal, distal in (("Arm","arm_upper","arm_lower"),("Leg","thigh","calf")):
+            for side in ("L","R"):
+                pid = f"Param{part}{side}Depth"
+                if (f"{proximal}_{side}" in self._meshes and f"{distal}_{side}" in self._meshes
+                        and pid not in param_defs["defaults"]):
+                    param_defs["defaults"][pid] = 0.
+                    param_defs["cubism_params"].append({"Id":pid,"Value":0.,"Min":0.,"Max":1.})
+                    param_defs["count"] += 1
         log.info(f"Parameters: {param_defs['count']} defined")
 
         # Step 6: Expressions
@@ -283,6 +303,7 @@ class Live2DBuilder:
             "physics3": self._physics3,
             "layer_opacity": dict(layer_opacity or {}),
             "joints": self._joints,
+            "layer_order": list(layer_order) if layer_order is not None else None,
         }
         export_result = self.exporter.export(
             builder_result=builder_result,
@@ -455,10 +476,20 @@ class Live2DBuilder:
                 if self._layer_opacity.get(name, 1.0) <= 0.0:
                     mesh = self._patch_mesh(layer)
                 else:
+                    # Densify expressive features at their native pixel scale.
+                    fine = name.lower().startswith(("eye", "iris", "irides", "mouth", "lip", "brow"))
+                    step = self.mesh_gen.internal_spacing
+                    edge = self.mesh_gen.contour_spacing
+                    if fine and layer.getbbox():
+                        left, top, right, bottom = layer.getbbox()
+                        step = min(step, max(3, int(max(right-left,bottom-top)/10)))
+                        edge = min(edge, max(2, step//2))
                     mesh = self.mesh_gen.generate_combined_mesh(
                         layer,
-                        grid_spacing=self.mesh_gen.internal_spacing,
-                        contour_spacing=self.mesh_gen.contour_spacing,
+                        grid_spacing=step,
+                        contour_spacing=edge,
+                        layer_name=name,
+                        joints=self._joint_positions,
                     )
                 if len(mesh["vertices"]) < 3 or len(mesh["indices"]) == 0:
                     # 轮廓网格失败（细长/极薄/低对比的层常见）时退回铺满 alpha
@@ -475,6 +506,7 @@ class Live2DBuilder:
                     nt = len(mesh["indices"])
                     uncovered = self._count_uncovered(name, layer, mesh)
                     self._mesh_uncovered[name] = uncovered
+                    mesh["quality"] = MeshGenerator.topology_report(mesh, uncovered)
                     log.debug(
                         f"Mesh '{name}': {nv} verts, {nt} tris, uncovered: {uncovered}")
                 else:
@@ -654,7 +686,11 @@ class Live2DBuilder:
             if thigh is not None:
                 tx0, ty0, tx1, ty1 = thigh
                 # Hip socket tucked inside upper thigh/hip extension under the skirt
-                out[f"Leg_{side}"] = ((tx0 + tx1) / 2.0, ty0 + 0.12 * max(1.0, ty1 - ty0))
+                hip_y=ty0 + 0.12 * max(1.0, ty1 - ty0)
+                if "waist" in layers:
+                    # A trouser cut has no long skirt hiding its top edge.
+                    hip_y=ty0 + 0.035 * max(1.,ty1-ty0)
+                out[f"Leg_{side}"] = ((tx0 + tx1) / 2.0, hip_y)
 
             if thigh is not None and calf is not None:
                 tx0, _ty0, tx1, ty1 = thigh
@@ -734,6 +770,13 @@ class Live2DBuilder:
                     mesh["weights"] = self.mesh_gen.compute_bone_weights(
                         mesh, bone_positions, assigned, parent
                     )
+                    mesh["weights"] = MeshGenerator.constrain_weights(
+                        mesh, mesh["weights"], name, bone_positions)
+                    rows = np.asarray(mesh["weights"]["weights"], dtype=float)
+                    if rows.size:
+                        invalid = (~np.isfinite(rows).all(1) | (rows<0).any(1) |
+                                   (abs(rows.sum(1)-1.) > 1e-5))
+                        mesh.setdefault("quality", {})["invalid_weights"] = int(invalid.sum())
                     if mesh["weights"].get("bone_names"):
                         weighted += 1
                 except Exception as exc:

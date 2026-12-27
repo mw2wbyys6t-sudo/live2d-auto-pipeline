@@ -31,9 +31,14 @@ func TestWorkRecordPersistenceErrors(t *testing.T) {
 				if blocked == "trash" {
 					path = generationsTrashPath(cfg)
 				}
-				if err := os.Mkdir(path+".tmp", 0o755); err != nil {
-					t.Fatal(err)
+				rename := workRecordRename
+				workRecordRename = func(old, next string) error {
+					if next == path {
+						return os.ErrPermission
+					}
+					return rename(old, next)
 				}
+				t.Cleanup(func() { workRecordRename = rename })
 				var err error
 				switch operation {
 				case "trash":
@@ -64,9 +69,7 @@ func TestWorkRecordPersistenceErrors(t *testing.T) {
 				if string(latestAfter) != string(latestBefore) || os.IsNotExist(latestErr) != os.IsNotExist(afterErr) {
 					t.Fatal("失败后 latest 改变")
 				}
-				if err := os.Remove(path + ".tmp"); err != nil {
-					t.Fatal(err)
-				}
+				workRecordRename = rename
 				switch operation {
 				case "trash":
 					err = TrashWork(cfg, id)
@@ -97,9 +100,9 @@ func TestWriteWorkRecordsReportsFailures(t *testing.T) {
 				}
 				path = filepath.Join(path, "records.json")
 			case "write":
-				if err := os.Mkdir(path+".tmp", 0o755); err != nil {
-					t.Fatal(err)
-				}
+				create := workRecordCreateTemp
+				workRecordCreateTemp = func(dir, pattern string) (*os.File, error) { return nil, os.ErrPermission }
+				t.Cleanup(func() { workRecordCreateTemp = create })
 			case "rename":
 				if err := os.Mkdir(path, 0o755); err != nil {
 					t.Fatal(err)
@@ -109,8 +112,9 @@ func TestWriteWorkRecordsReportsFailures(t *testing.T) {
 				t.Fatal("写入失败必须返回错误")
 			}
 			if failure == "rename" {
-				if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-					t.Fatalf("rename 失败留下临时文件: %v", err)
+				files, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".work-records-*.tmp"))
+				if err != nil || len(files) != 0 {
+					t.Fatalf("rename 失败留下临时文件: %v %v", files, err)
 				}
 			}
 		})

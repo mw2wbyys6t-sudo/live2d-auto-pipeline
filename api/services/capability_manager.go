@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,7 +22,7 @@ var capabilityPlans = map[string][]string{
 	"mediapipe": {"mediapipe"},
 	"asr":       {"faster-whisper"},
 	"tts":       {"edge-tts"},
-	"diffusion": {"diffusers", "accelerate"},
+	"diffusion": {"torch==2.14.1", "torchvision==0.29.1", "diffusers==0.43.0", "transformers==5.19.0", "accelerate==1.16.0", "safetensors==0.8.0"},
 }
 
 // bridgeCapabilitiesScript 查询可选重型能力的可导入性（与 core.capabilities.report 同构）。
@@ -49,10 +50,11 @@ type capabilityJob struct {
 
 // CapabilityManager 串行化重型能力安装（torch 系体积大，并发无意义且易打爆磁盘/网络）。
 type CapabilityManager struct {
-	cfg     *config.Config
-	mu      sync.Mutex
-	jobs    map[string]*capabilityJob
-	lastJob string
+	cfg       *config.Config
+	mu        sync.Mutex
+	jobs      map[string]*capabilityJob
+	lastJob   string
+	pipRunner func([]string, *string) error
 }
 
 func NewCapabilityManager(cfg *config.Config) *CapabilityManager {
@@ -77,13 +79,19 @@ func (cm *CapabilityManager) Download(group string) (*capabilityJob, error) {
 	if _, ok := capabilityPlans[group]; !ok {
 		return nil, fmt.Errorf("未知能力组: %s", group)
 	}
-	steps := installSteps(group, runtime.GOOS)
+	steps := cm.targetInstallSteps(group, runtime.GOOS)
 
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	// 同一组已有运行中任务时直接返回，不重复拉起。
 	if existing, ok := cm.jobs[group]; ok && existing.Status == "running" {
-		return existing, nil
+		copy := *existing
+		return &copy, nil
+	}
+	for _, existing := range cm.jobs {
+		if existing.Status == "running" {
+			return nil, fmt.Errorf("正在安装 %s，请完成后再安装其他能力", existing.Group)
+		}
 	}
 
 	job := &capabilityJob{Group: group, Status: "running", Started: time.Now()}
@@ -91,7 +99,26 @@ func (cm *CapabilityManager) Download(group string) (*capabilityJob, error) {
 	cm.lastJob = group
 
 	go cm.runInstall(job, steps)
-	return job, nil
+	copy := *job
+	return &copy, nil
+}
+
+func (cm *CapabilityManager) packageDirectory(group string) string {
+	data := cm.cfg.OptionalDataRoot()
+	folder := "common"
+	if group == "diffusion" {
+		folder = "diffusion"
+	}
+	path, _ := filepath.Abs(filepath.Join(data, "capabilities", folder, "site-packages"))
+	return path
+}
+
+func (cm *CapabilityManager) targetInstallSteps(group, goos string) [][]string {
+	steps := installSteps(group, goos)
+	for index := range steps {
+		steps[index] = append(steps[index], "--target", cm.packageDirectory(group), "--upgrade")
+	}
+	return steps
 }
 
 // gpuRuntimeSpec 是 Windows 基础包随带的分层运行时发行名。
@@ -124,8 +151,12 @@ func installSteps(group, goos string) [][]string {
 func (cm *CapabilityManager) runInstall(job *capabilityJob, steps [][]string) {
 	var tail string
 	var err error
+	runner := cm.runPip
+	if cm.pipRunner != nil {
+		runner = cm.pipRunner
+	}
 	for _, args := range steps {
-		runErr := cm.runPip(args, &tail)
+		runErr := runner(args, &tail)
 		if runErr != nil {
 			err = runErr
 			break
@@ -146,8 +177,14 @@ func (cm *CapabilityManager) runInstall(job *capabilityJob, steps [][]string) {
 
 // runPip 执行一次 pip 调用，并把输出尾部累积到 tail（供 job 详情展示）。
 func (cm *CapabilityManager) runPip(args []string, tail *string) error {
-	cmd := exec.CommandContext(context.Background(), cm.cfg.Python.PythonPath, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, cm.cfg.Python.PythonPath, args...)
 	cmd.Dir = cm.cfg.Python.ScriptsDir
+	cmd.Env = append(os.Environ(), "PYTHONIOENCODING=utf-8", "PIP_NO_INPUT=1")
+	if cm.cfg.DataDir != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_DATA_DIR="+cm.cfg.DataDir)
+	}
 	configurePythonProcess(cmd)
 	cmd.Cancel = func() error {
 		killPythonProcess(cmd)
@@ -161,6 +198,9 @@ func (cm *CapabilityManager) runPip(args []string, tail *string) error {
 		chunk = chunk[len(chunk)-4000:]
 	}
 	*tail += chunk
+	if len(*tail) > 8000 {
+		*tail = (*tail)[len(*tail)-8000:]
+	}
 	if err != nil {
 		return fmt.Errorf("%w（pip 步骤：%s）", err, strings.Join(args[len(args)-1:], " "))
 	}
@@ -171,7 +211,11 @@ func (cm *CapabilityManager) runPip(args []string, tail *string) error {
 func (cm *CapabilityManager) Status(group string) *capabilityJob {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	return cm.jobs[group]
+	if job := cm.jobs[group]; job != nil {
+		copy := *job
+		return &copy
+	}
+	return nil
 }
 
 // LastJob 返回最近启动的任务组（供轮询简化）。

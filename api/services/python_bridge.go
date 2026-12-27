@@ -52,6 +52,7 @@ type PythonBridge struct {
 	gpuMu        sync.Mutex
 	gpuCheckedAt time.Time
 	gpuReport    map[string]interface{}
+	promptMu     sync.Mutex
 }
 
 // pythonEnvCheckTTL 是环境探测结果的缓存有效期。
@@ -150,7 +151,11 @@ func (pb *PythonBridge) executePythonScript(parent context.Context, argv []strin
 		"PATH="+os.Getenv("PATH"),
 		"LANG="+os.Getenv("LANG"),
 		"LIVE2D_PROJECT_ROOT="+pb.cfg.Python.ScriptsDir,
+		"LIVE2D_OPTIONAL_DATA_DIR="+pb.cfg.OptionalDataRoot(),
 	)
+	if pb.cfg.DataDir != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_DATA_DIR="+pb.cfg.DataDir)
+	}
 	// 设置页保存的非敏感项（本地引擎地址/模型/默认画幅）由 Python 侧读取；
 	// 只传路径，不把值塞进命令行，避免日志与其他进程可见。
 	if settingsFile := os.Getenv("LIVE2D_SETTINGS_FILE"); settingsFile != "" {
@@ -550,12 +555,10 @@ func (pb *PythonBridge) AddReferenceImage(ctx context.Context, characterID, imag
 }
 
 // SegmentImage 对单张立绘运行真实语义/聚类分层并导出 PSD。
-// 与 Python 后端 api_server.py 的 _run_segment 大体同构，供「分层工作台」在
-// Go 后端部署下使用；差异：本 Go 路径的自动分层已按 2026-12-13 决策改为
-// 自研统一分层模型硬阻断，而 Python 端点尚未接入自研模型清单（仅登记，未改）。
-// 语义分割在 CPU 上可能耗时数分钟，预算给足。
+// Built-in AI and explicitly selected custom engines have separate methods.
+// A requested custom engine still fails explicitly when unavailable.
 // bridgeSegmentScript 常量任务脚本：对单张立绘运行真实分层并导出 PSD。
-// 策略（用户 2026-12-13 定夺）：自动分层（method != "kmeans"）只允许自研统一
+// 策略（用户 2026-12-13 定夺）：自研分层（method == "semantic"）只允许自研统一
 // 分层模型；未登记 / 推理失败 / 产出空掩码时经 LIVE2D_CUSTOM_BLOCK:: 标记硬阻断，
 // 不再静默回退内置 SemanticSegmenter。kmeans 是独立的用户可选功能，保持旧行为。
 const bridgeSegmentScript = `
@@ -595,9 +598,16 @@ if custom_depth is not None:
         print("[warn] custom depth model failed:", exc)
 
 result = None
-if method == "kmeans":
+portrait_levels = {"portrait": "high", "portrait_basic": "basic", "portrait_standard": "standard"}
+if method in portrait_levels:
+    from core.segment_engine.portrait import split_portrait
+    result = split_portrait(img, out_dir, detail=portrait_levels[method])
+elif method == "kmeans":
     from core.segment_engine.kmeans import KMeansLayerer
     result = KMeansLayerer().layer(img, output_dir=str(out_dir))
+elif method == "semantic_auto":
+    from core.segment_engine.semantic import SemanticSegmenter
+    result = SemanticSegmenter(device="cpu", model_type="isnet").layer(img, str(out_dir), portrait_detail="high")
 else:
     if custom_seg is None:
         block_exit(
@@ -633,7 +643,6 @@ else:
     custom_used.append(custom_seg.name + ":segmentation")
 names = [l.get("name") for l in (result.get("layers") or []) if l.get("name")]
 from core.psd.creator import PSDCreator
-psd_result = PSDCreator().create_psd(str(out_dir), str(out_dir / "character.psd"), ordered_names=names or None)
 from core.segment_engine.layer_manifest import (
     build_manifest,
     source_for_method,
@@ -641,10 +650,21 @@ from core.segment_engine.layer_manifest import (
 )
 from core.segment_engine.layer_quality import foreground_of
 source = source_for_method(result.get("method", method))
-manifest = build_manifest(result.get("layers") or [], source=source, canvas=(img.width, img.height), foreground=foreground_of(img))
+manifest = build_manifest(result.get("layers") or [], source=source, canvas=(img.width, img.height), foreground=foreground_of(img),
+    warnings=result.get("warnings"), eyebrow_evidence=result.get("eyebrow_evidence"),
+    slot_absence_evidence=result.get("slot_absence_evidence"))
 manifest_path = write_manifest(str(out_dir), manifest)
+if result.get("postprocess"):
+    path = Path(manifest_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["postprocess"] = result["postprocess"]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+psd_result = PSDCreator().create_psd(str(out_dir), str(out_dir / "character.psd"),
+    **({"manifest_path": manifest_path} if method in portrait_levels else {"ordered_names": names or None}))
 layers = [{"name": l.get("name", ""), "part_name": l.get("part_name", l.get("name", "")), "path": l.get("path", ""), "pixel_count": l.get("pixel_count", 0)} for l in (result.get("layers") or [])]
-print(json.dumps({"method": result.get("method", method), "layers_dir": str(out_dir), "layers": layers, "composite_preview": result.get("composite_preview", "") or "", "psd_path": psd_result.get("psd_path", "") or "", "psd_success": bool(psd_result.get("success")), "psd_error": psd_result.get("error", "") or "", "manifest_path": manifest_path, "manifest_version": manifest.schema_version, "source": manifest.source, "rig_ready": manifest.rig_ready, "quality_ready": manifest.quality_ready, "preview_ready": manifest.preview_ready, "manual_required": manifest.manual_required, "derived_parts": manifest.derived_parts, "geometry_quality": manifest.geometry_quality, "missing_required": manifest.missing_required, "warnings": manifest.warnings, "custom_models": custom_used}))
+print(json.dumps({"method": result.get("method", method), "layers_dir": str(out_dir), "layers": layers, "composite_preview": result.get("composite_preview", "") or "", "psd_path": psd_result.get("psd_path", "") or "", "psd_success": bool(psd_result.get("success")), "psd_error": psd_result.get("error", "") or "", "manifest_path": manifest_path, "manifest_version": manifest.schema_version, "source": manifest.source, "rig_ready": manifest.rig_ready, "quality_ready": manifest.quality_ready, "preview_ready": manifest.preview_ready, "manual_required": manifest.manual_required, "derived_parts": manifest.derived_parts, "geometry_quality": manifest.geometry_quality, "missing_required": manifest.missing_required, "warnings": manifest.warnings, "custom_models": custom_used,
+    "parsing": (result.get("postprocess") or {}).get("parsing"),
+    "learned_fills": sum(1 for l in result.get("layers",[]) if (l.get("completion_info") or {}).get("is_learned"))}))
 `
 
 // ErrCustomModelBlocked 标记「自研统一分层模型不可用，已按策略硬阻断」
@@ -699,7 +719,7 @@ func (pb *PythonBridge) SegmentImage(ctx context.Context, imagePath, method stri
 	if _, err := os.Stat(imagePath); err != nil {
 		return nil, fmt.Errorf("源图片不存在: %s", imagePath)
 	}
-	if method != "kmeans" {
+	if method != "kmeans" && method != "portrait" && method != "portrait_basic" && method != "portrait_standard" && method != "semantic_auto" {
 		method = "semantic"
 	}
 	outDir := filepath.Join(pb.cfg.Output.BaseDir, uniqueOutputName("layers_"))
@@ -1223,7 +1243,11 @@ func (pb *PythonBridge) runInlinePythonTimeout(parent context.Context, code stri
 		"PYTHONIOENCODING=utf-8",
 		"PYTHONPATH="+pb.cfg.Python.ScriptsDir,
 		"LIVE2D_PROJECT_ROOT="+pb.cfg.Python.ScriptsDir,
+		"LIVE2D_OPTIONAL_DATA_DIR="+pb.cfg.OptionalDataRoot(),
 	)
+	if pb.cfg.DataDir != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_DATA_DIR="+pb.cfg.DataDir)
+	}
 	if settingsFile := os.Getenv("LIVE2D_SETTINGS_FILE"); settingsFile != "" {
 		cmd.Env = append(cmd.Env, "LIVE2D_SETTINGS_FILE="+settingsFile)
 	}
