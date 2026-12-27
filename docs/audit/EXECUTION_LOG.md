@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 弯肘重复描线与图集透明度
+
+Linux / Xvfb，ISNet CPU，docs/assets/demo_input.png。私有工作区 studio-check/arm-trial.py 对副本分层替换，短描线随前臂纹理变化。python -B ../studio-check/production.py crease3 使用局部均匀区域候选，保留原有角度与连通性检查。对比 elbow 和 crease3，两侧切分行从 363 改为 370、372。两层共同不透明、半径为接触宽度 41% 的区域中，与各通道中位数最大偏差超过 45 的像素从 8、7 降至 0、0。这是局部观测，不代表全画面无暗线。crease3-check.log 记录 43 PNG 校验、41 个 PSD 像素层回读、±120 度 25 档前臂掩码关节核心覆盖率均为 100%。合成预览 SHA256 一致。独立修正无边距图集重复乘 alpha，通过 0、2 像素边距测试。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，422 passed、4 subtests，见 crease3-tests.log。全流程退出 0，候选 ZIP 通过 unzip -t。crease3-compare.png 对照 Core 第 9、18 帧，重复描线减少，肘内轮廓仍可见，移动切分后手臂轨迹略变。32 项待复核，真人重定向与桌宠未运行。
+
 ## 上下臂圆弧衔接
 
 Linux Xvfb，CPU ISNet，docs/assets/demo_input.png。python -B ../studio-check/production.py elbow 退出 0，41 网格、28 表情，候选 ZIP 通过 unzip -t。工作区 studio-check/elbow-check.py 比较 waist-median 和 elbow，43 PNG 校验，PSD 回读 41 层，静态合成 SHA256 一致。双侧旋转中心不变。以接触宽度的 38% 为核心半径，前臂掩码按 10 度间隔在 ±120 度间旋转，25 档最低中心覆盖率由左右 66.3%、66.5% 均提升至 100%。此值只衡量局部掩码。elbow-compare.png 对比 Core 第 9 和 18 帧，方角改善，弯肘仍有短暗线。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，419 passed、4 subtests。证据 elbow.log、elbow-check.log、elbow-tests.log。

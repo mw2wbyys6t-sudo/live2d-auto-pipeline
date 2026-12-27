@@ -174,10 +174,11 @@ class TextureAtlas:
                     from core.utils.image_utils import rgb_edge_padding
 
                     resized = rgb_edge_padding(resized, self.rgb_padding)
+                # The tile already includes alpha. A second mask would square
+                # translucent coverage on pages without packing margins.
+                if not padding:
                     atlas.paste(resized, (x, y))
                 else:
-                    atlas.paste(resized, (x, y), resized)
-                if padding:
                     pixels = np.asarray(resized)
                     extended = np.pad(
                         pixels,

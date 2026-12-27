@@ -27,3 +27,16 @@ def test_round_elbow_retains_silhouette_and_rotating_core(side, width):
         bent = cv2.warpAffine(lower.astype(np.uint8), rotation, (100, 220),
                               flags=cv2.INTER_NEAREST)
         assert bent[core].all()
+
+
+def test_crease_search_only_moves_to_supported_uniform_material():
+    from core.segment_engine.part_split import _clear_elbow_shifts
+    arm = np.zeros((240, 100), bool)
+    arm[15:215, 30:59] = True
+    rgb = np.full((*arm.shape, 3), 210, np.uint8)
+    assert not list(_clear_elbow_shifts(rgb, arm, 115, 200))
+    rgb[104:108, 44:46] = 55
+    shift = next(_clear_elbow_shifts(rgb, arm, 115, 200))
+    assert 0 < shift <= .05
+    rgb[95:135, 44:46] = 55
+    assert not list(_clear_elbow_shifts(rgb, arm, 115, 200))

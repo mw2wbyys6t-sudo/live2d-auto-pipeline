@@ -1221,9 +1221,41 @@ def _split_at_midheight(
     return upper, lower
 
 
+def _clear_elbow_shifts(image, source, cut, height):
+    """Avoid copying a high-contrast crease into both halves of a joint."""
+    if image is None or image.ndim != 3 or image.shape[:2] != source.shape:
+        return
+    from core.segment_engine.joint_seam import elbow_pivot
+
+    for shift in (0, .035, .04, .045, .05, -.035, -.04, -.045, -.05):
+        row = int(round(cut + height * shift))
+        joint = elbow_pivot(source, row)
+        if not joint:
+            continue
+        (cx, cy), width = joint
+        if width < 20:
+            continue
+        radius = round(width * .41)
+        x0, y0 = max(0, int(cx)-radius), max(0, int(cy)-radius)
+        roi = np.s_[y0:int(cy)+radius+1, x0:int(cx)+radius+1]
+        y, x = np.ogrid[:source[roi].shape[0], :source[roi].shape[1]]
+        disk = (x+x0-cx)**2 + (y+y0-cy)**2 <= radius**2
+        if not source[roi][disk].all():
+            if shift == 0:
+                return
+            continue
+        pixels = image[roi][disk, :3].astype(float)
+        deviation = np.max(np.abs(pixels - np.median(pixels, axis=0)), axis=1)
+        if shift == 0 and (deviation > 45).sum() < 4:
+            return
+        if shift and deviation.max() <= 30:
+            yield shift
+
+
 def split_limb_segments(
     part_masks: Dict[str, np.ndarray],
     joint_records: Optional[Dict[str, Dict]] = None,
+    image_rgb: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
     """把 ``arm_L`` / ``arm_R`` 在肘部拆成上臂与小臂。
 
@@ -1309,7 +1341,9 @@ def split_limb_segments(
             roi = np.s_[y0:y1,x0:x1]
             limb = source[roi]
             y,x = np.ogrid[y0:y0+limb.shape[0], x0:x0+limb.shape[1]]
-            for shift in (0,-.05,.05,-.1,.1,-.15,.15,.19,-.19):
+            preferred = tuple(_clear_elbow_shifts(image_rgb, source, cut_y, exposed_h))
+            shifts = (*preferred, 0, -.05, .05, -.1, .1, -.15, .15, .19, -.19)
+            for index, shift in enumerate(shifts):
                 alt = int(round(cut_y+exposed_h*shift))
                 joint = elbow_pivot(source,alt)
                 if not joint:
@@ -1325,6 +1359,8 @@ def split_limb_segments(
                 shapes.extend((int(width*f), min(int(reach*width), limit), False)
                               for f, reach in ((.24,.28),(.21,.22),(.16,.32),(.3,.35),(.17,.15)))
                 for radius, overlap, rounded in shapes:
+                    if index < len(preferred) and not rounded:
+                        continue
                     candidate = limb & ((y>=alt) | (dist <= radius**2))
                     if rounded:
                         extended = limb & ((y < alt) | (dist <= radius**2))
@@ -1522,7 +1558,7 @@ def refine_part_masks(
         result, warnings = split_hair_bangs_strands(result)
         result, more = split_hair_side_strands(result)
         warnings.extend(more)
-    result, more = split_limb_segments(result, joint_records=joint_records)
+    result, more = split_limb_segments(result, joint_records=joint_records, image_rgb=image_rgb)
     warnings.extend(more)
     result, more = split_leg_segments(result)
     warnings.extend(more)
