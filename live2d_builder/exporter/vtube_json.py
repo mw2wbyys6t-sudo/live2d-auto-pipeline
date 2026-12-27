@@ -54,10 +54,56 @@ def _vts_timestamp(ts: Optional[float] = None) -> Dict[str, Any]:
     }
 
 
+def build_vts_expression_hotkeys(
+    exp3_manifest: Optional[Dict[str, Any]],
+) -> list:
+    """Convert an ``Exp3/manifest.json`` dict into VTube Studio ``ToggleExpression`` hotkeys."""
+    if not exp3_manifest:
+        return []
+    hotkeys = []
+    for idx, entry in enumerate(exp3_manifest.get("expressions") or []):
+        rel_file = str(entry.get("file") or "").replace("\\", "/")
+        if not rel_file:
+            continue
+        hotkeys.append({
+            "HotkeyID": uuid.uuid5(uuid.NAMESPACE_DNS, f"pygmalion.exp3.{entry.get('id', idx)}").hex,
+            "Name": str(entry.get("display_name_cn") or entry.get("name") or entry.get("id") or f"Exp{idx}"),
+            "Action": "ToggleExpression",
+            "File": rel_file.rsplit("/", 1)[-1],
+            "Folder": str(entry.get("mutex_group") or "Exp3"),
+            "AutoReset": False,
+            "Position": {"X": 0.0, "Y": 0.0, "Z": 0.0, "Rotation": 0.0},
+            "ColorOverlay": {"On": False, "IsStaticColor": False, "Display": -1, "WindowName": "",
+                             "IncludeLeft": False, "IncludeMid": False, "IncludeRight": False,
+                             "BaseValue": 0, "OverlayValue": 0, "Smoothing": 0, "IncludeItems": False,
+                             "StaticColor": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0}},
+            "ColorScreenMultiplyPreset": {"ArtMeshMultiplyAndScreenColors": []},
+            "HandGestureSettings": {"OnlyLoadIfHandFound": False, "AllowSameHand": False, "UseBothHands": False},
+            "LoadModelSettings": {"LoadAtCurrentPosition": True},
+            "Triggers": {"Trigger1": "", "Trigger2": "", "Trigger3": "", "ScreenButton": -1},
+            "IsGlobal": True,
+            "IsActive": True,
+            "Minimized": False,
+            "StopsOnLastFrame": False,
+            "DeactivateAfterKeyUp": False,
+            "OnlyLoadOneRandomItem": False,
+            "DeactivateAfterSeconds": False,
+            "DeactivateAfterSecondsAmount": 10.0,
+            "FadeSecondsAmount": 0.25,
+            "OnScreenHotkeyColor": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 1.0},
+        })
+    return hotkeys
+
+
 def build_vtube_json(character_name: str, model_file: str,
                      idle_animation: str = "", icon: str = "",
-                     model_id: str = "") -> Dict[str, Any]:
+                     model_id: str = "",
+                     tracking_lost_animation: str = "",
+                     hotkeys: Optional[list] = None) -> Dict[str, Any]:
     """构造一份 VTS 能直接接管的配置。"""
+    def _basename(path: str) -> str:
+        return path.replace("\\", "/").rsplit("/", 1)[-1] if path else ""
+
     return {
         "Version": 1,
         "Name": character_name,
@@ -65,8 +111,8 @@ def build_vtube_json(character_name: str, model_file: str,
         "FileReferences": {
             "Icon": icon,
             "Model": model_file,
-            "IdleAnimation": idle_animation.replace("\\", "/").rsplit("/", 1)[-1],
-            "IdleAnimationWhenTrackingLost": "",
+            "IdleAnimation": _basename(idle_animation),
+            "IdleAnimationWhenTrackingLost": _basename(tracking_lost_animation),
         },
         "ModelSaveMetadata": _vts_timestamp(),
         "SavedModelPosition": {
@@ -99,13 +145,13 @@ def build_vtube_json(character_name: str, model_file: str,
         },
         "GeneralSettings": {
             "ModelVolume": 90,
-            "TimeUntilTrackingLostIdleAnimation": 0.0,
+            "TimeUntilTrackingLostIdleAnimation": 1.5 if tracking_lost_animation else 0.0,
             # 默认禁止创意工坊分享：产物含用户自己的立绘，不该被一键上传。
             "WorkshopSharingForbidden": True,
             "EnableExpressionSaving": True,
         },
         "ParameterSettings": [],
-        "Hotkeys": [],
+        "Hotkeys": list(hotkeys or []),
         "HotkeySettings": {
             "UseOnScreenHotkeys": False,
             "UseKeyboardHotkeys": True,
@@ -141,7 +187,9 @@ def build_vtube_json(character_name: str, model_file: str,
 
 
 def write_vtube_json(output_dir: str, character_name: str,
-                     idle_animation: str = "", icon: str = "") -> str:
+                     idle_animation: str = "", icon: str = "",
+                     tracking_lost_animation: str = "",
+                     hotkeys: Optional[list] = None) -> str:
     """写出 ``<character_name>.vtube.json``，返回路径。"""
     out = Path(output_dir)
     path = out / f"{character_name}.vtube.json"
@@ -150,6 +198,8 @@ def write_vtube_json(output_dir: str, character_name: str,
         model_file=f"{character_name}.model3.json",
         idle_animation=idle_animation,
         icon=icon,
+        tracking_lost_animation=tracking_lost_animation,
+        hotkeys=hotkeys,
     )
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2),
                     encoding="utf-8")

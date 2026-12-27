@@ -28,10 +28,10 @@ from live2d_builder.layer_naming import (
 # 子顶点 Radius 是 8 这个量级，而我们的摆长在 0.15~1.2 之间。
 _PENDULUM_UNIT = 10.0
 
-#: 后发左右两束的层名写法（与 ``part_split.split_hair_strands`` 产出一致；
+#: 后发/侧发左右两束的层名写法（与 ``part_split.split_hair_strands`` 及 ``standard_hierarchy`` 产出一致；
 #: 中文别名给 PSD 手工命名的素材兜底）。
-HAIR_SIDE_L_KEYWORDS = ("hair_back_left", "左后发")
-HAIR_SIDE_R_KEYWORDS = ("hair_back_right", "右后发")
+HAIR_SIDE_L_KEYWORDS = ("hair_back_left", "hair_side_l", "hair_side_left", "左后发", "左侧发")
+HAIR_SIDE_R_KEYWORDS = ("hair_back_right", "hair_side_r", "hair_side_right", "右后发", "右侧发")
 #: 前发左右两缕（与 ``part_split.split_hair_front_sides`` 的产出一致）。
 HAIR_FRONT_SIDE_L_KEYWORDS = ("hair_front_left", "hair_bangs_left", "左前发")
 HAIR_FRONT_SIDE_R_KEYWORDS = ("hair_front_right", "hair_bangs_right", "右前发")
@@ -148,11 +148,50 @@ class PhysicsBuilder:
     # Group builders
     # ------------------------------------------------------------------
 
-    def build_hair_physics(self, hair_layers: List[str]) -> Dict[str, Any]:
-        """Build pendulum physics for hair layers.
+    @staticmethod
+    def _tapered_chain(
+        radii: Tuple[float, ...],
+        delays: Tuple[float, ...],
+        mobilities: Tuple[float, ...],
+        accelerations: Tuple[float, ...],
+        length_scale: float = 1.0,
+        stiffness_shift: float = 0.0,
+    ) -> List[Dict[str, float]]:
+        """Build a commercial tapered pendulum vertex specification (Radius & Delay taper root -> tip)."""
+        chain: List[Dict[str, float]] = []
+        for r, d, m, a in zip(radii, delays, mobilities, accelerations):
+            chain.append({
+                "radius": round(max(2.0, float(r) * float(length_scale)), 3),
+                "delay": round(min(0.99, max(0.55, float(d))), 3),
+                "mobility": round(min(0.99, max(0.35, float(m) - float(stiffness_shift))), 3),
+                "acceleration": round(max(0.8, float(a)), 3),
+            })
+        return chain
 
-        Creates separate physics groups for front hair (fast, short swing),
-        back hair (slow, long swing), and side hair if present.
+    @staticmethod
+    def _layer_height_scale(
+        matched_layers: List[str],
+        layer_heights: Optional[Dict[str, float]],
+    ) -> Tuple[float, float]:
+        """Return (length_scale, stiffness_shift) from actual layer pixel height if supplied."""
+        if not layer_heights or not matched_layers:
+            return 1.0, 0.0
+        heights = [float(layer_heights[n]) for n in matched_layers if n in layer_heights and layer_heights[n] > 0]
+        if not heights:
+            return 1.0, 0.0
+        stiff, lscale = geometry_spring_params(max(heights))
+        # Short hair (<150px) gets slightly higher stiffness (lower mobility) & shorter radius
+        return max(0.65, min(1.45, lscale)), max(-0.08, min(0.18, (stiff - 0.50) * 0.35))
+
+    def build_hair_physics(
+        self,
+        hair_layers: List[str],
+        layer_heights: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        """Build 60fps tapered pendulum physics for hair layers.
+
+        Creates separate physics groups for front hair (fast, crisp taper),
+        side hair (medium tapered chain), and back hair (long, flowing taper).
         """
         groups: List[Dict[str, Any]] = []
 
@@ -162,42 +201,45 @@ class PhysicsBuilder:
         side_names = (HAIR_FRONT_SIDE_L_KEYWORDS + HAIR_FRONT_SIDE_R_KEYWORDS
                       + HAIR_SIDE_L_KEYWORDS + HAIR_SIDE_R_KEYWORDS
                       + HAIR_BACK_KEYWORDS)
-        has_generic_front = any(
-            matches_keywords(n, HAIR_KEYWORDS)
-            and not matches_keywords(n, side_names)
-            for n in hair_layers
-        )
-        if has_generic_front:
-            # Hair front — short pendulum, quick response
+        generic_front_layers = [
+            n for n in hair_layers
+            if matches_keywords(n, HAIR_KEYWORDS) and not matches_keywords(n, side_names)
+        ]
+        if generic_front_layers:
+            lscale, sshift = self._layer_height_scale(generic_front_layers, layer_heights)
+            # Hair front — tapered short pendulum (Radius 8.5 -> 6.5, Delay 0.88 -> 0.80)
             groups.append(self._make_pendulum_group(
                 group_id="HairFront",
                 name="前发摇摆 (Hair Front Swing)",
                 inputs=[
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 10.0},
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 5.0},
-                    # 点头与歪头也必须驱动摆：只吃 AngleX 时，头部一歪头发像
-                    # 刚体一样跟着转过去，正是"发丝不跟手"的观感来源。
                     {"target": "Parameter", "id": "ParamAngleZ", "weight": 7.0},
                     {"target": "Parameter", "id": "ParamAngleY", "weight": 3.0},
                 ],
                 outputs=[
                     {"target": "Parameter", "id": "ParamHairSwing", "weight": 100, "scale": 1.0, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.30, "damping": 0.85, "stiffness": 0.30, "mass": 1.0},
-                    {"length": 0.50, "damping": 0.90, "stiffness": 0.20, "mass": 0.8},
-                ],
+                pendulums=self._tapered_chain(
+                    radii=(8.5, 6.5),
+                    delays=(0.88, 0.80),
+                    mobilities=(0.92, 0.85),
+                    accelerations=(1.40, 1.30),
+                    length_scale=lscale,
+                    stiffness_shift=sshift,
+                ),
                 vertices=3,
                 normalization_angle=90.0,
             ))
 
-        # 前发左右两缕：各自一条短摆链。与整块前发共用 ParamHairSwing 时
-        # 内核只保留一条输出，两缕的相位差被抹平（与后发左右束同一个坑）。
+        # 前发左右两缕：各自一条短摆链。
         for suffix, keywords, param_id in (
                 ("L", HAIR_FRONT_SIDE_L_KEYWORDS, "ParamHairSwingFrontL"),
                 ("R", HAIR_FRONT_SIDE_R_KEYWORDS, "ParamHairSwingFrontR")):
-            if not any(matches_keywords(n, keywords) for n in hair_layers):
+            matched = [n for n in hair_layers if matches_keywords(n, keywords)]
+            if not matched:
                 continue
+            lscale, sshift = self._layer_height_scale(matched, layer_heights)
             groups.append(self._make_pendulum_group(
                 group_id=f"HairFront{suffix}",
                 name=f"前发{suffix}摆 (Hair Front {suffix})",
@@ -211,16 +253,22 @@ class PhysicsBuilder:
                     {"target": "Parameter", "id": param_id,
                      "weight": 100, "scale": 1.1, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.28, "damping": 0.84, "stiffness": 0.34, "mass": 0.9},
-                    {"length": 0.46, "damping": 0.90, "stiffness": 0.22, "mass": 0.7},
-                ],
+                pendulums=self._tapered_chain(
+                    radii=(8.0, 6.0),
+                    delays=(0.86, 0.78),
+                    mobilities=(0.90, 0.84),
+                    accelerations=(1.45, 1.35),
+                    length_scale=lscale,
+                    stiffness_shift=sshift,
+                ),
                 vertices=3,
                 normalization_angle=90.0,
             ))
 
-        # Hair back — longer, slower swing
-        if any(matches_keywords(n, HAIR_BACK_KEYWORDS) for n in hair_layers):
+        # Hair back — longer, tapered flowing swing (Radius 11.0 -> 9.0 -> 7.0, Delay 0.96 -> 0.89 -> 0.82)
+        back_layers = [n for n in hair_layers if matches_keywords(n, HAIR_BACK_KEYWORDS)]
+        if back_layers:
+            lscale, sshift = self._layer_height_scale(back_layers, layer_heights)
             groups.append(self._make_pendulum_group(
                 group_id="HairBack",
                 name="后发摇摆 (Hair Back Swing)",
@@ -230,29 +278,29 @@ class PhysicsBuilder:
                     {"target": "Parameter", "id": "ParamAngleZ", "weight": 6.0},
                     {"target": "Parameter", "id": "ParamAngleY", "weight": 3.0},
                 ],
-                # 后发写自己的参数：HairFront 已经占了 ParamHairSwing。
-                # 两个组写同一参数时内核只保留一条，后发的慢摆会被整条丢掉
-                # （实测旧产物里 HairFront / HairBack 的输出完全一样）。
                 outputs=[
                     {"target": "Parameter", "id": "ParamHairSwingBack", "weight": 100, "scale": 1.5, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.80, "damping": 0.92, "stiffness": 0.15, "mass": 1.2},
-                    {"length": 1.00, "damping": 0.95, "stiffness": 0.10, "mass": 1.0},
-                    {"length": 1.20, "damping": 0.97, "stiffness": 0.08, "mass": 0.8},
-                ],
+                pendulums=self._tapered_chain(
+                    radii=(11.0, 9.0, 7.0),
+                    delays=(0.96, 0.89, 0.82),
+                    mobilities=(0.95, 0.90, 0.85),
+                    accelerations=(1.60, 1.45, 1.35),
+                    length_scale=lscale,
+                    stiffness_shift=sshift,
+                ),
                 vertices=4,
                 normalization_angle=90.0,
             ))
 
-        # 后发左右两束：各一条独立的摆链与参数。侧束比中束短、离头更近，
-        # 摆起来比中束快一档；三条链共用 ParamHairSwingBack 时内核只保留一条
-        # 输出，侧束与中束的相位差会被抹平（四束拆分就白拆了）。
+        # 侧发/后发左右两束：独立渐缩摆链（Radius 10.0 -> 8.2 -> 6.8, Delay 0.92 -> 0.86 -> 0.80）
         for suffix, keywords, param_id in (
                 ("L", HAIR_SIDE_L_KEYWORDS, "ParamHairSwingSideL"),
                 ("R", HAIR_SIDE_R_KEYWORDS, "ParamHairSwingSideR")):
-            if not any(matches_keywords(n, keywords) for n in hair_layers):
+            matched = [n for n in hair_layers if matches_keywords(n, keywords)]
+            if not matched:
                 continue
+            lscale, sshift = self._layer_height_scale(matched, layer_heights)
             groups.append(self._make_pendulum_group(
                 group_id=f"HairSide{suffix}",
                 name=f"侧发摇摆 (Hair Side {suffix} Swing)",
@@ -266,11 +314,15 @@ class PhysicsBuilder:
                     {"target": "Parameter", "id": param_id,
                      "weight": 100, "scale": 1.3, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.55, "damping": 0.88, "stiffness": 0.24, "mass": 1.0},
-                    {"length": 0.75, "damping": 0.93, "stiffness": 0.14, "mass": 0.9},
-                ],
-                vertices=3,
+                pendulums=self._tapered_chain(
+                    radii=(10.0, 8.2, 6.8),
+                    delays=(0.92, 0.86, 0.80),
+                    mobilities=(0.94, 0.88, 0.82),
+                    accelerations=(1.50, 1.40, 1.30),
+                    length_scale=lscale,
+                    stiffness_shift=sshift,
+                ),
+                vertices=4,
                 normalization_angle=90.0,
             ))
 
@@ -333,12 +385,12 @@ class PhysicsBuilder:
         log.info("Built breathing physics")
         return group
 
-    def build_skirt_physics(self, skirt_layers: List[str]) -> Dict[str, Any]:
-        """Build cloth/skirt sway physics.
-
-        Skirt physics uses a multi-segment pendulum with medium stiffness
-        and gravity for realistic cloth motion.
-        """
+    def build_skirt_physics(
+        self,
+        skirt_layers: List[str],
+        layer_heights: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        """Build 60fps tapered cloth/skirt sway physics."""
         if not skirt_layers:
             log.debug("No skirt layers provided; skipping skirt physics")
             return {"groups": []}
@@ -349,34 +401,32 @@ class PhysicsBuilder:
         body_layers = [n for n in skirt_layers if n not in hem_layers]
 
         if body_layers:
+            lscale, sshift = self._layer_height_scale(body_layers, layer_heights)
             groups.append(self._make_pendulum_group(
                 group_id="Skirt",
                 name="裙摆 (Skirt)",
                 inputs=[
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 10.0},
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 5.0},
-                    # 侧身（ParamBodyAngleZ）同样甩裙子：没有这一项时侧倾身体
-                    # 只有头发动、裙子像焊在胯上。
                     {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 8.0},
                 ],
-                # 输出必须是**裙摆自己的**参数：BodyBounce 已经写了 ParamBodySway，
-                # 两个组写同一个参数时内核只保留一条，裙摆这条会被整个丢掉 ——
-                # 这正是此前「physics3 里有 Skirt 组、裙子却一动不动」的原因。
                 outputs=[
                     {"target": "Parameter", "id": "ParamSkirtSwing", "weight": 80, "scale": 1.2, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.40, "damping": 0.88, "stiffness": 0.25, "mass": 1.0},
-                    {"length": 0.60, "damping": 0.92, "stiffness": 0.15, "mass": 0.9},
-                    {"length": 0.80, "damping": 0.95, "stiffness": 0.10, "mass": 0.7},
-                ],
+                pendulums=self._tapered_chain(
+                    radii=(10.5, 8.5, 7.0),
+                    delays=(0.94, 0.88, 0.82),
+                    mobilities=(0.92, 0.87, 0.82),
+                    accelerations=(1.50, 1.40, 1.30),
+                    length_scale=lscale,
+                    stiffness_shift=sshift,
+                ),
                 vertices=4,
                 normalization_angle=30.0,
             ))
 
-        # 下摆独立成链：它画在裙体下方、末端更轻，摆幅要更大、回正更慢。
-        # 与裙体共用 ParamSkirtSwing 时内核只留一条输出，下摆就永远是刚体。
         if hem_layers:
+            lscale, sshift = self._layer_height_scale(hem_layers, layer_heights)
             groups.append(self._make_pendulum_group(
                 group_id="SkirtHem",
                 name="裙下摆 (Skirt Hem)",
@@ -389,10 +439,14 @@ class PhysicsBuilder:
                     {"target": "Parameter", "id": "ParamSkirtHemSwing",
                      "weight": 70, "scale": 1.6, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.50, "damping": 0.90, "stiffness": 0.18, "mass": 0.8},
-                    {"length": 0.75, "damping": 0.94, "stiffness": 0.09, "mass": 0.6},
-                ],
+                pendulums=self._tapered_chain(
+                    radii=(9.0, 6.8),
+                    delays=(0.92, 0.84),
+                    mobilities=(0.94, 0.88),
+                    accelerations=(1.45, 1.35),
+                    length_scale=lscale,
+                    stiffness_shift=sshift,
+                ),
                 vertices=3,
                 normalization_angle=30.0,
             ))
@@ -403,11 +457,7 @@ class PhysicsBuilder:
         return {"groups": groups}
 
     def build_accessory_physics(self, accessory_layers: List[str]) -> Dict[str, Any]:
-        """头饰 / 飘带的短摆链。
-
-        这些碎件挂在头部外沿，头一转就被甩出去、比头发晚一档回正。它们没有
-        自己的摆链时整块跟着 HeadRig 刚体转，看起来像贴图。
-        """
+        """头饰 / 飘带的短摆链。"""
         if not accessory_layers:
             return {"groups": []}
         group = self._make_pendulum_group(
@@ -422,10 +472,13 @@ class PhysicsBuilder:
                 {"target": "Parameter", "id": "ParamAccessorySwing",
                  "weight": 100, "scale": 0.8, "reflect": False},
             ],
-            pendulums=[
-                {"length": 0.22, "damping": 0.82, "stiffness": 0.42, "mass": 0.5},
-            ],
-            vertices=2,
+            pendulums=self._tapered_chain(
+                radii=(6.5, 4.8),
+                delays=(0.84, 0.76),
+                mobilities=(0.85, 0.78),
+                accelerations=(1.35, 1.25),
+            ),
+            vertices=3,
             normalization_angle=45.0,
         )
         self._groups.append(group)
@@ -437,12 +490,7 @@ class PhysicsBuilder:
         has_animal_ears: bool = False,
         has_tail: bool = False,
     ) -> Dict[str, Any]:
-        """Build physics for animal ears and/or tail.
-
-        Args:
-            has_animal_ears: If True, adds ear physics.
-            has_tail: If True, adds tail physics.
-        """
+        """Build 60fps tapered physics for animal ears and/or tail."""
         groups: List[Dict[str, Any]] = []
 
         if has_animal_ears:
@@ -452,16 +500,18 @@ class PhysicsBuilder:
                 inputs=[
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 8.0},
                     {"target": "Parameter", "id": "ParamAngleY", "weight": 6.0},
+                    {"target": "Parameter", "id": "ParamAngleZ", "weight": 5.0},
                 ],
-                # 兽耳写自己的参数：ParamHairSwing 归前发，两个组写同一参数时
-                # 内核只保留一条输出（兽耳这条会被整条丢掉）。
                 outputs=[
                     {"target": "Parameter", "id": "ParamEarSwing", "weight": 50, "scale": 0.5, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.25, "damping": 0.80, "stiffness": 0.40, "mass": 0.6},
-                ],
-                vertices=2,
+                pendulums=self._tapered_chain(
+                    radii=(6.0, 4.5),
+                    delays=(0.82, 0.74),
+                    mobilities=(0.86, 0.78),
+                    accelerations=(1.40, 1.30),
+                ),
+                vertices=3,
                 normalization_angle=45.0,
             ))
 
@@ -472,17 +522,17 @@ class PhysicsBuilder:
                 inputs=[
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 10.0},
                     {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 8.0},
+                    {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 6.0},
                 ],
-                # 尾巴也必须有独立参数：ParamBodySway 归 BodyBounce，
-                # 两个组写同一参数时内核只保留一条（尾巴这条会被整条丢掉）。
                 outputs=[
                     {"target": "Parameter", "id": "ParamTailSwing", "weight": 100, "scale": 2.0, "reflect": False},
                 ],
-                pendulums=[
-                    {"length": 0.50, "damping": 0.85, "stiffness": 0.20, "mass": 1.0},
-                    {"length": 0.70, "damping": 0.90, "stiffness": 0.12, "mass": 0.8},
-                    {"length": 0.90, "damping": 0.93, "stiffness": 0.08, "mass": 0.6},
-                ],
+                pendulums=self._tapered_chain(
+                    radii=(11.0, 9.0, 7.0),
+                    delays=(0.93, 0.87, 0.80),
+                    mobilities=(0.94, 0.88, 0.82),
+                    accelerations=(1.55, 1.42, 1.30),
+                ),
                 vertices=4,
                 normalization_angle=60.0,
             ))
@@ -491,6 +541,160 @@ class PhysicsBuilder:
         if groups:
             log.info(f"Built ear/tail physics: {len(groups)} group(s)")
         return {"groups": groups}
+
+    def build_face_micro_physics(
+        self,
+        has_eyes: bool = True,
+        has_cheek: bool = True,
+        has_chest: bool = False,
+    ) -> Dict[str, Any]:
+        """Build commercial 60fps facial micro-physics (eye highlight/iris jiggle & cheek bounce)."""
+        groups: List[Dict[str, Any]] = []
+        if has_eyes:
+            for side, open_pid, out_pid, label in (
+                ("L", "ParamEyeLOpen", "ParamEyePhysL", "左眼高光果冻 (Eye Physics L)"),
+                ("R", "ParamEyeROpen", "ParamEyePhysR", "右眼高光果冻 (Eye Physics R)"),
+            ):
+                groups.append(self._make_pendulum_group(
+                    group_id=f"EyePhysics{side}",
+                    name=label,
+                    inputs=[
+                        {"target": "Parameter", "id": open_pid, "weight": 60.0, "type": "Y"},
+                        {"target": "Parameter", "id": "ParamEyeBallX", "weight": 25.0, "type": "X"},
+                        {"target": "Parameter", "id": "ParamAngleX", "weight": 15.0, "type": "X"},
+                    ],
+                    outputs=[
+                        {"target": "Parameter", "id": out_pid, "weight": 100, "scale": 1.0, "reflect": False},
+                    ],
+                    pendulums=self._tapered_chain(
+                        radii=(6.0, 4.5),
+                        delays=(0.78, 0.70),
+                        mobilities=(0.90, 0.82),
+                        accelerations=(1.45, 1.35),
+                    ),
+                    vertices=3,
+                    normalization_angle=10.0,
+                ))
+        if has_cheek:
+            groups.append(self._make_pendulum_group(
+                group_id="CheekBounce",
+                name="脸颊微弹 (Cheek Bounce)",
+                inputs=[
+                    {"target": "Parameter", "id": "ParamMouthOpenY", "weight": 55.0, "type": "Y"},
+                    {"target": "Parameter", "id": "ParamAngleY", "weight": 25.0, "type": "Y"},
+                    {"target": "Parameter", "id": "ParamAngleX", "weight": 20.0, "type": "X"},
+                ],
+                outputs=[
+                    {"target": "Parameter", "id": "ParamCheekBounce", "weight": 100, "scale": 0.9, "reflect": False},
+                ],
+                pendulums=self._tapered_chain(
+                    radii=(5.5, 4.0),
+                    delays=(0.82, 0.74),
+                    mobilities=(0.88, 0.80),
+                    accelerations=(1.35, 1.25),
+                ),
+                vertices=3,
+                normalization_angle=10.0,
+            ))
+        if has_chest:
+            groups.append(self._make_pendulum_group(
+                group_id="ChestBounce",
+                name="胸腔/衣领微晃 (Chest Bounce)",
+                inputs=[
+                    {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 55.0, "type": "Y"},
+                    {"target": "Parameter", "id": "ParamBreath", "weight": 45.0, "type": "Y"},
+                ],
+                outputs=[
+                    {"target": "Parameter", "id": "ParamChestSway", "weight": 100, "scale": 1.0, "reflect": False},
+                ],
+                pendulums=self._tapered_chain(
+                    radii=(7.5, 5.5),
+                    delays=(0.86, 0.78),
+                    mobilities=(0.90, 0.84),
+                    accelerations=(1.40, 1.30),
+                ),
+                vertices=3,
+                normalization_angle=15.0,
+            ))
+        self._groups.extend(groups)
+        log.info(f"Built facial micro-physics: {len(groups)} group(s)")
+        return {"groups": groups}
+
+    def build_controller_driven_physics(self) -> Dict[str, Any]:
+        """Commercial two-stage Controller -> Physics -> Driven DAG stage.
+
+        Face tracker / motion writes raw Controller inputs (`AngleX`, `AngleY`, `AngleZ`),
+        and low-delay damped physics drives `ParamAngleX`, `ParamAngleY`, `ParamAngleZ`,
+        which in turn feed downstream hair/cloth/eye chains strictly acyclically.
+        """
+        specs = (
+            ("CtrlHeadX", "控制器驱动 头部 X", "AngleX", "ParamAngleX", "X", 30.0),
+            ("CtrlHeadY", "控制器驱动 头部 Y", "AngleY", "ParamAngleY", "Y", 30.0),
+            ("CtrlHeadZ", "控制器驱动 头部 Z", "AngleZ", "ParamAngleZ", "Angle", 30.0),
+        )
+        groups: List[Dict[str, Any]] = []
+        for gid, name, src_id, dst_id, inp_type, limit in specs:
+            groups.append(self._make_pendulum_group(
+                group_id=gid,
+                name=name,
+                inputs=[
+                    {"target": "Parameter", "id": src_id, "weight": 100.0, "type": inp_type},
+                ],
+                outputs=[
+                    {"target": "Parameter", "id": dst_id, "weight": 100.0, "scale": 1.0, "reflect": False},
+                ],
+                pendulums=self._tapered_chain(
+                    radii=(7.0, 5.0),
+                    delays=(0.82, 0.75),
+                    mobilities=(0.95, 0.90),
+                    accelerations=(1.50, 1.40),
+                ),
+                vertices=3,
+                normalization_angle=limit,
+            ))
+        # Prepend so Controller -> Driven evaluates before downstream Hair/Skirt/Eye chains
+        self._groups = groups + self._groups
+        log.info(f"Built Controller->Driven physics stage: {len(groups)} group(s)")
+        return {"groups": groups}
+
+    def build_commercial_profile(
+        self,
+        layer_names: List[str],
+        layer_heights: Optional[Dict[str, float]] = None,
+        controller_driven: bool = True,
+    ) -> Dict[str, Any]:
+        """Assemble a complete 60fps commercial physics3.json matching actual character layers."""
+        from live2d_builder.layer_naming import ANIMAL_EAR_KEYWORDS, TAIL_KEYWORDS
+
+        self.reset()
+        self.fps = 60
+        hair_layers = [n for n in layer_names if matches_keywords(n, HAIR_KEYWORDS)]
+        skirt_layers = [n for n in layer_names if is_skirt_layer(n)]
+        accessory_layers = [n for n in layer_names if matches_keywords(n, ACCESSORY_KEYWORDS)]
+        has_ears = any(matches_keywords(n, ANIMAL_EAR_KEYWORDS) for n in layer_names)
+        has_tail = any(matches_keywords(n, TAIL_KEYWORDS) for n in layer_names)
+        has_eyes = any(
+            any(t in n.lower() for t in ("eye", "iris", "irides", "eyewhite"))
+            for n in layer_names
+        )
+        has_chest = any(
+            any(t in n.lower() for t in ("clothes_top", "topwear", "collar", "chest"))
+            for n in layer_names
+        )
+
+        if controller_driven:
+            self.build_controller_driven_physics()
+        if hair_layers:
+            self.build_hair_physics(hair_layers, layer_heights=layer_heights)
+        self.build_body_physics()
+        self.build_breathing_physics()
+        self.build_face_micro_physics(has_eyes=has_eyes, has_cheek=True, has_chest=has_chest)
+        if skirt_layers:
+            self.build_skirt_physics(skirt_layers, layer_heights=layer_heights)
+        if accessory_layers:
+            self.build_accessory_physics(accessory_layers)
+        self.build_ear_tail_physics(has_animal_ears=has_ears, has_tail=has_tail)
+        return self.to_physics3_json()
 
     # ------------------------------------------------------------------
     # Export
@@ -566,21 +770,9 @@ class PhysicsBuilder:
     def _group_to_setting(group: Dict[str, Any]) -> Dict[str, Any]:
         """内部摆参数 -> physics3.json 的 PhysicsSettings 条目。
 
-        Cubism 的 physics3 **没有** length/damping/stiffness/mass 这套摆模型，
-        它用的是逐顶点的 Mobility / Delay / Acceleration / Radius（官方 Haru：
-        根顶点 Position(0,0) Radius 0 Mobility 1 Delay 1 Acceleration 1，
-        子顶点如 Position(0,8) Mobility 0.95 Delay 0.8 Acceleration 1.5 Radius 8）。
-        映射关系（内部值 -> 官方字段）：
-
-          Delay        <- damping        阻尼越大越拖后
-          Mobility     <- 1 - stiffness  刚度越高越不跟随
-          Acceleration <- 1 + mass/2     质量越大加速越猛
-          Radius/Y     <- 累计 length×长度单位
-
-        输出必须是 ``Type: "Angle"``、VertexIndex 指向**会动的**顶点（≥1）：
-        实测写成 ``"X"`` 时官方内核完全不产生运动
-        （`drivers/live2d_runtime/moc3_physics_probe.py`，同法在 Haru 上 14 条链全动）。
-        Weight 是 0-100 制，不是 0-1 制。
+        支持两种逐顶点配置：
+        1. 商业渐缩写法：显式 ``radius`` / ``delay`` / ``mobility`` / ``acceleration``；
+        2. 经典摆参数写法（旧调用方兼容）：``length`` / ``damping`` / ``stiffness`` / ``mass``。
         """
         verts: List[Dict[str, Any]] = [{
             # 根顶点是锚点：Radius 必须为 0，否则整条链被几何带偏
@@ -589,16 +781,22 @@ class PhysicsBuilder:
         }]
         y = 0.0
         for pend in group["pendulums"]:
-            seg_len = float(pend.get("length", 0.5)) * _PENDULUM_UNIT
+            if "radius" in pend:
+                seg_len = max(1.0, float(pend["radius"]))
+                mobility = float(pend.get("mobility", 0.9))
+                delay = float(pend.get("delay", 0.85))
+                accel = float(pend.get("acceleration", 1.4))
+            else:
+                seg_len = float(pend.get("length", 0.5)) * _PENDULUM_UNIT
+                mobility = 1.0 - float(pend.get("stiffness", 0.2))
+                delay = float(pend.get("damping", 0.9))
+                accel = 1.0 + float(pend.get("mass", 1.0)) / 2.0
             y += seg_len
-            mobility = 1.0 - float(pend.get("stiffness", 0.2))
             verts.append({
                 "Position": {"X": 0, "Y": round(y, 3)},
                 "Mobility": round(min(1.0, max(0.0, mobility)), 3),
-                "Delay": round(min(1.0, max(0.0, float(
-                    pend.get("damping", 0.9)))), 3),
-                "Acceleration": round(
-                    1.0 + float(pend.get("mass", 1.0)) / 2.0, 3),
+                "Delay": round(min(1.0, max(0.0, delay)), 3),
+                "Acceleration": round(max(0.5, accel), 3),
                 "Radius": round(seg_len, 3),
             })
         # 顶点数按摆段数生成，保证每个输出引用的索引都存在
@@ -617,8 +815,6 @@ class PhysicsBuilder:
 
         input_list = [{
             "Source": {"Target": inp["target"], "Id": inp["id"]},
-            # 0-100 制；数量级对齐官方同类设置（发型 60/40、身体 50、呼吸 100），
-            # 具体幅度属可调项，不宣称是推导结果。
             "Weight": _as_percent(inp.get("weight", 1.0)),
             "Type": _input_type(inp),
             "Reflect": bool(inp.get("reflect", False)),
@@ -627,7 +823,6 @@ class PhysicsBuilder:
         output_list = []
         max_vert = max(1, len(verts) - 1)
         for out_idx, out in enumerate(group["outputs"]):
-            # If output doesn't specify explicit vertex, distribute across the chain (leaf-weighted for single output)
             default_v = max_vert if len(group["outputs"]) == 1 else min(max_vert, out_idx + 1)
             v_idx = max(1, min(max_vert, int(out.get("vertex", default_v))))
             output_list.append({
@@ -651,3 +846,71 @@ class PhysicsBuilder:
                 "Angle": {"Minimum": -limit, "Default": 0, "Maximum": limit},
             },
         }
+
+
+def validate_physics_dag(physics_data: Dict[str, Any]) -> Tuple[bool, List[str]]:
+    """Verify a physics3.json document is strictly acyclic, unique-output, and structurally valid."""
+    errors: List[str] = []
+    settings = physics_data.get("PhysicsSettings") or []
+    meta = physics_data.get("Meta") or {}
+
+    if physics_data.get("Version") != 3:
+        errors.append(f"Version must be 3, got {physics_data.get('Version')!r}")
+    if meta.get("PhysicsSettingCount") != len(settings):
+        errors.append("Meta.PhysicsSettingCount mismatch")
+    if meta.get("TotalInputCount") != sum(len(s.get("Input") or []) for s in settings):
+        errors.append("Meta.TotalInputCount mismatch")
+    if meta.get("TotalOutputCount") != sum(len(s.get("Output") or []) for s in settings):
+        errors.append("Meta.TotalOutputCount mismatch")
+    if meta.get("VertexCount") != sum(len(s.get("Vertices") or []) for s in settings):
+        errors.append("Meta.VertexCount mismatch")
+
+    seen_outputs: Dict[str, str] = {}
+    edges: Dict[str, set] = {}
+    nodes: set = set()
+    for s in settings:
+        gid = str(s.get("Id", "?"))
+        verts = s.get("Vertices") or []
+        if len(verts) < 2:
+            errors.append(f"{gid}: fewer than 2 vertices")
+        elif verts[0].get("Radius") != 0:
+            errors.append(f"{gid}: root vertex Radius must be 0")
+        in_ids = [
+            str((i.get("Source") or {}).get("Id", ""))
+            for i in (s.get("Input") or [])
+            if (i.get("Source") or {}).get("Target") == "Parameter"
+        ]
+        for o in s.get("Output") or []:
+            v_idx = int(o.get("VertexIndex", -1))
+            if not (1 <= v_idx < len(verts)):
+                errors.append(f"{gid}: VertexIndex {v_idx} out of bounds (verts={len(verts)})")
+            dest = o.get("Destination") or {}
+            if dest.get("Target") == "Parameter" and dest.get("Id"):
+                oid = str(dest["Id"])
+                if oid in seen_outputs:
+                    errors.append(f"Duplicate physics output parameter {oid} ({seen_outputs[oid]} & {gid})")
+                seen_outputs[oid] = gid
+                nodes.add(oid)
+                for iid in in_ids:
+                    if iid:
+                        nodes.add(iid)
+                        edges.setdefault(iid, set()).add(oid)
+
+    # Kahn topological sort cycle detection
+    indeg = {n: 0 for n in nodes}
+    for src, dsts in edges.items():
+        for d in dsts:
+            indeg[d] = indeg.get(d, 0) + 1
+    queue = [n for n, deg in indeg.items() if deg == 0]
+    visited = 0
+    while queue:
+        cur = queue.pop()
+        visited += 1
+        for nxt in edges.get(cur, ()):
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                queue.append(nxt)
+    if visited != len(nodes):
+        errors.append("Parameter dependency cycle detected in PhysicsSettings")
+
+    return len(errors) == 0, errors

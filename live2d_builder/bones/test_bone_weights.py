@@ -100,3 +100,93 @@ def test_empty_mesh_keeps_empty_contract():
     assert MeshGenerator.compute_bone_weights(
         {"vertices": np.zeros((0, 2))}, {"a": (0.0, 0.0)}, "a", "b"
     ) == {"bone_names": [], "weights": []}
+
+
+def test_bone_hierarchy_maps_v4_layers_and_keeps_all_pivots_on_character():
+    """face_shadow/hair_side_R/neck_shadow 归属正确，无尾巴时裁剪 Tail，且所有未实测骨骼不飞出到 (0,60)。"""
+    from live2d_builder.bones.deformers import BoneHierarchy, DeformerHierarchy
+    from live2d_builder.exporter.moc3_pipeline import resolve_membership
+
+    layers = [
+        "hair_back", "face", "face_shadow", "hair_front", "hair_side_L", "hair_side_R",
+        "neck_shadow", "clothes_top", "clothes_bottom", "skirt_hem",
+    ]
+    centroids = {
+        "hair_back": (416.0, 280.0),
+        "face": (416.0, 220.0),
+        "face_shadow": (416.0, 175.0),
+        "hair_front": (416.0, 160.0),
+        "hair_side_L": (490.0, 260.0),
+        "hair_side_R": (340.0, 260.0),
+        "neck_shadow": (416.0, 295.0),
+        "clothes_top": (416.0, 440.0),
+        "clothes_bottom": (416.0, 620.0),
+        "skirt_hem": (416.0, 740.0),
+    }
+    bh = BoneHierarchy()
+    tree = bh.build(layers, centroids=centroids)
+    assigns = tree["layer_assignments"]
+    assert assigns["face_shadow"] == "Face"
+    assert assigns["hair_side_L"] == "Hair_Side_L"
+    assert assigns["hair_side_R"] == "Hair_Side_R"
+    assert assigns["neck_shadow"] == "Neck"
+
+    flat_names = {b["name"] for b in tree["flat"]}
+    assert "Tail" not in flat_names, "无尾巴层时不应挂入悬空 Tail 骨骼"
+
+    # 所有活动骨骼坐标必须在角色横向/纵向合理范围内（绝不能停留在 (0, 60) 或 (0, 200)）
+    for b in tree["flat"]:
+        assert 200.0 <= b["x"] <= 640.0, f"骨骼 {b['name']} x={b['x']} 偏离角色"
+        assert 80.0 <= b["y"] <= 900.0, f"骨骼 {b['name']} y={b['y']} 偏离角色"
+
+    # 变形器应完整认领 face_shadow / neck_shadow / hair_side_L / hair_side_R
+    fake_meshes = {
+        name: {"vertices": np.array([[centroids[name][0] - 10, centroids[name][1] - 10],
+                                     [centroids[name][0] + 10, centroids[name][1] - 10],
+                                     [centroids[name][0], centroids[name][1] + 10]]),
+               "indices": [(0, 1, 2)], "width": 832, "height": 1248}
+        for name in layers
+    }
+    dh = DeformerHierarchy()
+    dtree = dh.build(tree, fake_meshes, layer_names=layers)
+    bound = resolve_membership(dtree["deformers"], fake_meshes.keys())
+    for required in ("face_shadow", "neck_shadow", "hair_side_L", "hair_side_R"):
+        assert required in bound, f"{required} 未绑定到任何变形器"
+
+    # neck_hinge 权重从颈底（跟躯干）向颈顶（跟头）单调平滑递增
+    neck_mesh = {
+        "vertices": np.array([[410.0, 270.0], [422.0, 270.0], [410.0, 310.0], [422.0, 310.0]]),
+        "indices": [(0, 1, 3), (0, 3, 2)],
+    }
+    pos = {"Neck": (416.0, 290.0), "Body": (416.0, 520.0)}
+    raw = MeshGenerator.compute_bone_weights(neck_mesh, pos, "Neck", "Body")
+    constrained = MeshGenerator.constrain_weights(neck_mesh, raw, "neck", pos)
+    assert constrained["method"] == "neck_hinge"
+    w_arr = np.asarray(constrained["weights"])
+    assert np.allclose(w_arr.sum(axis=1), 1.0)
+    assert w_arr[0, 0] > w_arr[2, 0] + 0.5
+
+
+def test_unmeasured_leg_pivots_follow_same_side_feet_without_crossing():
+    """仅存在裤装 + foot_L/foot_R（无 thigh/calf 层）时，未实测 Leg/Calf 沿同侧插值，不得左右交叉。"""
+    from live2d_builder.bones.deformers import BoneHierarchy
+
+    layers = ["face", "clothes_top", "clothes_bottom", "foot_L", "foot_R"]
+    # _L = 角色左侧（画面右侧 x=460），_R = 角色右侧（画面左侧 x=360）
+    centroids = {
+        "face": (410.0, 200.0),
+        "clothes_top": (410.0, 420.0),
+        "clothes_bottom": (410.0, 620.0),
+        "foot_L": (460.0, 1100.0),
+        "foot_R": (360.0, 1100.0),
+    }
+    bh = BoneHierarchy()
+    tree = bh.build(layers, centroids=centroids)
+    by_name = {b["name"]: (b["x"], b["y"]) for b in tree["flat"]}
+    for key in ("Waist", "Leg_L", "Leg_R", "Calf_L", "Calf_R", "Foot_L", "Foot_R"):
+        assert key in by_name, f"缺少骨骼 {key}"
+
+    assert by_name["Leg_L"][0] > by_name["Leg_R"][0], f"Leg 左右交叉: {by_name['Leg_L']} vs {by_name['Leg_R']}"
+    assert by_name["Calf_L"][0] > by_name["Calf_R"][0], f"Calf 左右交叉: {by_name['Calf_L']} vs {by_name['Calf_R']}"
+    assert by_name["Waist"][1] < by_name["Leg_L"][1] < by_name["Calf_L"][1] < by_name["Foot_L"][1]
+    assert by_name["Waist"][1] < by_name["Leg_R"][1] < by_name["Calf_R"][1] < by_name["Foot_R"][1]

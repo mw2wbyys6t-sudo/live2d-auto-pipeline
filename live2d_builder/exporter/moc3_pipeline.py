@@ -3264,8 +3264,8 @@ def write_idle_motion(output_dir: str, character_name: str,
         if skipped:
             log.info(f"physics 负责的参数不排 motion 曲线（避免双写）：{skipped}")
 
-    builder = Motion3Builder()
-    # 出厂动作组：idle（程序化待机）+ 关键帧动作（nod / look / talk）。
+    builder = Motion3Builder(fps=60.0)
+    # 出厂动作组：60fps idle（程序化待机）+ 关键帧动作（nod / look / talk / tracking_lost 等）。
     # 缺参数的组会自动跳过，因此没有头部或嘴部键形的模型只会得到它能做的组。
     documents = builder.build_action_set(animatable, defaults=defaults)
     if not documents:
@@ -3281,11 +3281,22 @@ def write_idle_motion(output_dir: str, character_name: str,
              for entries in manifest.values() for entry in entries]
     # VTS 配置：没有它，导入后不会自动播放待机动作，物理链就没有输入，
     # 头发/裙摆在整个使用期间一动不动（实测：两帧画面完全一致）。
-    idle_file = next((entry["File"] for entries in manifest.values()
-                      for entry in entries), "")
+    idle_entries = manifest.get("idle") or []
+    idle_file = (
+        idle_entries[0]["File"]
+        if idle_entries
+        else next((entry["File"] for entries in manifest.values() for entry in entries), "")
+    )
+    tl_entries = manifest.get("tracking_lost") or []
+    tl_file = tl_entries[0]["File"] if tl_entries else ""
     try:
         from live2d_builder.exporter.vtube_json import write_vtube_json
-        write_vtube_json(str(out), character_name, idle_animation=idle_file)
+        write_vtube_json(
+            str(out),
+            character_name,
+            idle_animation=idle_file,
+            tracking_lost_animation=tl_file,
+        )
     except OSError as exc:
         log.warning(f"VTube Studio 配置写出失败（不影响模型本身）：{exc}")
     if files:

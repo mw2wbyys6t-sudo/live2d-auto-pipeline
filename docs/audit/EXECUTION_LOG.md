@@ -1,5 +1,81 @@
 # 审计执行日志
 
+## 2026-12-27 · v5 全身分层纠偏、自适应网格自动布点与骨骼/变形器/权重修复（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求重点解决剩余的**全身/头部分层问题**与**网格绑定、自动布点、骨骼枢轴、变形器覆盖与蒙皮权重问题**。本轮改动与前轮商业导出器改动一并保持**未提交、未推送**，零引入参考模型任何像素/贴图/专有资产。
+- 实测前视觉诊断发现的根因（基线留档 `scratch/diag_seg_mesh_rig/`）：
+  1. `demo_catgirl` 垂过腰线的外侧裸露小臂落入 `legs/thigh_L/R`，导致髋关节钉在手肘；`chibi_q` 双马尾高光丝与额顶刘海高光渗入 `face`/`neck`，使 `Head` 枢轴飙到眼线以上（`y=252`）；`fantasy_asym` 白色狐尾误入 `legwear`、左狼耳尖误入 `arm_R` 使 `ArmBack_R` 飞到耳尖（`y=157`）。
+  2. `BoneHierarchy._proportion_positions` 采用原点中心坐标系（`Neck=(0,60)`、`Tail=(0,200)`）且左右符号与图像坐标相反，导致未实测骨骼飞离画布、无尾巴角色挂出悬空 `Tail` 骨、纯裤装角色（`male_jacket`）左右腿骨 X 形交叉；`face_shadow`、`neck_shadow`、`hair_side_L/R` 存在漏绑或左右绑反。
+  3. Python `MeshGenerator` 凸包过滤对凹口空空气跨接三角过宽（`maxAR 18.3–19.5`），面部/关节/发丝特征自动布点稀疏；Rust `live_preview.rs` 使用可分离均匀网格且 `clothes_bottom` 未归入 `SkirtCloth`，高曲率薄层（`gothic_collar`）边缘贴合后出现 2 处翻转三角。
+- 主要代码改动（未提交）：
+  1. **全身与头部分层纠偏（`core/segment_engine/self_split.py`）**：
+     - `_Geometry` 引入头身比自适应腰线 `waist_frac = clip(0.30 + (head_ratio - 0.14) * 1.25, 0.28, 0.43)` 与解剖腿带半宽 `leg_zone_half_w`；
+     - `_assign_part` 收紧 `face`/`neck` 横向边界（`0.62*face_w` / `0.48*face_w`）并强制 `neck` 起点 `>= eye_y`、`cy >= mouth_y`，将额顶与外侧浅暖高光归回 `hair_front`/`hair_back`；在头区拦截兽耳/发饰/刘海暗部（避免进入 `arms`/`clothes_top`）；腰线以下腿带外侧的垂臂/长袖归入 `arms`/`hands`；`legwear` 限定 `cy >= waist_y + 0.34*lower_h` 且 `lat <= 1.05*leg_zone_half_w`（挡掉白色狐尾）；
+     - `_carve_face_features` 增加逐列 `has_chin_below` 下巴边界保护，降低 V 脸下巴描线误切为 `lip_lower`。
+  2. **骨骼枢轴、映射与变形器完整覆盖（`live2d_builder/bones/deformers.py`、`live2d_builder/pipeline.py`）**：
+     - `deformers.py`：将 `Tail` 骨骼归组从 `"body"` 改为 `"tail"`（无尾角色自动裁剪）；补齐 `face_shadow → Face`、`hair_front_left/right → Hair_Front`、`hair_side_l/r → Hair_Side_L/R` 映射；`get_bone_positions` 全部未实测骨骼改在图像坐标系派生并令未实测 `Leg_L/R`、`Calf_L/R` 沿同侧 `Waist → Foot_L/R` 插值（杜绝 `(0,60)`/`(0,200)` 离画布枢轴与左右腿交叉）；`DEFAULT_WARP_DEFORMERS` 将 `face_shadow`/`neck_shadow`/`hair_side_L/R` 分别接入 `HeadRig`/`NeckBand`/`HairSideSwing_L/R`。
+     - `pipeline.py`：`_anatomical_joint_positions` 实测输出 `Neck`/`Head`（叠加 `face_box` 下缘防拉偏保护）、`Chest`/`Waist`/`Body`/`Skirt`（钉腰线而非裙底）、`Eye_L/R`/`Mouth`/`Nose` 与纵向有序下肢枢轴。
+  3. **Python 自适应网格与自动布点升级（`live2d_builder/mesh/generator.py`）**：
+     - 收紧 `SLIVER_AR = 12.5`、`SLIVER_MIN_EDGE = 6.0`；`_build_delaunay` + `_triangle_opaque_ratio` 剔除凹口长边空气桥（`opaque_ratio < 0.30`）同时保持 `0` 漏覆盖像素；`_subdivide_boundary` 新增曲率感知局部加密（`cos_theta < 0.74` 处 `0.58×` 步长）；
+     - `_feature_seeds` 实现 8 点关节扇环、面部眼/嘴/鼻与颌颊内缩轮廓环、颈领横向带、3 轨发束/裙摆流向中心线；`_tiny_feature_mesh` 升级为 5×3 轮廓贴合弧形面片；`constrain_weights` 新增 `neck_hinge` 平滑过渡与 4 轮网格邻接反距离拉普拉斯平滑。
+  4. **Rust 原生工作台自适应网格与解剖权重（`native/studio/src/live_preview.rs`）**：
+     - `clothes_bottom`/`bottomwear` 映射至 `PartGroup::SkirtCloth`；
+     - 以 `build_adaptive_mesh` 替换固定规则网格：剔除空单元、压缩顶点、轮廓外缘带 `1.5px` 安全余量贴合、2 轮带相对面积下限守卫（`>= orig_areas * 0.55`、`pull <= 0.45`）的拉普拉斯松弛；
+     - 以基于 `FaceMetrics` 关节枢轴的 `anatomical_skin_weight` 替换线性高度热力权重。
+  5. **新增单测**：`live2d_builder/mesh/test_mesh_quality.py`（+2：凹口零空气桥 + 面部/弧形细特征自动布点）、`live2d_builder/bones/test_bone_weights.py`（+2：v4 层全绑定/零离画布枢轴/`neck_hinge` + 纯裤装未实测腿骨不交叉）、`native/studio/src/live_preview.rs`（+2：自适应压缩贴合零翻转 + 解剖权重衰减）。
+- 实测命令、退出码与 5 角色全链路验证（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（35 个 Rust 文件，0 违例，4/4 授权门禁通过）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`65 passed; 0 failed`**）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`262 passed`** in 17.42s）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 5 角色全链路回归（`.venv-verify/bin/python scratch/run_v5_seg_mesh_bench.py`，退出码 **`0`**，完整指标 `scratch/audit_25d_v6_seg_mesh/v5_metrics.json`，视觉图已回读 `v5_mesh_rig_showcase.png`、`v5_seg_body_audit.png`、`v5_seg_head_contact_sheet.png`）：
+    - `demo_catgirl`：`42L` (`yunet`)，双臂按肘拆分（`arm_upper/lower_L/R + hand_L/R`），Python 网格 `4974v/6536t`（`maxAR=12.28`、`slivers=0`、`uncov=0`、`deg=0`、`nm=0`、`seeds=124/131/155`），`bad_weights=0`、`off_canvas=[]`、`leg_crossed=False`、`unbound=[]`、`Tail=False`；Rust `3339v/5124t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=6.64`、`PSD=4,849 KB` 回读通过。
+    - `male_jacket`：`38L` (`yunet`)，双臂按肘拆分，未实测 `Leg/Calf` 沿双腿平行插值无交叉（`leg_crossed=False`），Python `4746v/6479t`（`maxAR=12.50`、`sliv=0`、`uncov=0`、`seeds=81/93/146`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `3070v/4640t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=5.62`、`PSD=4,522 KB` 回读通过。
+    - `gothic_collar`：`45L` (`yunet`)，双臂按肘拆分、裙身与上衣分离，Python `6068v/8926t`（`maxAR=11.32`、`sliv=0`、`uncov=0`、`seeds=115/165/139`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `3593v/5400t`、**`inv_42f 2 → 0`**、`xpbd_nan=0`、`rest_mae_fg_255=7.63`、`PSD=5,344 KB` 回读通过。
+    - `chibi_q`：`44L` (`skin_heuristic`)，额顶刘海高光与双马尾高光不再渗入 `face`/`neck`，**`Head` 枢轴由 `[436,252]` 回归真实颈部 `[446,497]`（`Neck=[446,527]`）**，绿开衫无头部杂块，Python `7490v/9189t`（`maxAR=12.05`、`sliv=0`、`uncov=0`、`seeds=108/147/256`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `3793v/5698t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=7.67`、`PSD=5,399 KB` 回读通过。
+    - `fantasy_asym`：`40L` (`yunet`)，金色肩甲脱离 `face`、白狐尾脱离 `legs`、狼耳尖脱离 `arm_R`（**`ArmBack_R` 由耳尖 `[301,157]` 回归真实肩关节 `[296,373]`**），Python `7438v/10260t`（`maxAR=12.20`、`sliv=0`、`uncov=0`、`seeds=79/201/98`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `2841v/4140t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=10.85`、`PSD=5,056 KB` 回读通过。
+- 证据等级与诚实残余缺口：
+  - **A**（自适应网格、自动布点、骨骼枢轴、变形器绑定、权重约束与 Rust 2.5D 拓扑稳定性）：5 角色 209 层实现 `0` 狭长三角（`maxAR <= 12.50`）、`0` 漏覆盖像素、`0` 退化/非流形边、`0` 离画布/交叉骨骼、`0` 漏绑变形器、`0` 异常权重，Rust 5×42 = **210 帧零翻转三角**与 18,000 帧零 XPBD NaN，`262/262` Python + `65/65` Rust 单测全绿，`5/5` RLE PSD 双向回读通过。
+  - **B**（全身与头部分层 v5）：5 角色头/发/躯干/四肢/下装主结构纠偏已通过 `v5_seg_body_audit.png`、`v5_seg_head_contact_sheet.png` 与 `v5_mesh_rig_showcase.png` 视觉回读验收，待扩展更多真实外部画师立绘留出评测。
+  - **C**（诚实记录的残余缺口）：① `chibi_q` 纯色薄荷绿开衫无袖笼暗线，袖管仍保留在 `clothes_top`，且 `hair_back` 残留少量绿眼/颈影碎块；② `fantasy_asym` 白色狐尾已从 `legs` 剥离但目前归在 `accessories` 而非专用 `tail` 层（同色披风/铠甲纯颜色难以无神经网络区分）；③ `gothic_collar` 淡闭嘴线 `lip_lower` 仍略触下巴阴影、袖口蕾丝碎边归入 `accessories`；④ RLE PSD 及商业导出包尚未在 Windows 真机 Cubism 5.3 / VTube Studio 宿主中实机加载验证。
+
+## 2026-12-27 · 商业导出器升级（60fps `physics3` / 16 项 `Exp3` / 60fps `Animation`）与 v4 分层精度突破（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求升级两个商业导出器（`physics3.json`、`Exp3` + `Animation`），并实现分层语义精度突破（解决 v3 遗留的浅肤色脸颊误划为眼、蜜桃粉发色并入脸部与 Q 版嘴唇偏移问题）。全程遵守红线：**零**复制或引入参考模型的任何贴图、像素或专有资产；本轮改动**未提交、未推送**。
+- 模型与许可登记（遵循 `AGENTS.md`）：
+  - 下载并校验本地人脸检测权重 `assets/models/face/face_detection_yunet_2023mar.onnx`（命令 `.venv-verify/bin/python scripts/download_models.py --model face`，退出码 **`0`**）；
+  - 来源：OpenCV Zoo（`opencv_zoo/models/face_detection_yunet`），版本 `2023mar`，许可：**Apache-2.0**（允许商用与再分发，遵循 NOTICE 声明），用途限制：仅用于本地 2D 人脸锚点定位，不上传任何画面；
+  - 体积与哈希：`232,589 B`（`227 KiB`），SHA256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`（与 `scripts/windows/hashes.json` 锁定值完全一致）；
+  - 仓库隔离：`assets/models/` 保持 `.gitignore` 忽略，`git status -s` 不追踪任何权重；CPU 实测单图检测 + 全链路分层耗时 `15.46–37.62s`（5 角色 `832×1248`）。
+- 主要改动（11 个修改文件 + 1 个新增测试文件，均未提交）：
+  1. **分层语义精度突破（`core/segment_engine/face_detect.py`、`core/segment_engine/self_split.py`）**：
+     - `face_detect.py`：两阶段 YuNet 检测（`0.40 → 0.22` 白底前景复检 + `_plausible_yunet_landmarks` 几何门控）；`detect_face_skin` 新增 `_exclude_warm_crown_hair`，纯 CV 无权重回退模式也能将蜜桃粉/浅金发冠与淡肤色分离。
+     - `self_split.py`：`_Geometry` 自适应学习每个角色的发冠原型 `hair_rgb` 与下半脸核心肤色 `skin_rgb`，新增 `matches_crown_hair`、`near_eye_anchor` 与收紧的 `in_central_mouth_zone`；`_assign_part` 修复瓷白肤色满足 `_is_light` 时整张脸被划入 `eyes_*` 的根因（`comp.light and not comp.skin and geo.near_eye_anchor(comp)`），并在色距更近发冠时覆盖误判肤色；`_carve_face_features` 加入 `cool_sclera` 冷白眼白证据、限定多连通域眼部抓取在 `socket_band` 内防止眉毛粘连、对动漫偏短人中将嘴部搜索中心上移 `0.06*gap` 并按 `0.46*(mouth_y - eye_y)` 设鼻尖上界与下巴下界保护，消除颈影误吞与淡微笑线漏检。
+  2. **60fps 商业 `physics3.json` 导出器升级（`live2d_builder/physics/config.py`、`live2d_builder/pipeline.py`）**：
+     - 扩展 `hair_side_L/R` 侧发识别词；新增 `_tapered_chain`（发根→发梢渐缩 `Radius`/`Delay`）与 `_layer_height_scale`（按实测图层像素高度自适应弹性参数）；
+     - 新增 `build_face_micro_physics`（左右眼高光/眼睑微物理、脸颊弹性、胸口微物理）、`build_controller_driven_physics`（`AngleX/Y/Z → ParamAngleX/Y/Z` 控制驱动链路）、`build_commercial_profile`（完整 60fps 无环物理配置）与 `validate_physics_dag`（Kahn 拓扑排序无环检验 + 输出唯一性 + `VertexIndex`/`Meta` 校验）；保留旧 `length/damping/stiffness/mass` 兼容路径（`Live2DBuilder` 保持 `controller_driven=False`）。
+  3. **商业 `Exp3` 与 60fps `Animation` 导出器 + `vtube.json` 接线（`live2d_builder/blendshapes/expressions.py`、`live2d_builder/motion/motion3.py`、`live2d_builder/exporter/vtube_json.py`、`live2d_builder/exporter/moc3_pipeline.py`、`core/segment_engine/standard_hierarchy.py`、`scripts/studio_segment_52.py`）**：
+     - `expressions.py`：新增 `EXPRESSION_MUTEX_GROUPS` 互斥分组、16 项原子可开关表情 `ATOMIC_EXPRESSION_SWITCHES`、`build_atomic_pack` 与 `export_commercial_pack`（写出 `Exp3/*.exp3.json` + `Exp3/manifest.json`，`FadeInTime=0.25`，绝对眼/腮红/泪光开关使用 `Overwrite` 并显式归零互斥特效，兼容原有 28 项 `STANDARD_EXPRESSIONS`）。
+     - `motion3.py`：新增 `AngleX/Y/Z` 控制驱动振幅、10.0s 循环 `tracking_lost`（脱捕）预设、三次 smoothstep 眨眼曲线、60fps `export_commercial_animation_pack`（`Animation/IDLE.motion3.json`、`TrackingLost.motion3.json` 等 10 个片段 + `manifest.json`，无科学计数法且不与物理输出参数冲突）与 `validate_motion3_document`。
+     - `vtube_json.py` / `moc3_pipeline.py` / `standard_hierarchy.py` / `studio_segment_52.py`：新增 16 项 VTube Studio 表情热键生成器 `build_vts_expression_hotkeys`、`tracking_lost_animation` 接线、`Motion3Builder(fps=60.0)` 升级，并由 `write_commercial_runtime_pack` 随单张立绘自动产出 `standard.physics3.json`、`Exp3/`、`Animation/` 与 `<stem>.vtube.json`。
+  4. **新增回归测试**：`live2d_builder/test_commercial_exporters.py`（4 项）、`core/segment_engine/test_standard_hierarchy.py`（+2 项瓷白肤色与蜜桃粉发色回归）。
+- 实测命令、退出码与产物验证（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（扫描 `35` 个 Rust 文件，0 违例，4/4 授权门禁通过）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`63 passed; 0 failed`**）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`258 passed`** in 14.55s）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 5 角色全链路实测（`scripts/studio_segment_52.py` → `validate_physics_dag` & `ModelValidator.validate_physics3` → `ModelValidator.validate_expressions` → `validate_motion3_document` → `pygmalion-studio --audit-25d` + `--psd` → `psd_tools` 回读），全部退出码 **`0`**，产物位于 `scratch/v4_precision_breakthrough/` 与 `scratch/audit_25d_v5_precision/v4_metrics.json`，视觉对比接触表已回读 `v4_precision_contact_sheet.png`：
+    - `demo_catgirl`：`yunet`，`40L/18G`，`face=16,497 px`，`eyewhite=343/444 px`，`mouth=20 px (x=[0.504,0.514], y=[0.204,0.207])`，`hair_front=17,848 px + side=2,000/1,653 px`，`phys=15g/47v @60fps`，`Exp3=16`，`Anim=10 @60fps`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=6.72`（层合成 MAE `1.41`），`PSD=4,692 KB` 回读通过；v3 `+28°` 颈侧小暗三角已消除。
+    - `male_jacket`：`yunet`，`41L/20G`，`face=9,819 px`，`eyewhite=241/419 px`，`lip=80/2 px (x=[0.492,0.499])`，`hair_front=10,088 px`，`phys=15g/46v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=5.89`（层合成 `1.13`），`PSD=4,760 KB` 回读通过。
+    - `gothic_collar`：`yunet`，`46L/22G`，**`face 1,103 → 12,543 px`**，**`eyewhite 6,708 脸颊误吞 → 177/151 px`**，`lip=122/369 px`，`hair_front=14,365 px + side_L=534 px`，`phys=15g/46v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=7.76`（层合成 `1.10`），`PSD=5,404 KB` 回读通过。
+    - `chibi_q`：`skin_heuristic`，`43L/21G`，**`hair_front 0 → 51,183 px`**，**`eyewhite 发夹误判 → 2,891/2,408 px` 对称绿眼**，**`mouth 6,773 脸颊误吞 → 27 px` 居中微笑 (`x=[0.506,0.522]`)**，`phys=15g/47v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=7.73`（层合成 `1.52`），`PSD=5,369 KB` 回读通过。
+    - `fantasy_asym`：`yunet`，`38L/19G`，**`face 3,493 → 16,162 px`**，**`eyewhite 7.3k/3.4k 误吞 → 1,049/727 px`**，`mouth=160 px (x=[0.470,0.508])`，`hair_front_left=4,566 px + hair_front_right=5,762 px`（合计 `10,328 px` 银发刘海），`phys=14g/42v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=11.07`（层合成 `1.11`），`PSD=4,922 KB` 回读通过。
+- 证据等级与诚实缺口：
+  - **A**（商业导出器与离线闭环）：60fps 无环 `physics3.json`（含 `Controller → Physics → Driven`、渐缩链、五官微物理与 DAG 校验）、16 项互斥 `Exp3/*.exp3.json` + VTS 热键映射、60fps `Animation/*.motion3.json`（含 10s `TrackingLost` 与 smoothstep 眨眼）、258/258 Python 单测、63/63 Rust 单测、210 帧零翻转三角与 5/5 PSD 双向回读。
+  - **B**（v4 多角色语义分层大幅突破）：5/5 角色实现双眼对称分离、嘴部居中检出、前发/侧发分离与瓷白肤色/蜜桃粉发色修复，已通过 `v4_precision_contact_sheet.png` 逐格视觉验收；待补充真实外部画师立绘（非生成测试图）的更大规模留出评测。
+  - **C**（诚实记录的残余 CPU 启发式细节与待宿主验证项）：① `gothic_collar` 淡闭嘴线极弱，`lip_lower` 仍触及下巴描线；② `chibi_q` 两侧双马尾最亮高光丝色值接近颊肤色，少量高光丝仍留在 `face` 层；③ `fantasy_asym` 右肩金色肩甲局部近似肤色并入 `face`、嘴缘略触下巴线；④ 生成的 `standard.physics3.json`、`Exp3/`、`Animation/`、`.vtube.json` 与 RLE PSD 尚未在 Windows 真机 Cubism 5.3 / VTube Studio 宿主中实机加载验证（本环境为 Linux 无头容器）。
+
 ## 2026-12-27 · 商业 Live2D 标准层级结构分层升级（净室 Schema v3，分支 `feat/a-grade-core-breakthrough`）
 
 - 触发需求：对齐用户提供的商业 Live2D/VTube Studio 模型公开 JSON 层级规范（仅学习公开目录树/分组/命名约定，**零**复制或引入任何参考贴图、水印、资产）。

@@ -100,3 +100,61 @@ def test_builds_21_group_cdi3_and_hierarchical_paths():
     assert paths["face_shadow"] == "头/脸/阴影"
     assert paths["neck_shadow"] == "身体/脖子/阴影"
     assert paths["eyewhite_left"] == "头/五官/左眼"
+
+
+def test_porcelain_pale_skin_is_not_stolen_as_eyes():
+    from PIL import Image
+    from core.segment_engine.self_split import SelfSplitSegmenter
+
+    w, h = 240, 360
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    # Dark gothic hair crown
+    arr[24:90, 60:180] = (72, 64, 92, 255)
+    # Very pale porcelain face skin (min=222>178, spread=32<34 -> previously triggered _is_light!)
+    arr[90:175, 76:164] = (254, 236, 222, 255)
+    # Small dark eyes inside face
+    arr[118:130, 92:108] = (45, 38, 60, 255)
+    arr[118:130, 132:148] = (45, 38, 60, 255)
+    # Collar / dark dress
+    arr[175:330, 64:176] = (42, 40, 56, 255)
+    for y in (90, 175):
+        arr[y:y + 2, 64:176] = (15, 15, 20, 255)
+
+    parts, _ = SelfSplitSegmenter().segment_detailed(Image.fromarray(arr, "RGBA"))
+    assert "face" in parts and int(parts["face"].sum()) >= 4000
+    for k in ("eyes_left", "eyes_right"):
+        if k in parts:
+            assert int(parts[k].sum()) < 800, f"{k} swallowed porcelain skin: {int(parts[k].sum())}"
+
+
+def test_peach_pink_crown_hair_separates_from_face_without_yunet(monkeypatch):
+    from PIL import Image
+    from core.segment_engine import face_detect
+    from core.segment_engine.self_split import SelfSplitSegmenter
+
+    # Force pure-CV fallback (no YuNet weights)
+    monkeypatch.setattr(face_detect, "find_yunet_model", lambda *a, **k: None)
+
+    w, h = 240, 360
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    # Peach-pink anime hair ([251, 209, 195] triggers skin_mask!)
+    arr[20:105, 45:195] = (251, 209, 195, 255)
+    # Creamy pale face skin below bangs ([255, 240, 225])
+    arr[105:195, 72:168] = (255, 240, 225, 255)
+    # Green chibi eyes
+    arr[132:154, 86:108] = (60, 165, 110, 255)
+    arr[132:154, 132:154] = (60, 165, 110, 255)
+    # Mint sweater
+    arr[195:330, 65:175] = (180, 225, 210, 255)
+    for y in (105, 195):
+        arr[y:y + 2, 50:190] = (90, 70, 70, 255)
+
+    parts, _ = SelfSplitSegmenter().segment_detailed(Image.fromarray(arr, "RGBA"))
+    hair_px = int(parts.get("hair_front", np.zeros((1, 1), dtype=bool)).sum()) + int(
+        parts.get("hair_back", np.zeros((1, 1), dtype=bool)).sum()
+    )
+    assert hair_px >= 6000, f"peach-pink crown hair was not classified as hair ({hair_px} px)"
+    assert "face" in parts and int(parts["face"].sum()) >= 3500
+    # Face must stay below the peach crown band
+    ys_face = np.nonzero(parts["face"])[0]
+    assert int(ys_face.min()) >= 95, f"face merged upward into peach crown (y_min={int(ys_face.min())})"

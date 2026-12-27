@@ -35,6 +35,7 @@ from core.segment_engine.standard_hierarchy import (
     extract_standard_sublayers,
     sanitize_eye_midline,
     sanitize_mouth_bounds,
+    write_commercial_runtime_pack,
     write_standard_metadata,
 )
 from core.utils.image_utils import cutout_by_silhouette
@@ -293,12 +294,18 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     sorted_names = ordered_names
     layers_entries: List[Dict] = []
     hidden_parts: List[str] = []
+    layer_heights: Dict[str, float] = {}
     for name in sorted_names:
         file_path = png_map[name]
         with Image.open(file_path) as layer_im:
             if layer_im.size != (width, height):
                 fixed = layer_im.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
                 fixed.save(file_path)
+                bbox = fixed.getbbox()
+            else:
+                bbox = layer_im.convert("RGBA").getbbox()
+        if bbox is not None:
+            layer_heights[name] = float(max(1, bbox[3] - bbox[1]))
         meta = composed.get(name, {}) if isinstance(composed, dict) else {}
         default_vis = name.lower() not in DEFAULT_HIDDEN_LAYERS
         visible = bool(meta.get("visible", default_vis)) if default_vis else False
@@ -318,6 +325,12 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     spill_trimmed_px, trimmed_by_layer = _trim_visible_spill(img, output_dir, layers_entries)
     hierarchy, cdi3 = build_standard_hierarchy_and_cdi3(layers_entries)
     hierarchy_path, cdi3_path = write_standard_metadata(output_dir, hierarchy, cdi3)
+    runtime_pack = write_commercial_runtime_pack(
+        output_dir,
+        layers_entries,
+        layer_heights=layer_heights,
+        character_name=image_path.stem or "character",
+    )
 
     manifest = {
         "model": "self_split_52",
@@ -343,13 +356,16 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     write_character_graph(graph_path, graph)
 
     elapsed = round(time.monotonic() - t0, 3)
+    face_source = str((segmenter.last_report or {}).get("face_source", "unknown"))
     summary = {
         "input": str(image_path),
         "original_size": [orig_w, orig_h],
         "canvas": [width, height],
+        "face_source": face_source,
         "layer_count": len(layers_entries),
         "group_count": hierarchy["group_count"],
         "parameter_group_count": len(cdi3["ParameterGroups"]),
+        "parameter_count": len(cdi3["Parameters"]),
         "hidden_part_count": len(hidden_parts),
         "hidden_parts": hidden_parts,
         "bg_pockets_removed_px": bg_pockets_removed,
@@ -362,6 +378,7 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         "hierarchy_json": str(hierarchy_path),
         "cdi3_json": str(cdi3_path),
         "character_graph_json": str(graph_path),
+        "commercial_pack": runtime_pack,
         "elapsed_sec": elapsed,
         "engine": "self_split_52",
     }

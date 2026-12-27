@@ -81,17 +81,34 @@ STANDARD_CORE_PARAMETERS: List[Tuple[str, str, str]] = [
     ("ParamE", "ParamGroup_VB", "口型 E"),
     ("ParamO", "ParamGroup_VB", "口型 O"),
     ("ParamCheek", "ParamGroup_Switches", "脸红"),
+    ("ParamTears", "ParamGroup_Switches", "眼泪"),
+    ("ParamEyePhysL", "ParamGroup_FacePhysics", "左眼高光果冻"),
+    ("ParamEyePhysR", "ParamGroup_FacePhysics", "右眼高光果冻"),
+    ("ParamCheekBounce", "ParamGroup_FacePhysics", "脸颊微弹"),
+    ("ParamChestSway", "ParamGroup_Chest", "胸腔/衣领微晃"),
+    ("ParamBodySway", "ParamGroup_BodyAxis", "身体弹跳"),
+    ("ParamShoulderL", "ParamGroup_BodyAxis", "左肩 呼吸"),
+    ("ParamShoulderR", "ParamGroup_BodyAxis", "右肩 呼吸"),
+    ("ParamHairSwing", "ParamGroup_HairFront", "前发摇摆"),
     ("ParamHairFrontX", "ParamGroup_HairFront", "前发摆动 X"),
     ("ParamHairFrontY", "ParamGroup_HairFront", "前发摆动 Y"),
+    ("ParamHairSwingSideL", "ParamGroup_HairSide", "左侧发摇摆"),
+    ("ParamHairSwingSideR", "ParamGroup_HairSide", "右侧发摇摆"),
     ("ParamHairSideLX", "ParamGroup_HairSide", "左侧发 X"),
     ("ParamHairSideRX", "ParamGroup_HairSide", "右侧发 X"),
+    ("ParamHairSwingBack", "ParamGroup_HairBack", "后发摇摆"),
     ("ParamHairBackX", "ParamGroup_HairBack", "后发摆动 X"),
     ("ParamHairBackY", "ParamGroup_HairBack", "后发摆动 Y"),
     ("ParamArmLA", "ParamGroup_Arms", "左臂 摆动"),
     ("ParamArmRA", "ParamGroup_Arms", "右臂 摆动"),
+    ("ParamSkirtSwing", "ParamGroup_Skirt", "裙摆 摇摆"),
+    ("ParamSkirtHemSwing", "ParamGroup_Skirt", "裙下摆 摇摆"),
     ("ParamSkirtX", "ParamGroup_Skirt", "裙摆 X"),
+    ("ParamAccessorySwing", "ParamGroup_HeadAcc", "头饰 摇摆"),
+    ("ParamEarSwing", "ParamGroup_Ears", "兽耳 摇摆"),
     ("ParamEarL", "ParamGroup_Ears", "左耳 物理"),
     ("ParamEarR", "ParamGroup_Ears", "右耳 物理"),
+    ("ParamTailSwing", "ParamGroup_Tail", "尾巴 摇摆"),
     ("ParamTailX", "ParamGroup_Tail", "尾巴 X"),
 ]
 
@@ -415,3 +432,108 @@ def write_standard_metadata(output_dir: Path, hierarchy: Dict, cdi3: Dict) -> Tu
     h_path.write_text(json.dumps(hierarchy, ensure_ascii=False, indent=2), encoding="utf-8")
     c_path.write_text(json.dumps(cdi3, ensure_ascii=False, indent=2), encoding="utf-8")
     return h_path, c_path
+
+
+def write_commercial_runtime_pack(
+    output_dir: Path,
+    layer_entries: List[Dict],
+    layer_heights: Optional[Dict[str, float]] = None,
+    character_name: str = "character",
+) -> Dict:
+    """Emit commercial 60fps physics3, atomic Exp3 switches, 60fps Animation clips & vtube.json."""
+    from live2d_builder.blendshapes.expressions import ExpressionBuilder
+    from live2d_builder.exporter.vtube_json import build_vts_expression_hotkeys, write_vtube_json
+    from live2d_builder.motion.motion3 import Motion3Builder
+    from live2d_builder.physics.config import PhysicsBuilder, validate_physics_dag
+
+    layer_names = [str(e.get("name", "")) for e in layer_entries if e.get("name")]
+
+    # 1. 60fps Commercial Physics3 (Controller -> Physics -> Driven + Tapered Hair/Cloth + Micro-Physics)
+    phys_builder = PhysicsBuilder(fps=60)
+    physics_doc = phys_builder.build_commercial_profile(
+        layer_names,
+        layer_heights=layer_heights,
+        controller_driven=True,
+    )
+    dag_ok, dag_errors = validate_physics_dag(physics_doc)
+    if not dag_ok:
+        raise ValueError(f"Generated commercial physics3 DAG invalid: {dag_errors}")
+    physics_path = output_dir / "standard.physics3.json"
+    physics_path.write_text(json.dumps(physics_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 2. Atomic mutually-exclusive Exp3 switch pack
+    exp_manifest = ExpressionBuilder().export_commercial_pack(str(output_dir))
+
+    # 3. 60fps Animation pack (driving controller inputs, excluding physics output parameters)
+    physics_outputs = {
+        str((o.get("Destination") or {}).get("Id", ""))
+        for s in physics_doc.get("PhysicsSettings") or []
+        for o in s.get("Output") or []
+    }
+    candidate_drivable: Dict[str, List[float]] = {
+        "AngleX": [-30.0, 0.0, 30.0],
+        "AngleY": [-30.0, 0.0, 30.0],
+        "AngleZ": [-30.0, 0.0, 30.0],
+        "ParamAngleX": [-30.0, 0.0, 30.0],
+        "ParamAngleY": [-30.0, 0.0, 30.0],
+        "ParamAngleZ": [-30.0, 0.0, 30.0],
+        "ParamBodyAngleX": [-15.0, 0.0, 15.0],
+        "ParamBodyAngleY": [-15.0, 0.0, 15.0],
+        "ParamBodyAngleZ": [-20.0, 0.0, 20.0],
+        "ParamBreath": [0.0, 0.5, 1.0],
+        "ParamEyeLOpen": [0.0, 1.0],
+        "ParamEyeROpen": [0.0, 1.0],
+        "ParamEyeBallX": [-1.0, 0.0, 1.0],
+        "ParamEyeBallY": [-1.0, 0.0, 1.0],
+        "ParamBrowLY": [-1.0, 0.0, 1.0],
+        "ParamBrowRY": [-1.0, 0.0, 1.0],
+        "ParamMouthForm": [-1.0, 0.0, 1.0],
+        "ParamMouthOpenY": [0.0, 1.0],
+        "ParamCheek": [0.0, 1.0],
+    }
+    if any("arm" in n.lower() for n in layer_names):
+        candidate_drivable.update({
+            "ParamArmLA": [-160.0, 0.0, 160.0],
+            "ParamArmRA": [-160.0, 0.0, 160.0],
+            "ParamArmLB": [-135.0, 0.0, 135.0],
+            "ParamArmRB": [-135.0, 0.0, 135.0],
+        })
+    if any(k in n.lower() for n in layer_names for k in ("leg", "thigh", "calf")):
+        candidate_drivable.update({
+            "ParamLegLA": [-90.0, 0.0, 90.0],
+            "ParamLegRA": [-90.0, 0.0, 90.0],
+            "ParamLegLB": [-120.0, 0.0, 120.0],
+            "ParamLegRB": [-120.0, 0.0, 120.0],
+        })
+
+    drivable = {k: v for k, v in candidate_drivable.items() if k not in physics_outputs}
+    defaults = {k: (1.0 if k in ("ParamEyeLOpen", "ParamEyeROpen") else (0.5 if k == "ParamBreath" else 0.0)) for k in drivable}
+    anim_manifest = Motion3Builder(fps=60.0).export_commercial_animation_pack(
+        str(output_dir),
+        drivable=drivable,
+        defaults=defaults,
+    )
+
+    # 4. VTube Studio configuration linking IDLE, TrackingLost, 60fps physics & Exp3 hotkeys
+    hotkeys = build_vts_expression_hotkeys(exp_manifest)
+    vtube_path = write_vtube_json(
+        str(output_dir),
+        character_name=character_name or "character",
+        idle_animation=anim_manifest.get("idle_file", ""),
+        tracking_lost_animation=anim_manifest.get("tracking_lost_file", ""),
+        hotkeys=hotkeys,
+    )
+
+    return {
+        "physics3_json": str(physics_path),
+        "physics_settings": int(physics_doc["Meta"]["PhysicsSettingCount"]),
+        "physics_vertices": int(physics_doc["Meta"]["VertexCount"]),
+        "physics_fps": int(physics_doc["Meta"]["Fps"]),
+        "exp3_dir": str(output_dir / "Exp3"),
+        "exp3_count": int(exp_manifest["count"]),
+        "animation_dir": str(output_dir / "Animation"),
+        "animation_clip_count": int(anim_manifest["clip_count"]),
+        "animation_fps": float(anim_manifest["fps"]),
+        "vtube_json": str(vtube_path),
+        "vtube_hotkey_count": len(hotkeys),
+    }

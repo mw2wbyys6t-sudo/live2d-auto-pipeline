@@ -46,6 +46,9 @@ SOURCE_NONE = "none"
 #: 兜底，眼睛锚点落到额头顶。低阈值带来的误检由「取最大框」与后续的
 #: 眼带/皮肤约束过滤。
 _SCORE_THRESHOLD = 0.40
+#: 二阶段宽松阈值：Q 版/大眼二次元角色在 YuNet 上得分常落在 0.25~0.38；仅在一阶段
+#: 漏检时启用，且必须通过宽高比、双眼水平对称与嘴位于眼下等几何校验才接受。
+_CHIBI_SCORE_THRESHOLD = 0.22
 
 #: YuNet 框的可信度校验（相对前景）：脸高低于角色高度的这个比例，或框内前景
 #: 覆盖率低于该值，就认为把背景纹理当成了脸，退回肤色启发式。
@@ -269,8 +272,36 @@ def plan_detect_size(width: int, height: int) -> Tuple[int, int, float, float]:
     return detect_w, detect_h, width / float(detect_w), height / float(detect_h)
 
 
+def _plausible_yunet_landmarks(face: np.ndarray) -> bool:
+    """几何合理性校验（用于宽松二阶段阈值，防背景/服饰纹理误报成脸）。"""
+    x, y, w, h = (float(v) for v in face[:4])
+    if w <= 1.0 or h <= 1.0:
+        return False
+    aspect = w / h
+    if not (0.52 <= aspect <= 1.68):
+        return False
+    re_x, re_y = float(face[4]), float(face[5])
+    le_x, le_y = float(face[6]), float(face[7])
+    rm_y, lm_y = float(face[11]), float(face[13])
+    eye_dx = abs(le_x - re_x)
+    eye_dy = abs(le_y - re_y)
+    eye_mid_y = 0.5 * (re_y + le_y)
+    mouth_mid_y = 0.5 * (rm_y + lm_y)
+    if not (0.18 * w <= eye_dx <= 0.78 * w):
+        return False
+    if eye_dy > 0.22 * h:
+        return False
+    if not (0.16 * h <= (eye_mid_y - y) <= 0.68 * h):
+        return False
+    if mouth_mid_y <= eye_mid_y + 0.12 * h:
+        return False
+    return True
+
+
 def detect_face_yunet(
-    rgb: np.ndarray, model_path: Optional[Path] = None
+    rgb: np.ndarray,
+    model_path: Optional[Path] = None,
+    fg: Optional[np.ndarray] = None,
 ) -> Optional[FaceAnchors]:
     """用 YuNet 检测脸，返回带 5 点关键点的 :class:`FaceAnchors`；失败返回 ``None``。
 
@@ -297,16 +328,41 @@ def detect_face_yunet(
     # 检测出的框与关键点再按比例还原到原画布坐标。
     detect_w, detect_h, scale_x, scale_y = plan_detect_size(width, height)
     detect_rgb = rgb
+    detect_fg = fg
     if detect_w != width or detect_h != height:
         detect_rgb = cv2.resize(rgb, (detect_w, detect_h), interpolation=cv2.INTER_AREA)
+        if fg is not None:
+            detect_fg = cv2.resize(
+                np.asarray(fg, dtype=np.uint8),
+                (detect_w, detect_h),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
 
-    try:
+    def _run_detect(img_rgb: np.ndarray, threshold: float):
         detector = cv2.FaceDetectorYN.create(
-            model_file, "", (detect_rgb.shape[1], detect_rgb.shape[0]),
-            _SCORE_THRESHOLD, _NMS_THRESHOLD, _TOP_K,
+            model_file, "", (img_rgb.shape[1], img_rgb.shape[0]),
+            threshold, _NMS_THRESHOLD, _TOP_K,
         )
-        bgr = np.ascontiguousarray(detect_rgb[:, :, ::-1])
-        _, faces = detector.detect(bgr)
+        bgr = np.ascontiguousarray(img_rgb[:, :, ::-1])
+        _, det_faces = detector.detect(bgr)
+        return det_faces
+
+    relaxed_used = False
+    try:
+        faces = _run_detect(detect_rgb, _SCORE_THRESHOLD)
+        if faces is None or len(faces) == 0:
+            # Stage 2: composite foreground onto neutral white so black alpha padding
+            # does not distort silhouette edges, and allow stylized/chibi anime scores
+            # gated by strict landmark geometry checks.
+            probe_rgb = detect_rgb
+            if detect_fg is not None and np.any(detect_fg):
+                probe_rgb = np.where(
+                    np.asarray(detect_fg, dtype=bool)[:, :, None],
+                    detect_rgb,
+                    np.uint8(250),
+                )
+            faces = _run_detect(probe_rgb, _CHIBI_SCORE_THRESHOLD)
+            relaxed_used = True
     except Exception:
         return None
 
@@ -318,6 +374,8 @@ def detect_face_yunet(
     for face in faces:
         x, y, w, h = (float(v) for v in face[:4])
         if w <= 1 or h <= 1:
+            continue
+        if relaxed_used and not _plausible_yunet_landmarks(face):
             continue
         area = w * h
         if area > best_area:
@@ -448,6 +506,33 @@ def _skin_face_component(skin: np.ndarray) -> Optional[np.ndarray]:
     return _largest_component(candidates) if candidates.any() else None
 
 
+def _exclude_warm_crown_hair(rgb: np.ndarray, skin: np.ndarray, fg: Optional[np.ndarray]) -> np.ndarray:
+    """当角色发色偏蜜桃粉/浅金/浅米色落入 skin_mask 时，剔除与头顶发色一致的区域。"""
+    if fg is None or not np.any(fg):
+        return skin
+    fg_b = np.asarray(fg, dtype=bool)
+    ys = np.nonzero(fg_b.any(axis=1))[0]
+    if ys.size == 0:
+        return skin
+    fg_top, fg_bot = int(ys.min()), int(ys.max())
+    fg_h = fg_bot - fg_top + 1
+    if fg_h < 60:
+        return skin
+    crown_end = fg_top + max(6, int(round(fg_h * 0.09)))
+    crown_fg = fg_b[fg_top:crown_end, :]
+    crown_skin = skin[fg_top:crown_end, :]
+    if int(crown_fg.sum()) < 40:
+        return skin
+    if float(crown_skin.sum()) / float(crown_fg.sum()) < 0.35:
+        return skin
+    crown_rgb = np.median(rgb[fg_top:crown_end, :][crown_skin].astype(np.float32), axis=0)
+    dist_crown = np.sqrt(((rgb.astype(np.float32) - crown_rgb) ** 2).sum(axis=2))
+    filtered = skin & (dist_crown >= 22.0)
+    if int(filtered.sum()) >= 120:
+        return filtered
+    return skin
+
+
 def detect_face_skin(
     rgb: np.ndarray, fg: Optional[np.ndarray] = None
 ) -> Optional[FaceAnchors]:
@@ -463,6 +548,7 @@ def detect_face_skin(
             skin = skin_mask(rgb)
     if not skin.any():
         return None
+    skin = _exclude_warm_crown_hair(rgb, skin, fg)
 
     height, width = skin.shape
     component = _skin_face_component(skin)
@@ -493,7 +579,7 @@ def detect_face(
     估计）。调用方应读取 ``anchors.source`` 获知定位方式并如实记录。
     """
     model = find_yunet_model(model_dirs)
-    anchors = detect_face_yunet(rgb, model)
+    anchors = detect_face_yunet(rgb, model, fg=fg)
     if anchors is not None and _plausible_against_fg(anchors, fg):
         return anchors
     return detect_face_skin(rgb, fg)
