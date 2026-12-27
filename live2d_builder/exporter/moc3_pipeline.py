@@ -1054,7 +1054,9 @@ def _mouth_deform(points, rect, mesh_rect, values, options):
     top = float(mesh_rect[1])
     height = max(1e-6, float(mesh_rect[3]) - top)
     scale_x = 1.0 + MOUTH_SIZE_SCALE * values.get("size", 0.0)
-    bow = -MOUTH_FORM_BOW * height * values.get("form", 0.0)
+    # Bound the corners by the visible lip span, including for tiny crops
+    # where mesh margins are taller than the original ink stroke.
+    bow = -min(MOUTH_FORM_BOW * height, .24 * half_w) * values.get("form", 0.0)
     stretch = 1.0 + MOUTH_OPEN_STRETCH * max(0.0, values.get("open", 0.0))
     out = []
     for x, y in points:
@@ -1302,7 +1304,19 @@ def _mouth_cavity_deform(points, rect, mesh_rect, values, options):
             scale_y = 0.18 + 0.82 * ((openness - 0.08) / 0.92)
     else:
         scale_y = 1.0 + MOUTH_CAVITY_STRETCH * openness
-    return [(x, top + (y - top) * scale_y) for x, y in points]
+    opened = [(x, top + (y - top) * scale_y) for x, y in points]
+    if options.get("lip_rect") and openness > 0:
+        # Apply lip width and curvature in the lip coordinate system, but
+        # keep the independent opening height and the hidden rest grid.
+        lip = options["lip_rect"]
+        cx = (mesh_rect[0] + mesh_rect[2]) * .5
+        lip_cx = (lip[0] + lip[2]) * .5
+        ratio = (lip[2] - lip[0]) / max(1e-6, mesh_rect[2] - mesh_rect[0])
+        width = min(1., max(.7, ratio))
+        aligned = [(lip_cx + (x - cx) * width, y) for x, y in opened]
+        return _mouth_deform(aligned, rect, lip,
+                             {**values, "open": 0.0}, options)
+    return opened
 
 
 def _apply_head(points, values, options):
@@ -1566,7 +1580,7 @@ def _opacity_keyforms(name: str,
     ``OPACITY_KEYFORM_LAYERS`` 的说明）。
 
     对于闭合微笑线合成的 ``mouth_cavity``（``layer_opacity["mouth_cavity"] <= 0.01``），
-    按 ``ParamMouthOpenY = (0.0, 0.12, 1.0)`` 生成 ``(0.0, 1.0, 1.0)`` 淡入键形：
+    在开合达到 0.08、口腔从静止参考框收拢后才淡入，避免微张嘴时闪出整排牙齿。
     静止时完全隐去不破坏原画，张嘴刚开始就清晰显露腔体/牙齿/舌头。
     """
     norm_name = _norm(name)
@@ -1574,8 +1588,8 @@ def _opacity_keyforms(name: str,
         param = params_by_id.get("ParamMouthOpenY")
         if param is None:
             return None
-        keys = (0.0, 0.12, 1.0)
-        opacities = (0.0, 1.0, 1.0)
+        keys = (0.0, 0.08, 0.16, 1.0)
+        opacities = (0.0, 0.0, 1.0, 1.0)
         shapes = tuple(
             KeyformShape(float(idx), vertices, opacity=op)
             for idx, op in enumerate(opacities)
@@ -1747,6 +1761,11 @@ def _profile_grids(profile: str,
     axes 是 ``((参数 id, 键值元组), ...)``，grids 按**第一个轴步长为 1** 展平排列。
     """
     roles, deform = DEFORMER_PROFILES[profile]
+    if profile == "mouth_cavity" and options.get("lip_rect"):
+        for role, pid in (("form", "ParamMouthForm"), ("size", "ParamMouthSize")):
+            if pid in parameters_by_id:
+                roles = (*roles, role)
+                param_ids = (*param_ids, pid)
     if profile == "eye" and options.get("eye_side") and "ParamAngleX" in parameters_by_id:
         roles = (*roles, "yaw")
         param_ids = (*param_ids, "ParamAngleX")
@@ -1758,7 +1777,7 @@ def _profile_grids(profile: str,
     axes_list = []
     for pid, p in zip(param_ids, params):
         keys = list(_key_times(p))
-        if (profile == "mouth_cavity"
+        if (profile == "mouth_cavity" and pid == "ParamMouthOpenY"
                 and float(options.get("rest_opacity", 1.0)) <= 0.01
                 and 0.0 in keys and 1.0 in keys and 0.08 not in keys):
             keys = sorted(set(keys + [0.08]))
@@ -2117,6 +2136,12 @@ def build_deformers(specs: List[MeshSpec],
                         1.0,
                     )
                 options["rest_opacity"] = float(cav_op)
+                lips = members_by_name.get("MouthOpen")
+                if (float(cav_op) <= .01 and lips and name == "MouthCavity"
+                        and parents.get(name) == parents.get("MouthOpen")
+                        and tuple(param_ids) == ("ParamMouthOpenY",)):
+                    options["lip_rect"] = _rest_rect(lips)
+                    n_cols = max(n_cols, 3)
             missing_elbow_pivot = False
             if profile in BODY_LEAN_PROFILES and body_rect is not None:
                 options["body_rect"] = body_rect

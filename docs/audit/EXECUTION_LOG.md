@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 合成口腔与嘴角联动
+
+Linux Xvfb / Cubism Core，复用 crease3/layers。python -B ../studio-check/lip-build.py lip2 退出 0，候选 ZIP 通过 unzip -t。工作区 studio-check/lip-test.py 用 680×1020 回放 18 组开合、口型、宽度和侧转组合。crease3/mouth-compare.png 对照原始 rig 和 lip2-rig，开合 0.04 时 110×90 面部区域对闭口帧的变化从 200 降至 23 像素，未见提前闪现的牙齿。合成口腔由单轴 3 格变为三轴 27 格。lip2-validation/actions/rest.png 与原静止帧 SHA256 一致。参数扫描 52 项中 47 项可见，口型参数正极值响应从 47 降至 33 像素，仍需检查表情辨识度。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，427 passed、4 subtests，见 lip-tests.log、lip2.log、lip2-native.log。
+
 ## 弯肘重复描线与图集透明度
 
 Linux / Xvfb，ISNet CPU，docs/assets/demo_input.png。私有工作区 studio-check/arm-trial.py 对副本分层替换，短描线随前臂纹理变化。python -B ../studio-check/production.py crease3 使用局部均匀区域候选，保留原有角度与连通性检查。对比 elbow 和 crease3，两侧切分行从 363 改为 370、372。两层共同不透明、半径为接触宽度 41% 的区域中，与各通道中位数最大偏差超过 45 的像素从 8、7 降至 0、0。这是局部观测，不代表全画面无暗线。crease3-check.log 记录 43 PNG 校验、41 个 PSD 像素层回读、±120 度 25 档前臂掩码关节核心覆盖率均为 100%。合成预览 SHA256 一致。独立修正无边距图集重复乘 alpha，通过 0、2 像素边距测试。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，422 passed、4 subtests，见 crease3-tests.log。全流程退出 0，候选 ZIP 通过 unzip -t。crease3-compare.png 对照 Core 第 9、18 帧，重复描线减少，肘内轮廓仍可见，移动切分后手臂轨迹略变。32 项待复核，真人重定向与桌宠未运行。
