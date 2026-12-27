@@ -1,5 +1,15 @@
 # 审计执行日志
 
+## 2026-12-27 · 主线 271673b 后的生产回归
+
+- Linux x86_64、Python 3.12、OpenCV 5.1、pygame 2.6.1、隔离 live2d-py 0.8.1、Xvfb。使用独立 LIVE2D_DATA_DIR。以 docs/assets/demo_input.png（600×900）为输入，按队列契约逐阶段运行 python -B -m core.production.pipeline <阶段请求.json>。五阶段退出 0。分析、分层、绑定、验证、候选打包各耗时 0.25、7.71、12.76、41.01、1.19 秒。任务输出 verified/ 下各 stage-result.json 可核对哈希和耗时。
+- P0。旧版启动 PetRunner 在 set_mode 前 convert_alpha，36 张导出 PNG 读入 0 张并回退占位。改为先读图后转换、优先读取 layers/、排除图集、缺图报错、区分屏幕与窗口坐标、按局部透明边界缩放眼口。python -m core.cli pet --layers-dir <rig> 可指定产物。直接运行 PetRunner 加载 36 层，X11 600×900 实测 127 帧、10 种像素结果，退出 0。
+- P0。motion 探针复现加载时退出 139，调整 SDK 导入顺序后运行通过。长 JSON 末尾与 Native 日志相连使解析失败，改为整行写入并刷新，复测待机和物理均成功。混合所有阶段到同一 Python 进程曾在原生验证崩溃，正式回归采用每阶段独立进程。未验证混合进程稳定性。
+- P0。应用源码目录过去允许任意 ZIP、环境文件和未知配置进入清单。收紧资源类型及路径并拒绝源链接。copy_app_tree + audit_release(require_models=False) 检查 191 个应用文件通过。完整安装包待验。
+- P3。原质量报告可将缺失统计误判为通过。build_meta.json 新增逐层 mesh_quality，生产门禁按清单比对网格集合、拓扑、覆盖和权重，缺失测量阻断。旧产物缺少该证据时需重建绑定。最终 validation/quality-report.json 仍为 blocked，唯一失败检查为 required_parts。30 段 WebM 经帧数回读，头部九宫格仍有明显标注线残留及转头空间感不足。
+- P1。python tools/probe_dead_parameters.py --model <model3.json> --runtime-scan <新私有目录> 退出 0。读取 Core 的 41 部件、41 Drawable、52 参数，冻结时钟逐参数渲染 260 帧并写入 runtime.json 和 52 张响应图。四个左右前发及侧发参数、耳摆、尾摆未出现像素变化。仅测项目自产样例。两次构建 MOC3 的 SHA-256 均为 e1636c8a644251b8ddda3ea387e609ea97d1f7587caf8003ec719fe7366b283f。
+- python -B -m pytest -q -p no:cacheprovider 退出 0，364 passed、4 subtests。实测产物在任务工作区 studio-check/verified、studio-check/scan、studio-check/pet.png。参考素材和本地报告留在仓库外。
+
 ## 2026-12-23 · 5 模式统一工作台布局落地（对齐效果图与 6 项产品决策，分支 `feat/native-studio-polish`）
 
 - 用户决策落地：

@@ -53,7 +53,13 @@ FORBIDDEN_DIRS = {
     "checkpoints", "experiments", "annotations", "logs", "output", "outputs",
     "node_modules", "tests",
 }
-OWN_TEXT = {".py", ".json", ".yaml", ".yml", ".toml", ".txt"}
+APP_RESOURCES = {
+    "core/segment_engine/sd15_manifest.json",
+    "prompts/image_generation.md", "prompts/naming.md", "prompts/physics.md",
+    "prompts/qa.md", "prompts/rigging.md", "prompts/split.md",
+    "templates/cubism_params.md", "templates/export_rules.md", "templates/psd_structure.md",
+}
+OWN_TEXT = {".md",".py", ".json", ".yaml", ".yml", ".toml", ".txt"}
 ABSOLUTE_DEVELOPER_PATH = re.compile(r"(?i)(?:[c-z]:[\\/](?:users|codex1)[\\/]|/Users/|/home/)")
 SECRET = re.compile(r"(?:sk-[A-Za-z0-9_-]{24,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
 
@@ -104,7 +110,9 @@ def audit_release(root: Path, *, model_hashes: dict[str, str] | None = None,
                 errors.append(f"unapproved application resource: {name}")
             elif any(p.lower() in FORBIDDEN_DIRS for p in app) or path.name.startswith("test_"):
                 errors.append(f"development resource: {name}")
-            elif path.suffix.lower() in {".pt", ".pth", ".onnx", ".npz", ".psd", ".mp4"}:
+            elif (PurePosixPath(*app).as_posix() not in APP_RESOURCES | APP_FILES
+                  and not (app[0] in {"core", "drivers", "live2d_builder", "llm_bridge"}
+                           and path.suffix == ".py")):
                 errors.append(f"application data resource: {name}")
             elif path.suffix.lower() in OWN_TEXT:
                 text = path.read_text(encoding="utf-8", errors="replace")

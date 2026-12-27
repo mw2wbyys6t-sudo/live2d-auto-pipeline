@@ -49,7 +49,9 @@ def test_hash_mismatch_and_missing_resources_fail(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["app/core/logs/old.log", "app/core/test_private.py",
-                                 "app/core/data.pt", "historical.png"])
+                                 "app/core/data.pt", "app/core/reference.zip",
+                                 "app/drivers/user.model3.json", "app/core/.env",
+                                 "app/prompts/private.md", "historical.png"])
 def test_development_assets_fail_without_deleting_them(tmp_path, name):
     path = write(tmp_path, name)
     with pytest.raises(ValueError):

@@ -247,9 +247,26 @@ def quality_report(manifest, meta, *, psd_readback=False):
     check("psd_readback", psd_readback)
     check("required_parts", manifest.get("rig_ready") is True, manifest.get("missing_required") or [])
     check("model_validation", meta.get("validation_valid") is True, meta.get("validation_errors") or [])
-    check("mesh_coverage", not meta.get("mesh_uncovered_pixels") and not meta.get("mesh_skipped_layers"),
+    check("mesh_coverage", meta.get("mesh_uncovered_pixels") == {} and meta.get("mesh_skipped_layers") == [],
           {"uncovered": meta.get("mesh_uncovered_pixels"), "skipped": meta.get("mesh_skipped_layers")})
-    check("mesh_bindings", not meta.get("unbound_mesh_layers"), meta.get("unbound_mesh_layers"))
+    check("mesh_bindings", meta.get("unbound_mesh_layers") == [], meta.get("unbound_mesh_layers"))
+    # A clean aggregate alone cannot establish that every source layer was measured.
+    layers = manifest.get("layers") or []
+    expected = {item["id"] for item in layers}
+    quality = meta.get("mesh_quality") or {}
+    check("mesh_inventory", bool(expected) and len(expected) == len(layers)
+          and set(quality) == expected and meta.get("mesh_count") == len(expected),
+          {"missing": sorted(expected - set(quality)), "extra": sorted(set(quality) - expected)})
+    for name, fields in (
+        ("mesh_topology", ("degenerate", "duplicate_triangles", "nonmanifold_edges", "uncovered_pixels")),
+        ("mesh_weights", ("invalid_weights",)),
+    ):
+        failures = {}
+        for part, metrics in quality.items():
+            defects = {key: metrics.get(key) for key in fields if metrics.get(key) != 0}
+            if defects:
+                failures[part] = defects
+        check(name, bool(quality) and not failures, failures)
     moc3 = meta.get("moc3") or {}
     check("core_consistency", moc3.get("official_core_consistent") is True)
     check("motion_playback", moc3.get("motion_verified") is True)

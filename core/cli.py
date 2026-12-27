@@ -141,13 +141,13 @@ def _layer_image(image_path: str):
     print(f"✅ Created {result['layer_count']} layers in {result['output_dir']}")
 
 
-def _run_pet():
+def _run_pet(layers_dir="./output"):
     """Run desktop pet."""
     print("\n🐱 Starting desktop pet...")
     try:
         from drivers.desktop_pet.runner import PetRunner
-        runner = PetRunner(layers_dir="./output")
-        runner.run()
+        runner = PetRunner(layers_dir=layers_dir)
+        return runner.run()
     except ImportError:
         print("❌ Desktop pet requires pygame. Install with: pip install pygame")
     except Exception as e:
@@ -291,7 +291,8 @@ def main():
     gen.add_argument("--seed", type=int, default=None, help="Random seed")
 
     # pet
-    sub.add_parser("pet", help="Run desktop pet")
+    pet = sub.add_parser("pet", help="Run desktop pet")
+    pet.add_argument("--layers-dir", default="./output", help="Pet package or layer directory")
 
     # chat
     sub.add_parser("chat", help="Chat with character")
@@ -317,7 +318,8 @@ def main():
             spine_postprocess=args.spine_postprocess,
         )
     elif args.command == "pet":
-        _run_pet()
+        if not _run_pet(args.layers_dir):
+            raise SystemExit(1)
     elif args.command == "chat":
         print_banner()
         _chat()

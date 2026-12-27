@@ -601,8 +601,8 @@ def release_path_excluded(path: Path, relative: Path) -> bool:
 
 def release_copy_ignore(directory: str, names: list[str]) -> set[str]:
     parent = Path(directory)
-    if release_path_protected(parent):
-        return set()
+    if any((parent / name).is_symlink() for name in names):
+        raise ValueError("Symbolic links are not permitted in application sources")
     return {name for name in names
             if release_path_excluded(parent / name, Path(name))
             or (parent / name).is_file() and name.lower().endswith((".pyc", ".pyo"))}
@@ -677,11 +677,13 @@ def copy_app_tree(app_dir: Path) -> None:
     app_dir.mkdir(parents=True, exist_ok=True)
     for name in APP_DIRS:
         src = ROOT / name
-        if not src.is_dir():
+        if src.is_symlink() or not src.is_dir():
             sys.exit(f"❌ 源码目录缺失：{src}")
         shutil.copytree(src, app_dir / name, dirs_exist_ok=True, ignore=release_copy_ignore)
     for name in APP_FILES:
         src = ROOT / name
+        if src.is_symlink():
+            raise ValueError("Linked application file")
         if src.exists():
             shutil.copy2(src, app_dir / name)
     print(f"    [app ] {', '.join(APP_DIRS)} + {', '.join(APP_FILES)}")

@@ -74,20 +74,20 @@ class PetRunner:
 
         # Check for pre-rendered frames (fallback mode)
         frames_dir = self.layers_dir / "frames"
-        layers = self._load_layers(pygame)
-
-        # If a pet package, look for layers subdirectory
+        # Export roots also contain atlas PNGs, which are not drawable layers.
         pkg_layers = self.layers_dir / "layers"
-        if not layers and pkg_layers.is_dir():
-            layers = self._load_layers_from(pkg_layers, pygame)
+        layers = self._load_layers_from(pkg_layers, pygame)
+        if not layers:
+            layers = self._load_layers(pygame)
 
         pre_rendered_frames: List[Any] = []
         if frames_dir.is_dir():
             pre_rendered_frames = self._load_frames(frames_dir, pygame)
 
         if not layers and not pre_rendered_frames:
-            log.warning("No layers or frames found, using default pet")
-            layers = [self._default_layer(pygame)]
+            log.error("No readable pet layers or frames found")
+            pygame.quit()
+            return False
 
         # Auto-detect canvas size from layers
         if layers:
@@ -104,10 +104,20 @@ class PetRunner:
         pygame.display.set_caption("Live2D Pet")
         clock = pygame.time.Clock()
 
-        # Initial position (bottom-right area)
-        info = pygame.display.Info()
-        pet_x = info.current_w - self.width - 50
-        pet_y = info.current_h - self.height - 80
+        # convert_alpha needs an initialized display mode. Keep drawing in
+        # window coordinates and move the window itself in desktop coordinates.
+        drawable_layers = []
+        for name, surf in layers:
+            bounds = surf.get_bounding_rect()
+            if bounds.width and bounds.height:
+                drawable_layers.append((name.lower(), surf.subsurface(bounds).convert_alpha(), bounds))
+        pre_rendered_frames = [frame.convert_alpha() for frame in pre_rendered_frames]
+        from pygame._sdl2.video import Window
+        window = Window.from_display_module()
+        desktop_w, desktop_h = pygame.display.get_desktop_sizes()[0]
+        max_x = max(0, desktop_w - self.width)
+        max_y = max(0, desktop_h - self.height)
+        window.position = (max(0, max_x - 50), max(0, max_y - 80))
 
         start = time.time()
         next_blink = start + random.uniform(3, 6)
@@ -145,13 +155,12 @@ class PetRunner:
                     dragging = False
                 elif ev.type == pygame.MOUSEMOTION and dragging:
                     mx, my = ev.pos
-                    pet_x = mx - drag_off[0]
-                    pet_y = my - drag_off[1]
+                    x, y = window.position
+                    window.position = (x + mx - drag_off[0], y + my - drag_off[1])
 
             # Auto-move
             if now > next_move and not dragging:
-                info2 = pygame.display.Info()
-                pet_x = random.randint(20, max(20, info2.current_w - self.width - 20))
+                window.position = (random.randint(0, max_x), window.position[1])
                 next_move = now + random.uniform(8, 15)
 
             # --- Real-time tracking update ---
@@ -212,15 +221,14 @@ class PetRunner:
                 frame = pygame.transform.smoothscale(
                     pre_rendered_frames[frame_idx], (self.width, self.height)
                 )
-                screen.blit(frame, (pet_x, pet_y))
+                screen.blit(frame, (0, 0))
             else:
                 # Parameter-driven layer compositing
                 swing = math.sin(t * 0.8) * 3.0
                 breath = math.sin(t * 0.4) * 1.5
                 hair_off = swing * 1.8
 
-                for name, surf in layers:
-                    nl = name.lower()
+                for nl, surf, bounds in drawable_layers:
                     ox = breath + track_angle_y * 0.3
                     oy = 0.0 + track_angle_x * 0.2
 
@@ -230,7 +238,7 @@ class PetRunner:
                         ox += swing * 0.5
 
                     draw_surf = surf
-                    if eye_open < 0.9 and any(k in nl for k in ["eye", "iris", "pupil"]):
+                    if eye_open < 0.9 and "brow" not in nl and any(k in nl for k in ["eye", "iris", "pupil"]):
                         sw, sh = surf.get_size()
                         nh = max(1, int(sh * eye_open))
                         draw_surf = pygame.transform.scale(surf, (sw, nh))
@@ -242,7 +250,7 @@ class PetRunner:
                         draw_surf = pygame.transform.scale(surf, (sw, nh))
                         oy -= (nh - sh) // 2
 
-                    screen.blit(draw_surf, (pet_x + ox, pet_y + oy))
+                    screen.blit(draw_surf, (bounds.x + ox, bounds.y + oy))
 
             pygame.display.flip()
 
@@ -309,10 +317,12 @@ class PetRunner:
         if not directory.is_dir():
             return layers
         for f in sorted(directory.glob("*.png")):
-            if f.name in ("preview.png", "composite_preview.png"):
+            if f.name in ("preview.png", "composite_preview.png") or ".texture_" in f.name:
                 continue
             try:
-                surf = pg.image.load(str(f)).convert_alpha()
+                surf = pg.image.load(str(f))
+                if not surf.get_bounding_rect():
+                    continue
                 layers.append((f.stem, surf))
             except Exception as e:
                 log.debug(f"Could not load {f}: {e}")
@@ -323,19 +333,9 @@ class PetRunner:
         frames: List[Any] = []
         for f in sorted(frames_dir.glob("frame_*.png")):
             try:
-                frames.append(pg.image.load(str(f)).convert_alpha())
+                frames.append(pg.image.load(str(f)))
             except Exception:
                 pass
         if frames:
             log.info(f"Loaded {len(frames)} pre-rendered frames")
         return frames
-
-    @staticmethod
-    def _default_layer(pg) -> Tuple[str, Any]:
-        """Create a simple default pet surface when no layers are found."""
-        surf = pg.Surface((128, 128), pg.SRCALPHA)
-        pg.draw.circle(surf, (255, 200, 200), (64, 64), 50)
-        pg.draw.circle(surf, (100, 100, 200), (48, 54), 8)
-        pg.draw.circle(surf, (100, 100, 200), (80, 54), 8)
-        pg.draw.circle(surf, (255, 150, 150), (64, 75), 12, 2)
-        return ("default", surf)

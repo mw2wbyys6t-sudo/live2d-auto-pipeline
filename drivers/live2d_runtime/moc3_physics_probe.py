@@ -160,7 +160,9 @@ def main(argv) -> int:
         payload = run(args.manifest, args.frames, args.dt, args.mode)
     except Exception as exc:                      # noqa: BLE001
         payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    print("LIVE2D_PHYSICS=" + json.dumps(payload, ensure_ascii=False))
+    # Write the delimiter with the payload before the SDK flushes native logs.
+    sys.stdout.write("\nLIVE2D_PHYSICS=" + json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
     return 0 if payload.get("ok") else 1
 
 

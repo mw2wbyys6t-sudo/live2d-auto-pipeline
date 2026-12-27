@@ -395,6 +395,7 @@ class Live2DBuilder:
             "mesh_uncovered_pixels": {
                 name: n for name, n in sorted(self._mesh_uncovered.items()) if n != 0
             },
+            "mesh_quality": {name: mesh["quality"] for name, mesh in self._meshes.items()},
             "unbound_mesh_layers": unbound_layers,
             "expression_count": len(expr_list),
             "parameter_count": exported_param_count or len(param_defs),
@@ -773,7 +774,10 @@ class Live2DBuilder:
                     mesh["weights"] = MeshGenerator.constrain_weights(
                         mesh, mesh["weights"], name, bone_positions)
                     rows = np.asarray(mesh["weights"]["weights"], dtype=float)
-                    if rows.size:
+                    expected = (len(mesh["vertices"]), len(mesh["weights"]["bone_names"]))
+                    if rows.shape != expected or not rows.size:
+                        mesh["quality"]["invalid_weights"] = len(mesh["vertices"])
+                    else:
                         invalid = (~np.isfinite(rows).all(1) | (rows<0).any(1) |
                                    (abs(rows.sum(1)-1.) > 1e-5))
                         mesh.setdefault("quality", {})["invalid_weights"] = int(invalid.sum())
