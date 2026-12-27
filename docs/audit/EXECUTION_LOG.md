@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 组合动作与物理响应复核
+
+Linux / Xvfb，复用 wrist/layers。python -B ../studio-check/rebuild.py physics-gate 退出 0，构建 40 网格、28 表情，验证与打包均 review_required。wrist/physics-gate-validation/quality-report.json 记录 32 项待复核、2 项未运行。body_with_physics 共 37 帧，8 项输出均有响应，自动检查无失败，但 actions/body_with_physics/contact.jpg 在 0.600 秒出现脸侧横向突出、腰侧残片，1.200 秒前臂异常，人工抽查不通过。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，409 passed，4 subtests。日志位于工作区 studio-check/physics-{gate,tests}.log。
+
 ## 九姿态眼口响应和侧转透视
 
 Linux Xvfb，400×600，Core 冻结时钟。按左右眼实际网格位置为远侧眼叠加横转收缩。复用 wrist/layers，python -B ../studio-check/rebuild.py eye-depth 生成模型并完成专业验证和候选打包，状态 review_required。静止帧 SHA-256 与 medial 版本一致。六个侧转组合的左右眼开合响应面积比均更接近私有基准。专业模式将响应低于正脸四分之一、缺少控制和默认姿态漂移列为复核项，阈值为工程初值。证据 wrist/eye-depth-validation/actions/parameter-scan.json。python -B -m pytest -q -p no:cacheprovider 退出 0，374 passed、4 subtests。

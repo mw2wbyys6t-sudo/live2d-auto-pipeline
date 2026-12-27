@@ -18,21 +18,28 @@ import sys
 from pathlib import Path
 
 
+def _has_lag(base, trace):
+    """Reject instantaneous steps that hold their first-frame value."""
+    first = abs(trace[0] - base)
+    return any(abs(value - base) > first + max(1e-6, first * .05)
+               for value in trace[1:])
+
+
 def _pairs(manifest: Path) -> list:
     """从 physics3.json 里取 (输入参数, 输出参数, 该系统的顶点延迟) 组合。"""
-    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document = json.loads(manifest.read_text(encoding="utf-8-sig"))
     references = document.get("FileReferences") or {}
     physics_file = references.get("Physics")
     if not physics_file:
         return []
     physics = json.loads((manifest.parent / physics_file).read_text(
-        encoding="utf-8"))
+        encoding="utf-8-sig"))
     out = []
     for system in physics.get("PhysicsSettings") or []:
         inputs = [i for i in system.get("Input") or []
-                  if (i.get("Source") or {}).get("Target") == "Parameter"]
+                  if (i.get("Source") or {}).get("Target") == "Parameter" and i.get("Weight", 100) != 0]
         outputs = [o for o in system.get("Output") or []
-                   if (o.get("Destination") or {}).get("Target") == "Parameter"]
+                   if (o.get("Destination") or {}).get("Target") == "Parameter" and o.get("Weight", 100) != 0]
         delays = [float(v.get("Delay", 1.0)) for v in system.get("Vertices") or []]
         for inp in inputs:
             for outp in outputs:
@@ -122,7 +129,7 @@ def run(manifest_path: str, frames: int, dt: float, mode: str = "update") -> dic
             trace = [advance(step) for _ in range(frames)]
             peak_offset = max(abs(v - base) for v in trace)
             first = abs(trace[0] - base)
-            lag_present = peak_offset > first * 1.05 or abs(trace[-1] - base) > 1e-6
+            lag_present = _has_lag(base, trace)
             # 输入回零后：输出必须往基线走（回摆），不能停在极值或发散
             after = settle(frames, low if low != 0 else 0.0)
             settles = abs(after - base) < max(1e-3, peak_offset * 0.25)

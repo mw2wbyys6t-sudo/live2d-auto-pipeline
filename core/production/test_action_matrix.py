@@ -130,3 +130,39 @@ def test_pose_control_is_checked_relative_to_each_head_pose(monkeypatch):
     assert report["weak_controls"] == ["ParamEyeBallX"]
     assert "ParamEyeLOpen" in report["missing"]
     assert not report["unstable"]
+
+
+def test_physics_step_requires_delayed_peak():
+    from drivers.live2d_runtime.moc3_physics_probe import _has_lag
+
+    assert not _has_lag(2, [3, 3, 3])
+    assert not _has_lag(2, [1, 1.001, 1.002])
+    assert _has_lag(2, [1.9, 1.4, 1.5])
+
+
+def test_combined_physics_stimulates_head_and_breath_without_writing_outputs():
+    curves = action_definitions()["body_with_physics"]
+    assert {"ParamBreath", "ParamAngleX", "ParamAngleZ", "ParamBodyAngleX"} <= curves.keys()
+    assert not {"ParamShoulderL", "ParamShoulderR", "ParamAccessorySwing"} & curves.keys()
+
+
+def test_physics_dictionary_names_and_disabled_links(tmp_path):
+    import json
+    from core.production.action_matrix import _physics_targets, _physics_response
+    from drivers.live2d_runtime.moc3_physics_probe import _pairs
+
+    manifest = tmp_path / "model.model3.json"
+    document = {"FileReferences": {"Physics": "model.physics3.json"}}
+    manifest.write_text(json.dumps(document), encoding="utf-8-sig")
+    group = {"Id": "g", "Input": [], "Output": []}
+    for name, weight in (("active", 100), ("disabled", 0)):
+        group["Input"].append({"Source": {"Id": name, "Target": "Parameter"}, "Weight": weight})
+        group["Output"].append({"Destination": {"Id": name + "Out", "Target": "Parameter"},
+                                "Weight": weight})
+    data = {"Meta": {"PhysicsDictionary": [{"Id": "g", "Name": "前发"}]}, "PhysicsSettings": [group]}
+    (tmp_path / "model.physics3.json").write_text(json.dumps(data), encoding="utf-8-sig")
+    pairs = _pairs(manifest)
+    assert [(p["input"], p["output"]) for p in pairs] == [("active", "activeOut")]
+    targets = _physics_targets(manifest, document)
+    frames = [{"input_parameters": {}, "evaluated_parameters": {"activeOut": i}} for i in (0, 1)]
+    assert _physics_response("hair_physics", targets, frames) == {"activeOut": 1}

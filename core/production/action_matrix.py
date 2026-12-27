@@ -81,7 +81,8 @@ def action_definitions():
         "limbs": limbs, "hair_physics": {"ParamAngleX": _curve(0, 30, 30, 0, 0)},
         "clothes_physics": {"ParamBodyAngleZ": _curve(0, 15, 15, 0, 0)},
         "gaze_with_blink": gaze | blink, "gaze_with_speech": gaze | speech,
-        "head_with_expression": head | expression, "body_with_physics": body | limbs,
+        "head_with_expression": head | expression, "body_with_physics": body | limbs | head | {
+            "ParamBreath": _curve(.5, 1, 0, 1, .5)},
     }
     return definitions
 
@@ -255,14 +256,23 @@ def _physics_targets(manifest, document):
     if not path.is_relative_to(manifest.parent.resolve()) or path.stat().st_size > 8 << 20:
         raise ValueError("Invalid physics file")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
-    return [(group.get("Id", ""), out["Destination"]["Id"]) for group in data.get("PhysicsSettings", [])
-            for out in group.get("Output", []) if out.get("Destination", {}).get("Target") == "Parameter"]
+    names = {entry["Id"]: entry.get("Name", "")
+             for entry in data.get("Meta", {}).get("PhysicsDictionary", [])}
+    targets = []
+    for group in data.get("PhysicsSettings", []):
+        identifier = group.get("Id", "")
+        label = " ".join((identifier, names.get(identifier, ""), group.get("Name", "")))
+        for output in group.get("Output", []):
+            dest = output.get("Destination", {})
+            if dest.get("Target") == "Parameter" and output.get("Weight", 100) != 0:
+                targets.append((label, dest["Id"]))
+    return targets
 
 
 def _physics_response(name, targets, frames):
     import re
-    required = {"hair_physics": r"hair|bang|ponytail|braid",
-                "clothes_physics": r"cloth|skirt|hem|ribbon|dress|coat|sleeve|tie|cape"}.get(name, ".")
+    required = {"hair_physics": r"hair|bang|ponytail|braid|头发|刘海|前发|侧发|后发|发束|髪|髮",
+                "clothes_physics": r"cloth|skirt|hem|ribbon|dress|coat|sleeve|tie|cape|裙|袖|衣|领带|披风|スカート"}.get(name, ".")
     response = {}
     for group, key in targets:
         if not re.search(required, group + " " + key, flags=re.I):
@@ -479,6 +489,8 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
             if physics:
                 response = _physics_response(name, physics_targets, frames)
                 action["physics_output_ranges"] = response
+                action["static_physics_outputs"] = sorted(
+                    key for key, span in response.items() if span < 1e-5)
                 if not response:
                     action["remaining"] = ["No matching secondary motion output is bound for this action"]
                 elif max(response.values()) < 1e-5:
