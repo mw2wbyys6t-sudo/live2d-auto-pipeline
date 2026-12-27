@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 闭眼轮廓和眼角分层
+
+Linux Xvfb / CPU ISNet / Cubism Core，docs/assets/demo_input.png。python -B ../studio-check/production.py lid-clean 退出 0，ZIP 通过 unzip -t。收紧碎片位置后 layers-only.py lid-verify 再生成的 43 个 PNG 逐字节一致。PSD 回读 41 个像素层。studio-check/eyes-clean.py 对比 crease3/lip2-rig 与 lid-clean/rig，680×1020 下三种偏航各五种睁闭组合。eye-clean.png 每对上下为旧、新。eyelid-check.log 中不透明睫毛深色像素（通道均值<128）左右从 80/47 变为 65/58。图层合成预览 SHA256 不变，400×600 Core 静止帧仍有 11485 个像素不同，全图 RGB MAE 0.152，39 个像素最大通道差超过 50。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，430 passed、4 subtests。日志 lid-clean.log、lid-final-tests.log。
+
 ## 合成口腔与嘴角联动
 
 Linux Xvfb / Cubism Core，复用 crease3/layers。python -B ../studio-check/lip-build.py lip2 退出 0，候选 ZIP 通过 unzip -t。工作区 studio-check/lip-test.py 用 680×1020 回放 18 组开合、口型、宽度和侧转组合。crease3/mouth-compare.png 对照原始 rig 和 lip2-rig，开合 0.04 时 110×90 面部区域对闭口帧的变化从 200 降至 23 像素，未见提前闪现的牙齿。合成口腔由单轴 3 格变为三轴 27 格。lip2-validation/actions/rest.png 与原静止帧 SHA256 一致。参数扫描 52 项中 47 项可见，口型参数正极值响应从 47 降至 33 像素，仍需检查表情辨识度。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，427 passed、4 subtests，见 lip-tests.log、lip2.log、lip2-native.log。

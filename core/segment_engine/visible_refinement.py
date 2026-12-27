@@ -500,6 +500,37 @@ def _recover_paired_hair(parts, rgba, report):
     report["paired_hair_pixels"] = int(match.sum())
 
 
+def _separate_eye_fragments(parts, report):
+    """Keep small peripheral face fragments out of the blink deformer."""
+    if "face" not in parts:
+        return
+    for name in ("eyes_left", "eyes_right"):
+        if name not in parts:
+            continue
+        eye = parts[name]
+        count, labels, stats, centers = cv2.connectedComponentsWithStats(eye.astype("uint8"))
+        if count <= 2:
+            continue
+        main = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+        x, y, w, h, area = stats[main]
+        if area < .8 * eye.sum() or w < 10:
+            continue
+        cx, cy = centers.T
+        small = (stats[:, cv2.CC_STAT_AREA] <= .15 * area)
+        distance = abs(cx - (x + w * .5))
+        peripheral = ((cy >= y + .8 * h) & (cy <= y + 1.4 * h)
+                      & (distance >= .35 * w) & (distance <= .75 * w))
+        selected = small & peripheral
+        selected[0] = False
+        selected[main] = False
+        adjacent = np.unique(labels[_near(parts["face"], 1)])
+        transfer = selected[labels] & np.isin(labels, adjacent)
+        if transfer.any():
+            eye[transfer] = False
+            parts["face"][transfer] = True
+            report.setdefault("eye_fragments_to_face", {})[name] = int(transfer.sum())
+
+
 def refine(parts, rgba, fg, raster, *, allow_prompts=True):
     if not parts or not fg.any():
         return parts, {}
@@ -558,6 +589,7 @@ def refine(parts, rgba, fg, raster, *, allow_prompts=True):
     if fragments is not None:
         shirt |= fragments & ~np.logical_or.reduce(list(out.values()))
         report["reassigned_shirt_fragments"] = int((fragments & ~shirt).sum())
+    _separate_eye_fragments(out, report)
     report["unowned_after"] = int((fg & ~np.logical_or.reduce(list(out.values()))).sum())
     report["wall_seconds"] = round(perf_counter()-started, 4)
     return {k: m for k, m in out.items() if m.any()}, report

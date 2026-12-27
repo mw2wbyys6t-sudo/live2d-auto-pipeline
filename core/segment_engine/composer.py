@@ -1583,24 +1583,40 @@ class LayerComposer:
         tear[..., 3] = np.clip(alpha, 0, 255).astype(np.uint8)
         return tear
 
+    @staticmethod
+    def _closed_lash_coverage(solid):
+        """Fit one antialiased arc without following holes or detached ink."""
+        main = solid
+        try:
+            import cv2
+        except ImportError:
+            pass
+        else:
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(solid.astype(np.uint8))
+            if count > 2:
+                largest = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+                if stats[largest, cv2.CC_STAT_AREA] >= .7 * solid.sum():
+                    main = labels == largest
+        ys, xs = np.nonzero(main)
+        if not len(xs):
+            return np.zeros(solid.shape, float)
+        height = float(np.ptp(ys) + 1)
+        cy = ys.min() + .62 * (height - 1)
+        cx = (xs.min() + xs.max()) * .5
+        y, x = np.ogrid[:solid.shape[0], :solid.shape[1]]
+        t = (x - cx) / max(1., np.ptp(xs) * .5)
+        arc = cy - .16 * height * t**2
+        thickness = np.clip(height / 6, 1.6, 4.) * (1 - .35 * t**2)
+        return main * np.clip(.5 + thickness * .5 - np.abs(y - arc), 0., 1.)
+
     def _synthesize_eyelid(self, name: str, sources: List[str],
                            layers: Dict[str, Dict], h: int,
                            w: int) -> Optional[np.ndarray]:
         """合成「闭眼图」，画在眼球**下面**（见 ``STANDARD_LAYER_ORDER``）。
 
-        闭眼时眼球整体**向上收拢**进上睫毛里（``eye`` profile，轴心取眼睛轮廓上沿），
-        收拢后露出来的就是这张图。
-
-        闭眼图 = 眼睛轮廓内填皮肤 + **原画自己的上睫毛线**（暗、且各通道接近的
-        像素；虹膜是蓝的，各通道差大，会被排除）。
-
-        为什么不能"从眼睛上方搬一条眼皮带下来"：眼睛正上方整片是头发，脸层在那儿
-        存的是**发色**（原图像素），照抄下来闭眼时眼睛上会留一条 40px 宽的蓝带
-        （实测）。闭眼图的像素全部取自眼睛**内部**，不借用眼睛外的像素。
-
-        静止姿态逐像素不变：
-        * 皮肤部分 = 脸层自己的像素（该区域已被 inpaint 成肤色）；
-        * 睫毛部分 = 眼球层自己的像素，叠在眼球层上完全一样。
+        眼球收拢至眼高 62% 附近，露出下方的合成眼睑。肤色取自脸颊，
+        睫毛色取自眼区上半部的深色像素。仅在原眼区完全不透明的位置
+        补画，睁眼时由原图覆盖。分离的小块保留肤色，不参与主弧线拟合。
         """
         eye, solid = self._eye_solid(layers, h, w, sources)
         if eye is None or solid is None or not solid.any():
@@ -1651,19 +1667,9 @@ class LayerComposer:
             if local_lash.any()
             else np.array([45, 34, 38], dtype=np.uint8)
         )
-        stroke_h = max(2, min(4, sh // 6))
-        for lx in range(sw):
-            col = np.nonzero(local_solid[:, lx])[0]
-            if col.size == 0:
-                continue
-            t = (lx - (sw - 1) / 2.0) / max(1.0, (sw - 1) / 2.0)
-            # 中段略低于两端，呈自然温柔闭眼曲线，与 _eye_deform 锚点 0.62 对齐
-            arc_y = int(round(col.min() + (col.max() - col.min()) * (0.62 - 0.16 * (t * t))))
-            for dy in range(stroke_h):
-                py = arc_y + dy
-                if 0 <= py < sh and local_solid[py, lx]:
-                    region[py, lx, :3] = lash_color
-                    region[py, lx, 3] = 255
+        coverage = self._closed_lash_coverage(local_solid)
+        rgb = region[..., :3]
+        rgb[:] = np.rint(rgb + (lash_color.astype(float) - rgb) * coverage[..., None])
         return lid
 
     def _skin_color_below(self, face: Optional[np.ndarray], eye_bottom: int
