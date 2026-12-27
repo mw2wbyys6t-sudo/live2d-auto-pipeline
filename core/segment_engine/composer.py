@@ -725,6 +725,9 @@ class LayerComposer:
                         original_image,
                         visible_mask=mask,
                         occluded_mask=occluded_mask,
+                        **({"waistband": part_masks["waistband"]}
+                           if part == "clothes_top" and "waistband" in part_masks
+                           and type(self.amodal) is AmodalCompleter else {}),
                         **({"part": "face"} if portrait and part in self.FACE_PARTS else {}),
                     )
                     completed_arr = np.array(completed_layer)

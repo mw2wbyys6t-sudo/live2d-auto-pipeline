@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 腰部补全和原图亮行复核
+
+Linux Xvfb，CPU ISNet，docs/assets/demo_input.png。python -B ../studio-check/production.py waist-median 退出 0，候选 ZIP 校验通过。工作区 studio-check/waist-metrics.py 和 waist-metrics.log 对比 contour、单行延伸 waist 和五行中位色 waist-median。43 PNG、PSD 41 像素层回读，合成预览 SHA256 不变，仅调整上衣补全区 1608 像素，alpha 不变。x=[240,360)、y=[407,417) 补全色与原图裙面 RGB MAE 分别为 142.39、28.44、7.22。此参考仅用于量化露底色差，无法证明隐藏纹理正确。组合动作 9 张 PNG 每帧只有 4 到 26 像素改变，腰线仍可见。单独重跑 run_stage(analysis)，waist-median/source-review/stage-result.json 标出 y=405、150 等原图亮行。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，417 passed、4 subtests，见 source-review-tests.log。
+
 ## 后发、袖口与前臂分层
 
 Linux / Xvfb，CPU ISNet 前景、颜色分区。docs/assets/demo_input.png，600×900。LIVE2D_MODELS_DIR 指向本机权重目录。python -B ../studio-check/production.py contour，前序消融目录 paired、arm-gap、collar、strands、sleeve。python ../studio-check/compare-contour.py 退出 0，43 PNG 校验，PSD 回读 41 个像素层。对比 wrist，arm_lower_R 源掩码从两个连通域变为一个，上衣补全面积从 4012 降到 2992 像素。合成预览旧版 alpha>240 转为完全透明的像素为 0，新版 alpha>240 的 119127 个像素相对输入 RGB 平均绝对误差为 0。此统计不覆盖半透明边缘和动态变形。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，414 passed、4 subtests。日志在工作区 studio-check/contour-tests.log、compare-contour.log 和 contour.log。

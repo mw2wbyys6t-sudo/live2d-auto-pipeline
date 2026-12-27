@@ -220,3 +220,36 @@ def test_completed_neck_stays_behind_jaw_pixels(face_name):
     np.testing.assert_array_equal(pixels[18:29, 16:32], face[18:29, 16:32])
     np.testing.assert_array_equal(pixels[29:43, 16:32], neck[29:43, 16:32])
     assert list(composer.reorder_layers(layers, [face_name, "neck"])) == [face_name, "neck"]
+
+
+def test_waist_extension_requires_support_and_stops_at_gaps():
+    known = np.zeros((500, 8), bool)
+    known[75:80, 1:6] = True
+    occ = np.zeros_like(known)
+    occ[80:100] = True
+    occ[82, 2] = False
+    band = np.zeros_like(known)
+    band[80:85, 2:7] = True
+    rgb = np.full((*known.shape, 3), 235, np.uint8)
+    rgb[75:80, 1:6] = np.arange(5)[:, None] + 30
+    expected = rgb.copy()
+    expected[80:82, 2] = rgb[79, 2]
+    expected[80:89, 3:6] = rgb[79, 3:6]
+    rgb[79, 4] = expected[79, 4] = 255
+    assert AmodalCompleter._extend_waist(rgb, known, occ, band) == 29
+    np.testing.assert_array_equal(rgb, expected)
+
+
+def test_waist_extension_uses_only_shirt_colour():
+    visible = np.zeros((90, 40), bool)
+    visible[10:50, 5:35] = True
+    band = np.zeros_like(visible)
+    band[50:55, 5:35] = True
+    arr = np.full((90, 40, 3), 225, np.uint8)
+    arr[visible] = (45, 60, 90)
+    obj = AmodalCompleter(device="cpu")
+    result = np.array(obj.complete(Image.fromarray(arr), visible, band,
+                                   strategy="classical", waistband=band))
+    assert obj.last_completion_info["correction"]["waist_extension_pixels"] == 60
+    assert (result[50:52, 5:35, :3] == (45, 60, 90)).all()
+    np.testing.assert_array_equal(result[visible, :3], arr[visible])

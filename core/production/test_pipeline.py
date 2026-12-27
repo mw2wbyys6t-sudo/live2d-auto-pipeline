@@ -199,3 +199,13 @@ def test_native_crash_blocks_delivery_without_killing_scheduler(tmp_path, monkey
     assert result["data"]["state"] == "blocked"
     assert result["data"]["issues"][0]["id"] == "dynamic_execution"
     assert "-11" in result["data"]["issues"][0]["detail"]
+
+
+def test_source_highlights_ignore_transparency_and_detect_chunk_boundary():
+    from core.production.pipeline import _source_highlight_rows
+    image = Image.new("RGBA", (200, 240), (45, 60, 80, 255))
+    image.paste((255, 255, 255, 255), (20, 131, 140, 132))
+    image.paste((255, 255, 255, 0), (20, 45, 140, 46))
+    image.paste((255, 255, 255, 255), (20, 70, 40, 71))
+    result = _source_highlight_rows(image)
+    assert result["rows"] == [{"y": 131, "pixels": 120, "x_min": 20, "x_max": 139}]

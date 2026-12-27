@@ -209,6 +209,38 @@ class AmodalCompleter:
                         "median_visible_rgb": median.tolist(),
                         "generator_fraction": round(float(trust[...,0][fill].mean()),4)}
 
+    @staticmethod
+    def _extend_waist(rgb, known, occ, waistband):
+        """Extend the visible textile colours through a short hidden overlap."""
+        h = known.shape[0]
+        band = np.asarray(waistband, dtype=bool)
+        if band.shape != known.shape:
+            raise ValueError("Waistband must match the layer canvas")
+        y = band.argmax(axis=0)
+        x = np.flatnonzero(band.any(axis=0) & (y >= 2))
+        y = y[x]
+        supported = known[y-1, x] & known[y-2, x] & occ[y, x]
+        x, y = x[supported], y[supported]
+        if not x.size:
+            return 0
+        # Stop at any interruption. Never sample the garment in front.
+        edge = rgb[y-1, x].copy()
+        # A one-row highlight at the cut should not become a long stripe.
+        rows = y[:, None] - np.arange(1, 6)
+        stable = (y >= 5) & known[rows.clip(min=0), x[:, None]].all(axis=1)
+        if stable.any():
+            edge[stable] = np.median(rgb[rows[stable], x[stable, None]], axis=1)
+        active = np.ones(x.size, dtype=bool)
+        changed = 0
+        for offset in range(min(32, max(2, round(h * .018)))):
+            row = np.minimum(y + offset, h - 1)
+            active &= (y + offset < h) & occ[row, x] & ~known[row, x]
+            if not active.any():
+                break
+            rgb[row[active], x[active]] = edge[active]
+            changed += int(active.sum())
+        return changed
+
     def complete(
         self,
         image: Image.Image,
@@ -217,10 +249,12 @@ class AmodalCompleter:
         *,
         part: str = "",
         strategy: str = "auto",
+        waistband: Optional[np.ndarray] = None,
     ) -> Image.Image:
         """Fill in occluded regions of ``image``.
 
         Args:
+            waistband: Optional lower garment mask locating the shirt seam.
             image: Full original image (RGB or RGBA). The visible content
                 outside ``occluded_mask`` is preserved.
             visible_mask: Boolean ``(H, W)`` array marking known/visible pixels
@@ -353,6 +387,9 @@ class AmodalCompleter:
         out_rgb = arr[:, :, :3].copy()
         out_rgb[occ] = rgb[occ]
 
+        if waistband is not None and self.last_method != "lama_onnx":
+            correction["waist_extension_pixels"] = self._extend_waist(
+                out_rgb, known, occ, waistband)
         out_alpha = np.zeros((h, w), dtype=np.uint8)
         out_alpha[vis] = arr[vis, 3]
         out_alpha[occ] = 255

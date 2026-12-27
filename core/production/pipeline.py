@@ -67,6 +67,32 @@ def _relative(root, path):
     return Path(path).resolve().relative_to(root).as_posix()
 
 
+def _source_highlight_rows(image):
+    """Flag thin bright rows in the input for comparison with apparent rig seams."""
+    import numpy as np
+
+    luma = np.asarray(image.convert("L"))
+    alpha = np.asarray(image.getchannel("A"))
+    gap = 3
+    threshold = max(32, math.ceil(image.width * .18))
+    candidates = []
+    for start in range(gap, image.height - gap, 128):
+        stop = min(start + 128, image.height - gap)
+        upper = slice(start - gap, stop - gap)
+        lower = slice(start + gap, stop + gap)
+        contrast = luma[start:stop].astype(np.int16) - np.maximum(luma[upper], luma[lower])
+        bright = ((contrast >= 50) & (alpha[start:stop] >= 240)
+                  & (alpha[upper] >= 240) & (alpha[lower] >= 240))
+        counts = bright.sum(axis=1)
+        for row in np.flatnonzero(counts >= threshold):
+            x = np.flatnonzero(bright[row])
+            candidates.append({"y": start + int(row), "pixels": int(x.size),
+                               "x_min": int(x[0]), "x_max": int(x[-1])})
+    return {"scope": "source_only_review", "offset_px": gap,
+            "min_contrast": 50, "min_pixels": threshold, "count": len(candidates),
+            "rows": sorted(candidates, key=lambda item: -item["pixels"])[:32]}
+
+
 def _analysis(root, output, source, previous, tier):
     from PIL import Image, ImageOps
     with Image.open(source) as original:
@@ -79,6 +105,7 @@ def _analysis(root, output, source, previous, tier):
     return {"source": _relative(root, output / "source.png"), "width": image.width,
             "height": image.height, "source_sha256": sha256(source),
             "analysis_scope": "dimensions_orientation_alpha",
+            "highlight_review": _source_highlight_rows(image),
             "unobserved": ["identity", "hidden_anatomy", "material", "back_view"]}
 
 
