@@ -75,3 +75,35 @@ def test_invalid_keyframes_fail_before_clamping(tmp_path, segments):
     path.write_text(json.dumps({"Meta": {"Duration": 2}, "Curves": [curve]}))
     with pytest.raises(ValueError, match="finite"):
         _motion_frames(path, {"x"}, 15)
+
+
+def test_parameter_samples_cover_endpoint_defaults():
+    from core.production.action_matrix import parameter_samples
+
+    for default in (0, 1):
+        assert parameter_samples(0, default, 1) == [0, .25, .5, .75, 1]
+    assert parameter_samples(-1, 0, 2) == [-1, -.5, 0, 1, 2]
+    with pytest.raises(ValueError):
+        parameter_samples(0, float("nan"), 1)
+
+
+def test_parameter_scan_distinguishes_optional_and_promised_channels(monkeypatch):
+    import numpy as np
+    from core.production import action_matrix
+
+    class Preview:
+        def frame(self, values, pixel_format):
+            return {"pixels": np.full((1, 1, 4), values["eye"]), "render_ms": 1}
+
+    monkeypatch.setattr(action_matrix, "_rgba", lambda frame, w, h: frame["pixels"])
+    metadata = {"parameters": [{"id": name, "min": 0, "max": 1, "default": 1}
+                               for name in ("eye", "hair", "tail")]}
+    document = {"Capabilities": {"DrivableParameters": ["eye", "hair", "missing"]}}
+    rest = np.ones((1, 1, 4))
+    _, summary = action_matrix.measure_parameters(Preview(), metadata, document, rest)
+    assert summary["visible"] == 1
+    assert summary["missing_from_core"] == ["missing"]
+    assert summary["unconfirmed_claims"] == ["hair", "missing"]
+    assert summary["unclaimed_inactive"] == ["tail"]
+    _, unknown = action_matrix.measure_parameters(Preview(), metadata, {}, rest)
+    assert unknown["unconfirmed_claims"] is None

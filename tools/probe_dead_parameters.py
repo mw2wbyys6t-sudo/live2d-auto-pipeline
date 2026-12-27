@@ -93,7 +93,7 @@ def scan_runtime(manifest: Path, output: Path) -> None:
     """Measure isolated parameter responses using Core's own parameter table."""
     import numpy as np
     from PIL import Image
-    from core.production.action_matrix import _rgba, _rgb
+    from core.production.action_matrix import _rgba, _rgb, measure_parameters
     from drivers.live2d_runtime.preview_worker import NativePreview
 
     width, height = 400, 600
@@ -103,39 +103,16 @@ def scan_runtime(manifest: Path, output: Path) -> None:
         metadata = worker.open()
         defaults = {item["id"]: item["default"] for item in metadata["parameters"]}
 
-        def render(values):
-            frame = worker.frame(values, "rgba_premultiplied_deflate")
-            return _rgba(frame, width, height), frame["render_ms"]
-
-        rest, _ = render(defaults)
+        rest = _rgba(worker.frame(defaults, "rgba_premultiplied_deflate"), width, height)
         if not np.any(rest[:, :, 3] > 16):
             raise ValueError("Core rendered an empty rest frame")
         Image.fromarray(_rgb(rest)).save(output / "rest.png")
         metadata["scope"] = "isolated SDK parameters, frozen clock, rendered pixel response"
         metadata["part_ids"] = list(worker.session._model.GetPartIds())
         metadata["drawable_ids"] = list(worker.session._model.GetDrawableIds())
-        for index, spec in enumerate(metadata["parameters"]):
-            low, default, high = spec["min"], spec["default"], spec["max"]
-            samples = [low, (low + default) / 2, default, (default + high) / 2, high]
-            strip = Image.new("RGB", (width * len(samples), height))
-            spec["samples"] = []
-            for column, value in enumerate(samples):
-                pixels, elapsed = render({**defaults, spec["id"]: value})
-                changed = np.any(pixels != rest, axis=2)
-                bounds = Image.fromarray(changed).getbbox()
-                spec["samples"].append({"value": value, "changed_pixels": int(changed.sum()),
-                                        "bounds_xyxy": bounds, "render_ms": elapsed})
-                strip.paste(Image.fromarray(_rgb(pixels)), (column * width, 0))
-            spec["strip"] = f"parameter-{index:04d}.png"
-            strip.save(output / spec["strip"])
-            if spec["samples"][2]["changed_pixels"]:
-                spec["response"] = "unstable_default"
-            elif low == high:
-                spec["response"] = "fixed"
-            elif any(sample["changed_pixels"] for sample in spec["samples"]):
-                spec["response"] = "visible"
-            else:
-                spec["response"] = "no_visible_change"
+        document = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        metadata["parameters"], metadata["summary"] = measure_parameters(
+            worker, metadata, document, rest, strips=output)
         with (output / "runtime.json").open("x", encoding="utf-8") as stream:
             json.dump(metadata, stream, ensure_ascii=False, indent=2, allow_nan=False)
     finally:

@@ -118,3 +118,35 @@ def test_reject_mismatched_arm_seed_even_with_high_model_score(monkeypatch):
     parts, report = vr.refine({"arms": arm}, image, fg, raster)
     assert not (parts["arms"] & other).any()
     assert not report["prompted"]["accepted"]
+
+
+def test_preserve_distal_hand_when_trace_follows_hair():
+    from core.segment_engine.full_body import _restore_distal_hands
+
+    arm = np.zeros((80, 80), bool)
+    arm[12:52, 15:21] = True
+    hand = np.zeros_like(arm)
+    hand[52:60, 15:22] = True
+    hair = np.zeros_like(arm)
+    hair[5:46, 5:10] = True
+    parts = {"arms": arm, "hands": hand, "hair_back": hair}
+    refined = {"arms": hair.copy(), "clothes_top": arm | hand}
+    fg = arm | hand | hair
+    _restore_distal_hands(parts, refined, fg, 40)
+    assert np.array_equal(refined["hands"], hand)
+    assert np.array_equal(refined["arms"], arm)
+    assert np.array_equal(refined["hair_back"], hair)
+    assert np.array_equal(sum(refined.values()), fg)
+
+
+@pytest.mark.parametrize("start", [4, 25, 54])
+def test_disconnected_or_proximal_skin_is_not_restored_as_hand(start):
+    from core.segment_engine.full_body import _restore_distal_hands
+
+    arm = np.zeros((80, 80), bool)
+    arm[12:52, 15:21] = True
+    patch = np.zeros_like(arm)
+    patch[start:start + 8, 15:21] = True
+    refined = {"arms": arm.copy()}
+    _restore_distal_hands({"arms": arm, "hands": patch}, refined, arm | patch, 40)
+    assert "hands" not in refined

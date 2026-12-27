@@ -1,5 +1,13 @@
 # 审计执行日志
 
+## 2026-12-27 · ISNet、手部与专业模式对照
+
+- 沿用前轮 Linux、Xvfb、Python 3.12 与隔离 Core 环境。项目既有 rembg v0.0.0 的 isnet-anime.onnx 校验符合 scripts/release_policy.py，使用 LIVE2D_MODELS_DIR 指向仓库外目录，ONNX Runtime CPUExecutionProvider。仅本地复测，未新增分发文件。
+- 输入 docs/assets/demo_input.png。按 professional 运行 python -B -m core.production.pipeline 分阶段请求。基线 studio-check/isnet 有 37 层、双手缺失。跟踪 refine_body 前后，原始手候选 1004 像素被衣服、手臂与腿占用。仅在同侧轮廓未找到手，且有唯一连通末端、腕部接触与越过前臂的证据时恢复。studio-check/wrist 有 40 层，PSD 回读通过，rig_ready=true，quality_ready=false。
+- 复用 wrist/layers，比较 rig 与 medial-rig 的 Character.meshes.json。左手 21 顶点 25 面变为 87 顶点 124 面，右手 6 顶点 4 面变为 88 顶点 111 面。MeshGenerator.coverage_mask 与采样掩码比较，左右漏盖均为 0，额外覆盖透明像素左 191→194、右 447→118。手部 UV 越界、退化面、无效权重均为 0。证据 wrist/hand-topology.png。
+- 同一进程连续绑定、验证曾退出 139。验证改用独立解释器，原生异常写入阻断报告。python -B ../studio-check/rebuild.py medial 退出 0。绑定、验证、交付墙钟分别 13.78、51.40、1.44 秒，父进程 CPU 计时不含子进程。medial-validation/actions/parameter-scan.json 实测 52 参数 260 帧，46 项有响应，未兑现声明 0。其余为四个分束发摆、兽耳和尾巴。动作矩阵 32 项待人工复核、2 项未执行。medial-delivery 候选 ZIP 共 618 项，含 30 段 WebM，CRC 回读通过。PetRunner 读取 36 个预览层，X11 实跑 126 帧、10 种像素结果。
+- python -B -m pytest -q -p no:cacheprovider 退出 0，372 passed、4 subtests。含原生进程失败阻断、缺失声明、腕部误判与低纹理小手测试。
+
 ## 2026-12-27 · 主线 271673b 后的生产回归
 
 - Linux x86_64、Python 3.12、OpenCV 5.1、pygame 2.6.1、隔离 live2d-py 0.8.1、Xvfb。使用独立 LIVE2D_DATA_DIR。以 docs/assets/demo_input.png（600×900）为输入，按队列契约逐阶段运行 python -B -m core.production.pipeline <阶段请求.json>。五阶段退出 0。分析、分层、绑定、验证、候选打包各耗时 0.25、7.71、12.76、41.01、1.19 秒。任务输出 verified/ 下各 stage-result.json 可核对哈希和耗时。

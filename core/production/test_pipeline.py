@@ -10,7 +10,7 @@ from core.production.pipeline import ACTION_NAMES, quality_report, run_stage, sh
 def healthy():
     return {"rig_ready": True, "quality_ready": True, "layers": [{"id": "face"}]}, {
         "mesh_count": 1, "mesh_quality": {"face": {"degenerate": 0, "duplicate_triangles": 0,
-            "nonmanifold_edges": 0, "uncovered_pixels": 0, "invalid_weights": 0}},
+            "nonmanifold_edges": 0, "uncovered_pixels": 0, "invalid_weights": 0, "uv_out_of_range": 0}},
         "validation_valid": True, "mesh_uncovered_pixels": {}, "mesh_skipped_layers": [],
         "unbound_mesh_layers": [], "moc3": {"official_core_consistent": True,
         "motion_verified": True, "physics_verified": True}}
@@ -182,3 +182,20 @@ def test_mesh_defects_identify_affected_layer():
     assert report["state"] == "blocked"
     assert {issue["id"] for issue in report["issues"]} == {"mesh_topology", "mesh_weights"}
     assert all("face" in issue["detail"] for issue in report["issues"])
+
+
+def test_native_crash_blocks_delivery_without_killing_scheduler(tmp_path, monkeypatch):
+    import subprocess
+
+    manifest, meta = healthy()
+    for name, content in [("manifest.json", manifest), ("metadata.json", meta),
+                          ("model.model3.json", {})]:
+        (tmp_path / name).write_text(json.dumps(content), encoding="utf-8")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, -11))
+    result = run_stage({"stage": "validation", "tier": "professional",
+                        "source": "manifest.json", "job_root": str(tmp_path), "output": "validation",
+                        "previous": {"layers": {"manifest": "manifest.json", "psd_readback": True},
+                                     "rig": {"metadata": "metadata.json", "model3": "model.model3.json"}}})
+    assert result["data"]["state"] == "blocked"
+    assert result["data"]["issues"][0]["id"] == "dynamic_execution"
+    assert "-11" in result["data"]["issues"][0]["detail"]

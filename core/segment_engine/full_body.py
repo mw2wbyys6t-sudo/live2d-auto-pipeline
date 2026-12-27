@@ -102,6 +102,50 @@ def refine_hem(out, rgba, garment):
     return {'hem_edge_pixels':changed,'hem_transition_row':cut}
 
 
+def _restore_distal_hands(parts, refined, fg, cx):
+    """Keep a supported wrist when silhouette tracing follows hair or a sleeve."""
+    if "hands" not in parts or "arms" not in parts:
+        return
+    columns = np.arange(fg.shape[1])[None, :]
+    for side in (columns < cx, columns >= cx):
+        if "hands" in refined and (refined["hands"] & side).any():
+            continue
+        arm = parts["arms"] & side & fg
+        candidates = parts["hands"] & side & fg
+        rows = np.flatnonzero(arm.any(axis=1))
+        if not len(rows) or not candidates.any():
+            continue
+        # Skin fragments above a sleeve break can be labelled as hands. Require
+        # a distal component touching the forearm and extending beyond its tip.
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidates.astype("uint8"))
+        adjacent = cv2.dilate(arm.astype("uint8"), np.ones((3, 3), "uint8")).astype(bool)
+        supported = []
+        for index in range(1, count):
+            _, top, width, height, area = stats[index]
+            if top <= np.median(rows) or top + height - 1 <= rows[-1]:
+                continue
+            if area < 12 or min(width, height) < 3 or height > len(rows) / 2:
+                continue
+            if np.count_nonzero(adjacent & (labels == index)) >= 2:
+                supported.append(index)
+        if len(supported) != 1:
+            continue
+        hand = labels == supported[0]
+        # Revert only the affected limb. Restore old ownership of strands
+        # swallowed by the contour trace, leaving torso/leg refinements intact.
+        displaced = refined["arms"] & side & ~(arm | candidates)
+        for key, original in parts.items():
+            if key not in ("arms", "hands") and (original & displaced).any():
+                reassigned = original & displaced
+                refined.setdefault(key, np.zeros_like(fg))[reassigned] = True
+                refined["arms"][reassigned] = False
+                displaced &= ~reassigned
+        for mask in refined.values():
+            mask[arm | hand] = False
+        refined["arms"] |= arm
+        refined.setdefault("hands", np.zeros_like(fg))[hand] = True
+
+
 def refine_body(parts, rgba, foreground):
     if not {'face','clothes_bottom','arms'} <= parts.keys():
         return parts
@@ -292,4 +336,7 @@ def refine_body(parts, rgba, foreground):
         _, nearest=cv2.distanceTransformWithLabels((labels==0).astype('uint8'),cv2.DIST_L2,5,labelType=cv2.DIST_LABEL_PIXEL)
         lookup=np.r_[0,labels[labels>0]]
         labels[holes]=lookup[nearest[holes]]
-    return {name:labels==n for n,name in enumerate(names,1) if (labels==n).any()}
+    refined = {name: labels == n for n, name in enumerate(names, 1) if (labels == n).any()}
+    if "arms" in refined:
+        _restore_distal_hands(parts, refined, fg, cx)
+    return {name: mask for name, mask in refined.items() if mask.any()}

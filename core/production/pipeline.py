@@ -13,6 +13,8 @@ import math
 import os
 import re
 import posixpath
+import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path, PureWindowsPath
@@ -245,7 +247,9 @@ def quality_report(manifest, meta, *, psd_readback=False):
             issues.append({"id": name, "severity": "blocker", "scope": "artifact", "detail": detail})
 
     check("psd_readback", psd_readback)
-    check("required_parts", manifest.get("rig_ready") is True, manifest.get("missing_required") or [])
+    missing = manifest.get("missing_required") or []
+    check("required_parts", not missing and manifest.get("rig_ready") is True,
+          {"missing": missing, "source": manifest.get("source"), "rig_ready": manifest.get("rig_ready")})
     check("model_validation", meta.get("validation_valid") is True, meta.get("validation_errors") or [])
     check("mesh_coverage", meta.get("mesh_uncovered_pixels") == {} and meta.get("mesh_skipped_layers") == [],
           {"uncovered": meta.get("mesh_uncovered_pixels"), "skipped": meta.get("mesh_skipped_layers")})
@@ -260,6 +264,7 @@ def quality_report(manifest, meta, *, psd_readback=False):
     for name, fields in (
         ("mesh_topology", ("degenerate", "duplicate_triangles", "nonmanifold_edges", "uncovered_pixels")),
         ("mesh_weights", ("invalid_weights",)),
+        ("mesh_uv", ("uv_out_of_range",)),
     ):
         failures = {}
         for part, metrics in quality.items():
@@ -300,9 +305,29 @@ def _validation(root, output, source, previous, tier):
     report = quality_report(manifest, meta, psd_readback=previous["layers"].get("psd_readback") is True)
     if tier != "fast" and (meta.get("moc3") or {}).get("official_core_consistent") is True:
         try:
-            from core.production.action_matrix import run_matrix
-            actions = run_matrix(_previous(root, previous, "rig", "model3"), output / "actions",
-                                 seconds=2.4 if tier == "professional" else 1.6)
+            # Native GL can terminate a process that already ran image/rig stages.
+            # Only accept a complete report from a clean interpreter.
+            model = _previous(root, previous, "rig", "model3")
+            destination = output / "actions"
+            command = [sys.executable, "-B", "-m", "core.production.action_matrix",
+                       str(model), str(destination), "--seconds",
+                       "2.4" if tier == "professional" else "1.6"]
+            if tier == "professional":
+                command.append("--scan-parameters")
+            child = subprocess.run(command, cwd=Path(__file__).resolve().parents[2],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   timeout=1200, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if child.returncode:
+                raise RuntimeError(f"Native action verification exited with code {child.returncode}")
+            actions = _read(destination / "action-report.json")
+            if actions.get("state") not in ("failed", "review_required"):
+                raise ValueError("Incomplete action report")
+            scan = actions.get("parameter_scan")
+            if tier == "professional" and not scan:
+                raise ValueError("Missing professional parameter scan")
+            if scan and (scan["unconfirmed_claims"] or scan["unstable_defaults"]):
+                report["issues"].append({"id": "parameter_response", "severity": "blocker",
+                                         "scope": "dynamic", "detail": scan})
             report["actions"] = actions["actions"]
             for action in report["actions"]:
                 action["evidence"] = ["actions/" + name for name in action["evidence"]]
@@ -423,6 +448,5 @@ def run_stage(params):
 
 
 if __name__ == "__main__":
-    import sys
     payload = _read(Path(sys.argv[1]))
     print(json.dumps(run_stage(payload), ensure_ascii=False, allow_nan=False))

@@ -111,6 +111,63 @@ def _rgb(rgba):
                    np.array([30, 27, 46])*(1-rgba[..., 3:4]/255), 0, 255).astype("uint8")
 
 
+def parameter_samples(low, default, high):
+    """Keep five distinct samples where possible, including asymmetric defaults."""
+    if not all(math.isfinite(v) for v in (low, default, high)) or not low <= default <= high:
+        raise ValueError("Invalid SDK parameter limits")
+    if default in (low, high):
+        return [low, .75 * low + .25 * high, (low + high) / 2, .25 * low + .75 * high, high]
+    return [low, (low + default) / 2, default, (default + high) / 2, high]
+
+
+def measure_parameters(worker, metadata, document, rest, *, strips=None):
+    """Check declared bindings against frozen-clock Core pixel responses."""
+    import numpy as np
+    from PIL import Image
+
+    height, width = rest.shape[:2]
+    defaults = {spec["id"]: spec["default"] for spec in metadata["parameters"]}
+    declared = (document.get("Capabilities") or {}).get("DrivableParameters")
+    claims = set(declared) if isinstance(declared, list) else None
+    results = []
+    for index, definition in enumerate(metadata["parameters"]):
+        spec = dict(definition)
+        name = spec["id"]
+        values = parameter_samples(spec["min"], spec["default"], spec["max"])
+        spec["claimed"] = name in claims if claims is not None else None
+        spec["samples"] = []
+        if strips:
+            strip = Image.new("RGB", (width * len(values), height))
+        for column, value in enumerate(values):
+            frame = worker.frame({**defaults, name: value}, "rgba_premultiplied_deflate")
+            pixels = _rgba(frame, width, height)
+            changed = np.any(pixels != rest, axis=2)
+            spec["samples"].append({"value": value, "changed_pixels": int(changed.sum()),
+                                    "bounds_xyxy": Image.fromarray(changed).getbbox(),
+                                    "render_ms": frame["render_ms"]})
+            if strips:
+                strip.paste(Image.fromarray(_rgb(pixels)), (column * width, 0))
+        if strips:
+            spec["strip"] = f"parameter-{index:04d}.png"
+            strip.save(strips / spec["strip"])
+        if any(s["changed_pixels"] for s in spec["samples"] if s["value"] == spec["default"]):
+            spec["response"] = "unstable_default"
+        elif spec["min"] == spec["max"]:
+            spec["response"] = "fixed"
+        elif any(s["changed_pixels"] for s in spec["samples"]):
+            spec["response"] = "visible"
+        else:
+            spec["response"] = "no_visible_change"
+        results.append(spec)
+    visible = {spec["id"] for spec in results if spec["response"] == "visible"}
+    summary = {"measured": len(results), "visible": len(visible),
+               "missing_from_core": sorted(claims - defaults.keys()) if claims is not None else None,
+               "unconfirmed_claims": sorted(claims - visible) if claims is not None else None,
+               "unclaimed_inactive": sorted(defaults.keys() - claims - visible) if claims is not None else None,
+               "unstable_defaults": [s["id"] for s in results if s["response"] == "unstable_default"]}
+    return results, summary
+
+
 def _reset(worker, defaults, scale=1.0):
     worker.session.load_model(str(worker.manifest))
     worker.session.set_scale(scale)
@@ -221,7 +278,7 @@ def _motion_frames(path, known, fps):
 
 
 def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
-               human_motion=None, human_source=None, videos=True, worker_factory=None):
+               human_motion=None, human_source=None, videos=True, worker_factory=None, scan_parameters=False):
     from PIL import Image, ImageDraw
     import numpy as np
     from core.production.pipeline import ACTION_NAMES
@@ -248,6 +305,9 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
         Image.fromarray(_rgb(baseline)).save(destination/"rest.png")
         if not np.any(baseline[..., 3] > 16):
             raise ValueError("Core rendered an empty rest frame")
+        if scan_parameters:
+            measurements, summary = measure_parameters(worker, metadata, document, baseline)
+            _write(destination / "parameter-scan.json", {"parameters": measurements, "summary": summary})
         for name in ACTION_NAMES:
             action = {"id": name, "status": "not_run", "execution_status": "not_run",
                       "visual_status": "pending_review", "evidence": [], "qualified": False}
@@ -401,6 +461,10 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
                   "width": width, "height": height, "seconds_per_standard_action": seconds,
                   "wall_seconds": round(time.perf_counter()-started, 3),
                   "note": "Automatic playback evidence requires visual review. Pointer, desktop and human fidelity are separate scopes."}
+        if scan_parameters:
+            report["parameter_scan"] = summary
+            if summary["unconfirmed_claims"] or summary["unstable_defaults"]:
+                report["state"] = "failed"
         _write(destination/"action-report.json", report)
         return report
     finally:
@@ -415,7 +479,10 @@ if __name__ == "__main__":
     parser.add_argument("--human-motion")
     parser.add_argument("--human-source")
     parser.add_argument("--no-videos", action="store_true")
+    parser.add_argument("--seconds", type=float, default=2.4)
+    parser.add_argument("--scan-parameters", action="store_true")
     args = parser.parse_args()
     report = run_matrix(args.manifest, args.output, human_motion=args.human_motion,
-                        human_source=args.human_source, videos=not args.no_videos)
+                        human_source=args.human_source, videos=not args.no_videos,
+                        seconds=args.seconds, scan_parameters=args.scan_parameters)
     print(json.dumps({key: value for key, value in report.items() if key != "actions"}, indent=2))

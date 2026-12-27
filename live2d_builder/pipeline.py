@@ -481,9 +481,14 @@ class Live2DBuilder:
                     fine = name.lower().startswith(("eye", "iris", "irides", "mouth", "lip", "brow"))
                     step = self.mesh_gen.internal_spacing
                     edge = self.mesh_gen.contour_spacing
-                    if fine and layer.getbbox():
-                        left, top, right, bottom = layer.getbbox()
-                        step = min(step, max(3, int(max(right-left,bottom-top)/10)))
+                    # Small palms otherwise collapse into the six-vertex box
+                    # fallback. Sample their outline and wrist at local scale.
+                    hand = name.lower().startswith(("hand_", "palm_"))
+                    bounds = layer.getbbox() if fine or hand else None
+                    if bounds:
+                        left, top, right, bottom = bounds
+                        divisions = 7 if hand else 10
+                        step = min(step, max(3, max(right - left, bottom - top) // divisions))
                         edge = min(edge, max(2, step//2))
                     mesh = self.mesh_gen.generate_combined_mesh(
                         layer,

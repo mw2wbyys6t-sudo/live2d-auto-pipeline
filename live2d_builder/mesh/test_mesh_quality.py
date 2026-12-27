@@ -154,3 +154,22 @@ def test_isolated_gap_blob_is_fanned_not_patched_per_pixel():
     blob_tris = int(inside.sum())
     assert 0 < blob_tris <= 16, f"孤立块用了 {blob_tris} 个三角形（逐像素补片会是 256 个）"
 
+
+
+def test_small_hand_preserves_contour_and_wrist_at_canvas_scale(tmp_path):
+    from live2d_builder.pipeline import Live2DBuilder
+
+    mask = np.zeros((320, 240), dtype=bool)
+    mask[180:192, 71:84] = True
+    mask[174:182, 74:81] = True
+    mask[184:188, 84:90] = True
+    mask[192:198, 71:76] = True
+    image = _layer(mask)
+    builder = Live2DBuilder(str(tmp_path))
+    builder._layer_opacity = {}
+    mesh = builder._generate_meshes({"hand_R": image})["hand_R"]
+    assert mesh["quality"]["uncovered_pixels"] == 0
+    assert mesh["quality"]["degenerate"] == 0
+    assert len(mesh["vertices"]) > 6
+    coverage = builder.mesh_gen.coverage_mask(mesh, mask.shape)
+    assert not coverage[175, 89]

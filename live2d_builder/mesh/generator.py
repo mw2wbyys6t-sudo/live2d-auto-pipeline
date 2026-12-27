@@ -339,7 +339,7 @@ class MeshGenerator:
                         continue
                     j = np.argmin((x+sx-xi)**2+(y+sy-yi)**2)
                     accept(x[j]+sx, y[j]+sy, "landmarks", max(1.2,.48*spacing))
-        if flowing or face:
+        if flowing or face or tag.startswith(("hand_", "palm_")):
             # On elongated pieces, sample medials along the long axis and
             # retain both the root and the tip even for smooth, flat colours.
             vertical = height > width
