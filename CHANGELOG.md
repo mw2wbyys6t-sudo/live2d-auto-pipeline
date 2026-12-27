@@ -10,6 +10,31 @@
 
 ---
 
+## 未发布 · 2026-12-27 统一 Rust 桌面工作台（M5）
+
+### 合并与运行时
+
+- 合入 `codex/studio-production-013` 与 `feat/native-studio-polish` 到 `feat/unified-rust-workbench`，保留旧 Web/Next.js 与 Tauri 壳源码作为兼容/调试入口。
+- 修复原生工作台在 Rust 1.92 下 `if let` guard 的编译错误。
+- 新增 `native/studio/src/runtime.rs`：默认启动随包 `live2d-api` 托管模式（回环端口保留/分配、stdin 一次性令牌、`PYGMALION_READY` 握手、`/__desktop/health` 身份/版本/PID 校验、退出进程树清理、Windows Job Object）；无打包核心时回退 `127.0.0.1:8080`。
+- 新增 `native/studio/src/api.rs`：统一请求客户端、托管 Cookie/Origin 注入、外层响应解析与 PNG data URL 编解码；既有模块全部改走共享客户端。
+
+### 工作台能力迁入
+
+- 新增「批量生产」阶段：生产队列筛选/分页/提交、暂停/继续/取消/优先级/阶段重建、检查点、质量报告/问题/动作证据、产物下载、工作台副本打开与「保存精修并回流生产任务」。
+- 创作/分层阶段新增 Go/Python AI 分层（`semantic_auto` / 人像精拆三档 / `semantic` / `kmeans`）与 `layer_manifest.json` 图层依据展示；保留本地 ONNX 与 52 槽位。
+- 新增「AI 选区 / 局部补画」窗口：提示点、选框、局部 crop、蒙版刷选/擦除与多级撤销；`/api/layers/segment` 候选蒙版、`/api/layers/patch`（auto/LaMa/传统/SD 1.5 + 提示词/种子）候选确认后写入图层并支持撤销。
+- 新增立绘透明/触边检查、绑定网格空网格/异常面扫描、模型 ZIP 校验导入、动画「转头微笑 / 舞步」性能片段与幅度调节、面捕中性校准偏置与重置；保留 9 方向参数面板。
+- `native/studio` 二进制名改为 `pygmalion-studio`；安装脚本默认壳与 CI 切换为原生工作台 + Inno Setup 6，输出 `dist/installer`。
+
+### 验证与已知限制
+
+- `cargo test --locked --manifest-path native/studio/Cargo.toml` → 47 passed / 0 failed。
+- `cargo build --locked --manifest-path native/studio/Cargo.toml` → 0 warnings。
+- `python3 scripts/check_native_redlines.py` → 31 Rust 文件、0 违规、4/4 同意门禁、0 生产 `.unwrap()`。
+- Go 后端 `go build ./...` 与 `go test ./services -run 'TestProduction...|TestPromptedSegment|TestPatch'` 通过。
+- 未完成并如实保留：Windows 安装包实机安装/卸载、旧版自动更新升级、真实摄像头/视频硬件解码、Cubism Core/VTube Studio 宿主回读（M6）；浏览器 MediaPipe WASM「视频转动作」保留旧 Web 兼容入口。
+
 ## 未发布 · 2026-12-15 分层后端收敛：移除 SAM/SAM2+GroundingDINO 与学习式补全
 
 > **产品决定**：分层不再使用 SAM/SAM2+GroundingDINO，也不接 pix2gestalt；

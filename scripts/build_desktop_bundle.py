@@ -1139,7 +1139,8 @@ def main() -> int:
         for k in missing:
             print(f'         "{k}": "{record.get(k, "")}"')
     print("=" * 68)
-    print(" ✅ 装配完成。下一步：cargo tauri build --bundles nsis（在 desktop/ 下）")
+    print(" ✅ 装配完成。下一步：cargo build --release --locked --manifest-path native/studio/Cargo.toml，"
+          "再用 Inno Setup 6 编译 desktop/studio-preview.iss（旧 Tauri 壳保留兼容）")
     return 0
 
 

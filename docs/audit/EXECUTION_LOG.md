@@ -2280,6 +2280,28 @@ fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未
   - P2 2.5D 九轴实时预览：**A**（本地纯 Rust 网格形变 + 物理 + 24 帧 Xvfb 实录；Cubism `.moc3` 仍诚实保持半自动 PSD+清单路线）。
   - P4 面捕参数驱动：**B**（One-Euro 本地平滑驱动与右侧实时 2.5D 预览已实测；真实摄像头/视频文件硬件解码待有设备环境接入）。
 
+## 2026-12-27 统一 Rust 桌面工作台（M5）
+
+- **分支与合并**：`feat/unified-rust-workbench` 从 `main` 创建；先快进合入 `origin/codex/studio-production-013`（`a85a603`），再无冲突合入 `origin/feat/native-studio-polish`（`6ab6cc3`，合并提交 `3554e28`）。旧 Web/Next.js 与 Tauri 壳源码保留。
+- **改动文件**：
+  - `native/studio/src/runtime.rs`、`api.rs`（新增）：Go 核心监管、端口/令牌/健康校验、统一认证客户端与 PNG data URL。
+  - `native/studio/src/production.rs`、`remote_layers.rs`、`retouch.rs`、`checks.rs`（新增）：批量生产、AI 分层/依据、精细选区/局部补画、立绘/绑定检查。
+  - `native/studio/src/main.rs`、`ui_workspace.rs`、`inference.rs`、`rig.rs`、`motion.rs`、`face_capture.rs`、`legacy_projects.rs`、`compatibility.rs`、`diagnostics.rs`、`generation.rs`：阶段/入口/检查/性能片段/校准/模型导入接入。
+  - `desktop/studio-preview.iss`、`scripts/build_tauri_release.bat/.sh`、`scripts/build_desktop_bundle.py`、`.github/workflows/ci.yml`、`.github/workflows/tauri-build.yml`：默认壳切换为 `native/studio` 产出的 `pygmalion-studio.exe` + Inno Setup 6。
+  - 文档：`README.md`、`docs/tech-spec.md`、`docs/NATIVE_STUDIO.md`、`docs/NATIVE_MIGRATION.md`、`docs/ROADMAP.md`、`CHANGELOG.md`、`docs/decisions/2026-12-27-unified-rust-workbench.md`。
+- **验证命令与结果**：
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → exit `0`，**47 passed; 0 failed**。
+  - `cargo build --locked --manifest-path native/studio/Cargo.toml` → exit `0`，0 warnings；产物 `native/studio/target/debug/pygmalion-studio`。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → exit `0`（首次全量 5m59s，末次复跑 46.75s）；产物 `native/studio/target/release/pygmalion-studio`（`17,945,144 B`）。
+  - `python3 scripts/check_native_redlines.py` → exit `0`，31 Rust files，0 forbidden patterns，4/4 consent gates，0 production `.unwrap()`。
+  - `cd api && go build -trimpath -tags nomsgpack ./...` → exit `0`。
+  - `cd api && go test ./services -run 'TestProduction(RealArtifactsAndRestart|ValidationRejectsUnsafeOptionsAndInput|FailedWorkCostsAndBoundedRetry|PauseCancelsOnlyCurrentStageAndPreservesCosts|RecoverInterruptedDoesNotInventMeasuredCost)|TestPromptedSegment|TestPatch' -count=1` → `ok live2d-api/services`。
+  - Python 读取 `ci.yml` / `tauri-build.yml` 校验 YAML 语法通过；安装脚本/工作流静态确认默认引用 `native/studio/target/release/pygmalion-studio.exe` 与 `dist/installer`。
+- **证据等级**：
+  - 原生工作台模块、统一运行时/认证、AI 分层/选区/补画、批量生产、检查/性能片段/校准：**B**（Linux 编译、单测、mock HTTP 与静态检查通过；真实模型权重、GUI 实机与 Windows 宿主未在本环境跑）。
+  - 默认安装包切换：**C**（脚本/工作流/安装脚本已切换并通过静态检查；Windows 实机安装/卸载与旧版更新升级待 M6）。
+  - MediaPipe WASM 视频转动作：保留旧 Web 兼容入口，原生实现待 M6 评估模型/权重。
+
 ## 2026-12-23 P2 九轴转头球面投影优化（v2）
 
 - **改动文件**：

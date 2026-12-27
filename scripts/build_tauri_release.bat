@@ -1,11 +1,13 @@
 @echo off
 REM ======================================================================
-REM Live2D Master Agent - Tauri 发布版构建（一键打包 NSIS 安装包）
+REM Pygmalion Studio - 统一原生工作台发布版构建（Inno Setup 安装包）
 REM
 REM 用法：双击运行或命令行 scripts\build_tauri_release.bat
-REM 前提：已安装 Rust + tauri-cli + Node.js + Go
+REM 前提：已安装 Rust + Node.js + Go + Python（以及 Inno Setup 6）
+REM       文件名沿用旧脚本以兼容既有文档；默认桌面壳已切换为
+REM       native\studio 构建的 pygmalion-studio.exe，旧 Tauri/Web 壳仅保留兼容。
 REM
-REM 产物：desktop\target\release\bundle\nsis\*-setup.exe
+REM 产物：dist\installer\Pygmalion-Studio-*-x64.exe
 REM       （这是最终用户双击安装的安装包）
 REM ======================================================================
 setlocal enabledelayedexpansion
@@ -21,13 +23,6 @@ echo [0/6] 检查前提条件...
 
 where cargo >nul 2>&1
 if errorlevel 1 (echo [X] cargo 未找到，请先安装 Rust & goto :FAILED)
-
-cargo tauri --version >nul 2>&1
-if errorlevel 1 (
-    echo [!] tauri-cli 未安装，正在安装...
-    cargo install tauri-cli --version "^2"
-    if errorlevel 1 (echo [X] tauri-cli 安装失败 & goto :FAILED)
-)
 
 where node >nul 2>&1
 if errorlevel 1 (echo [X] Node.js 未安装 & goto :FAILED)
@@ -107,35 +102,26 @@ echo [OK] desktop\bundle\
 echo.
 
 REM ---- 第 5.5 步 ----
-echo [5.5/6] 构建桌面启动页（Vue + Vite）...
-if not exist "desktop\launch\node_modules" (
-    echo [!] desktop\launch 依赖未安装，正在安装...
-    pushd desktop\launch
-    call npm install
-    if errorlevel 1 (popd & echo [X] 启动页依赖安装失败 & goto :FAILED)
-    popd
-)
-pushd desktop\launch
-call npm run build
-if errorlevel 1 (popd & echo [X] 启动页构建失败 & goto :FAILED)
-popd
-echo [OK] desktop\dist\index.html
+echo [5.5/6] 编译统一原生工作台（Rust egui）...
+cargo build --release --locked --manifest-path native\studio\Cargo.toml
+if errorlevel 1 (echo [X] 原生工作台编译失败 & goto :FAILED)
+echo [OK] native\studio\target\release\pygmalion-studio.exe
 echo.
 
 REM ---- 第 6 步 ----
-echo [6/6] cargo tauri build（编译 Rust release + 打包 NSIS）...
+echo [6/6] 生成统一原生安装包（Inno Setup 6）...
 echo.
-echo   首次构建约需 5-10 分钟
-echo   如果 NSIS 首次使用，Tauri 会自动下载编译器（需要网络）
-echo.
-
 python scripts\check_desktop_web.py release --go-exe api\live2d-api.exe
 if errorlevel 1 goto :FAILED
 
-pushd desktop
-cargo tauri build --bundles nsis
-if errorlevel 1 (popd & echo [X] Tauri 构建失败 & goto :FAILED)
-popd
+set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+if not exist "%ISCC%" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+if not exist "%ISCC%" (
+    echo [X] 未找到 Inno Setup 6，请先安装：https://jrsoftware.org/isdl.php
+    goto :FAILED
+)
+"%ISCC%" /DStudioBundle="%CD%\desktop\bundle" /DStudioShell="%CD%\native\studio\target\release\pygmalion-studio.exe" "%CD%\desktop\studio-preview.iss"
+if errorlevel 1 (echo [X] 安装包生成失败 & goto :FAILED)
 
 echo.
 echo ==========================================
@@ -143,7 +129,7 @@ echo  构建成功！
 echo ==========================================
 echo.
 echo  安装包位置：
-echo    desktop\target\release\bundle\nsis\*.exe
+echo    dist\installer\Pygmalion-Studio-*-x64.exe
 echo.
 echo  把安装包发给用户，双击即可安装运行。
 echo ==========================================

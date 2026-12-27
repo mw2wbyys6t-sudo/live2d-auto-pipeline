@@ -72,6 +72,7 @@ pub struct Editor {
     status: String,
     status_is_error: bool,
     pending: Option<mpsc::Receiver<Result<Response, String>>>,
+    check_report: Option<String>,
 }
 
 impl Default for Editor {
@@ -100,6 +101,7 @@ impl Default for Editor {
             status: "从左侧选择模型或输入 /output/.../model3.json 读取绑定".into(),
             status_is_error: false,
             pending: None,
+            check_report: None,
         }
     }
 }
@@ -591,6 +593,40 @@ impl Editor {
                     }
                     ui.add_space(8.0);
                     self.draw_9dir_pad(ui, tools, live_preview);
+                    ui.add_space(8.0);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("绑定检查").size(12.5).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        idle && self.state.is_some(),
+                                        egui::Button::new("扫描网格与关键形状").small(),
+                                    )
+                                    .on_hover_text("检查空网格、缺失顶点与翻转/退化三角形")
+                                    .clicked()
+                                    && let Some(state) = &self.state
+                                {
+                                    self.check_report =
+                                        Some(crate::checks::inspect_rig(&state.document).summary());
+                                }
+                            });
+                        });
+                        if let Some(report) = &self.check_report {
+                            let color = if report.contains("异常") || report.contains("缺少") {
+                                theme::STATUS_WARN
+                            } else {
+                                theme::TEXT_MUTED
+                            };
+                            ui.label(RichText::new(report).size(10.5).color(color));
+                        } else if self.state.is_none() {
+                            ui.label(
+                                RichText::new("读取绑定后可扫描网格与关键形状")
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
                     ui.add_space(8.0);
                     theme::card_frame().show(ui, |ui| {
                         ui.label(RichText::new("原生 Cubism 预览").size(12.5).strong());
@@ -1197,13 +1233,7 @@ fn valid_parent(deformers: &[Value], current: &str, parent: &str) -> bool {
 
 fn fetch_models(port: u16) -> Result<Response, Box<dyn std::error::Error>> {
     use crate::legacy_projects::decode;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::api::agent(Duration::from_secs(10));
     let list: ModelsList = decode(
         agent
             .get(format!("http://127.0.0.1:{port}/api/generations/models"))
@@ -1219,13 +1249,7 @@ fn request(
     build: bool,
 ) -> Result<Response, Box<dyn std::error::Error>> {
     use crate::legacy_projects::decode;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(180)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::api::agent(Duration::from_secs(180));
     let url = format!("http://127.0.0.1:{port}/api/rig-editor");
     if build {
         let body = serde_json::json!({"source_url":source});

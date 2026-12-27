@@ -403,13 +403,7 @@ impl Panel {
 }
 
 fn generate(port: u16, payload: String) -> Result<Product, Box<dyn std::error::Error>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(900)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::api::agent(Duration::from_secs(900));
     let response = agent
         .post(format!("http://127.0.0.1:{port}/api/generate/character"))
         .header("Content-Type", "application/json")
@@ -430,13 +424,7 @@ fn task_status(status: &str) -> &str {
 }
 
 fn task_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into()
+    crate::api::agent(Duration::from_secs(15))
 }
 
 fn list_tasks(port: u16) -> Result<Vec<Task>, Box<dyn std::error::Error>> {

@@ -16,6 +16,7 @@ pub struct Editor {
     playhead: f64,
     playing: bool,
     speed: f64,
+    strength: f32,
 }
 
 impl Default for Editor {
@@ -30,6 +31,7 @@ impl Default for Editor {
             playhead: 0.0,
             playing: false,
             speed: 1.0,
+            strength: 0.8,
         }
     }
 }
@@ -66,6 +68,22 @@ impl Editor {
         self.playhead = 0.0;
         self.playing = false;
         self.set_ok("已载入示范动作（4.0s · 4 条轨道，可直接播放、拖动曲线与增删关键帧）");
+    }
+
+    fn apply_performance_clip(&mut self, kind: &str) -> Result<(), String> {
+        let document = performance_document(kind, self.strength)?;
+        validate(&document).map_err(|error| error.to_string())?;
+        let curves = document["Curves"].as_array().map_or(0, Vec::len);
+        let duration = document["Meta"]["Duration"].as_f64().unwrap_or(0.0);
+        self.document = Some(document);
+        self.curve = 0;
+        self.playhead = 0.0;
+        self.playing = false;
+        self.set_ok(format!(
+            "已生成性能片段 · {kind} · {duration:.1}s · {curves} 条轨道（幅度 {:.0}%，可另存）",
+            self.strength * 100.0
+        ));
+        Ok(())
     }
 
     fn set_ok(&mut self, message: impl Into<String>) {
@@ -144,6 +162,33 @@ impl Editor {
                     {
                         self.load_demo_motion();
                     }
+                });
+
+                ui.add_space(8.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.label(RichText::new("性能片段（内置）").size(13.0).strong());
+                    ui.label(
+                        RichText::new("对应最新工作台的「转头微笑 / 舞步」，按幅度缩放后写入当前动作文档")
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.strength, 0.1..=1.0)
+                            .text("幅度")
+                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("转头微笑").clicked()
+                            && let Err(error) = self.apply_performance_clip("smile")
+                        {
+                            self.set_err(error);
+                        }
+                        if ui.button("舞步").clicked()
+                            && let Err(error) = self.apply_performance_clip("dance")
+                        {
+                            self.set_err(error);
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);
@@ -667,6 +712,109 @@ impl Editor {
     }
 }
 
+fn curve_document(duration: f64, looped: bool, curves: Vec<Value>) -> Value {
+    serde_json::json!({
+        "Version": 3,
+        "Meta": {
+            "Duration": duration,
+            "Fps": 30.0,
+            "Loop": looped,
+            "AreBeziersRestricted": true
+        },
+        "Curves": curves
+    })
+}
+
+fn linear_curve(id: &str, samples: &[(f64, f64)], neutral: f64, strength: f64) -> Value {
+    let mut segments = Vec::with_capacity(samples.len() * 3);
+    for (index, (time, value)) in samples.iter().enumerate() {
+        segments.push(Value::from(*time));
+        segments.push(Value::from(neutral + (value - neutral) * strength));
+        if index + 1 < samples.len() {
+            segments.push(Value::from(0));
+        }
+    }
+    serde_json::json!({
+        "Target": "Parameter",
+        "Id": id,
+        "Segments": segments
+    })
+}
+
+fn values_over(values: &[f64], duration: f64, neutral: f64, strength: f64) -> Value {
+    let last = (values.len().saturating_sub(1)).max(1) as f64;
+    let samples: Vec<(f64, f64)> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (duration * index as f64 / last, *value))
+        .collect();
+    linear_curve("", &samples, neutral, strength)
+}
+
+fn add_scaled(
+    curves: &mut Vec<Value>,
+    id: &str,
+    values: &[f64],
+    duration: f64,
+    neutral: f64,
+    strength: f64,
+) {
+    let mut curve = values_over(values, duration, neutral, strength);
+    curve["Id"] = Value::String(id.to_owned());
+    curves.push(curve);
+}
+
+pub fn performance_document(kind: &str, strength: f32) -> Result<Value, String> {
+    let strength = f64::from(strength.clamp(0.05, 1.0));
+    let mut curves = Vec::new();
+    if kind == "smile" {
+        let duration = 3.0;
+        add_scaled(&mut curves, "ParamAngleX", &[0.0, 4.0, 22.0, 25.0, 12.0, -7.0, -21.0, -18.0, -3.0, 0.0], duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamAngleY", &[0.0, 3.0, 6.0, 1.0, -4.0, 0.0], duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamAngleZ", &[0.0, 0.0, -5.0, 0.0, 4.0, 0.0], duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamEyeBallX", &[0.0, 0.7, 0.6, 0.3, -0.6, -0.55, -0.2, 0.0], duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamBrowLY", &[0.0, 0.15, 0.5, 0.22, 0.0], duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamBrowRY", &[0.0, 0.05, 0.2, 0.1, 0.0], duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamMouthForm", &[0.0, 0.1, 0.45, 0.85, 0.7, 0.15, 0.0], duration, 0.0, strength);
+        let blink: Vec<f64> = (0..91)
+            .map(|i| {
+                let base = (i as f64 - 29.0).abs() / if i < 29 { 3.0 } else { 5.0 };
+                let tail = 1.0 - 0.16 * (-((i as f64 - 58.0).powi(2)) / 85.0).exp();
+                base.min(1.0).min(tail)
+            })
+            .collect();
+        add_scaled(&mut curves, "ParamEyeLOpen", &blink, duration, 1.0, strength);
+        add_scaled(&mut curves, "ParamEyeROpen", &blink, duration, 1.0, strength);
+        Ok(curve_document(duration, false, curves))
+    } else if kind == "dance" {
+        let duration = 4.0;
+        let points = 121usize;
+        let wave = |amplitude: f64, delay: f64, cycles: f64| -> Vec<f64> {
+            let last = (points - 1) as f64;
+            (0..points)
+                .map(|i| {
+                    amplitude
+                        * ((i as f64 / last).mul_add(cycles, -delay) * std::f64::consts::TAU).sin()
+                })
+                .collect()
+        };
+        add_scaled(&mut curves, "ParamBodyAngleZ", &wave(8.0, 0.0, 2.0), duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamBodyAngleX", &wave(9.0, 0.08, 2.0), duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamAngleZ", &wave(-10.0, 0.13, 2.0), duration, 0.0, strength);
+        add_scaled(&mut curves, "ParamAngleX", &wave(15.0, 0.04, 2.0), duration, 0.0, strength);
+        for side in ["L", "R"] {
+            let phase = if side == "L" { 0.0 } else { 0.5 };
+            add_scaled(&mut curves, &format!("ParamArm{side}A"), &wave(42.0, phase + 0.1, 2.0), duration, 0.0, strength);
+            add_scaled(&mut curves, &format!("ParamArm{side}B"), &wave(24.0, phase + 0.17, 4.0), duration, 0.0, strength);
+            add_scaled(&mut curves, &format!("ParamLeg{side}A"), &wave(13.0, phase, 2.0), duration, 0.0, strength);
+            add_scaled(&mut curves, &format!("ParamLeg{side}B"), &wave(9.0, phase + 0.12, 2.0), duration, 0.0, strength);
+        }
+        Ok(curve_document(duration, true, curves))
+    } else {
+        Err("未知性能片段".into())
+    }
+}
+
 fn sample_motion_document() -> Value {
     serde_json::json!({
         "Version": 3,
@@ -1070,5 +1218,26 @@ mod tests {
     fn built_in_demo_motion_passes_validation() {
         let doc = sample_motion_document();
         assert!(validate(&doc).is_ok());
+    }
+
+    #[test]
+    fn performance_clips_validate_and_respect_strength() {
+        let smile = performance_document("smile", 0.8).unwrap();
+        assert!(validate(&smile).is_ok());
+        assert_eq!(smile["Curves"].as_array().unwrap().len(), 9);
+        assert_eq!(smile["Meta"]["Duration"], 3.0);
+        assert_eq!(smile["Meta"]["Loop"], false);
+
+        let full = performance_document("smile", 1.0).unwrap();
+        let half = performance_document("smile", 0.5).unwrap();
+        let angle_full = full["Curves"][0]["Segments"][4].as_f64().unwrap();
+        let angle_half = half["Curves"][0]["Segments"][4].as_f64().unwrap();
+        assert!((angle_half - angle_full * 0.5).abs() < 1e-6);
+
+        let dance = performance_document("dance", 1.0).unwrap();
+        assert!(validate(&dance).is_ok());
+        assert_eq!(dance["Meta"]["Loop"], true);
+        assert_eq!(dance["Curves"].as_array().unwrap().len(), 12);
+        assert!(performance_document("unknown", 1.0).is_err());
     }
 }

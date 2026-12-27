@@ -290,13 +290,7 @@ impl Diagnostics {
 }
 
 fn get_json(port: u16, path: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::api::agent(Duration::from_secs(10));
     let mut resp = agent.get(format!("http://127.0.0.1:{port}{path}")).call()?;
     let status = resp.status();
     let mut bytes = Vec::new();

@@ -294,12 +294,7 @@ impl Library {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .into()
+    crate::api::agent(Duration::from_secs(20))
 }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(
@@ -455,13 +450,7 @@ pub fn import_psd(port: u16, path: &Path) -> Result<Segmentation> {
         #[serde(default)]
         group_path: String,
     }
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(180)))
-        .build()
-        .into();
+    let client: ureq::Agent = crate::api::agent(Duration::from_secs(180));
     let form = ureq::unversioned::multipart::Form::new()
         .text("preset", "full")
         .file("file", path)?;
@@ -507,7 +496,92 @@ pub fn import_psd(port: u16, path: &Path) -> Result<Segmentation> {
     Segmentation::reopen(&manifest)
 }
 
-fn import_layers(
+#[derive(Clone, Debug)]
+pub(crate) struct ImportedModel {
+    pub name: String,
+    pub model3_url: String,
+    pub model3_json: String,
+    pub core_consistency: Option<bool>,
+}
+
+pub(crate) fn parse_import_model(data: &serde_json::Value) -> std::result::Result<ImportedModel, String> {
+    let model = data
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|models| models.first())
+        .ok_or("模型包中未找到可用模型")?;
+    let model3_url = model
+        .get("model3_url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| value.starts_with("/output/"))
+        .ok_or("模型包未返回有效的 model3_url")?;
+    let model3_json = model
+        .get("model3_json")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(model3_url);
+    let name = model
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("导入模型");
+    let core_consistency = model
+        .get("core_consistency")
+        .and_then(serde_json::Value::as_bool);
+    Ok(ImportedModel {
+        name: name.to_owned(),
+        model3_url: model3_url.to_owned(),
+        model3_json: model3_json.to_owned(),
+        core_consistency,
+    })
+}
+
+/// 通过 Go `/api/import/model` 校验并导入模型 ZIP（与最新 Web 工作台一致）。
+pub(crate) fn import_model_zip(port: u16, path: &Path) -> std::result::Result<ImportedModel, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|error| format!("无法读取模型包 {}：{error}", path.display()))?;
+    if !meta.is_file() || meta.len() > 128 * 1024 * 1024 {
+        return Err("请选择不超过 128 MiB 的 Live2D 模型 ZIP".into());
+    }
+    let is_zip = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return Err("仅支持 .zip 模型包导入".into());
+    }
+    let form = ureq::unversioned::multipart::Form::new()
+        .file("file", path)
+        .map_err(|error| error.to_string())?;
+    let response = crate::api::agent(Duration::from_secs(300))
+        .post(format!("http://127.0.0.1:{port}/api/import/model"))
+        .send(form)
+        .map_err(|error| error.to_string())?;
+    let data: serde_json::Value = crate::api::decode_envelope(response)?;
+    parse_import_model(&data)
+}
+
+/// 导入生产工作台副本：按 layers_dir 下载图层，并可选下载源图。
+pub(crate) fn import_workbench(
+    port: u16,
+    layers_dir: &str,
+    image_url: Option<&str>,
+) -> Result<(Option<tempfile::NamedTempFile>, Segmentation)> {
+    let client = crate::api::agent(Duration::from_secs(180));
+    let mut budget = 128 * 1024 * 1024;
+    let mut source = None;
+    if let Some(reference) = image_url.filter(|value| value.starts_with("/output/")) {
+        let mut temp = tempfile::Builder::new().suffix(".png").tempfile()?;
+        download(&client, port, reference, &mut temp, &mut budget)?;
+        let image = crate::inference::open_image(temp.path())?;
+        temp.as_file_mut().set_len(0)?;
+        std::io::Seek::rewind(temp.as_file_mut())?;
+        image.write_to(&mut temp, image::ImageFormat::Png)?;
+        source = Some(temp);
+    }
+    let layers = import_layers(&client, port, layers_dir, &mut budget)?;
+    Ok((source, layers))
+}
+
+pub(crate) fn import_layers(
     client: &ureq::Agent,
     port: u16,
     dir: &str,

@@ -386,6 +386,34 @@ impl Segmentation {
         image
     }
 
+    pub fn replace_layer_image(&mut self, index: usize, image: RgbaImage) -> bool {
+        if image.dimensions() != self.image.dimensions() {
+            return false;
+        }
+        let Some(layer) = self.layers.get_mut(index) else {
+            return false;
+        };
+        layer.pixels = std::sync::Arc::new(LayerPixels::Rgba(image));
+        true
+    }
+
+    pub fn insert_layer_image(&mut self, index: usize, name: String, image: RgbaImage) -> bool {
+        if image.dimensions() != self.image.dimensions() || self.layers.len() >= 128 {
+            return false;
+        }
+        let index = index.min(self.layers.len());
+        self.layers.insert(
+            index,
+            Layer {
+                name,
+                pixels: std::sync::Arc::new(LayerPixels::Rgba(image)),
+                visible: true,
+                opacity: 255,
+            },
+        );
+        true
+    }
+
     pub fn merge_visible_pair(&self, top: usize) -> Option<Layer> {
         use image::Pixel;
         let lower = top.checked_sub(1)?;

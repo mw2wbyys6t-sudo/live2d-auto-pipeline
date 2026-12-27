@@ -68,6 +68,10 @@ impl OneEuroFilter {
         self.prev_x = None;
         self.prev_dx = 0.0;
     }
+
+    pub fn current(&self) -> f32 {
+        self.prev_x.unwrap_or(0.0)
+    }
 }
 
 pub struct FaceCapturePanel {
@@ -80,6 +84,7 @@ pub struct FaceCapturePanel {
     pub min_cutoff: f32,
     pub beta: f32,
     pub neutral_calibrated: bool,
+    neutral_angle: [f32; 3],
     pub cpu_fallback: bool,
     pub tracking_active: bool,
     filter_x: OneEuroFilter,
@@ -100,6 +105,7 @@ impl Default for FaceCapturePanel {
             min_cutoff: 1.2,
             beta: 0.04,
             neutral_calibrated: false,
+            neutral_angle: [0.0; 3],
             cpu_fallback: true,
             tracking_active: false,
             filter_x: OneEuroFilter {
@@ -162,9 +168,9 @@ impl FaceCapturePanel {
             self.filter_y.beta = self.beta;
             self.filter_z.min_cutoff = self.min_cutoff;
             self.filter_z.beta = self.beta;
-            let ax = self.filter_x.update(raw_x, 1.0 / 60.0);
-            let ay = self.filter_y.update(raw_y, 1.0 / 60.0);
-            let az = self.filter_z.update(raw_z, 1.0 / 60.0);
+            let ax = self.filter_x.update(raw_x, 1.0 / 60.0) - self.neutral_angle[0];
+            let ay = self.filter_y.update(raw_y, 1.0 / 60.0) - self.neutral_angle[1];
+            let az = self.filter_z.update(raw_z, 1.0 / 60.0) - self.neutral_angle[2];
             live_preview.params.angle_x = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax };
             live_preview.params.angle_y = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay };
             live_preview.params.angle_z = az;
@@ -255,19 +261,42 @@ impl FaceCapturePanel {
                             egui::Slider::new(&mut self.deadzone, 0.0..=0.15)
                                 .text(lang.pick("死区", "Deadzone")),
                         );
-                        if ui
-                            .add(
-                                theme::accent_outline_button(lang.pick("记录中性姿势", "Calibrate Neutral"))
-                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
-                            )
-                            .clicked()
-                        {
-                            self.neutral_calibrated = true;
-                            self.status = lang
-                                .pick("已标记中性校准基线（P4 接入追踪帧后生效）", "Neutral baseline flagged (active once P4 tracker runs)")
-                                .into();
-                            log.push(LogLevel::Info, "FACE", "Neutral calibration baseline updated");
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    theme::accent_outline_button(lang.pick("记录中性姿势", "Calibrate Neutral"))
+                                        .min_size(egui::vec2((ui.available_width() - 6.0) * 0.62, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.neutral_angle = [
+                                    self.filter_x.current(),
+                                    self.filter_y.current(),
+                                    self.filter_z.current(),
+                                ];
+                                self.neutral_calibrated = true;
+                                self.status = lang
+                                    .pick(
+                                        "已记录中性校准基线（实时参数将扣除当前偏置）",
+                                        "Neutral baseline captured (subtracted from live parameters)",
+                                    )
+                                    .into();
+                                log.push(LogLevel::Info, "FACE", "Neutral calibration baseline updated");
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.neutral_calibrated,
+                                    egui::Button::new(lang.pick("重置", "Reset"))
+                                        .min_size(egui::vec2((ui.available_width() - 2.0).max(40.0), 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.neutral_angle = [0.0; 3];
+                                self.neutral_calibrated = false;
+                                self.status = lang.pick("已重置中性校准偏置", "Neutral calibration reset").into();
+                                log.push(LogLevel::Info, "FACE", "Neutral calibration reset");
+                            }
+                        });
                     });
                 });
         }

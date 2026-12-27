@@ -88,15 +88,15 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 ## 运行架构
 
 ```text
-Pygmalion Studio.exe（Tauri / Rust 宿主）
-├── 前端界面：Next.js 静态导出 → 内嵌进 Go 服务，同源加载
-├── 本地核心：live2d-api（仅监听回环地址）
-│   ├── 业务接口：项目、图层、任务、导出
+Pygmalion Studio.exe（Rust egui 原生工作台，默认桌面入口）
+├── 原生界面：创作与分层 / 绑定 / 动画 / 面捕 / 桌宠 / 批量生产（egui + OpenGL）
+├── 本机核心：live2d-api（仅监听回环地址，由原生工作台托管）
+│   ├── 业务接口：项目、图层、生产队列、AI 选区/补画、模型导入、导出
 │   └── Python 运行时 + 模型：生成、分层、PSD、moc3
-└── 桌面能力：窗口状态、系统托盘、桌宠窗口
+└── 兼容入口：旧 Next.js Web 工作台与 Tauri 壳保留源码，用于调试与回退
 ```
 
-开发时前端与后端分开跑（Next dev + Go）；正式安装包把前端资源打进核心，用户不需要 Node.js，也不需要手动启动任何服务。桌面宿主在首次启动时分配本机端口并持久化复用，用一次性凭据建立会话，退出时按进程树清理核心与子进程。
+原生工作台在启动时自动拉起随包分发的 `live2d-api`：首次分配回环端口并持久化复用，通过 stdin 传入一次性令牌，校验 `/__desktop/health` 的身份、版本与 PID，退出时按进程树清理核心与子进程；找不到打包核心时回退到 `127.0.0.1:8080` 调试模式。旧 Web 工作台保留为兼容/调试入口，不再作为默认桌面工作台。
 
 ## 核心功能
 
@@ -202,7 +202,7 @@ docs/              架构、快速开始、许可与审计记录
 
 ## 从源码运行
 
-前置：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、tauri-cli。
+前置：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、Inno Setup 6（Windows 打包）。
 
 ```bash
 # 命令行体验
@@ -230,7 +230,11 @@ cd api && go test ./...
 # Python 主流程回归
 python -m pytest
 
-# 桌面壳
+# 统一原生桌面工作台
+cargo test --locked --manifest-path native/studio/Cargo.toml
+python3 scripts/check_native_redlines.py
+
+# 旧 Tauri 壳（兼容/回退）
 cd desktop && cargo test --lib
 ```
 
@@ -357,15 +361,15 @@ Layering backends are interchangeable: K-means needs no extra weights; the defau
 ## Runtime Architecture
 
 ```text
-Pygmalion Studio.exe (Tauri / Rust host)
-├── UI: Next.js static export embedded in the Go service, served same-origin
-├── Local core: live2d-api (loopback only)
-│   ├── Business API: projects, layers, tasks, export
+Pygmalion Studio.exe (Rust egui native workbench, default desktop entry)
+├── Native UI: Create & Layers / Rig / Motion / Face Track / Pet Center / Production (egui + OpenGL)
+├── Local core: live2d-api (loopback only, supervised by the native workbench)
+│   ├── Business API: projects, layers, production queue, AI select/inpaint, model import, export
 │   └── Python runtime + models: generation, layering, PSD, moc3
-└── Desktop: window state, system tray, pet windows
+└── Compatibility: legacy Next.js web workbench and Tauri shell sources retained for debugging and fallback
 ```
 
-During development the frontend and backend run separately (Next dev + Go). The release installer embeds the frontend into the core, so users need neither Node.js nor any manually started service. The desktop host picks a free loopback port on first launch, reuses it later, establishes the session with a one-time credential, and cleans up the core and its child processes on exit.
+The native workbench launches the bundled `live2d-api` on startup: it reserves and reuses a loopback port, passes a one-time token via stdin, verifies the identity, version and PID at `/__desktop/health`, and cleans up the core and its child processes on exit. When no bundled core is present it falls back to a `127.0.0.1:8080` debug session. The legacy web workbench is kept for compatibility and debugging, not as the default entry.
 
 ## Core Features
 
@@ -472,7 +476,7 @@ For portable or test setups, override these roots with the `LIVE2D_DATA_DIR` and
 
 ## Run From Source
 
-Prerequisites: Node.js 20+, Go 1.26+, Rust stable, Python 3.12, tauri-cli.
+Prerequisites: Node.js 20+, Go 1.26+, Rust stable, Python 3.12, Inno Setup 6 (Windows packaging).
 
 ```bash
 # Command line
@@ -500,7 +504,11 @@ cd api && go test ./...
 # Python pipeline regression
 python -m pytest
 
-# Desktop shell
+# Unified native desktop workbench
+cargo test --locked --manifest-path native/studio/Cargo.toml
+python3 scripts/check_native_redlines.py
+
+# Legacy Tauri shell (compatibility/fallback)
 cd desktop && cargo test --lib
 ```
 
@@ -630,15 +638,15 @@ python -m core.cli generate "青髪の猫耳少女、白背景、アニメ調セ
 ## 実行アーキテクチャ
 
 ```text
-Pygmalion Studio.exe（Tauri / Rust ホスト）
-├── UI：Next.js の静的書き出しを Go サービスに同梱し、同一オリジンで配信
-├── ローカルコア：live2d-api（ループバックのみ）
-│   ├── 業務 API：プロジェクト、レイヤー、タスク、書き出し
+Pygmalion Studio.exe（Rust egui ネイティブ作業台、既定のデスクトップ入口）
+├── ネイティブ UI：創作とレイヤー / リグ / モーション / 顔追跡 / マスコット / バッチ生産（egui + OpenGL）
+├── ローカルコア：live2d-api（ループバックのみ、ネイティブ作業台が管理）
+│   ├── 業務 API：プロジェクト、レイヤー、生産キュー、AI 選択/補画、モデル取り込み、書き出し
 │   └── Python ランタイム + モデル：生成、レイヤー分割、PSD、moc3
-└── デスクトップ機能：ウィンドウ状態、システムトレイ、マスコット
+└── 互換入口：旧 Next.js Web 作業台と Tauri シェルのソースはデバッグ・フォールバック用に保持
 ```
 
-開発時はフロントエンドとバックエンドを分けて起動します（Next dev + Go）。リリース版ではフロントエンドをコアに同梱するため、Node.js も手動でのサービス起動も不要です。デスクトップホストは初回起動時にループバックの空きポートを確保して以後再利用し、ワンタイムの資格情報でセッションを確立、終了時にはコアと子プロセスをプロセスツリーごと整理します。
+ネイティブ作業台は起動時に同梱の `live2d-api` を自動起動します。ループバックポートを初回に確保して再利用し、標準入力でワンタイムトークンを渡し、`/__desktop/health` で同一性・バージョン・PID を検証し、終了時にはコアと子プロセスをプロセスツリーごと整理します。同梱コアが無い場合は `127.0.0.1:8080` のデバッグモードへフォールバックします。旧 Web 作業台は互換・デバッグ用に保持し、既定の入口ではありません。
 
 ## 主な機能
 
@@ -745,7 +753,7 @@ docs/              アーキテクチャ、クイックスタート、ライセ�
 
 ## ソースから実行
 
-前提：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、tauri-cli。
+前提：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、Inno Setup 6（Windows パッケージング）。
 
 ```bash
 # コマンドライン
@@ -773,7 +781,11 @@ cd api && go test ./...
 # Python 主経路の回帰
 python -m pytest
 
-# デスクトップシェル
+# 統一ネイティブデスクトップ作業台
+cargo test --locked --manifest-path native/studio/Cargo.toml
+python3 scripts/check_native_redlines.py
+
+# 旧 Tauri シェル（互換・フォールバック）
 cd desktop && cargo test --lib
 ```
 

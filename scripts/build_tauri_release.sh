@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Live2D Master Agent - Tauri release build (produces installer)
+# Pygmalion Studio - unified native workbench release build
+# 默认桌面壳为 native/studio 的 pygmalion-studio；旧 Tauri/Web 壳保留兼容。
+# Windows 安装包请使用 scripts/build_tauri_release.bat（Inno Setup 6）。
 cd "$(dirname "$0")/.."
 
 echo "=========================================="
@@ -14,11 +16,6 @@ echo "[0/6] Checking prerequisites..."
 command -v cargo >/dev/null || { echo "[X] cargo not found"; exit 1; }
 command -v node  >/dev/null || { echo "[X] node not found";  exit 1; }
 command -v go    >/dev/null || { echo "[X] go not found";    exit 1; }
-
-if ! cargo tauri --version >/dev/null 2>&1; then
-    echo "[!] tauri-cli not found, installing..."
-    cargo install tauri-cli --version "^2"
-fi
 
 if [ ! -d "web/node_modules" ]; then
     echo "[!] Installing frontend deps..."
@@ -63,19 +60,15 @@ python3 scripts/build_desktop_bundle.py \
 echo "[OK] desktop/bundle/"
 echo
 
-# ---- Step 6: Tauri build ----
-echo "[6/6] cargo tauri build (release + NSIS/AppImage)..."
-echo
-echo "  First build may take 5-10 minutes"
-echo
-
-cd desktop
-cargo tauri build
+# ---- Step 6: Native studio ----
+echo "[6/6] cargo build --release --manifest-path native/studio/Cargo.toml ..."
+cargo build --release --locked --manifest-path native/studio/Cargo.toml
 
 echo
 echo "=========================================="
-echo " Build complete!"
+echo " Native workbench build complete!"
 echo "=========================================="
 echo
-echo "  Installer: desktop/src-tauri/target/release/bundle/"
+echo "  Binary: native/studio/target/release/pygmalion-studio"
+echo "  Windows installer: run scripts/build_tauri_release.bat (Inno Setup 6)"
 echo "=========================================="

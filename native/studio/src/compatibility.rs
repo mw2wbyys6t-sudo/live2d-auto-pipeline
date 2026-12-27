@@ -162,6 +162,13 @@ impl Workbench {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// 由托管的 Go 核心或运行时回退逻辑更新当前端口。
+    pub fn set_port(&mut self, port: u16) {
+        if port >= 1 {
+            self.port = port;
+        }
+    }
     pub fn operations(&mut self, ui: &mut egui::Ui, group: &str, include: impl Fn(&str) -> bool) {
         let Some((_, operations)) = GROUPS.iter().find(|(name, _)| *name == group) else {
             return;
@@ -353,38 +360,35 @@ fn request(
     if !query.trim().is_empty() {
         url.set_query(Some(query.trim()));
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(600)))
-        .build()
-        .into();
+    let agent: ureq::Agent = crate::api::agent(Duration::from_secs(600));
     let uri = url.as_str();
-    let mut response = match op.method {
-        "GET" => agent.get(uri).call()?,
-        "DELETE" => agent.delete(uri).call()?,
-        "POST" if let Some(file_field) = op.file_field => {
-            let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(payload)?;
-            let mut form = Form::new();
-            for (key, value) in &fields {
-                form = form.text(key.as_str(), value.as_str().ok_or("表单参数必须是字符串")?);
-            }
-            for file in files.lines().map(str::trim).filter(|path| !path.is_empty()) {
-                form = form.file(file_field, file)?;
-            }
-            agent.post(uri).send(form)?
+    let mut response = if op.method == "POST"
+        && let Some(file_field) = op.file_field
+    {
+        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(payload)?;
+        let mut form = Form::new();
+        for (key, value) in &fields {
+            form = form.text(key.as_str(), value.as_str().ok_or("表单参数必须是字符串")?);
         }
-        method => {
-            let payload: serde_json::Value = serde_json::from_str(payload)?;
-            let req = match method {
-                "POST" => agent.post(uri),
-                "PUT" => agent.put(uri),
-                "PATCH" => agent.patch(uri),
-                _ => return Err("不支持的请求方法".into()),
-            };
-            req.header("Content-Type", "application/json")
-                .send(payload.to_string())?
+        for file in files.lines().map(str::trim).filter(|path| !path.is_empty()) {
+            form = form.file(file_field, file)?;
+        }
+        agent.post(uri).send(form)?
+    } else {
+        match op.method {
+            "GET" => agent.get(uri).call()?,
+            "DELETE" => agent.delete(uri).call()?,
+            method => {
+                let payload: serde_json::Value = serde_json::from_str(payload)?;
+                let req = match method {
+                    "POST" => agent.post(uri),
+                    "PUT" => agent.put(uri),
+                    "PATCH" => agent.patch(uri),
+                    _ => return Err("不支持的请求方法".into()),
+                };
+                req.header("Content-Type", "application/json")
+                    .send(payload.to_string())?
+            }
         }
     };
     let status = response.status();

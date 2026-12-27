@@ -11,6 +11,7 @@ on:
     paths:
       - 'desktop/**'
       - 'native/face_tracker/**'
+      - 'native/studio/**'
       - 'scripts/build_desktop_bundle.py'
       - 'scripts/build_tauri_release.*'
       - 'scripts/run_tauri_dev.*'
@@ -58,18 +59,16 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
-      - name: Install tauri-cli
-        run: cargo install tauri-cli --version "^2" --locked
-
       - name: Cache Rust dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
+            native/studio/target
             desktop/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: tauri-${{ hashFiles('desktop/Cargo.lock', 'desktop/Cargo.toml') }}
-          restore-keys: tauri-
+          key: native-studio-${{ hashFiles('native/studio/Cargo.lock', 'native/studio/Cargo.toml', 'desktop/Cargo.lock', 'desktop/Cargo.toml') }}
+          restore-keys: native-studio-
 
       - name: Cache npm
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -113,6 +112,10 @@ jobs:
         working-directory: native/face_tracker
         run: cargo build --release --verbose
 
+      # 统一默认桌面壳：Rust egui 原生工作台（旧 Tauri/Web 壳保留为兼容回退）。
+      - name: Build native studio workbench (Rust/egui)
+        run: cargo build --release --locked --manifest-path native/studio/Cargo.toml
+
       # 签名原生二进制。默认 Mode=off 直接跳过；配置 vars.L2D_SIGN_MODE
       # 与任一签名凭据（SIGN_COMMAND / PFX / THUMBPRINT）后才真正生效。
       # 必须在装配 bundle 之前签，这样安装包内嵌的 exe 也带签名。
@@ -126,7 +129,7 @@ jobs:
           L2D_SIGN_THUMBPRINT: ${{ secrets.L2D_SIGN_THUMBPRINT }}
         run: |
           $params = @{
-            Path        = @('api/live2d-api.exe', 'native/face_tracker/target/release/face_tracker.exe')
+            Path        = @('api/live2d-api.exe', 'native/face_tracker/target/release/face_tracker.exe', 'native/studio/target/release/pygmalion-studio.exe')
             Mode        = $env:L2D_SIGN_MODE
             SignCommand = $env:L2D_SIGN_COMMAND
             PfxBase64   = $env:L2D_SIGN_PFX_BASE64
@@ -183,31 +186,20 @@ jobs:
         run: Get-ChildItem -Force desktop/bundle | Select-Object Name, Length
         shell: pwsh
 
-      - name: Build Tauri app + NSIS installer
-        working-directory: desktop
-        run: |
-          # 只有 tag 构建且显式开启 updater 时才产出签名产物（.nsis.zip + .sig）。
-          # v0.10.12-beta.1 发布时仓库 secret TAURI_SIGNING_PRIVATE_KEY 的内容
-          # 不是合法的原始私钥（tauri 报 Missing comment in secret key），
-          # 因此先用仓库变量 L2D_UPDATER_ENABLED 控制：未设置 = 关闭自动更新产物，
-          # tag 也能正常出安装包。修复 secret 后在仓库 Variables 里把
-          # L2D_UPDATER_ENABLED 设为 true 即可恢复。
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:UPDATER_ENABLED -eq 'true') {
-            cargo tauri build --bundles nsis --verbose
-          } else {
-            cargo tauri build --bundles nsis --verbose --config '{"bundle":{"createUpdaterArtifacts":false}}'
-          }
-          exit $LASTEXITCODE
-        env:
-          GITHUB_REF_TYPE: ${{ github.ref_type }}
-          UPDATER_ENABLED: ${{ vars.L2D_UPDATER_ENABLED }}
-          # 自动更新签名：私钥只存在于仓库 secret，公钥在 tauri.conf.json 的
-          # plugins.updater.pubkey。没有私钥时 createUpdaterArtifacts 会失败，
-          # 因此这里必须提供；密钥丢失则已发布版本无法再被更新（需换新公钥）。
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # 默认安装包改由 Inno Setup 打包统一原生工作台；旧 Tauri 壳源码与构建配置保留在 desktop/。
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
 
-      # 签名 Tauri 壳与最终 NSIS 安装包（用户实际双击的就是这个 setup.exe）。
+      - name: Build native studio installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $bundle = (Resolve-Path "desktop/bundle").Path
+          $shell = (Resolve-Path "native/studio/target/release/pygmalion-studio.exe").Path
+          & $iscc "/DStudioBundle=$bundle" "/DStudioShell=$shell" "desktop/studio-preview.iss"
+          exit $LASTEXITCODE
+
+      # 签名原生工作台壳与最终安装包（用户实际双击的就是 dist/installer 下的 exe）。
       - name: Sign installer and app shell (no-op unless configured)
         shell: pwsh
         env:
@@ -218,7 +210,7 @@ jobs:
           L2D_SIGN_THUMBPRINT: ${{ secrets.L2D_SIGN_THUMBPRINT }}
         run: |
           $params = @{
-            Path        = @('desktop/target/release/pygmalion-studio.exe', 'desktop/target/release/bundle/nsis/*.exe')
+            Path        = @('native/studio/target/release/pygmalion-studio.exe', 'dist/installer/*.exe')
             Mode        = $env:L2D_SIGN_MODE
             SignCommand = $env:L2D_SIGN_COMMAND
             PfxBase64   = $env:L2D_SIGN_PFX_BASE64
@@ -230,54 +222,43 @@ jobs:
 
       - name: List build output
         run: |
-          Write-Host "=== NSIS installer ==="
-          Get-ChildItem -Recurse desktop/target/release/bundle -ErrorAction SilentlyContinue
+          Write-Host "=== Native studio installer ==="
+          Get-ChildItem -Recurse dist/installer -ErrorAction SilentlyContinue
           Write-Host "=== Standalone exe ==="
-          Get-ChildItem desktop/target/release/*.exe -ErrorAction SilentlyContinue
+          Get-ChildItem native/studio/target/release/*.exe -ErrorAction SilentlyContinue
         shell: pwsh
 
-      - name: Upload NSIS installer
+      - name: Upload native studio installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tauri-nsis-installer
-          path: desktop/target/release/bundle/nsis/*.exe
+          name: native-studio-installer
+          path: dist/installer/*.exe
           if-no-files-found: error
           retention-days: 30
 
       - name: Upload standalone exe
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tauri-standalone-exe
-          # 二进制名来自 desktop/Cargo.toml 的 package.name（pygmalion-studio），
-          # 不是 productName「Pygmalion Studio」。此前按 productName 找导致
-          # 永远命中不到、被 if-no-files-found 静默跳过。
-          # 注意：它只是 Tauri 窗口壳，必须配合安装目录里的 python/app/models 才能跑；
-          # 完整可运行包请用上面的 NSIS 安装包。
-          path: desktop/target/release/pygmalion-studio.exe
+          name: native-standalone-exe
+          # 原生工作台壳必须配合安装目录里的 live2d-api/python/app/models 才能跑；
+          # 完整可运行包请用上面的原生安装包。
+          path: native/studio/target/release/pygmalion-studio.exe
           if-no-files-found: warn
           retention-days: 30
 
-      # tag 推送时，把 NSIS 安装包直接挂到该 tag 对应的 GitHub Release 上：
-      # 沙箱/本地无法搬运 1GB 产物，让 CI 自己发布是唯一可靠路径。
-      #
-      # 只取**本次新构建**的那一个 exe：bundle/nsis 目录里可能残留历史版本
-      # 安装包（构建缓存带回来的），用 `*.exe` 会把 0.10.3~0.10.9 之类
-      # 的旧包一起挂到新 Release 上。
-      #
-      # 通配符必须是 `*-setup.exe`：Tauri 的 NSIS 产物名是
-      # `<productName>_<version>_x64-setup.exe`，后缀是**连字符**。
-      # 写成 `*_setup.exe`（下划线）会一个都匹配不到。
-      - name: Locate the freshly built NSIS installer
+      # tag 推送时，把安装包直接挂到该 tag 对应的 GitHub Release 上。
+      # 只取最新产出的那一个 exe，避免历史缓存产物混入。
+      - name: Locate the freshly built installer
         id: nsis
         shell: pwsh
         run: |
-          $f = Get-ChildItem desktop/target/release/bundle/nsis/*-setup.exe -ErrorAction SilentlyContinue |
+          $f = Get-ChildItem dist/installer/*.exe -ErrorAction SilentlyContinue |
                Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $f) {
-            Write-Host "bundle/nsis 内容："
-            Get-ChildItem desktop/target/release/bundle/nsis -ErrorAction SilentlyContinue |
+            Write-Host "dist/installer 内容："
+            Get-ChildItem dist/installer -ErrorAction SilentlyContinue |
               ForEach-Object { Write-Host "  $($_.Name)" }
-            Write-Error "NSIS installer not found (expected *-setup.exe)"
+            Write-Error "Installer not found (expected dist/installer/*.exe)"
             exit 1
           }
           Write-Host "installer: $($f.FullName) ($($f.Length) bytes)"
@@ -298,54 +279,8 @@ jobs:
           Write-Host "SHA256: $hash"
           "path=$sums" >> $env:GITHUB_OUTPUT
 
-      # 生成自动更新清单。桌面端的 updater 拉取
-      # releases/latest/download/latest.json，比对 version 后下载对应平台的包，
-      # 并用 tauri.conf.json 里的 pubkey 校验签名。版本号以 tauri.conf.json 为准：
-      # 用户那边的自动更新只会「升到更高版本」，所以发版前必须把这里与
-      # desktop/Cargo.toml 的 version 一起改。
-      - name: Prepare updater manifest (latest.json)
-        if: startsWith(github.ref, 'refs/tags/') && vars.L2D_UPDATER_ENABLED == 'true'
-        id: upd
-        shell: pwsh
-        run: |
-          $bundleDir = 'desktop/target/release/bundle/nsis'
-          # 优先 updater 专用的 .nsis.zip（体积小、官方用于增量更新），
-          # 老版本 tauri 只产出 setup.exe.sig，这里两种都认。
-          $zip = Get-ChildItem "$bundleDir/*.nsis.zip" -ErrorAction SilentlyContinue |
-                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if ($zip) {
-            $sigPath = "$($zip.FullName).sig"
-            $artifact = $zip
-          } else {
-            $artifact = Get-ChildItem "$bundleDir/*-setup.exe" |
-                        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            $sigPath = "$($artifact.FullName).sig"
-          }
-          if (-not $artifact) { Write-Error '未找到可更新的安装包产物'; exit 1 }
-          if (-not (Test-Path $sigPath)) {
-            Write-Error "缺少签名文件：$sigPath（TAURI_SIGNING_PRIVATE_KEY 未配置？）"
-            exit 1
-          }
-          $version = (Get-Content desktop/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$($artifact.Name)"
-          $manifest = [ordered]@{
-            version   = $version
-            notes     = "Pygmalion Studio $version"
-            pub_date  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            platforms = [ordered]@{
-              'windows-x86_64' = [ordered]@{
-                signature = (Get-Content $sigPath -Raw).Trim()
-                url       = $url
-              }
-            }
-          }
-          $out = Join-Path $bundleDir 'latest.json'
-          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path $out -Encoding utf8
-          Write-Host "updater artifact: $($artifact.Name)"
-          Write-Host "latest.json version: $version"
-          "artifact=$($artifact.FullName)" >> $env:GITHUB_OUTPUT
-          "signature=$sigPath" >> $env:GITHUB_OUTPUT
-          "manifest=$out" >> $env:GITHUB_OUTPUT
+      # 注：Tauri updater/latest.json 属于旧 Tauri 壳的自动更新能力；统一原生工作台
+      # 的更新通道与旧版升级兼容在 M6（Windows 实机验收）中单独接入，本轮不伪造签名产物。
 
       # 发版说明固定取仓库里的 docs/release-notes/current.md，不再让 action
       # 用「自动生成的 What's Changed」覆盖手写内容。安装包与校验文件每次都由
@@ -359,16 +294,4 @@ jobs:
           files: |
             ${{ steps.nsis.outputs.path }}
             ${{ steps.checksum.outputs.path }}
-          fail_on_unmatched_files: true
-
-      # 自动更新产物单独上传：它依赖签名私钥，缺失时不应连累安装包与说明。
-      - name: Attach updater artifacts to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') && vars.L2D_UPDATER_ENABLED == 'true'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: |
-            ${{ steps.upd.outputs.artifact }}
-            ${{ steps.upd.outputs.signature }}
-            ${{ steps.upd.outputs.manifest }}
           fail_on_unmatched_files: true

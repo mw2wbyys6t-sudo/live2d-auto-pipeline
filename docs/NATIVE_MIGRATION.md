@@ -1,5 +1,28 @@
 # 原生工作台功能清单与界面分布
 
+> 统一迁移状态（2026-12-27）：下列早期条目保留为迁移过程记录；当前默认入口与已迁入能力以文末「统一迁移落地」与 `docs/NATIVE_STUDIO.md` 为准。
+
+## 统一迁移落地（2026-12-27）
+
+| 最新 Web/桌面工作台能力 | Rust 原生状态 | 入口 |
+|---|---|---|
+| 批量生产队列 / 检查点 / 质量报告 / 动作证据 / 产物下载 | 已迁入（对接 Go `/api/production/*`） | 顶部「批量生产」 |
+| 生产副本在图层阶段打开、保存精修并回流 | 已迁入（`/workbench` + `/api/layers/manual` + `/adopt-layers`） | 批量生产 / 图层属性 |
+| AI 自动分层与人像精拆三档 / semantic / kmeans | 已迁入（上传 + `/api/segment` + 图层下载） | 创作与分层左侧 |
+| 图层依据 `layer_manifest.json` | 已迁入（来源/支持度/补画/警告摘要） | 图层属性旁 |
+| AI 提示点/框选/局部精修与蒙版候选 | 已迁入（`/api/layers/segment`） | 图层属性「AI 选区 / 局部补画」 |
+| 局部补画 auto/LaMa/传统/SD 1.5 + 提示词/种子 | 已迁入（`/api/layers/patch`，确认后应用可撤销） | 同上 |
+| 立绘尺寸/透明/触边检查 | 已迁入（纯 Rust） | 创作与分层左侧 |
+| 绑定空网格/异常三角形/关键形扫描 | 已迁入（纯 Rust） | 绑定与网格右侧 |
+| 9 方向头部姿态参数 | 已存在并保留 | 绑定与网格右侧 |
+| 模型 ZIP 校验导入 | 已迁入（`/api/import/model`） | 文件 → 导入外部模型包 |
+| 动画「转头微笑 / 舞步」性能片段与幅度 | 已迁入（纯 Rust，可另存 motion3） | 动画与曲线左侧 |
+| 面捕中性校准偏置与重置 | 已迁入（One-Euro 实时参数扣除偏置） | 实时面捕左侧 |
+| 桌面托管运行时（随机端口 + 令牌 + 健康校验 + 进程树清理） | 已迁入（`runtime.rs` + `api.rs`） | 原生工作台启动 |
+| 默认安装包入口 | 切换为原生工作台 + Inno Setup 6 | `desktop/studio-preview.iss` |
+| 浏览器 MediaPipe WASM「视频转动作」 | 保留旧 Web 兼容入口（原生姿态模型待 M6 批准） | 旧 Web 工作台 |
+| 真实摄像头/视频硬件解码、Windows 安装包/托盘/桌宠实机、外部宿主回读 | 待 Windows/硬件环境验收（M6） | — |
+
 ## 项目快照与动作时间轴
 
 - 「文件 → 另存项目快照」可在原生端保存源图、图层和工作区状态，再从「打开本地项目」或首页最近打开恢复。动作文件编辑器已加入可拖动时间轴及参数采样播放。启动时真实加载首页素材。旧 Go 项目数据、绑定与动作资产全集、Cubism 实时模型预览、语音及桌宠宿主尚未接入原生快照或界面。
@@ -33,9 +56,9 @@
 单个旧项目可通过原生项目库打开并另存，也可批处理单个 ID：
 
 ```text
-pygmalion-native-studio --import-legacy-project PORT PROJECT_ID OUTPUT_FOLDER
+pygmalion-studio --import-legacy-project PORT PROJECT_ID OUTPUT_FOLDER
 ```
 
 当前快照独立保存立绘与图层。兼容项目的作者资料、作品记录、绑定和模型包仍在原存储中，尚未合入快照。
 
-分组 PSD 可在「文件 → 导入分组 PSD」打开，或用 `pygmalion-native-studio --import-legacy-psd PORT PSD_FILE OUTPUT_FOLDER` 批处理。兼容服务对图层做像素化，导入工作台的层名保留组路径。
+分组 PSD 可在「文件 → 导入分组 PSD」打开，或用 `pygmalion-studio --import-legacy-psd PORT PSD_FILE OUTPUT_FOLDER` 批处理。兼容服务对图层做像素化，导入工作台的层名保留组路径。

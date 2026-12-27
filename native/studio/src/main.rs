@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod api;
+mod checks;
 mod compatibility;
 mod compliance;
 mod desktop_probe;
@@ -14,10 +16,14 @@ mod live_preview;
 mod motion;
 mod paint;
 mod pet_center;
+mod production;
 mod project;
 mod psd;
 mod recent;
+mod retouch;
+mod remote_layers;
 mod rig;
+mod runtime;
 mod runtime_tools;
 mod theme;
 #[cfg(windows)]
@@ -167,6 +173,19 @@ pub(crate) enum JobResult {
         Result<(project::Project, Option<RgbaImage>), String>,
         recent::Entry,
     ),
+    ProductionOpened(
+        Result<
+            (
+                Option<tempfile::NamedTempFile>,
+                Segmentation,
+                production::WorkContext,
+            ),
+            String,
+        >,
+    ),
+    ProductionAdopted(Result<(String, production::Job), String>),
+    RemoteSegmented(Result<(Segmentation, Option<serde_json::Value>), String>),
+    ModelImported(Result<legacy_projects::ImportedModel, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -226,16 +245,18 @@ pub(crate) enum Stage {
     Motion,
     FaceCapture,
     Pet,
+    Production,
     Debug,
 }
 
 impl Stage {
-    pub(crate) const ALL: [(Self, &'static str, &'static str); 5] = [
+    pub(crate) const ALL: [(Self, &'static str, &'static str); 6] = [
         (Self::Create, "创作与分层", "Create & Layers"),
         (Self::Rig, "绑定与网格", "Rig"),
         (Self::Motion, "动画与曲线", "Motion"),
         (Self::FaceCapture, "实时面捕", "Face Track"),
         (Self::Pet, "桌宠中心", "Pet Center"),
+        (Self::Production, "批量生产", "Production"),
     ];
 
     pub(crate) fn normalized(self) -> Self {
@@ -278,6 +299,13 @@ pub(crate) struct Studio {
     pub(crate) face_capture: face_capture::FaceCapturePanel,
     pub(crate) live_preview: live_preview::LivePreview,
     pub(crate) pet_center: pet_center::PetCenterPanel,
+    pub(crate) production: production::Panel,
+    pub(crate) production_work: Option<production::WorkContext>,
+    production_source: Option<tempfile::NamedTempFile>,
+    pub(crate) remote_method: String,
+    pub(crate) layer_evidence: Option<serde_json::Value>,
+    pub(crate) image_check: Option<String>,
+    pub(crate) retouch: Option<retouch::Panel>,
     pub(crate) settings: workspace_store::AppSettings,
     pub(crate) compliance_open: bool,
     pub(crate) settings_tab: SettingsTab,
@@ -286,6 +314,7 @@ pub(crate) struct Studio {
     pub(crate) link_face_to_pet: bool,
     pub(crate) event_log: compliance::EventLog,
     pub(crate) env_probe: desktop_probe::EnvProbe,
+    pub(crate) backend: runtime::Runtime,
     pub(crate) image: Option<PathBuf>,
     pub(crate) manifest: Option<PathBuf>,
     pub(crate) runtime: PathBuf,
@@ -341,6 +370,13 @@ impl Studio {
             face_capture: face_capture::FaceCapturePanel::default(),
             live_preview: live_preview::LivePreview::default(),
             pet_center: pet_center::PetCenterPanel::default(),
+            production: production::Panel::default(),
+            production_work: None,
+            production_source: None,
+            remote_method: "semantic_auto".into(),
+            layer_evidence: None,
+            image_check: None,
+            retouch: None,
             settings,
             compliance_open: false,
             settings_tab: SettingsTab::Compliance,
@@ -349,6 +385,7 @@ impl Studio {
             link_face_to_pet: true,
             event_log,
             env_probe: desktop_probe::EnvProbe::default(),
+            backend: runtime::Runtime::start(),
             image: None,
             manifest,
             runtime,
@@ -386,6 +423,11 @@ impl Studio {
 
     fn reset_work(&mut self) {
         self.segmentation = None;
+        self.layer_evidence = None;
+        self.image_check = None;
+        self.retouch = None;
+        self.production_work = None;
+        self.production_source = None;
         self.layer_search.clear();
         self.layer_preview = None;
         self.selected_layer = None;
@@ -603,6 +645,14 @@ impl Studio {
             PathAction::ImportModelPack => {
                 if !path.exists() {
                     self.error = Some(format!("外部模型包路径不存在：{}", path.display()));
+                    return;
+                }
+                let is_zip = path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+                if is_zip {
+                    self.start_model_zip_import(ctx, path);
                     return;
                 }
                 let display = path.to_string_lossy().into_owned();
@@ -869,14 +919,286 @@ impl Studio {
             JobResult::Exported(Ok(folder)) => {
                 self.status = format!("已导出到 {}", folder.display());
             }
+            JobResult::ProductionOpened(Ok((source, result, context))) => {
+                self.reset_work();
+                self.paint = None;
+                self.painted_source = None;
+                self.image = source.as_ref().map(|file| file.path().to_path_buf());
+                self.production_source = source;
+                let preview = image::imageops::thumbnail(&result.composite(), 800, 800);
+                self.original_preview = Some(load_texture(ctx, "composite", &preview));
+                self.segmentation = Some(Arc::new(result));
+                self.show_source = false;
+                self.stage = Stage::Layers;
+                self.home = false;
+                self.production_work = Some(context.clone());
+                self.status = format!(
+                    "已打开生产工作台副本 · 任务 {} · {} 个图层",
+                    context.job_id,
+                    self.segmentation.as_ref().map_or(0, |doc| doc.layers.len())
+                );
+            }
+            JobResult::RemoteSegmented(Ok((result, evidence))) => {
+                self.reset_work();
+                self.paint = None;
+                self.painted_source = None;
+                self.production_work = None;
+                let preview = image::imageops::thumbnail(&result.composite(), 800, 800);
+                self.original_preview = Some(load_texture(ctx, "composite", &preview));
+                self.segmentation = Some(Arc::new(result));
+                self.layer_evidence = evidence;
+                self.show_source = false;
+                self.stage = Stage::Layers;
+                self.home = false;
+                let count = self.segmentation.as_ref().map_or(0, |doc| doc.layers.len());
+                self.status = format!(
+                    "AI 分层完成（{}）· {count} 个图层",
+                    remote_layers::method_label(&self.remote_method)
+                );
+            }
+            JobResult::ModelImported(Ok(model)) => {
+                self.tools.model = model.model3_json.clone();
+                self.rig.source = model.model3_url.clone();
+                self.home = false;
+                self.stage = Stage::Rig;
+                let consistency = match model.core_consistency {
+                    Some(true) => "Core 一致性检查通过",
+                    Some(false) => "Core 一致性检查未通过，请复核",
+                    None => "未返回 Core 一致性结果",
+                };
+                let msg = format!(
+                    "已通过本机服务导入模型 ZIP：{}（{consistency}）；运行与视觉质量仍需验收",
+                    model.name
+                );
+                self.status = msg.clone();
+                self.event_log
+                    .push(compliance::LogLevel::Info, "MODEL_PACK", msg);
+                self.error = None;
+            }
+            JobResult::ProductionAdopted(Ok((new_dir, job))) => {
+                if let Some(context) = &mut self.production_work {
+                    context.layers_dir = new_dir;
+                }
+                self.production.job = Some(job.clone());
+                self.production.selected = Some(job.id.clone());
+                self.production.notice =
+                    "已保存精修层级并回流生产任务，任务将从图层阶段重新排队。".into();
+                self.status = format!("已回流生产任务 {}", job.id);
+            }
             JobResult::Segmented(Err(error))
             | JobResult::Reopened(Err(error), _)
             | JobResult::ProjectOpened(Err(error), _)
             | JobResult::ProjectSaved(Err(error))
-            | JobResult::Exported(Err(error)) => {
+            | JobResult::Exported(Err(error))
+            | JobResult::ProductionOpened(Err(error))
+            | JobResult::ProductionAdopted(Err(error))
+            | JobResult::RemoteSegmented(Err(error))
+            | JobResult::ModelImported(Err(error)) => {
                 self.error = Some(error);
             }
         }
+    }
+
+    fn start_model_zip_import(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let port = self.compatibility.port();
+        self.status = format!("正在通过本机服务校验并导入模型 ZIP：{}", path.display());
+        self.error = None;
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = legacy_projects::import_model_zip(port, &path);
+            let _ = sender.send(JobResult::ModelImported(result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn run_image_check(&mut self) {
+        let image = if let Some(seg) = &self.segmentation {
+            Some(seg.image.clone())
+        } else {
+            self.image
+                .as_deref()
+                .and_then(|path| inference::open_image(path).ok())
+                .map(|image| image.into_rgba8())
+        };
+        match image {
+            Some(image) => {
+                let report = checks::inspect_image(&image);
+                self.image_check = Some(report.summary());
+                self.status = format!("立绘检查：{}", report.verdict);
+            }
+            None => {
+                self.error = Some("请先打开一张立绘".into());
+            }
+        }
+    }
+
+    pub(crate) fn open_retouch(&mut self) {
+        let Some(index) = self.selected_layer else {
+            self.error = Some("请先在左侧选择一个图层再打开 AI 选区/局部补画".into());
+            return;
+        };
+        let Some(layer) = self
+            .segmentation
+            .as_ref()
+            .and_then(|doc| doc.layers.get(index))
+        else {
+            self.error = Some("当前没有可编辑的图层".into());
+            return;
+        };
+        let layer_name = layer.name.clone();
+        let layer_image = self
+            .segmentation
+            .as_ref()
+            .map(|doc| doc.layer_image(index));
+        let Some(layer_image) = layer_image else {
+            self.error = Some("无法读取选中图层像素".into());
+            return;
+        };
+        let panel = retouch::prepare(
+            self.image.as_deref(),
+            index,
+            layer_name,
+            layer_image,
+        );
+        self.retouch = Some(panel);
+    }
+
+    fn apply_retouch(&mut self, ctx: &egui::Context, action: retouch::Action) {
+        let before = self.segmentation.as_ref().map(|doc| doc.layers.clone());
+        let Some(document) = self.segmentation.as_mut().and_then(Arc::get_mut) else {
+            self.error = Some("图层正在被后台任务读取，请稍候再编辑".into());
+            return;
+        };
+        let (applied, selected, note) = match action {
+            retouch::Action::Replace { index, image, note } => {
+                (document.replace_layer_image(index, image), index, note)
+            }
+            retouch::Action::Add { index, name, image, note } => {
+                let mut base = if name.trim().is_empty() {
+                    "AI选区".to_owned()
+                } else {
+                    name.trim().to_owned()
+                };
+                let mut candidate = base.clone();
+                let mut suffix = 2;
+                while document.layers.iter().any(|layer| layer.name == candidate) {
+                    candidate = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                base = candidate;
+                let insert_index = index.min(document.layers.len());
+                (
+                    document.insert_layer_image(insert_index, base, image),
+                    insert_index,
+                    note,
+                )
+            }
+        };
+        if applied {
+            if let Some(before) = before {
+                if self.undo.len() == 32 {
+                    self.undo.remove(0);
+                }
+                self.undo.push(before);
+                self.redo.clear();
+            }
+            self.layer_preview = None;
+            self.composite_preview = None;
+            self.select_layer(ctx, Some(selected));
+            self.status = format!("已应用：{note}（可撤销）");
+        } else {
+            self.error = Some("图层尺寸与画布不匹配或图层数量超过上限".into());
+        }
+    }
+
+    pub(crate) fn start_remote_segmentation(&mut self, ctx: &egui::Context, method: &str) {
+        let Some(image) = self.image.clone() else {
+            self.error = Some("请先打开一张立绘".into());
+            return;
+        };
+        let port = self.compatibility.port();
+        let method = method.to_owned();
+        self.remote_method = method.clone();
+        self.status = format!(
+            "正在通过本机 AI 分层（{}），首次加载模型可能需要较长时间…",
+            remote_layers::method_label(&method)
+        );
+        self.error = None;
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = remote_layers::segment_via_go(port, &image, &method);
+            let _ = sender.send(JobResult::RemoteSegmented(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_production_open(
+        &mut self,
+        ctx: &egui::Context,
+        port: u16,
+        job_id: String,
+        work: production::WorkCopy,
+    ) {
+        self.status = "正在打开生产检查点副本…".into();
+        self.error = None;
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = legacy_projects::import_workbench(
+                port,
+                &work.layers_dir,
+                work.image_url.as_deref(),
+            )
+            .map(|(source, segmentation)| {
+                (
+                    source,
+                    segmentation,
+                    production::WorkContext {
+                        job_id,
+                        work_id: work.id,
+                        layers_dir: work.layers_dir,
+                    },
+                )
+            })
+            .map_err(|error| error.to_string());
+            let _ = sender.send(JobResult::ProductionOpened(result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_production_adopt(&mut self, ctx: &egui::Context, port: u16) {
+        let Some(context) = self.production_work.clone() else {
+            self.error = Some("当前没有来自生产任务的工作台副本".into());
+            return;
+        };
+        let Some(segmentation) = self.segmentation.clone() else {
+            self.error = Some("请先打开或生成图层".into());
+            return;
+        };
+        self.status = "正在保存手工图层并回流生产任务…".into();
+        self.error = None;
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(String, production::Job), String> {
+                let new_dir = production::save_manual_layers(port, &context, &segmentation)?;
+                let job = production::adopt_layers(
+                    port,
+                    &context.job_id,
+                    &context.work_id,
+                    &new_dir,
+                )?;
+                Ok((new_dir, job))
+            })();
+            let _ = sender.send(JobResult::ProductionAdopted(result));
+            ctx.request_repaint();
+        });
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, busy: bool) {
@@ -893,6 +1215,7 @@ impl Studio {
                     (egui::Key::Num3, Stage::Motion),
                     (egui::Key::Num4, Stage::FaceCapture),
                     (egui::Key::Num5, Stage::Pet),
+                    (egui::Key::Num6, Stage::Production),
                 ]
                 .into_iter()
                 .find_map(|(key, stage)| input.key_pressed(key).then_some(stage))
@@ -1122,6 +1445,16 @@ impl eframe::App for Studio {
         }
 
         self.receive_result(ctx);
+        if let Some(error) = self.backend.poll() {
+            self.error = Some(error);
+            self.compatibility.set_port(8080);
+        }
+        if self.backend.managed() {
+            let managed_port = self.backend.port();
+            if self.compatibility.port() != managed_port {
+                self.compatibility.set_port(managed_port);
+            }
+        }
         let port = self.compatibility.port();
         self.env_probe.poll(ctx, port);
         if self.job.is_none()
@@ -1218,6 +1551,32 @@ impl eframe::App for Studio {
                     );
                     self.settings.consent = consent_copy;
                 }
+                Stage::Production => {
+                    if let Some(request) = self.production.draw_embedded(ctx, port, busy) {
+                        match request {
+                            production::Request::OpenWorkbench { job_id, work } => {
+                                self.start_production_open(ctx, port, job_id, work);
+                            }
+                            production::Request::SwitchStage(stage) => {
+                                self.home = false;
+                                self.stage = stage;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let retouch_outcome = self.retouch.as_mut().map(|panel| {
+            let action = panel.show(ctx, port);
+            (panel.open, action)
+        });
+        if let Some((open, action)) = retouch_outcome {
+            if !open {
+                self.retouch = None;
+            }
+            if let Some(action) = action {
+                self.apply_retouch(ctx, action);
             }
         }
 

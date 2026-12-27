@@ -1,11 +1,16 @@
 [package]
 name = "pygmalion-native-studio"
-version = "0.1.0"
+version = "0.10.12"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Native Pygmalion Studio workbench with local ONNX inference"
 
+[[bin]]
+name = "pygmalion-studio"
+path = "src/main.rs"
+
 [dependencies]
+base64 = "0.23"
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-31", "load-dynamic", "std"] }
@@ -15,6 +20,7 @@ serde_json = "1"
 tempfile = "3"
 ureq = { version = "3.5", default-features = false, features = ["multipart"] }
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 rfd = { version = "0.15", default-features = false }
@@ -24,3 +30,4 @@ debug = 0
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.25.1", default-features = false }
+windows-sys = { version = "0.61.2", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_Foundation", "Win32_Security"] }

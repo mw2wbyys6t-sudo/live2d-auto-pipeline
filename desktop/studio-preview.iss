@@ -1,24 +1,27 @@
+; Pygmalion Studio 统一原生桌面工作台安装脚本（Inno Setup 6）
+; 默认壳为 native/studio 构建的 pygmalion-studio.exe；旧 Tauri/Web 壳保留为兼容回退。
+; 可用 /DStudioBundle=... /DStudioShell=... 覆盖默认路径（CI 传绝对路径）。
 #ifndef StudioBundle
-#define StudioBundle "bundle"
+#define StudioBundle "..\desktop\bundle"
 #endif
 #ifndef StudioShell
-#define StudioShell "target\release\pygmalion-studio.exe"
+#define StudioShell "..\native\studio\target\release\pygmalion-studio.exe"
 #endif
 [Setup]
 CloseApplications=no
 DiskSpanning=yes
 DiskSliceSize=2000000000
-AppName=Pygmalion Studio Preview
-AppVersion=0.10.13
+AppName=Pygmalion Studio
+AppVersion=0.10.12
 AppId=PygmalionStudioLocalPreview
-DefaultDirName={localappdata}\Programs\Pygmalion Studio Preview
-DefaultGroupName=Pygmalion Studio Preview
+DefaultDirName={localappdata}\Programs\Pygmalion Studio
+DefaultGroupName=Pygmalion Studio
 PrivilegesRequired=lowest
 Uninstallable=not IsolatedCheck
 CreateUninstallRegKey=not IsolatedCheck
 UsePreviousAppDir=no
-OutputBaseFilename=Pygmalion-Studio-AI-0.10.13-x64
-OutputDir=..\..\..\outputs
+OutputBaseFilename=Pygmalion-Studio-{#SetupSetting("AppVersion")}-x64
+OutputDir=..\dist\installer
 SetupIconFile=icons\icon.ico
 UninstallDisplayIcon={app}\pygmalion-studio.exe
 Compression=lzma2/fast
@@ -29,11 +32,13 @@ DisableProgramGroupPage=yes
 AllowNoIcons=yes
 MinVersion=10.0
 [Files]
-Source: "{#StudioShell}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StudioShell}"; DestDir: "{app}"; DestName: "pygmalion-studio.exe"; Flags: ignoreversion
 Source: "{#StudioBundle}\*"; DestDir: "{app}"; Excludes: ".gitkeep,*.pyc,__pycache__"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
-Name: "{group}\Pygmalion Studio Preview"; Filename: "{app}\pygmalion-studio.exe"; WorkingDir: "{app}"; Check: not IsolatedCheck
-Name: "{userdesktop}\Pygmalion Studio Preview"; Filename: "{app}\pygmalion-studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Pygmalion Studio"; Filename: "{app}\pygmalion-studio.exe"; WorkingDir: "{app}"; Check: not IsolatedCheck
+Name: "{userdesktop}\Pygmalion Studio"; Filename: "{app}\pygmalion-studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 [Tasks]
 Name: "desktopicon"; Description: "Create desktop shortcut"; Flags: unchecked
 [Run]

@@ -252,10 +252,14 @@ pub fn draw_status_bar(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let port = studio.compatibility.port();
-                    let api_label = match studio.env_probe.api_online {
-                        Some(true) => format!("Go :{port} 在线"),
-                        Some(false) => format!("Go :{port} 离线"),
-                        None => format!("Go :{port}"),
+                    let api_label = if studio.backend.managed() {
+                        studio.backend.status().to_owned()
+                    } else {
+                        match studio.env_probe.api_online {
+                            Some(true) => format!("Go :{port} 在线"),
+                            Some(false) => format!("Go :{port} 离线"),
+                            None => format!("Go :{port}"),
+                        }
                     };
                     theme::status_pill(ui, studio.env_probe.api_online, &api_label);
 
@@ -308,6 +312,8 @@ pub fn draw_status_bar(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
 pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
     let lang = studio.settings.lang;
     let port = studio.compatibility.port();
+    let mut remote_start: Option<String> = None;
+    let mut run_image_check = false;
     let panel_frame = egui::Frame::new()
         .fill(theme::BG_SURFACE)
         .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
@@ -374,6 +380,65 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                         studio.choose_path(ctx, PathAction::Runtime);
                     }
                 });
+                ui.separator();
+                ui.label(
+                    RichText::new(lang.pick(
+                        "AI 分层方式（本机 Go/Python 引擎）",
+                        "AI Layering Method (local Go/Python)",
+                    ))
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+                );
+                egui::ComboBox::from_id_salt("ai-layering-method")
+                    .width(ui.available_width())
+                    .selected_text(crate::remote_layers::method_label(&studio.remote_method))
+                    .show_ui(ui, |ui| {
+                        for (id, label, _) in crate::remote_layers::METHODS {
+                            ui.selectable_value(&mut studio.remote_method, id.to_owned(), label);
+                        }
+                    });
+                ui.label(
+                    RichText::new(crate::remote_layers::method_description(&studio.remote_method))
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                if ui
+                    .add_enabled(
+                        !busy && studio.image.is_some(),
+                        theme::accent_outline_button(lang.pick(
+                            "运行 AI 分层",
+                            "Run AI Layering",
+                        ))
+                        .min_size(egui::vec2(ui.available_width(), 26.0)),
+                    )
+                    .on_disabled_hover_text(lang.pick(
+                        "请先打开一张立绘",
+                        "Open an illustration first",
+                    ))
+                    .clicked()
+                {
+                    remote_start = Some(studio.remote_method.clone());
+                }
+                if ui
+                    .add_enabled(
+                        !busy && (studio.image.is_some() || studio.segmentation.is_some()),
+                        egui::Button::new(lang.pick(
+                            "检测尺寸与透明边缘",
+                            "Inspect Size & Alpha",
+                        ))
+                        .min_size(egui::vec2(ui.available_width(), 24.0)),
+                    )
+                    .clicked()
+                {
+                    run_image_check = true;
+                }
+                if let Some(report) = &studio.image_check {
+                    ui.label(
+                        RichText::new(report)
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
             });
 
             ui.add_space(8.0);
@@ -609,10 +674,45 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
         });
 
     // Right Panel: History + Layer Inspector + Export Quick Actions
+    let mut save_production = false;
+    let mut open_retouch = false;
     egui::SidePanel::right("properties")
         .default_width(236.0)
         .frame(panel_frame)
         .show(ctx, |ui| {
+            if let Some(context) = &studio.production_work {
+                ui.add_space(4.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        theme::badge(
+                            ui,
+                            "生产副本",
+                            theme::ACCENT_CORAL,
+                            Color32::from_rgb(58, 30, 52),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(format!("任务 {}", context.job_id))
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    if ui
+                        .add_enabled(
+                            !busy && studio.segmentation.is_some(),
+                            theme::primary_button(lang.pick(
+                                "保存精修并回流生产任务",
+                                "Save & Adopt to Production",
+                            ))
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        )
+                        .on_hover_text("把当前图层保存为新手工版本，并让生产任务从图层阶段重新排队")
+                        .clicked()
+                    {
+                        save_production = true;
+                    }
+                });
+                ui.add_space(8.0);
+            }
             ui.label(RichText::new("图层属性").size(13.5).strong());
             ui.horizontal(|ui| {
                 if ui
@@ -766,6 +866,20 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                 studio.selected_layer = Some(index.min(count.saturating_sub(2)));
                             }
                         });
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                theme::accent_outline_button(lang.pick(
+                                    "AI 选区 / 局部补画",
+                                    "AI Select / Inpaint",
+                                ))
+                                .min_size(egui::vec2(ui.available_width(), 28.0)),
+                            )
+                            .on_hover_text("点选/框选 AI 精细选区，或刷选蒙版生成局部补画候选")
+                            .clicked()
+                        {
+                            open_retouch = true;
+                        }
                     });
                 });
             } else {
@@ -775,6 +889,26 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                             .size(11.5)
                             .color(theme::TEXT_MUTED),
                     );
+                });
+            }
+
+            if let (Some(index), Some(manifest)) = (studio.selected_layer, &studio.layer_evidence)
+                && let Some(layer) = studio
+                    .segmentation
+                    .as_ref()
+                    .and_then(|doc| doc.layers.get(index))
+            {
+                ui.add_space(8.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.label(RichText::new("图层依据（layer_manifest）").size(12.0).strong());
+                    for line in crate::remote_layers::evidence_summary(manifest, &layer.name) {
+                        let color = if line.starts_with("需复核") {
+                            theme::STATUS_WARN
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        ui.label(RichText::new(line).size(10.5).color(color));
+                    }
                 });
             }
 
@@ -971,6 +1105,18 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                     );
                 });
         });
+    if save_production {
+        studio.start_production_adopt(ctx, port);
+    }
+    if open_retouch {
+        studio.open_retouch();
+    }
+    if run_image_check {
+        studio.run_image_check();
+    }
+    if let Some(method) = remote_start {
+        studio.start_remote_segmentation(ctx, &method);
+    }
 }
 
 fn draw_empty_canvas(studio: &mut Studio, ctx: &egui::Context, ui: &mut egui::Ui, busy: bool) {
@@ -1017,6 +1163,10 @@ fn draw_empty_canvas(studio: &mut Studio, ctx: &egui::Context, ui: &mut egui::Ui
                                 Stage::Pet => (
                                     "桌宠中心",
                                     "管理本地多桌宠实例配额、状态机与本地优先语音口型。",
+                                ),
+                                Stage::Production => (
+                                    "批量生产工作台",
+                                    "在顶部切换到「批量生产」阶段提交队列任务与查看产物。",
                                 ),
                                 Stage::Debug => (
                                     "运行诊断与语音调试",
