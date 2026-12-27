@@ -589,7 +589,8 @@ class PhysicsBuilder:
         }]
         y = 0.0
         for pend in group["pendulums"]:
-            y += float(pend.get("length", 0.5)) * _PENDULUM_UNIT
+            seg_len = float(pend.get("length", 0.5)) * _PENDULUM_UNIT
+            y += seg_len
             mobility = 1.0 - float(pend.get("stiffness", 0.2))
             verts.append({
                 "Position": {"X": 0, "Y": round(y, 3)},
@@ -598,28 +599,45 @@ class PhysicsBuilder:
                     pend.get("damping", 0.9)))), 3),
                 "Acceleration": round(
                     1.0 + float(pend.get("mass", 1.0)) / 2.0, 3),
-                "Radius": round(y, 3),
+                "Radius": round(seg_len, 3),
             })
         # 顶点数按摆段数生成，保证每个输出引用的索引都存在
         group["vertices"] = len(verts)
+
+        def _input_type(inp: Dict[str, Any]) -> str:
+            explicit = inp.get("type")
+            if explicit in ("X", "Y", "Angle"):
+                return explicit
+            pid = str(inp.get("id", ""))
+            if pid.endswith("AngleZ") or "RotationZ" in pid:
+                return "Angle"
+            if pid.endswith("AngleY") or "MoveY" in pid:
+                return "Y"
+            return "X"
 
         input_list = [{
             "Source": {"Target": inp["target"], "Id": inp["id"]},
             # 0-100 制；数量级对齐官方同类设置（发型 60/40、身体 50、呼吸 100），
             # 具体幅度属可调项，不宣称是推导结果。
             "Weight": _as_percent(inp.get("weight", 1.0)),
-            "Type": "X",
+            "Type": _input_type(inp),
             "Reflect": bool(inp.get("reflect", False)),
         } for inp in group["inputs"]]
 
-        output_list = [{
-            "Destination": {"Target": out["target"], "Id": out["id"]},
-            "VertexIndex": min(len(verts) - 1, int(out.get("vertex", 1))),
-            "Scale": float(out.get("scale", 1.0)),
-            "Weight": _as_percent(out.get("weight", 100.0)),
-            "Type": "Angle",
-            "Reflect": bool(out.get("reflect", False)),
-        } for out in group["outputs"]]
+        output_list = []
+        max_vert = max(1, len(verts) - 1)
+        for out_idx, out in enumerate(group["outputs"]):
+            # If output doesn't specify explicit vertex, distribute across the chain (leaf-weighted for single output)
+            default_v = max_vert if len(group["outputs"]) == 1 else min(max_vert, out_idx + 1)
+            v_idx = max(1, min(max_vert, int(out.get("vertex", default_v))))
+            output_list.append({
+                "Destination": {"Target": out["target"], "Id": out["id"]},
+                "VertexIndex": v_idx,
+                "Scale": float(out.get("scale", 1.0)),
+                "Weight": _as_percent(out.get("weight", 100.0)),
+                "Type": "Angle",
+                "Reflect": bool(out.get("reflect", False)),
+            })
 
         limit = float(group.get("normalization_angle", 10.0)) or 10.0
         return {

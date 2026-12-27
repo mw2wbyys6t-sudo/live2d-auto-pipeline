@@ -220,6 +220,34 @@ jobs:
           ls -l web/public/LICENSE
           scripts/check-license-bundle.sh web/public
 
+  # ===== Native Rust Studio Checks =====
+  native-studio-checks:
+    name: Native Studio (Rust) Checks & Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Red-line & Consent Gate Static Check
+        run: python3 scripts/check_native_redlines.py
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/studio/target
+          key: cargo-studio-${{ runner.os }}-${{ hashFiles('native/studio/Cargo.lock') }}
+
+      - name: Run Native Studio unit tests
+        run: cargo test --locked --manifest-path native/studio/Cargo.toml
+
   # ===== Desktop Pet Package =====
   package-pet:
     name: Package Desktop Pet

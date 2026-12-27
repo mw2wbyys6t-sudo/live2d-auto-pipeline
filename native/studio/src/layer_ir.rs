@@ -146,11 +146,28 @@ pub struct RigManifest {
 
 pub fn match_slot(name: &str) -> Option<&'static SlotSpec> {
     let low = name.to_lowercase();
-    SLOTS_52.iter().find(|spec| {
-        let cn = spec.name_cn.to_lowercase();
-        let en = spec.name_en.to_lowercase();
-        low == cn || low == en || low.contains(&cn) || low.contains(&en)
-    }).or_else(|| {
+    if let Some(exact) = SLOTS_52.iter().find(|spec| {
+        low == spec.name_cn.to_lowercase() || low == spec.name_en.to_lowercase()
+    }) {
+        return Some(exact);
+    }
+    SLOTS_52
+        .iter()
+        .filter_map(|spec| {
+            let cn = spec.name_cn.to_lowercase();
+            let en = spec.name_en.to_lowercase();
+            let mut score = 0_usize;
+            if low.contains(&en) {
+                score = score.max(en.len());
+            }
+            if low.contains(&cn) {
+                score = score.max(cn.len());
+            }
+            (score > 0).then_some((score, spec))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, spec)| spec)
+        .or_else(|| {
         // Common shorthand aliases produced by segment_engine
         let id = if low.contains("hair_back") || low.contains("后发") {
             1

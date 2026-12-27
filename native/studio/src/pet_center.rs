@@ -1,5 +1,6 @@
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -9,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     compliance::{ConsentState, EventLog, LogLevel},
     i18n::Lang,
+    inference::Segmentation,
+    live_preview::LivePreview,
+    param_mixer::{ExpressionPreset, LipSyncInput},
     runtime_tools::Tools,
     theme,
     workspace_store::{self, AppSettings, WorkspaceLayout},
@@ -129,6 +133,18 @@ impl LipSyncPlayer {
         self.mouth_open = 0.0;
         self.current_viseme = None;
     }
+
+    pub fn to_lip_sync_input(&self) -> LipSyncInput {
+        let vowel = self
+            .current_viseme
+            .and_then(|idx| VISEMES.get(idx))
+            .and_then(|s| s.chars().next());
+        LipSyncInput {
+            active: self.active,
+            mouth_open: self.mouth_open,
+            vowel,
+        }
+    }
 }
 
 pub struct PetCenterPanel {
@@ -145,6 +161,8 @@ pub struct PetCenterPanel {
     pub lip_sync: LipSyncPlayer,
     pet_pos: egui::Vec2,
     fall_velocity: f32,
+    stage_elapsed: f32,
+    next_id_seq: usize,
     last_tick: Instant,
     roster_path: Option<PathBuf>,
 }
@@ -162,10 +180,12 @@ impl Default for PetCenterPanel {
             show_subtitle: true,
             voice_name: "default".into(),
             subtitle_preview: "你好，我是本地桌宠，支持 10 态状态机与音素口型同步。".into(),
-            status: "就绪 · 已启用内置状态机舞台与持久化名单（透明穿透宿主需 Windows 实机）".into(),
+            status: "就绪 · 已启用内置 2.5D 实时舞台与持久化名单（透明穿透宿主需 Windows 实机）".into(),
             lip_sync: LipSyncPlayer::default(),
             pet_pos: egui::vec2(0.5, 0.72),
             fall_velocity: 0.0,
+            stage_elapsed: 0.0,
+            next_id_seq: 2,
             last_tick: Instant::now(),
             roster_path: roster_path.clone(),
         };
@@ -174,6 +194,7 @@ impl Default for PetCenterPanel {
         {
             if !loaded.instances.is_empty() {
                 panel.instances = loaded.instances;
+                panel.next_id_seq = panel.instances.len() + 1;
             }
             panel.tts_engine = loaded.tts_engine;
             panel.volume = loaded.volume.clamp(0.0, 1.0);
@@ -218,16 +239,26 @@ impl PetCenterPanel {
         active_count < max_concurrent
     }
 
+    fn next_unique_id(&mut self) -> String {
+        loop {
+            let candidate = format!("pet_{}", self.next_id_seq);
+            self.next_id_seq += 1;
+            if !self.instances.iter().any(|p| p.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
     fn tick_physics(&mut self, dt: f32) {
+        self.stage_elapsed += dt.max(0.0);
         self.lip_sync.step(dt);
         let Some(pet) = self.instances.get_mut(self.selected) else {
             return;
         };
         match pet.state.as_str() {
             "walk" => {
-                let t = self.last_tick.elapsed().as_secs_f32();
-                self.pet_pos.x = 0.5 + (t * 0.7).sin() * 0.32;
-                self.pet_pos.y = 0.72;
+                self.pet_pos.x = 0.5 + (self.stage_elapsed * 0.85).sin() * 0.28;
+                self.pet_pos.y = 0.72 - (self.stage_elapsed * 4.8).sin().abs() * 0.03;
             }
             "fall" => {
                 self.fall_velocity += 2.6 * dt;
@@ -239,11 +270,11 @@ impl PetCenterPanel {
                 }
             }
             "jump" => {
-                let phase = (self.last_tick.elapsed().as_secs_f32() * 4.2).sin().abs();
-                self.pet_pos.y = 0.72 - phase * 0.24;
+                let phase = (self.stage_elapsed * 4.2).sin().abs();
+                self.pet_pos.y = 0.72 - phase * 0.22;
             }
             "hide" => {
-                self.pet_pos.x = 0.92;
+                self.pet_pos.x = 0.90;
                 self.pet_pos.y = 0.72;
             }
             "sit" => {
@@ -280,18 +311,25 @@ impl PetCenterPanel {
         link_face_to_pet: bool,
         jump_stage: &mut Option<crate::Stage>,
         trigger_action: &mut Option<crate::PathAction>,
+        segmentation: Option<&Arc<Segmentation>>,
+        live_preview: &mut LivePreview,
     ) {
+        if let Some(seg) = segmentation {
+            live_preview.sync_segmentation(ctx, seg);
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         self.tick_physics(dt);
+        live_preview.set_lip_sync(self.lip_sync.to_lip_sync_input());
         if self.lip_sync.active
+            || live_preview.has_layers()
             || self
                 .instances
                 .get(self.selected)
                 .is_some_and(|p| p.active || matches!(p.state.as_str(), "walk" | "fall" | "jump" | "alarm"))
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
         let mut roster_dirty = false;
@@ -329,12 +367,12 @@ impl PetCenterPanel {
                                     .desired_width(ui.available_width() - 62.0),
                             );
                             if ui.button(lang.pick("添加", "Add")).clicked() {
+                                let id = self.next_unique_id();
                                 let name = if self.new_name.trim().is_empty() {
                                     format!("Pet #{}", self.instances.len() + 1)
                                 } else {
                                     self.new_name.trim().to_owned()
                                 };
-                                let id = format!("pet_{}", self.instances.len() + 1);
                                 self.instances.push(PetInstance {
                                     id,
                                     display_name: name,
@@ -606,7 +644,7 @@ impl PetCenterPanel {
                 });
         }
 
-        // Center: Interactive State Machine Stage + Host Controls
+        // Center: Interactive 2.5D Pet Stage + Host Controls
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
@@ -656,8 +694,8 @@ impl PetCenterPanel {
                                             } else {
                                                 self.status = lang
                                                     .pick(
-                                                        "实例已启用（内置 10 态预览舞台运行中；原生透明穿透窗口需 Windows + model3.json）",
-                                                        "Instance active (built-in 10-state stage; native transparent host requires Windows + model3.json)",
+                                                        "实例已启用（内置 2.5D 10 态预览舞台运行中；原生透明穿透窗口需 Windows + model3.json）",
+                                                        "Instance active (built-in 2.5D 10-state stage; native transparent host requires Windows + model3.json)",
                                                     )
                                                     .into();
                                             }
@@ -685,7 +723,7 @@ impl PetCenterPanel {
                         });
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(lang.pick("状态机切换（支持拖拽→松手下落→落地待机）", "State Machine (drag → drop fall → idle)"))
+                            RichText::new(lang.pick("状态机切换（支持拖拽→松手下落→落地待机；移动鼠标可实时眼神跟随）", "State Machine (drag → fall → idle; move mouse for real-time gaze)"))
                                 .size(12.0)
                                 .strong(),
                         );
@@ -701,7 +739,7 @@ impl PetCenterPanel {
                         });
                     });
 
-                    // Interactive Live Pet Preview Stage
+                    // Interactive Live 2.5D Pet Stage
                     ui.add_space(10.0);
                     let pet_state = pet.state.clone();
                     let pet_active = pet.active;
@@ -710,22 +748,24 @@ impl PetCenterPanel {
                     theme::elevated_card_frame(theme::BG_CARD).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(lang.pick("实时桌宠交互舞台", "Live Pet Stage"))
+                                RichText::new(lang.pick("实时 2.5D 桌宠交互舞台", "Live 2.5D Pet Stage"))
                                     .size(13.0)
                                     .strong(),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let flags = format!(
-                                    "{} · {}",
+                                    "{} · {} · {}",
                                     if pet_topmost { "置顶" } else { "普通层" },
-                                    if pet_ct { "穿透" } else { "可拖拽" }
+                                    if pet_ct { "穿透" } else { "可拖拽" },
+                                    if live_preview.has_layers() { "2.5D 角色" } else { "占位化身" }
                                 );
                                 ui.monospace(RichText::new(flags).size(10.5).color(theme::TEXT_MUTED));
                             });
                         });
                         ui.add_space(6.0);
+                        let stage_h = (ui.available_height() - 12.0).clamp(240.0, 420.0);
                         let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 210.0),
+                            egui::vec2(ui.available_width(), stage_h),
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter_at(rect);
@@ -746,8 +786,14 @@ impl PetCenterPanel {
                         if response.dragged()
                             && let Some(pos) = response.interact_pointer_pos()
                         {
-                            self.pet_pos.x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.1, 0.9);
-                            self.pet_pos.y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.15, 0.8);
+                            let drag_dx = response.drag_delta().x;
+                            self.pet_pos.x = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.15, 0.85);
+                            self.pet_pos.y = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.22, 0.80);
+                            if live_preview.has_layers() {
+                                live_preview.auto_showcase = false;
+                                live_preview.params.angle_z = (drag_dx * 1.4).clamp(-22.0, 22.0);
+                                live_preview.params.body_angle_z = (drag_dx * 0.6).clamp(-10.0, 10.0);
+                            }
                             if let Some(p) = self.instances.get_mut(self.selected) {
                                 p.state = "drag".into();
                             }
@@ -757,30 +803,87 @@ impl PetCenterPanel {
                             && let Some(p) = self.instances.get_mut(self.selected)
                         {
                             p.state = "stroke".into();
-                            self.status = format!("抚摸了 {} → stroke", p.display_name);
+                            self.status = format!("抚摸了 {} → stroke（触发开心微表情）", p.display_name);
                         }
 
-                        let cx = rect.left() + rect.width() * self.pet_pos.x;
-                        let cy = rect.top() + rect.height() * self.pet_pos.y;
-                        let accent = if pet_active { theme::ACCENT_CYAN } else { theme::ACCENT_LAVENDER };
-                        painter.circle_filled(egui::pos2(cx, cy), 34.0, Color32::from_rgb(44, 38, 82));
-                        painter.circle_stroke(egui::pos2(cx, cy), 34.0, Stroke::new(2.0_f32, accent));
-                        // Eyes + lip-sync mouth indicator
-                        painter.circle_filled(egui::pos2(cx - 11.0, cy - 6.0), 3.5, theme::TEXT_PRIMARY);
-                        painter.circle_filled(egui::pos2(cx + 11.0, cy - 6.0), 3.5, theme::TEXT_PRIMARY);
-                        let mouth_h = 2.0 + self.lip_sync.mouth_open * 12.0;
-                        let mouth_rect = egui::Rect::from_center_size(
-                            egui::pos2(cx, cy + 12.0),
-                            egui::vec2(14.0, mouth_h),
-                        );
-                        painter.rect_filled(mouth_rect, CornerRadius::same(4), theme::ACCENT_CORAL);
-                        painter.text(
-                            egui::pos2(cx, cy + 48.0),
-                            egui::Align2::CENTER_CENTER,
-                            format!("[{pet_state}]  MouthOpen {:.0}%", self.lip_sync.mouth_open * 100.0),
-                            egui::FontId::monospace(10.5),
-                            theme::TEXT_SECONDARY,
-                        );
+                        if live_preview.has_layers() {
+                            // Map pet state machine to authentic 2.5D character expression & subtle body motion
+                            let expr = match pet_state.as_str() {
+                                "stroke" => ExpressionPreset::Happy,
+                                "alarm" => ExpressionPreset::Surprised,
+                                "hide" => ExpressionPreset::Shy,
+                                "pick" | "drag" => ExpressionPreset::Surprised,
+                                "jump" => ExpressionPreset::Smile,
+                                _ => ExpressionPreset::Neutral,
+                            };
+                            live_preview.set_expression(expr);
+                            if pet_state != "drag" {
+                                live_preview.auto_showcase = false;
+                                let sway = match pet_state.as_str() {
+                                    "walk" => (self.stage_elapsed * 4.8).sin() * 6.0,
+                                    "alarm" => (self.stage_elapsed * 14.0).sin() * 10.0,
+                                    "stroke" => (self.stage_elapsed * 3.5).sin() * 7.0,
+                                    _ => 0.0,
+                                };
+                                live_preview.params.angle_z = live_preview.params.angle_z * 0.85 + sway * 0.15;
+                                live_preview.params.body_angle_z = live_preview.params.body_angle_z * 0.85 + sway * 0.08;
+                            }
+                            if response.hovered()
+                                && let Some(pointer) = response.hover_pos()
+                            {
+                                let gx = ((pointer.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
+                                let gy = 1.0 - ((pointer.y - rect.top()) / rect.height().max(1.0)) * 2.0;
+                                live_preview.set_gaze_target(gx, gy);
+                            } else {
+                                live_preview.clear_gaze_target();
+                            }
+                            live_preview.tick(ctx, false);
+
+                            let char_h = (rect.height() - 56.0).max(160.0);
+                            let char_w = (char_h * 0.78).min(rect.width() * 0.72);
+                            let cx = rect.left() + rect.width() * self.pet_pos.x;
+                            let cy = (rect.top() + rect.height() * self.pet_pos.y - char_h * 0.18)
+                                .clamp(rect.top() + 36.0 + char_h * 0.45, perch_y - char_h * 0.35);
+                            let char_rect = egui::Rect::from_center_size(
+                                egui::pos2(cx, cy),
+                                egui::vec2(char_w, char_h),
+                            );
+                            live_preview.paint(&painter, char_rect, 1.0, false, false);
+                            painter.text(
+                                egui::pos2(rect.left() + 12.0, rect.bottom() - 8.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!(
+                                    "[{pet_state}] Gaze({:+.2},{:+.2}) Mouth {:.0}% HairPhys {:+.2}",
+                                    live_preview.resolved.eyeball_x,
+                                    live_preview.resolved.eyeball_y,
+                                    live_preview.resolved.mouth_open * 100.0,
+                                    live_preview.physics.front_sway_scalar(),
+                                ),
+                                egui::FontId::monospace(10.5),
+                                theme::ACCENT_CYAN,
+                            );
+                        } else {
+                            let cx = rect.left() + rect.width() * self.pet_pos.x;
+                            let cy = rect.top() + rect.height() * self.pet_pos.y;
+                            let accent = if pet_active { theme::ACCENT_CYAN } else { theme::ACCENT_LAVENDER };
+                            painter.circle_filled(egui::pos2(cx, cy), 34.0, Color32::from_rgb(44, 38, 82));
+                            painter.circle_stroke(egui::pos2(cx, cy), 34.0, Stroke::new(2.0_f32, accent));
+                            painter.circle_filled(egui::pos2(cx - 11.0, cy - 6.0), 3.5, theme::TEXT_PRIMARY);
+                            painter.circle_filled(egui::pos2(cx + 11.0, cy - 6.0), 3.5, theme::TEXT_PRIMARY);
+                            let mouth_h = 2.0 + self.lip_sync.mouth_open * 12.0;
+                            let mouth_rect = egui::Rect::from_center_size(
+                                egui::pos2(cx, cy + 12.0),
+                                egui::vec2(14.0, mouth_h),
+                            );
+                            painter.rect_filled(mouth_rect, CornerRadius::same(4), theme::ACCENT_CORAL);
+                            painter.text(
+                                egui::pos2(cx, cy + 48.0),
+                                egui::Align2::CENTER_CENTER,
+                                format!("[{pet_state}]  MouthOpen {:.0}% · 导入立绘/PSD后自动切换为2.5D真角色", self.lip_sync.mouth_open * 100.0),
+                                egui::FontId::monospace(10.5),
+                                theme::TEXT_SECONDARY,
+                            );
+                        }
 
                         if self.show_subtitle && (self.lip_sync.active || !self.subtitle_preview.trim().is_empty()) {
                             let bubble = egui::Rect::from_center_size(

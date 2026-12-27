@@ -353,8 +353,17 @@ impl FaceCapturePanel {
         if !consent.camera_local_consent && (self.tracking_active || self.frame_stop.is_some()) {
             self.stop_tracking();
             self.tracking_active = false;
+            live_preview.set_face_capture_frame(None);
         }
         if self.tracking_active {
+            self.filter_x.min_cutoff = self.min_cutoff;
+            self.filter_x.beta = self.beta;
+            self.filter_y.min_cutoff = self.min_cutoff;
+            self.filter_y.beta = self.beta;
+            self.filter_z.min_cutoff = self.min_cutoff;
+            self.filter_z.beta = self.beta;
+            let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 120.0, 0.05);
+
             let live = self
                 .live_frame
                 .clone()
@@ -364,18 +373,30 @@ impl FaceCapturePanel {
                         && !frame.live2d_params.is_empty()
                 });
             if let Some(frame) = live {
-                apply_tracking_params(
-                    &mut live_preview.params,
-                    &frame.live2d_params,
-                    self.deadzone,
-                    self.mirror,
-                );
-                live_preview.params.angle_x -= self.neutral_angle[0];
-                live_preview.params.angle_y -= self.neutral_angle[1];
-                live_preview.params.angle_z -= self.neutral_angle[2];
+                let mut mapped = Live2DParams::default();
+                apply_tracking_params(&mut mapped, &frame.live2d_params, 0.0, self.mirror);
+                let fx = self.filter_x.update(mapped.angle_x, dt) - self.neutral_angle[0];
+                let fy = self.filter_y.update(mapped.angle_y, dt) - self.neutral_angle[1];
+                let fz = self.filter_z.update(mapped.angle_z, dt) - self.neutral_angle[2];
+                let ax = if fx.abs() < self.deadzone * 30.0 { 0.0 } else { fx.clamp(-30.0, 30.0) };
+                let ay = if fy.abs() < self.deadzone * 30.0 { 0.0 } else { fy.clamp(-30.0, 30.0) };
+                let az = if fz.abs() < self.deadzone * 30.0 { 0.0 } else { fz.clamp(-30.0, 30.0) };
+                live_preview.set_face_capture_frame(Some(vec![
+                    ("ParamAngleX".into(), ax),
+                    ("ParamAngleY".into(), ay),
+                    ("ParamAngleZ".into(), az),
+                    ("ParamBodyAngleX".into(), mapped.body_angle_x),
+                    ("ParamBodyAngleZ".into(), mapped.body_angle_z),
+                    ("ParamEyeLOpen".into(), mapped.eye_l_open),
+                    ("ParamEyeROpen".into(), mapped.eye_r_open),
+                    ("ParamEyeBallX".into(), mapped.eyeball_x),
+                    ("ParamEyeBallY".into(), mapped.eyeball_y),
+                    ("ParamMouthOpenY".into(), mapped.mouth_open),
+                    ("ParamBreath".into(), mapped.breath),
+                ]));
                 live_preview.tick(ctx, true);
                 self.status = format!(
-                    "原生面捕帧 · {} 个参数 · {:.1} FPS · 零上传",
+                    "原生面捕帧 · {} 个参数 · {:.1} FPS · One-Euro 已平滑 · 零上传",
                     frame.live2d_params.len(),
                     frame.fps
                 );
@@ -384,25 +405,27 @@ impl FaceCapturePanel {
                 let raw_x = (t * 1.05).sin() * 26.0 * if self.mirror { -1.0 } else { 1.0 };
                 let raw_y = (t * 0.72).cos() * 18.0;
                 let raw_z = (t * 0.55).sin() * 9.0;
-                self.filter_x.min_cutoff = self.min_cutoff;
-                self.filter_x.beta = self.beta;
-                self.filter_y.min_cutoff = self.min_cutoff;
-                self.filter_y.beta = self.beta;
-                self.filter_z.min_cutoff = self.min_cutoff;
-                self.filter_z.beta = self.beta;
-                let ax = self.filter_x.update(raw_x, 1.0 / 60.0) - self.neutral_angle[0];
-                let ay = self.filter_y.update(raw_y, 1.0 / 60.0) - self.neutral_angle[1];
-                let az = self.filter_z.update(raw_z, 1.0 / 60.0) - self.neutral_angle[2];
-                live_preview.params.angle_x = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax };
-                live_preview.params.angle_y = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay };
-                live_preview.params.angle_z = az;
-                live_preview.params.eyeball_x = (ax / 30.0).clamp(-1.0, 1.0);
-                live_preview.params.eyeball_y = (ay / 30.0).clamp(-1.0, 1.0);
-                live_preview.params.mouth_open = ((t * 2.1).sin() * 0.5 + 0.5).powf(2.0) * 0.65;
+                let ax = self.filter_x.update(raw_x, dt) - self.neutral_angle[0];
+                let ay = self.filter_y.update(raw_y, dt) - self.neutral_angle[1];
+                let az = self.filter_z.update(raw_z, dt) - self.neutral_angle[2];
+                let ax_out = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax.clamp(-30.0, 30.0) };
+                let ay_out = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay.clamp(-30.0, 30.0) };
+                let mouth = ((t * 2.1).sin() * 0.5 + 0.5).powf(2.0) * 0.65;
+                live_preview.set_face_capture_frame(Some(vec![
+                    ("ParamAngleX".into(), ax_out),
+                    ("ParamAngleY".into(), ay_out),
+                    ("ParamAngleZ".into(), az.clamp(-30.0, 30.0)),
+                    ("ParamEyeBallX".into(), (ax_out / 30.0).clamp(-1.0, 1.0)),
+                    ("ParamEyeBallY".into(), (ay_out / 30.0).clamp(-1.0, 1.0)),
+                    ("ParamMouthOpenY".into(), mouth),
+                ]));
                 live_preview.tick(ctx, true);
             }
-        } else if live_preview.has_layers() {
-            live_preview.tick(ctx, false);
+        } else {
+            live_preview.set_face_capture_frame(None);
+            if live_preview.has_layers() {
+                live_preview.tick(ctx, false);
+            }
         }
         let panel_frame = egui::Frame::new()
             .fill(theme::BG_SURFACE)
@@ -750,7 +773,7 @@ impl FaceCapturePanel {
                             live_preview.paint(&painter, prev_rect, 1.0, false, false);
                             ui.add_space(6.0);
                         }
-                        let p = &live_preview.params;
+                        let p = &live_preview.resolved;
                         for (param, val_lbl, norm) in [
                             ("ParamAngleX (Yaw)", format!("{:+.1}°", p.angle_x), (p.angle_x + 30.0) / 60.0),
                             ("ParamAngleY (Pitch)", format!("{:+.1}°", p.angle_y), (p.angle_y + 30.0) / 60.0),
@@ -848,6 +871,12 @@ impl FaceCapturePanel {
                     });
                 }
             });
+    }
+}
+
+impl Drop for FaceCapturePanel {
+    fn drop(&mut self) {
+        self.stop_tracking();
     }
 }
 

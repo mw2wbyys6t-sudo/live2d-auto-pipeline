@@ -192,7 +192,7 @@ impl Workbench {
         }
     }
 
-    pub fn update(&mut self, ctx: &egui::Context) {
+    pub fn update(&mut self, ctx: &egui::Context, consent: &crate::compliance::ConsentState) {
         if let Some(pending) = &self.pending {
             match pending.try_recv() {
                 Ok(response) => {
@@ -207,6 +207,13 @@ impl Workbench {
             }
         }
         let Some(op) = self.operation else { return };
+        let consent_block = if op.path == "/rig-editor/recompile" && !consent.allow_experimental_moc3 {
+            Some("已拦截：实验性 .moc3 重编译默认隔离，需在「设置 / 合规与许可」勾选授权。")
+        } else if op.path == "/tracking/start" && !consent.camera_local_consent {
+            Some("已拦截：启动本地摄像头面捕需先勾选「仅本地处理画面，零上传」隐私授权。")
+        } else {
+            None
+        };
         let mut open = self.open;
         egui::Window::new(op.label)
             .id(egui::Id::new("legacy-operation"))
@@ -235,6 +242,14 @@ impl Workbench {
                     });
                 });
                 ui.separator();
+                if let Some(reason) = consent_block {
+                    ui.label(
+                        egui::RichText::new(reason)
+                            .size(11.5)
+                            .color(crate::theme::STATUS_WARN),
+                    );
+                    ui.add_space(4.0);
+                }
                 if op.path.contains(":id") {
                     ui.label(
                         egui::RichText::new("资源 ID")
@@ -289,7 +304,10 @@ impl Workbench {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(self.pending.is_none(), crate::theme::primary_button("执行请求"))
+                        .add_enabled(
+                            self.pending.is_none() && consent_block.is_none(),
+                            crate::theme::primary_button("执行请求"),
+                        )
                         .clicked()
                     {
                         let (send, receive) = mpsc::channel();
@@ -407,7 +425,15 @@ fn request(
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
         let mut output = tempfile::NamedTempFile::new_in(folder)?;
-        let size = std::io::copy(&mut response.body_mut().as_reader(), &mut output)?;
+        const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+        let mut limited = response
+            .body_mut()
+            .as_reader()
+            .take(MAX_DOWNLOAD_BYTES + 1);
+        let size = std::io::copy(&mut limited, &mut output)?;
+        if size > MAX_DOWNLOAD_BYTES {
+            return Err("下载文件超过 128 MiB 安全上限".into());
+        }
         output
             .persist_noclobber(destination)
             .map_err(|error| error.error)?;

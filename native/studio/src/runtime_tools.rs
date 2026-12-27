@@ -47,8 +47,17 @@ struct Process {
 
 impl Default for Tools {
     fn default() -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned));
         let root = std::env::var_os("PYGMALION_ROOT")
             .map(PathBuf::from)
+            .or_else(|| {
+                exe_dir
+                    .as_ref()
+                    .map(|dir| dir.join("app"))
+                    .filter(|path| path.join("drivers/live2d_runtime").is_dir())
+            })
             .or_else(|| {
                 std::env::current_dir()
                     .ok()
@@ -63,17 +72,21 @@ impl Default for Tools {
             })
             .unwrap_or_default();
         let python = std::env::var("PYGMALION_PYTHON").unwrap_or_else(|_| {
-            let candidates = if cfg!(windows) {
-                [
-                    root.join(".venv-verify/Scripts/python.exe"),
-                    root.join(".venv/Scripts/python.exe"),
-                ]
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(dir) = &exe_dir {
+                if cfg!(windows) {
+                    candidates.push(dir.join("python/python.exe"));
+                } else {
+                    candidates.push(dir.join("python/bin/python3"));
+                }
+            }
+            if cfg!(windows) {
+                candidates.push(root.join(".venv-verify/Scripts/python.exe"));
+                candidates.push(root.join(".venv/Scripts/python.exe"));
             } else {
-                [
-                    root.join(".venv-verify/bin/python"),
-                    root.join(".venv/bin/python"),
-                ]
-            };
+                candidates.push(root.join(".venv-verify/bin/python"));
+                candidates.push(root.join(".venv/bin/python"));
+            }
             candidates
                 .into_iter()
                 .find(|p| p.is_file())
@@ -127,11 +140,13 @@ impl Tools {
     }
 
     pub fn set_angle_xy(&mut self, angle_x: f32, angle_y: f32) {
-        self.parameters = format!("ParamAngleX={angle_x:.0},ParamAngleY={angle_y:.0}");
+        self.parameters = format!("ParamAngleX={angle_x:.1}\nParamAngleY={angle_y:.1}");
     }
 
     pub fn is_pet_running(&self) -> bool {
-        self.children.iter().any(|p| p.kind == Run::Pet)
+        self.children
+            .iter()
+            .any(|p| p.kind == Run::Pet && p.stop_requested.is_none())
     }
 
     pub fn launch_pet_for(&mut self, model: &str) -> Result<(), String> {
@@ -155,11 +170,15 @@ impl Tools {
 
     pub fn stop_pet(&mut self) {
         for process in &mut self.children {
-            if process.kind == Run::Pet {
+            if process.kind == Run::Pet && process.stop_requested.is_none() {
                 if let Some(control) = &process.control {
-                    let _ = std::fs::File::create(control.path().join("stop"));
+                    match std::fs::File::create(control.path().join("stop")) {
+                        Ok(_) => process.stop_requested = Some(Instant::now()),
+                        Err(error) => self.status = format!("发送停止指令失败：{error}"),
+                    }
+                } else {
+                    process.stop_requested = Some(Instant::now());
                 }
-                process.stop_requested = Some(Instant::now());
             }
         }
     }
@@ -167,6 +186,11 @@ impl Tools {
     fn spawn(&self, kind: Run) -> Result<Process, Box<dyn std::error::Error>> {
         let root = Path::new(self.root.trim()).canonicalize()?;
         let mut command = Command::new(self.python.trim());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         command
             .current_dir(root)
             .arg("-u")
@@ -421,22 +445,6 @@ impl Tools {
         self.children.iter().any(|process| {
             process.kind == Run::Pet && process.ready && process.stop_requested.is_none()
         })
-    }
-
-    #[cfg(windows)]
-    pub fn stop_pet(&mut self) {
-        if let Some(process) = self
-            .children
-            .iter_mut()
-            .find(|process| process.kind == Run::Pet)
-            && let Some(control) = &process.control
-            && process.stop_requested.is_none()
-        {
-            match std::fs::File::create(control.path().join("stop")) {
-                Ok(_) => process.stop_requested = Some(Instant::now()),
-                Err(error) => self.status = format!("发送停止指令失败：{error}"),
-            }
-        }
     }
 
     #[allow(dead_code)]

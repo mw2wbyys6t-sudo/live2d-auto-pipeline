@@ -82,11 +82,13 @@ class LayerComposer:
         # 像素，谁在前都看不出来。脸层被清成纯皮肤后（见 FACE_PARTS），顺序立刻
         # 显形——实测眼睛被脸盖成几块碎片。
         "neck",
+        "neck_shadow",
         # Neck completion extends beneath the jaw. Keeping it behind both face
         # aliases prevents inferred skin from covering the chin at rest and
         # during head rotation. Explicit caller-supplied orders remain valid.
         "face_base",
         "face",
+        "face_shadow",
         # 19 类的耳朵（52 层里排在脸之后、五官之前）
         "ears",
         # 腮红：合成层，画在脸皮上、五官之下。静止时**不可见**（不透明度 0），
@@ -130,8 +132,8 @@ class LayerComposer:
         "mouth",
         # 19 类的眼镜：压在眼睛之上、刘海之下。
         "eyewear",
-        # 刘海：必须排在闭眼图之后（画在闭眼图前），否则闭眼图的补色会盖住刘海。
-        # 分束后的 `*_left` / `*_right` 与母层相邻（split_hair_bangs_strands）。
+        # 侧发（鬓角）与刘海：侧发排在刘海之下，便于转头视差与独立物理摆动。
+        "hair_side_L", "hair_side_R", "hair_side_left", "hair_side_right",
         "hair_front_left", "hair_front_right",
         "hair_bangs_left", "hair_bangs_right",
         "hair_front", "hair_bangs",

@@ -1,5 +1,35 @@
 # 审计执行日志
 
+## 2026-12-27 · 商业 Live2D 标准层级结构分层升级（净室 Schema v3，分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：对齐用户提供的商业 Live2D/VTube Studio 模型公开 JSON 层级规范（仅学习公开目录树/分组/命名约定，**零**复制或引入任何参考贴图、水印、资产）。
+- 主要改动（未提交/未推送）：
+  1. **`core/segment_engine/standard_hierarchy.py`（新增）**：
+     - 定义 21 个标准参数组 `STANDARD_PARAMETER_GROUPS` 与 46 个真实绑定核心参数 `STANDARD_CORE_PARAMETERS`（无死参数占位）；
+     - `classify_hierarchy_node` 将图层映射至 `头/后发`、`头/前发`、`头/侧发`、`头/五官/左眼|右眼|眉毛|嘴|鼻子|脸红|表情特效`、`头/脸/脸底|阴影`、`身体/脖子/颈底|阴影`、`身体/领子`、`身体/上身`、`身体/手臂`、`身体/裙子`、`身体/腿`、`身体/尾巴` 标准目录树；
+     - `sanitize_eye_midline`：强制左右眼鼻梁中轴隔离（本轮实测发现上游 `SelfSplitSegmenter` 输出复数键 `eyes_left`/`eyes_right`，已补齐 `eyes_` 前缀、改用双眼**外眼角中点**避免单眼溢出拉偏中轴，并将裁剪像素归还 `face`）；
+     - `sanitize_mouth_bounds`：限制嘴唇宽度 `<= 0.42 * face_w`，溢出像素归还 `face`；
+     - `extract_standard_sublayers`：从宽幅 `hair_front` 分离 `hair_side_L`/`hair_side_R`，基于原图真实像素提取 `face_shadow`（刘海阴影）与 `neck_shadow`（下颌颈影）叠加层；
+     - `write_standard_metadata` 写出 `hierarchy.json` 与 `standard.cdi3.json`（Version 3）。
+  2. **`core/segment_engine/composer.py`**：在 `STANDARD_LAYER_ORDER` 注册 `neck_shadow`、`face_shadow`、`hair_side_L/R`、`hair_side_left/right`。
+  3. **`scripts/studio_segment_52.py`**：串联上述净化/子层提取（阴影层作为独立 alpha 叠加层紧随 `face`/`neck`，确保底层皮肤完整不破洞），回填 `group_path`/`parent_part`/`display_name_cn`/`part_id` 至 `layers.json` 并输出 `hierarchy.json` / `standard.cdi3.json`。
+  4. **`core/segment_engine/test_standard_hierarchy.py`（新增）**：5 项单测（含复数 `eyes_left`/`eyes_right` 中轴隔离回归）。
+- 实测结果与退出码（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`252 passed`** in 14.60s）。
+  - 5 角色 `scripts/studio_segment_52.py` → `scratch/v3_std_hierarchy/` 全部退出码 **`0`**：
+    - `demo_catgirl`：`39` 层 / `19` 目录组 / `21` 参数组，`hair_side=7,847 px`，`face_shadow=307 px`，`eye_clip=0`。
+    - `male_jacket`：`44` 层 / `21` 目录组 / `21` 参数组，`face_shadow=447 px`，`neck_shadow=117 px`，`eye_clip=26 px`。
+    - `gothic_collar`：`38` 层 / `21` 目录组 / `21` 参数组，`hair_side_L=664 px`，`face_shadow=145 px`，`neck_shadow=352 px`，`eye_clip=2,388 px`（`eyewhite_right` 左界 `0.444 → 0.500`）。
+    - `chibi_q`：`40` 层 / `17` 目录组 / `21` 参数组，`face_shadow=341 px`，`mouth_clip=6,773 px`。
+    - `fantasy_asym`：`38` 层 / `19` 目录组 / `21` 参数组，`hair_side_L=1,208 px`，`face_shadow=256 px`，`neck_shadow=1,027 px`，`eye_clip=2,438 px`（`eyewhite_left` 右界 `0.556 → 0.500`，`eyewhite_right` 左界 `0.489 → 0.500`）。
+  - Rust `pygmalion-studio --audit-25d` + `--psd` 回读（5 角色 × 42 帧 = 210 帧，退出码 **`0`**）：
+    - 全部 **0 翻转三角**（`inv_42f=0`）、**0 XPBD NaN**（3,600 帧）、**5/5 RLE PSD `psd_tools` 双向回读通过**（38–44 层，`4.6–5.1 MB`）；
+    - `rest_mae_fg_255`：`demo_catgirl=6.62`、`male_jacket=5.95`、`gothic_collar=7.84`、`chibi_q=7.60`、`fantasy_asym=11.38`。
+  - 视觉对比表回读：`v3_std_hierarchy_contact_sheet.png`。
+- 证据等级与诚实缺口：
+  - **A**（结构与工程闭环）：`hierarchy.json` / `standard.cdi3.json`（21 参数组 / 46 核心参数）规范输出、鼻梁中轴硬隔离、阴影叠加层与侧发独立拆分、252/252 Python 单测、210 帧零翻转三角、5/5 PSD 回读。
+  - **C**（CPU 启发式语义精度缺口）：`gothic_collar` / `fantasy_asym` 上游 `SelfSplitSegmenter` 仍将眼部蒙版外扩至部分脸颊皮肤；`chibi_q` Q 版嘴唇蒙版仍落在脸颊两侧（`x=[0.374, 0.624]`）；`demo_catgirl` 在 `+28°` 极限转头时颈侧偶现小块暗三角。达到商业手绘 PSD 级（如 148 部件含眼镜/换装/尾巴开关）需在 GPU 环境接入真实神经网络语义分割/Matting 权重及画师多素材复核。
+
 ## 2026-12-23 · 5 模式统一工作台布局落地（对齐效果图与 6 项产品决策，分支 `feat/native-studio-polish`）
 
 - 用户决策落地：
@@ -2327,3 +2357,41 @@ fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未
   - `cargo test --locked --manifest-path native/studio/Cargo.toml` → `27 passed, 0 failed`（新增 `angle_x_parallax_and_asymmetric_foreshortening` 验证远侧透视收窄与前后发视差）。
   - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → `exit=0`，0 warnings。
   - Xvfb 1280×720 录制 28 帧全景 GIF `p2_v2_live_9axis_rig.gif`、头部近景特写 GIF `p2_v2_head_closeup.gif` 与静态帧 `p2_v2_1280_rig_live2d.png`，在 `Angle(+27°, +17°, +6°)` 下五官/刘海/脸型整体贴合无撕裂。
+
+## 2026-12-27 A 级核心技术突破与多角色泛化深度审计（分支 `feat/a-grade-core-breakthrough`）
+
+- **目标与范围**：在最新 `origin/main`（`271673b`）基础上，完成全项目静态+实机深度审计、P0/P1 阻断缺陷修复、统一角色语义图与多角色分层优化、自适应网格升级、C∞ 高斯 3D 椭球无翻转立体转头、独立 XPBD 物理引擎、多输入参数混合器、时间轴/桌宠 2.5D 实时舞台打通及 5 角色跨画风实测。
+- **核心改动清单**：
+  - **P0/P1 稳定性与跨平台编译修复**：
+    - `native/studio/src/runtime_tools.rs`：删除重复 `#[cfg(windows)] stop_pet`（修复 Windows CI `E0592`）；修复 `set_angle_xy` 分隔符 `,`→`\n`；增加 Windows 安装包 `{exe_dir}/app` 与 `{exe_dir}/python/python.exe` 回退及 `CREATE_NO_WINDOW`。
+    - `native/studio/src/rig_tools.rs`：修复 `refine()` 在 `K > 1` 邻接三角形上的重心索引复用缺陷（改为独立递增索引与逐三角形平均蒙皮权重）并补充回归单测 `refine_multi_triangle_assigns_distinct_indices_and_weights`。
+    - `native/studio/src/retouch.rs`：消除 60Hz 主线程整图 PNG+base64 编码卡顿；补齐 `revision += 1` 预览刷新与迭代补画保留逻辑。
+    - `native/studio/src/main.rs`、`inference.rs`、`layer_ir.rs`、`rig.rs`、`motion.rs`、`compatibility.rs`、`gaze.rs`：修复导入 PSD 后 `run_image_check` 读空画布、`match_slot` 精确/最长匹配、`mod_time` UTF-8 字符切片、覆盖保存 `.motion3.json`、ZIP 128 MiB 上限、双目内聚对称偏移、兼容面板 `/rig-editor/recompile` 与 `/tracking/start` fail-closed 门禁；`.github/workflows/ci.yml` 增加 `native-studio-checks` 任务。
+    - `live2d_builder/exporter/moc3_pipeline.py`、`blendshapes/expressions.py`、`physics/config.py`、`mesh/generator.py`：修复 `_head_transform` / `_torso_lean` 90° X/Y 轴颠倒与 `ensure_front_facing` 逐三角形 CCW 绕序；修复闭眼表情 `"Add"`→`"Overwrite"`；修复物理摆长 `Radius` 与 `VertexIndex` 链映射；升级 `_tiny_feature_mesh` 为 4×3 曲面网格并切换 `_contour_polylines` 为 `RETR_CCOMP`（孔洞感知）。
+    - `core/segment_engine/face_detect.py`、`scripts/release_policy.py`：清理个人开发机路径残留与正则表达式净化。
+  - **统一角色语义图与分层补图突破**：
+    - `core/segment_engine/character_graph.py`（新增）：生成 `character_graph.json` 统一语义图（规范锚点、`standard`/`chibi`/`bust` 比例自适应、部件 `depth_z`/`pivot`/`clip_mask`/`physics_chain`/`provenance`）。
+    - `core/segment_engine/neural.py`、`self_split.py`、`scripts/studio_segment_52.py`：色相无关高饱和虹膜种子（支持暖琥珀/红棕眼）、保留单侧可见眉与细微二次元嘴兜底、`_remove_enclosed_bg_pockets` 封闭背景白洞清理、边缘反白边去晕染、前发分离兜底并输出 `character_graph.json`。
+  - **2.5D 立体引擎、XPBD 独立物理与多输入混合**：
+    - `native/studio/src/physics_engine.rs`（新增）：固定子步 XPBD 引擎（9 条解剖链：前发、左右侧发、左右后发、左右耳、裙摆、尾巴；距离约束、弹性恢复、头部防穿透椭圆碰撞体、dt 突变与 NaN 保护）。
+    - `native/studio/src/param_mixer.rs`（新增）：24+ 标准参数 `RigParams` 与多源混合器 `ParamMixer`（Manual / Timeline / FaceCapture / Gaze / 8 种 ExpressionPreset / LipSync AEIOU / Procedural Breath & Blink 并行组合互不覆盖）。
+    - `native/studio/src/live_preview.rs`（重写）：基于实测部位锚点的自适应余弦加密+透明块剔除网格、Rest-Normalized C∞ 高斯 3D 椭球投影、下颌锚定俯仰、长后发渐隐防撕裂、单调无翻转眨眼+隐藏眼睑置顶绘制+泪滴层分离、C¹ 微分同胚眼白内虹膜限位、可拖拽 3×3 Warp 变形器（9 方向关键形插值）、5 项专业叠加层（网格与翻转告警/3×3变形器/骨骼权重热力图/XPBD物理链与碰撞体/深度图）与确定性离屏光栅审计器。
+    - `native/studio/src/rig.rs`、`motion.rs`、`face_capture.rs`、`pet_center.rs`、`main.rs`：接入 9 自由度/表情预设/XPBD 参数调节面板、动画曲线实时 2.5D 角色视口、面捕真帧 One-Euro 平滑+`Drop` 清理、桌宠真 2.5D 交互舞台（鼠标实时眼神跟随+拖拽/下落/抚摸/音素口型同步，修复 `walk`/`jump` 计时与重复 ID）及 `--audit-25d <LAYERS_JSON> <OUT_DIR>` CLI。
+- **验证命令与实测结果**：
+  - `python3 scripts/check_native_redlines.py` → exit `0`（35 Rust files，0 forbidden patterns，4/4 consent gates，0 production `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → exit `0`，**63 passed; 0 failed**，0 warnings。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → exit `0`，0 warnings；产物 `native/studio/target/release/pygmalion-studio`。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → exit `0`，**247 passed**（14.86s）。
+  - 5 角色跨画风分层与 `--audit-25d` + `--psd` 回读实测（输入：猫耳标准立绘、男性机能夹克短发、哥特高领长发蕾丝、2.5头身 Q 版双马尾、白狼兽耳非对称披风）：
+    - 封闭白洞清理像素：`demo_catgirl` 3,964 px、`male_jacket` 3,488 px、`gothic_collar` 9,145 px、`chibi_q` 2,739 px、`fantasy_asym` 2,369 px；`chibi_q` 自动识别为 `chibi` 比例；5/5 输出 `character_graph.json`。
+    - 2.5D 动态几何与物理（每角色 42 帧：静止 + 9 方向 + 8 表情/眼动/眨眼/口型 + 24 帧连续转头动画，共 210 帧；外加 3,600 帧含 5.0s dt 尖峰 XPBD 压力测试）：
+      - `demo_catgirl`：36 层 / 3638V / 3880T / **42 帧总翻转三角 0** / 前景重建 MAE 6.57 / XPBD NaN 0 / PSD 4,379 KB 回读 OK。
+      - `male_jacket`：42 层 / 4193V / 5278T / **42 帧总翻转三角 0** / 前景重建 MAE 5.94 / XPBD NaN 0 / PSD 4,832 KB 回读 OK。
+      - `gothic_collar`：33 层 / 3505V / 4080T / **42 帧总翻转三角 0** / 前景重建 MAE 7.87 / XPBD NaN 0 / PSD 4,465 KB 回读 OK。
+      - `chibi_q`：39 层 / 4305V / 4642T / **42 帧总翻转三角 0** / 前景重建 MAE 7.69 / XPBD NaN 0 / PSD 5,030 KB 回读 OK。
+      - `fantasy_asym`：34 层 / 3512V / 3882T / **42 帧总翻转三角 0** / 前景重建 MAE 11.39 / XPBD NaN 0 / PSD 4,721 KB 回读 OK。
+  - Xvfb `1280×720` 真机工作台实测：以导出的 36 层 RLE PSD 启动 `pygmalion-studio --open-psd`，依次切换并截图/录屏验证 `1 创作与分层`、`2 绑定与网格`（实时 0.4ms、3638V/3886T/Inv 0、5 项叠加层与 14 帧 GIF）、`3 动画与曲线`（曲线驱动 2.5D 角色同步转头）、`4 实时面捕`（本地零上传门禁+参数条）、`5 桌宠中心`（真实 2.5D 角色+鼠标视线跟随+口型字幕），全程 0 崩溃、0 布局重叠。
+- **诚实证据分级与硬件阻塞边界**：
+  - 核心 2.5D 立体变形器 / 9 方向转头 / XPBD 独立物理 / 多输入混合 / PSD 导出回读 / 5 阶段工作台联动：**A**（Linux 本地单测、5 角色 210 帧离线光栅审计、PSD 回读与 Xvfb 1280×720 真机实拍闭环通过）。
+  - 52 槽位语义分层（无深度学习权重环境下）：**C/B**（5 角色白洞/去晕染/语义图显著提升且通过目视检验，但本机无 GPU/ISNet/SAM2 权重，个别角色在纯规则回退下仍有双目连通或细小配饰并入情况，需部署已批准 ONNX 权重实测）。
+  - Windows 安装包实机安装卸载、Windows 透明穿透桌宠宿主、Cubism 5.3 / VTube Studio 实机导入、物理摄像头帧采集与 Piper/VOICEVOX 音频出声：**B/D（受当前无 Windows/无 GPU/无摄像头/无 TTS 二进制沙盒环境阻塞，明确标记待宿主实机验收，不虚报达标）**。

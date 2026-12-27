@@ -16,7 +16,9 @@ mod legacy_projects;
 mod live_preview;
 mod motion;
 mod paint;
+mod param_mixer;
 mod pet_center;
+mod physics_engine;
 mod production;
 mod project;
 mod psd;
@@ -97,6 +99,11 @@ fn main() -> ExitCode {
             .map_err(|error| error.to_string());
         return report_path(result);
     }
+    if let [command, manifest, output] = args.as_slice()
+        && command == "--audit-25d"
+    {
+        return report_path(run_audit_25d(Path::new(manifest), Path::new(output)));
+    }
 
     let opening_psd = match args.as_slice() {
         [cmd, file] if cmd == "--open-psd" => Some(PathBuf::from(file)),
@@ -112,7 +119,7 @@ fn main() -> ExitCode {
         ),
         _ => {
             eprintln!(
-                "Usage: pygmalion-native-studio [--open IMAGE MODEL_JSON ONNX_RUNTIME | --open-psd FILE | --segment IMAGE MODEL_JSON ONNX_RUNTIME OUTPUT_FOLDER | --psd LAYERS_JSON OUTPUT_FOLDER | --import-psd FILE OUTPUT_FOLDER]"
+                "Usage: pygmalion-studio [--open IMAGE MODEL_JSON ONNX_RUNTIME | --open-psd FILE | --segment IMAGE MODEL_JSON ONNX_RUNTIME OUTPUT_FOLDER | --psd LAYERS_JSON OUTPUT_FOLDER | --import-psd FILE OUTPUT_FOLDER | --audit-25d LAYERS_JSON OUTPUT_FOLDER]"
             );
             return ExitCode::FAILURE;
         }
@@ -164,6 +171,193 @@ fn report_path(result: Result<PathBuf, String>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_audit_25d(manifest: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create out dir failed: {e}"))?;
+    let doc = Segmentation::reopen(manifest).map_err(|e| format!("reopen layers failed: {e}"))?;
+    let mut lp = live_preview::LivePreview::default();
+    lp.load_segmentation_headless(&doc);
+    lp.auto_showcase = false;
+    lp.auto_breath_blink = false;
+    lp.physics.config.wind_strength = 0.0;
+
+    let bg = [18_u8, 17, 36, 255];
+    let (out_w, out_h) = (512_u32, 512_u32);
+
+    // 1. Neutral rest frame & zero-distortion verification
+    lp.params = param_mixer::RigParams::default();
+    lp.set_expression(param_mixer::ExpressionPreset::Neutral);
+    lp.physics.reset();
+    lp.step_simulation(1.0 / 60.0, true);
+    let (rest_img, rest_stats) = lp.render_software_frame(out_w, out_h, bg);
+    rest_img
+        .save(out_dir.join("rest.png"))
+        .map_err(|e| format!("save rest.png: {e}"))?;
+
+    // 2. 9-direction head turn grid (-30, 0, +30) x (-30, 0, +30) with XPBD inertia response
+    let mut nine_dir_reports = Vec::new();
+    let mut total_inverted_all_poses = rest_stats.inverted_triangles;
+    let mut max_frame_ms = rest_stats.frame_ms;
+
+    for &(iy_lbl, ay) in &[("up", 28.0_f32), ("mid", 0.0_f32), ("dn", -28.0_f32)] {
+        for &(ix_lbl, ax) in &[("l", -28.0_f32), ("c", 0.0_f32), ("r", 28.0_f32)] {
+            lp.params = param_mixer::RigParams::default();
+            lp.physics.reset();
+            lp.step_simulation(1.0 / 60.0, true);
+            for step in 1..=18 {
+                let frac = step as f32 / 18.0;
+                lp.params.angle_x = ax * frac;
+                lp.params.angle_y = ay * frac;
+                lp.params.angle_z = -ax * 0.20 * frac;
+                lp.params.body_angle_x = ax * 0.16 * frac;
+                lp.params.eyeball_x = (ax / 30.0) * 0.45 * frac;
+                lp.params.eyeball_l_x = lp.params.eyeball_x;
+                lp.params.eyeball_r_x = lp.params.eyeball_x;
+                lp.params.eyeball_y = (ay / 30.0) * 0.35 * frac;
+                lp.step_simulation(1.0 / 60.0, true);
+            }
+            let (frame, stats) = lp.render_software_frame(out_w, out_h, bg);
+            let fname = format!("turn_{iy_lbl}_{ix_lbl}.png");
+            frame
+                .save(out_dir.join(&fname))
+                .map_err(|e| format!("save {fname}: {e}"))?;
+            total_inverted_all_poses += stats.inverted_triangles;
+            max_frame_ms = max_frame_ms.max(stats.frame_ms);
+            nine_dir_reports.push(serde_json::json!({
+                "file": fname,
+                "angle_x": ax,
+                "angle_y": ay,
+                "verts": stats.vertex_count,
+                "tris": stats.triangle_count,
+                "inverted_tris": stats.inverted_triangles,
+                "frame_ms": (stats.frame_ms * 100.0).round() / 100.0,
+                "hair_sway": (lp.physics.front_sway_scalar() * 1000.0).round() / 1000.0,
+            }));
+        }
+    }
+
+    // 3. Expression, gaze & eye-clipping poses
+    let special_poses: [(&str, fn(&mut live_preview::LivePreview)); 8] = [
+        ("gaze_left", |lp| {
+            lp.params.eyeball_x = -1.0;
+            lp.params.eyeball_l_x = -1.0;
+            lp.params.eyeball_r_x = -1.0;
+            lp.params.angle_x = -10.0;
+        }),
+        ("gaze_right", |lp| {
+            lp.params.eyeball_x = 1.0;
+            lp.params.eyeball_l_x = 1.0;
+            lp.params.eyeball_r_x = 1.0;
+            lp.params.angle_x = 10.0;
+        }),
+        ("blink_closed", |lp| {
+            lp.params.eye_l_open = 0.0;
+            lp.params.eye_r_open = 0.0;
+        }),
+        ("wink_left", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::WinkLeft);
+        }),
+        ("expr_happy", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::Happy);
+        }),
+        ("expr_surprised", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::Surprised);
+        }),
+        ("expr_angry", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::Angry);
+        }),
+        ("mouth_vowel_o", |lp| {
+            lp.set_lip_sync(param_mixer::LipSyncInput {
+                active: true,
+                mouth_open: 0.9,
+                vowel: Some('O'),
+            });
+        }),
+    ];
+    let mut special_reports = Vec::new();
+    for (name, setup) in special_poses {
+        lp.params = param_mixer::RigParams::default();
+        lp.set_expression(param_mixer::ExpressionPreset::Neutral);
+        lp.set_lip_sync(param_mixer::LipSyncInput::default());
+        lp.physics.reset();
+        setup(&mut lp);
+        lp.step_simulation(1.0 / 60.0, true);
+        let (frame, stats) = lp.render_software_frame(out_w, out_h, bg);
+        let fname = format!("{name}.png");
+        frame
+            .save(out_dir.join(&fname))
+            .map_err(|e| format!("save {fname}: {e}"))?;
+        total_inverted_all_poses += stats.inverted_triangles;
+        special_reports.push(serde_json::json!({
+            "file": fname,
+            "inverted_tris": stats.inverted_triangles,
+            "frame_ms": (stats.frame_ms * 100.0).round() / 100.0,
+        }));
+    }
+
+    // 4. 24-frame smooth animated figure-8 turn + blink + speech + XPBD hair/cloth showcase
+    lp.params = param_mixer::RigParams::default();
+    lp.set_expression(param_mixer::ExpressionPreset::Neutral);
+    lp.set_lip_sync(param_mixer::LipSyncInput::default());
+    lp.physics.config.wind_strength = 0.16;
+    lp.physics.reset();
+    lp.auto_showcase = true;
+    lp.auto_breath_blink = true;
+    for f in 0..24 {
+        for _ in 0..4 {
+            lp.step_simulation(1.0 / 60.0, false);
+        }
+        let (frame, stats) = lp.render_software_frame(384, 384, bg);
+        frame
+            .save(out_dir.join(format!("seq_{f:02}.png")))
+            .map_err(|e| format!("save seq_{f:02}.png: {e}"))?;
+        total_inverted_all_poses += stats.inverted_triangles;
+    }
+
+    // 5. 3,600-frame XPBD physics long-run stability + dt-spike stress test
+    lp.physics.reset();
+    let mut nan_nodes = 0_usize;
+    let mut max_sway = 0.0_f32;
+    for frame in 0..3600 {
+        let t = frame as f32 / 60.0;
+        let dt = if frame % 600 == 0 { 5.0 } else { 1.0 / 60.0 };
+        lp.physics.step(
+            dt,
+            (t * 2.0).sin() * 28.0,
+            (t * 1.3).cos() * 20.0,
+            (t * 1.6).sin() * 12.0,
+            (t * 0.8).sin() * 7.0,
+            (t * 0.6).cos() * 4.0,
+        );
+        max_sway = max_sway.max(lp.physics.front_sway_scalar().abs());
+    }
+    for chain in &lp.physics.chains {
+        for node in &chain.nodes {
+            if !node.pos[0].is_finite() || !node.pos[1].is_finite() {
+                nan_nodes += 1;
+            }
+        }
+    }
+
+    let report_path = out_dir.join("audit_25d_report.json");
+    let report = serde_json::json!({
+        "manifest": manifest.display().to_string(),
+        "layer_count": rest_stats.layer_count,
+        "vertex_count": rest_stats.vertex_count,
+        "triangle_count": rest_stats.triangle_count,
+        "rest_inverted_tris": rest_stats.inverted_triangles,
+        "total_inverted_tris_across_all_42_frames": total_inverted_all_poses,
+        "max_frame_ms_sw_512": (max_frame_ms * 100.0).round() / 100.0,
+        "xpbd_chains": lp.physics.chains.len(),
+        "xpbd_3600_nan_nodes": nan_nodes,
+        "xpbd_3600_max_front_sway": (max_sway * 1000.0).round() / 1000.0,
+        "nine_dir": nine_dir_reports,
+        "special": special_reports,
+    });
+    workspace_store::write_json_atomic(&report_path, &report)
+        .map_err(|e| format!("write audit report: {e}"))?;
+    Ok(report_path)
 }
 
 pub(crate) enum JobResult {
@@ -437,6 +631,7 @@ impl Studio {
         self.show_source = true;
         self.undo.clear();
         self.redo.clear();
+        self.live_preview.invalidate();
         self.error = None;
         self.status = "等待分层".into();
     }
@@ -1017,7 +1212,12 @@ impl Studio {
 
     pub(crate) fn run_image_check(&mut self) {
         let image = if let Some(seg) = &self.segmentation {
-            Some(seg.image.clone())
+            let has_base_pixels = seg.image.pixels().any(|p| p.0[3] > 0);
+            Some(if has_base_pixels {
+                seg.image.clone()
+            } else {
+                seg.composite()
+            })
         } else {
             self.image
                 .as_deref()
@@ -1108,6 +1308,7 @@ impl Studio {
             }
             self.layer_preview = None;
             self.composite_preview = None;
+            self.live_preview.invalidate();
             self.select_layer(ctx, Some(selected));
             self.status = format!("已应用：{note}（可撤销）");
         } else {
@@ -1304,6 +1505,7 @@ impl Studio {
     fn invalidate_preview(&mut self) {
         self.composite_preview = None;
         self.layer_preview = None;
+        self.live_preview.invalidate();
         self.show_source = false;
     }
 
@@ -1464,10 +1666,25 @@ impl eframe::App for Studio {
         {
             self.open_legacy_project(ctx, project);
         }
-        self.compatibility.update(ctx);
+        self.compatibility.update(ctx, &self.settings.consent);
         self.rig.poll(ctx);
         self.diagnostics.poll();
-        self.tools.publish_motion(self.motion.parameter_frame());
+        let motion_active = self.motion.is_playing()
+            || self.stage.normalized() == Stage::Motion
+            || (self.show_timeline_drawer && self.motion.has_document());
+        let motion_frame = self.motion.parameter_frame();
+        if motion_active {
+            self.live_preview.set_timeline_frame(motion_frame.clone());
+        } else {
+            self.live_preview.set_timeline_frame(Vec::new());
+        }
+        self.tools.publish_motion(motion_frame);
+        if !self.face_capture.tracking_active
+            || (self.stage.normalized() != Stage::FaceCapture
+                && !(self.stage.normalized() == Stage::Pet && self.link_face_to_pet))
+        {
+            self.live_preview.set_face_capture_frame(None);
+        }
         self.generation.task_center(ctx, port);
         self.tools.poll(ctx);
         #[cfg(windows)]
@@ -1517,7 +1734,12 @@ impl eframe::App for Studio {
                     self.segmentation.as_ref(),
                     &mut self.live_preview,
                 ),
-                Stage::Motion => self.motion.draw_embedded(ctx, &mut self.tools),
+                Stage::Motion => self.motion.draw_embedded(
+                    ctx,
+                    &mut self.tools,
+                    self.segmentation.as_ref(),
+                    &mut self.live_preview,
+                ),
                 Stage::FaceCapture => self.face_capture.draw_embedded(
                     ctx,
                     port,
@@ -1551,6 +1773,8 @@ impl eframe::App for Studio {
                         self.link_face_to_pet,
                         &mut jump_stage,
                         &mut trigger_action,
+                        self.segmentation.as_ref(),
+                        &mut self.live_preview,
                     );
                     self.settings.consent = consent_copy;
                 }

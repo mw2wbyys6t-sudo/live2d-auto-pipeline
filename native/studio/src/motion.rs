@@ -1,10 +1,10 @@
-use std::{fs, io::Write, path::Path};
+use std::{fs, io::Write, path::Path, sync::Arc};
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
-use crate::{runtime_tools::Tools, theme};
+use crate::{inference::Segmentation, live_preview::LivePreview, runtime_tools::Tools, theme};
 
 pub struct Editor {
     path: String,
@@ -37,6 +37,14 @@ impl Default for Editor {
 }
 
 impl Editor {
+    pub fn has_document(&self) -> bool {
+        self.document.is_some()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing && self.document.is_some()
+    }
+
     pub fn parameter_frame(&self) -> Vec<(&str, f64)> {
         let Some(doc) = &self.document else {
             return Vec::new();
@@ -96,7 +104,16 @@ impl Editor {
         self.status_is_error = true;
     }
 
-    pub fn draw_embedded(&mut self, ctx: &egui::Context, tools: &mut Tools) {
+    pub fn draw_embedded(
+        &mut self,
+        ctx: &egui::Context,
+        tools: &mut Tools,
+        segmentation: Option<&Arc<Segmentation>>,
+        live_preview: &mut LivePreview,
+    ) {
+        if let Some(seg) = segmentation {
+            live_preview.sync_segmentation(ctx, seg);
+        }
         let panel_frame = egui::Frame::new()
             .fill(theme::BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
@@ -241,12 +258,41 @@ impl Editor {
                 }
             });
 
-        // Right Panel: Live Parameter Readout + Linked Cubism Preview
+        // Right Panel: Live 2.5D Animated Preview + Parameter Readout + Linked Cubism Preview
         egui::SidePanel::right("motion-right")
-            .default_width(270.0)
+            .default_width(288.0)
             .frame(panel_frame)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    if live_preview.has_layers() {
+                        live_preview.set_timeline_frame(self.parameter_frame());
+                        live_preview.tick(ctx, self.document.is_some());
+                        theme::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("实时 2.5D 角色动画").size(13.0).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.monospace(
+                                        RichText::new(format!(
+                                            "X {:+.0}° Y {:+.0}°",
+                                            live_preview.resolved.angle_x,
+                                            live_preview.resolved.angle_y
+                                        ))
+                                        .size(10.0)
+                                        .color(theme::ACCENT_CYAN),
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let (prev_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 220.0),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter_at(prev_rect);
+                            painter.rect_filled(prev_rect, 8.0, Color32::from_rgb(16, 15, 32));
+                            live_preview.paint(&painter, prev_rect, 1.0, false, false);
+                        });
+                        ui.add_space(8.0);
+                    }
                     theme::card_frame().show(ui, |ui| {
                         ui.label(RichText::new("当前帧参数快照").size(13.0).strong());
                         ui.add_space(4.0);
@@ -1155,7 +1201,7 @@ fn save(path: &Path, doc: &Value) -> Result<(), Box<dyn std::error::Error>> {
     let mut file = NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(&mut file, doc)?;
     file.write_all(b"\n")?;
-    file.persist_noclobber(path).map_err(|error| error.error)?;
+    file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 

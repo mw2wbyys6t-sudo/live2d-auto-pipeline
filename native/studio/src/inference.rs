@@ -632,14 +632,28 @@ impl Segmentation {
     }
 
     pub fn segment_52_python(image: &Path, python: &str, repo_root: &Path) -> Result<Self> {
-        let script = repo_root.join("scripts/studio_segment_52.py");
-        if !script.is_file() {
-            return Err(format!("未找到本地 52 槽位分层脚本：{}", script.display()).into());
-        }
+        let script = [
+            repo_root.join("scripts/studio_segment_52.py"),
+            repo_root.join("studio_segment_52.py"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            format!(
+                "未找到本地 52 槽位分层脚本：{}",
+                repo_root.join("scripts/studio_segment_52.py").display()
+            )
+        })?;
         let out_dir = tempfile::Builder::new()
             .prefix("pygmalion-seg52-")
             .tempdir()?;
-        let output = std::process::Command::new(python)
+        let mut command = std::process::Command::new(python);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let output = command
             .current_dir(repo_root)
             .arg(&script)
             .arg("--image")

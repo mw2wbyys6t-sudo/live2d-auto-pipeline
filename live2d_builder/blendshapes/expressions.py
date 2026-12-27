@@ -199,12 +199,17 @@ class ExpressionBuilder:
         if overrides:
             base.update(overrides)
 
+        _OVERWRITE_PARAMS = frozenset({
+            "ParamEyeLOpen",
+            "ParamEyeROpen",
+        })
         parameters: List[Dict[str, Any]] = []
         for pid, val in base.items():
+            blend = "Overwrite" if pid in _OVERWRITE_PARAMS else "Add"
             parameters.append({
                 "Id": pid,
                 "Value": float(val),
-                "Blend": "Add",
+                "Blend": blend,
             })
 
         return {

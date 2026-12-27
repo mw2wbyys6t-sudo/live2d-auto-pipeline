@@ -204,6 +204,7 @@ impl Panel {
                 self.pending = None;
                 self.proposal = Some(proposal);
                 self.show_proposal = true;
+                self.revision += 1;
                 self.message = message;
             }
             Ok(Err(error)) => {
@@ -330,9 +331,13 @@ impl Panel {
                     }
                     ui.separator();
                     ui.checkbox(&mut self.local_crop, "局部精修（框内裁剪）");
-                    ui.checkbox(&mut self.show_source, "显示原始立绘");
-                    if self.proposal.is_some() {
-                        ui.checkbox(&mut self.show_proposal, "查看补画候选");
+                    if ui.checkbox(&mut self.show_source, "显示原始立绘").changed() {
+                        self.revision += 1;
+                    }
+                    if self.proposal.is_some()
+                        && ui.checkbox(&mut self.show_proposal, "查看补画候选").changed()
+                    {
+                        self.revision += 1;
                     }
                     ui.add(
                         egui::Slider::new(&mut self.zoom, 0.5..=3.0)
@@ -343,8 +348,7 @@ impl Panel {
                     if ui
                         .add_enabled(!busy && !self.points.is_empty(), egui::Button::new("撤销提示点"))
                         .clicked()
-                        && let Some(point) = self.points.pop()
-                        && point.label != 0
+                        && self.points.pop().is_some()
                     {
                         self.candidates.clear();
                     }
@@ -529,20 +533,22 @@ impl Panel {
                         self.patch_seed = (self.patch_seed.wrapping_mul(1664525).wrapping_add(1013904223))
                             & 0x7fff_ffff;
                     }
-                    let base_png = if let Some(proposal) = self.proposal.as_ref().filter(|_| self.show_proposal) {
-                        api::png_data_url(&proposal.image)
-                    } else {
-                        api::png_data_url(&self.base)
-                    };
+                    let has_mask = self.mask.iter().any(|v| *v != 0);
                     if ui
                         .add_enabled(
-                            !busy && base_png.is_ok() && self.mask.iter().any(|v| *v != 0),
+                            !busy && has_mask,
                             theme::accent_outline_button("生成补画候选"),
                         )
                         .on_disabled_hover_text("需要非空选区")
                         .clicked()
                     {
-                        let layer_png = base_png.unwrap_or_default();
+                        let active_base = self
+                            .proposal
+                            .as_ref()
+                            .filter(|_| self.show_proposal)
+                            .map(|proposal| proposal.image.clone())
+                            .unwrap_or_else(|| self.base.clone());
+                        let base_png = api::png_data_url(&active_base);
                         let context = if self.patch_method == "sd15" {
                             self.source
                                 .as_ref()
@@ -553,24 +559,27 @@ impl Panel {
                         } else {
                             None
                         };
-                        let body = encode_mask_png(&self.mask, self.width, self.height)
-                            .and_then(|mask_png| {
-                                build_patch_body(
-                                    layer_png,
-                                    mask_png,
-                                    &self.layer_name,
-                                    &self.patch_method,
-                                    context,
-                                    &self.patch_prompt,
-                                    self.patch_seed,
-                                )
-                            });
+                        let body = base_png.and_then(|layer_png| {
+                            encode_mask_png(&self.mask, self.width, self.height).and_then(
+                                |mask_png| {
+                                    build_patch_body(
+                                        layer_png,
+                                        mask_png,
+                                        &self.layer_name,
+                                        &self.patch_method,
+                                        context,
+                                        &self.patch_prompt,
+                                        self.patch_seed,
+                                    )
+                                },
+                            )
+                        });
                         match body {
                             Ok(body) => {
                                 let (tx, rx) = mpsc::channel();
                                 self.pending = Some(rx);
                                 let ctx = ctx.clone();
-                                let base = self.base.clone();
+                                let base = active_base;
                                 let mask = self.mask.clone();
                                 let (width, height) = (self.width, self.height);
                                 std::thread::spawn(move || {

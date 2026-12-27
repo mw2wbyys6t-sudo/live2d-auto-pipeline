@@ -115,24 +115,25 @@ _DEGREES_PER_UNIT = 1.0
 
 def ensure_front_facing(vertices: List[List[float]],
                         triangles: List[List[int]]) -> List[List[int]]:
-    """把三角形统一成 y 向上模型坐标里的 CCW（正面）。
+    """把每个三角形逐个统一成 y 向上模型坐标里的 CCW（正面）。
 
     像素坐标 y 向下，翻成 y 向上会把每个三角形的手性反过来；运行时开启背面
-    剔除时，整批网格会被当成背面全部丢弃 —— 实测真实导出的模型在官方运行时
-    里一个像素都画不出来，翻转手性后立刻画出 3.6 万像素
-    （复现：tools/bisect_moc3_fields.py 的 A/G 两组）。
+    剔除时，任何单个反向三角形都会形成透明破洞。逐三角形校验符号面积并翻转
+    CW 三角形，确保所有面片均为正面。
     """
     if not triangles:
         return triangles
-    area = 0.0
+    fixed: List[List[int]] = []
     for a, b, c in triangles:
         ax, ay = vertices[a]
         bx, by = vertices[b]
         cx, cy = vertices[c]
-        area += (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    if area >= 0:
-        return triangles
-    return [[a, c, b] for a, b, c in triangles]
+        area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area2 < 0.0:
+            fixed.append([a, c, b])
+        else:
+            fixed.append([a, b, c])
+    return fixed
 
 
 def _affected_bones(groups: set, standard_bones: Dict[str, Dict]) -> set:
@@ -317,9 +318,9 @@ MESH_KEYFORMS_ENABLED = True
 # ``bones/deformers.py`` 的 ``HEAD_ROTATION`` 注释）。今天 Z 由 HeadRig 这条
 # warp 的 angle_z 单次承担，网格侧不再同时烘一份。
 HEAD_ANGLE_AXES = ("ParamAngleX", "ParamAngleY", "ParamAngleZ")
-HEAD_SHIFT_X = 0.04          # 转头(ParamAngleY)的水平弧位移 = 网格宽 × 比例 × sin θ
-HEAD_SHIFT_Y = 0.03          # 点头(ParamAngleX)的垂直弧位移 = 网格高 × 比例 × sin θ
-HEAD_DEPTH_SPANS = 4.0       # 透视参考深度 = 网格最大跨度的 4 倍（相机距离的近似）
+HEAD_SHIFT_X = 0.06          # 左右转头(ParamAngleX)的水平弧位移 = 网格宽 × 比例 × sin θ
+HEAD_SHIFT_Y = 0.045         # 上下抬头低头(ParamAngleY)的垂直弧位移 = 网格高 × 比例 × sin θ
+HEAD_DEPTH_SPANS = 3.6       # 透视参考深度 = 网格最大跨度的 3.6 倍（增强 2.5D 立体感）
 
 
 def _sincos(degrees: float) -> tuple:
@@ -330,30 +331,21 @@ def _sincos(degrees: float) -> tuple:
 
 def _head_transform(x, y, px, py, shift_x, shift_y,
                     sin_x, cos_x, sin_y, cos_y, sin_z, cos_z, depth, weight):
-    """线性蒙皮：v' = v + w·(T(v) − v)，T = 绕 Head 关节的 点头/转头/侧转 复合。
+    """线性蒙皮：v' = v + w·(T(v) − v)，T = 绕 Head 关节的 左右转头/抬头低头/侧转 复合。
 
-    * 点头 θx（ParamAngleX）：垂直偏移 × cos θx（上下轮廓压扁）；
-    * 转头 θy（ParamAngleY）：水平偏移 × cos θy（左右轮廓压扁）；
-    * 侧转 θz（ParamAngleZ）：绕枢轴刚体旋转（模型空间逆时针，同 ``_blend``）；
-    * 弧位移 ∝ sin θ：颈关节在枢轴下方，头绕它转动时整体平移 —— 点头推垂直、
-      转头推水平（与压扁方向交叉，和真人转头时头心划弧一致）；
-    * 透视 p = 1 + z/depth：转动把一侧推近、另一侧推远，近大远小。压缩量随顶点
-      距枢轴的距离连续变化 —— 非仿射部分（keyform 存的是逐顶点位置，装得下）；
-      竖直特征线因此倾斜，剪切效果由此而来，无需显式剪切项。
-
-    ``sin_x`` / ``cos_x`` = sin/cos θx，``sin_y`` / ``cos_y`` = sin/cos θy。
-    ``weight`` 是顶点在头部总成骨骼上的合计权重（0 = 不随头动）。
+    严格遵循 Live2D Cubism 标准轴约定：
+    * 左右转头 θx（ParamAngleX）：水平偏移 × cos θx + 水平弧位移 shift_x·sin θx；
+    * 抬头低头 θy（ParamAngleY）：垂直偏移 × cos θy + 垂直弧位移 shift_y·sin θy；
+    * 侧头旋转 θz（ParamAngleZ）：绕枢轴刚体旋转（模型空间逆时针）；
+    * 透视 p = 1 + z/depth：转动把近侧拉近放大、远侧推远收窄，形成 2.5D 立体透视。
     """
     if weight <= 0.0:
         return [x, y]
     dx, dy = x - px, y - py
-    # 深度：两个轴的转动各贡献一份（扁平卡近似，静止深度记 0；θy > 0 时枢轴右侧
-    # 远去、左侧近来 —— 近侧选哪边只是约定，耦合关系才是要点）
-    z = -(dx * sin_y + dy * sin_x)
+    z = -(dx * sin_x + dy * sin_y)
     p = 1.0 + z / depth
-    # 弧位移加在枢轴深度上（枢轴处 p = 1），不参与透视缩放
-    tx = px + dx * cos_y * p + shift_x * sin_y
-    ty = py + dy * cos_x * p + shift_y * sin_x
+    tx = px + dx * cos_x * p + shift_x * sin_x
+    ty = py + dy * cos_y * p + shift_y * sin_y
     rx, ry = tx - px, ty - py
     return [x + weight * (px + cos_z * rx - sin_z * ry - x),
             y + weight * (py + sin_z * rx + cos_z * ry - y)]
@@ -1159,8 +1151,8 @@ def _torso_depth(mesh_rect, options):
 def _torso_lean(values, width, height, bottom, y):
     """躯干倾摆在某个高度上的位移 ``(dx, dy)``：越靠上位移越大，胯部钉住。"""
     depth = min(1.0, max(0.0, (bottom - y) / height))   # 0 = 胯部, 1 = 肩
-    lean_x = values.get("angle_y", 0.0) * TORSO_LEAN_X + values.get("sway", 0.0) * TORSO_LEAN_X
-    lean_y = values.get("angle_x", 0.0)
+    lean_x = values.get("angle_x", 0.0) * TORSO_LEAN_X + values.get("sway", 0.0) * TORSO_LEAN_X
+    lean_y = values.get("angle_y", 0.0)
     breath = values.get("breath", 0.0)
     return (lean_x * width * depth,
             -lean_y * TORSO_LEAN_Y * height * depth

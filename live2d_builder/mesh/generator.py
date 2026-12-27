@@ -150,24 +150,37 @@ class MeshGenerator:
         ys, xs = np.where(mask > 0)
         if len(xs) == 0:
             return self._empty_mesh(w, h)
-        # 四周各留 1px：抗锯齿边低于 alpha_threshold 不计入 mask，没余量会被切掉
-        x0 = float(max(0, int(xs.min()) - 1))
-        x1 = float(min(w - 1, int(xs.max()) + 1))
-        y0 = float(max(0, int(ys.min()) - 1))
-        y1 = float(min(h - 1, int(ys.max()) + 1))
+        # 四周留足抗锯齿余量（1.5px），避免边缘裁切
+        x0 = float(max(0.0, float(xs.min()) - 1.5))
+        x1 = float(min(float(w - 1), float(xs.max()) + 1.5))
+        y0 = float(max(0.0, float(ys.min()) - 1.5))
+        y1 = float(min(float(h - 1), float(ys.max()) + 1.5))
         if x1 - x0 < 2.0 or y1 - y0 < 1.0:
             return self._empty_mesh(w, h)
-        xm = (x0 + x1) / 2.0
-        pts = np.array([[x0, y0], [xm, y0], [x1, y0],
-                        [x0, y1], [xm, y1], [x1, y1]], dtype=float)
+        # 4 列 × 3 行（12 顶点，6 四边形，12 三角形）：支持上/中/下眼睑弧线、眉峰与唇峰弯曲
+        cols, rows = 4, 3
+        xs_lin = np.linspace(x0, x1, cols)
+        ys_lin = np.linspace(y0, y1, rows)
+        pts = np.array(
+            [[xv, yv] for yv in ys_lin for xv in xs_lin],
+            dtype=float,
+        )
         norm = pts.copy()
         norm[:, 0] /= w
         norm[:, 1] /= h
+        indices: List[List[int]] = []
+        for r in range(rows - 1):
+            for c in range(cols - 1):
+                a = r * cols + c
+                b = a + 1
+                d = a + cols
+                e = d + 1
+                indices.append([a, b, e])
+                indices.append([a, e, d])
         return {
             "vertices": pts,
             "vertices_norm": norm,
-            # 2 行 × 2 列 = 4 个四边形、8 个三角形
-            "indices": [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]],
+            "indices": indices,
             "width": w,
             "height": h,
         }
@@ -753,7 +766,7 @@ class MeshGenerator:
         if binary.dtype != np.uint8:
             binary = (binary > 0).astype(np.uint8)
         contours, _ = cv2.findContours(
-            binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
         lines: List[List[Tuple[float, float]]] = []
         for cnt in contours:
             cnt = cnt.squeeze()

@@ -7,6 +7,8 @@ struct Axis {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GazeValues {
     pub eye_x: f32,
+    pub eye_l_x: f32,
+    pub eye_r_x: f32,
     pub eye_y: f32,
     pub head_x: f32,
     pub head_y: f32,
@@ -95,6 +97,7 @@ impl GazeController {
         self.enabled || self.returning
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -163,7 +166,9 @@ impl GazeController {
             .map(|distance| clamp(0.035 / distance, 0.0, 0.06))
             .unwrap_or(0.0);
         let values = GazeValues {
-            eye_x: clamp(ex + convergence, -1.0, 1.0),
+            eye_x: ex,
+            eye_l_x: clamp(ex - convergence, -1.0, 1.0),
+            eye_r_x: clamp(ex + convergence, -1.0, 1.0),
             eye_y: ey,
             head_x: self.head_x.value,
             head_y: self.head_y.value,

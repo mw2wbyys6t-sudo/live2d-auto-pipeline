@@ -18,7 +18,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -27,8 +27,16 @@ if str(REPO_ROOT) not in sys.path:
 from PIL import Image
 import numpy as np
 
+from core.segment_engine.character_graph import build_character_graph, write_character_graph
 from core.segment_engine.composer import LayerComposer
 from core.segment_engine.self_split import SelfSplitSegmenter
+from core.segment_engine.standard_hierarchy import (
+    build_standard_hierarchy_and_cdi3,
+    extract_standard_sublayers,
+    sanitize_eye_midline,
+    sanitize_mouth_bounds,
+    write_standard_metadata,
+)
 from core.utils.image_utils import cutout_by_silhouette
 
 HIDDEN_KEYWORDS = (
@@ -75,25 +83,89 @@ def _layer_sort_key(name: str, composed: Dict) -> tuple[int, int, str]:
     return (2, len(order), low)
 
 
-def _ensure_transparent_foreground(img: Image.Image) -> Image.Image:
+def _remove_enclosed_bg_pockets(rgba: Image.Image) -> Tuple[Image.Image, int]:
+    """Remove pure backdrop pockets trapped between hair strands, arms, and clothes."""
+    import cv2
+
+    arr = np.array(rgba.convert("RGBA"))
+    h, w = arr.shape[:2]
+    rgb = arr[:, :, :3].astype(np.int32)
+    alpha = arr[:, :, 3]
+
+    bg_mask = alpha <= 8
+    if int(bg_mask.sum()) >= 64:
+        bg_rgb = np.median(rgb[bg_mask], axis=0)
+    else:
+        border = np.concatenate([rgb[0, :], rgb[-1, :], rgb[:, 0], rgb[:, -1]], axis=0)
+        bg_rgb = np.median(border, axis=0)
+
+    fg = alpha > 8
+    if not fg.any():
+        return rgba, 0
+
+    ys, xs = np.nonzero(fg)
+    fy0, fy1 = int(ys.min()), int(ys.max())
+    fx0, fx1 = int(xs.min()), int(xs.max())
+    fg_h = max(1, fy1 - fy0 + 1)
+    fg_w = max(1, fx1 - fx0 + 1)
+    fg_cx = 0.5 * (fx0 + fx1)
+
+    diff = np.abs(rgb - bg_rgb.reshape(1, 1, 3)).max(axis=2)
+    is_bg_like = fg & (diff <= 14)
+
+    num, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        is_bg_like.astype(np.uint8), connectivity=4
+    )
+    removed = 0
+    for lbl in range(1, num):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 30 or area > int(h * w * 0.08):
+            continue
+        cx, cy = float(centroids[lbl][0]), float(centroids[lbl][1])
+        # Protect sclera / eye highlights in central head band
+        if abs(cx - fg_cx) < fg_w * 0.24 and fy0 + fg_h * 0.05 < cy < fy0 + fg_h * 0.34:
+            continue
+        # Protect center chest / white shirt core
+        if abs(cx - fg_cx) < fg_w * 0.16 and fy0 + fg_h * 0.24 < cy < fy0 + fg_h * 0.62:
+            continue
+
+        comp_mask = labels == lbl
+        comp_rgb = rgb[comp_mask].astype(np.float32)
+        mean_diff = float(np.abs(comp_rgb.mean(axis=0) - bg_rgb).max())
+        std_rgb = float(comp_rgb.std())
+        if mean_diff <= 6.5 and std_rgb <= 3.6:
+            dil = cv2.dilate(comp_mask.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+            ring = dil & ~comp_mask & fg
+            if ring.any():
+                ring_diff = float(np.percentile(diff[ring], 60))
+                if ring_diff >= 35.0:
+                    alpha[comp_mask] = 0
+                    removed += area
+
+    arr[:, :, 3] = alpha
+    semi = (alpha > 8) & (alpha < 245)
+    if semi.any():
+        a = (alpha[semi].astype(np.float32) / 255.0).reshape(-1, 1)
+        fg_est = (rgb[semi].astype(np.float32) - (1.0 - a) * bg_rgb.reshape(1, 3)) / np.maximum(a, 0.22)
+        arr[semi, :3] = np.clip(np.round(fg_est), 0, 255).astype(np.uint8)
+    return Image.fromarray(arr, "RGBA"), removed
+
+
+def _ensure_transparent_foreground(img: Image.Image) -> Tuple[Image.Image, int]:
     rgba = img.convert("RGBA")
     alpha = np.asarray(rgba, dtype=np.uint8)[:, :, 3]
     if float((alpha > 250).mean()) > 0.98:
-        return cutout_by_silhouette(rgba).convert("RGBA")
-    return rgba
+        cut = cutout_by_silhouette(rgba).convert("RGBA")
+        return _remove_enclosed_bg_pockets(cut)
+    return rgba, 0
 
 
-def _trim_visible_spill(img: Image.Image, output_dir: Path, entries: List[Dict]) -> int:
-    """Remove amodal completion that would show outside the source silhouette.
-
-    entries are ordered bottom→top. Pixels occluded by visible layers above are
-    kept (hidden fill for head turns); exposed pixels outside the silhouette go.
-    """
-    import numpy as np
-
+def _trim_visible_spill(img: Image.Image, output_dir: Path, entries: List[Dict]) -> Tuple[int, Dict[str, int]]:
+    """Remove amodal completion that would show outside the source silhouette."""
     src_alpha = np.asarray(img.convert("RGBA"))[:, :, 3] > 8
     covered = np.zeros_like(src_alpha)
     trimmed = 0
+    per_layer: Dict[str, int] = {}
     for entry in reversed(entries):
         if not entry.get("visible", True):
             continue
@@ -108,8 +180,40 @@ def _trim_visible_spill(img: Image.Image, output_dir: Path, entries: List[Dict])
             arr[:, :, 3] = alpha
             Image.fromarray(arr, "RGBA").save(path)
             trimmed += count
+            per_layer[entry["name"]] = count
         covered |= alpha > 128
-    return trimmed
+    return trimmed, per_layer
+
+
+def _ensure_hair_front_split(part_masks: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    """Ensure hair_front exists when bangs sit in hair_back (e.g. chibi proportions)."""
+    has_front = any("hair_front" in k.lower() for k in part_masks)
+    face = part_masks.get("face")
+    hair_back = part_masks.get("hair_back")
+    if has_front or face is None or hair_back is None:
+        return part_masks
+    ys_f, xs_f = np.nonzero(face)
+    if ys_f.size < 100:
+        return part_masks
+    fy0, fy1 = int(ys_f.min()), int(ys_f.max())
+    fx0, fx1 = int(xs_f.min()), int(xs_f.max())
+    fw, fh = max(1, fx1 - fx0), max(1, fy1 - fy0)
+    h, w = hair_back.shape
+    yy, xx = np.indices((h, w))
+    bang_zone = (
+        (yy <= fy0 + int(fh * 0.52))
+        & (xx >= fx0 - int(fw * 0.28))
+        & (xx <= fx1 + int(fw * 0.28))
+    )
+    front_mask = hair_back & bang_zone
+    if int(front_mask.sum()) < 150:
+        return part_masks
+    out = dict(part_masks)
+    out["hair_front"] = front_mask
+    remaining = hair_back & ~front_mask
+    if int(remaining.sum()) >= 150:
+        out["hair_back"] = remaining
+    return out
 
 
 def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> Dict:
@@ -119,7 +223,7 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         raise FileNotFoundError(f"Input image not found: {image_path}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    img = _ensure_transparent_foreground(Image.open(image_path))
+    img, bg_pockets_removed = _ensure_transparent_foreground(Image.open(image_path))
     orig_w, orig_h = img.size
     if max(orig_w, orig_h) > max_side > 0:
         scale = max_side / float(max(orig_w, orig_h))
@@ -128,7 +232,17 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     width, height = img.size
 
     segmenter = SelfSplitSegmenter()
-    part_masks = segmenter.segment(img)
+    raw_masks = _ensure_hair_front_split(segmenter.segment(img))
+    raw_masks, eye_midline_clipped = sanitize_eye_midline(raw_masks)
+    raw_masks, mouth_clipped = sanitize_mouth_bounds(raw_masks)
+    rgba_arr = np.asarray(img.convert("RGBA"))
+    part_masks, sublayer_stats = extract_standard_sublayers(raw_masks, rgba_arr)
+    # Keep shadow overlays separate from composer mask partitioning so underlying
+    # face/neck base skin stays completely intact for zero-hole rotation.
+    shadow_masks = {}
+    for s_key in ("face_shadow", "neck_shadow"):
+        if s_key in part_masks:
+            shadow_masks[s_key] = np.asarray(part_masks.pop(s_key), dtype=bool)
 
     composer = LayerComposer(device="cpu")
     composed = composer.compose(
@@ -138,7 +252,17 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         orphan_assign=True,
     )
 
-    # Collect actual PNGs written to output_dir (truth = disk files)
+    # Export real pixel-grounded shadow overlay layers (face_shadow / neck_shadow)
+    for s_key, s_mask in shadow_masks.items():
+        if int(s_mask.sum()) >= 40:
+            s_rgba = np.zeros_like(rgba_arr)
+            s_rgba[s_mask, :3] = rgba_arr[s_mask, :3]
+            s_rgba[s_mask, 3] = np.minimum(rgba_arr[s_mask, 3], 150)
+            out_png = output_dir / f"{s_key}.png"
+            Image.fromarray(s_rgba, "RGBA").save(out_png)
+            if isinstance(composed, dict):
+                composed[s_key] = {"path": str(out_png), "visible": True, "opacity": 255}
+
     png_map: Dict[str, Path] = {}
     for p in sorted(output_dir.iterdir()):
         if p.is_file() and p.suffix.lower() == ".png" and p.name.lower() not in IGNORED_PNGS:
@@ -159,12 +283,18 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         if name not in seen:
             ordered_names.append(name)
             seen.add(name)
+    # Ensure shadows always sit directly after their base layer in final draw order
+    for s_key, base_key in (("face_shadow", "face"), ("neck_shadow", "neck")):
+        if s_key in ordered_names and base_key in ordered_names:
+            ordered_names.remove(s_key)
+            bi = ordered_names.index(base_key)
+            ordered_names.insert(bi + 1, s_key)
+
     sorted_names = ordered_names
     layers_entries: List[Dict] = []
     hidden_parts: List[str] = []
     for name in sorted_names:
         file_path = png_map[name]
-        # Ensure every layer PNG matches exact canvas dimensions
         with Image.open(file_path) as layer_im:
             if layer_im.size != (width, height):
                 fixed = layer_im.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
@@ -185,10 +315,13 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         if _is_hidden_part(name):
             hidden_parts.append(name)
 
-    spill_trimmed_px = _trim_visible_spill(img, output_dir, layers_entries)
+    spill_trimmed_px, trimmed_by_layer = _trim_visible_spill(img, output_dir, layers_entries)
+    hierarchy, cdi3 = build_standard_hierarchy_and_cdi3(layers_entries)
+    hierarchy_path, cdi3_path = write_standard_metadata(output_dir, hierarchy, cdi3)
 
     manifest = {
         "model": "self_split_52",
+        "standard_profile": hierarchy["standard_profile"],
         "canvas": [width, height],
         "layers": layers_entries,
     }
@@ -198,16 +331,37 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         encoding="utf-8",
     )
 
+    src_alpha = rgba_arr[:, :, 3] > 8
+    graph = build_character_graph(
+        canvas=(width, height),
+        output_dir=output_dir,
+        layer_entries=layers_entries,
+        src_alpha=src_alpha,
+        trimmed_by_layer=trimmed_by_layer,
+    )
+    graph_path = output_dir / "character_graph.json"
+    write_character_graph(graph_path, graph)
+
     elapsed = round(time.monotonic() - t0, 3)
     summary = {
         "input": str(image_path),
         "original_size": [orig_w, orig_h],
         "canvas": [width, height],
         "layer_count": len(layers_entries),
+        "group_count": hierarchy["group_count"],
+        "parameter_group_count": len(cdi3["ParameterGroups"]),
         "hidden_part_count": len(hidden_parts),
         "hidden_parts": hidden_parts,
+        "bg_pockets_removed_px": bg_pockets_removed,
         "spill_trimmed_px": spill_trimmed_px,
+        "eye_midline_clipped_px": eye_midline_clipped,
+        "mouth_clipped_px": mouth_clipped,
+        "sublayer_stats": sublayer_stats,
+        "proportion_type": graph["proportion_type"],
         "layers_json": str(manifest_path),
+        "hierarchy_json": str(hierarchy_path),
+        "cdi3_json": str(cdi3_path),
+        "character_graph_json": str(graph_path),
         "elapsed_sec": elapsed,
         "engine": "self_split_52",
     }

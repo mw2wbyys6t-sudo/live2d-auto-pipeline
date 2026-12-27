@@ -54,7 +54,9 @@ FORBIDDEN_DIRS = {
     "node_modules", "tests",
 }
 OWN_TEXT = {".py", ".json", ".yaml", ".yml", ".toml", ".txt"}
-ABSOLUTE_DEVELOPER_PATH = re.compile(r"(?i)(?:[c-z]:[\\/](?:users|codex1)[\\/]|/Users/|/home/)")
+ABSOLUTE_DEVELOPER_PATH = re.compile(
+    r"(?i)(?:[c-z]:[\\/](?:users|documents|desktop|projects|work|workspace|杂物|前沿虚拟偶像)[\\/]|/Users/|/home/)"
+)
 SECRET = re.compile(r"(?:sk-[A-Za-z0-9_-]{24,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
 
 

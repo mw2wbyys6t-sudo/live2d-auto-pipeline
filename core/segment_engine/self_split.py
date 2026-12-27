@@ -1250,10 +1250,10 @@ def _carve_face_features(
         if picked_brow is not None:
             brow_sides.append(picked_brow)
 
-    # 眉毛成对性判定：两侧都要有、量级相当、总量不超过双眼的 60%。
+    # 眉毛判定：优先保留成对眉毛；若单侧被刘海遮挡，保留清晰可见的单侧眉毛（不再双向丢弃）。
+    eye_total = int(sum(int(m.sum()) for m in eye_sides.values()))
     if len(brow_sides) == 2:
         a1, a2 = int(brow_sides[0].sum()), int(brow_sides[1].sum())
-        eye_total = int(sum(int(m.sum()) for m in eye_sides.values()))
         ratio = max(a1, a2) / max(1, min(a1, a2))
         total = a1 + a2
         if ratio <= BROW_SYMMETRY_RATIO and total <= max(EYE_MIN_PX, eye_total * BROW_TOTAL_EYE_RATIO):
@@ -1261,18 +1261,37 @@ def _carve_face_features(
             if "eyebrows" in parts:
                 merged_brow = merged_brow | parts["eyebrows"]
             carved["eyebrows"] = merged_brow
+        else:
+            # 两侧大小悬殊时保留更合理的一侧（避免连到刘海块的一侧拖垮另一侧）
+            smaller = brow_sides[0] if a1 <= a2 else brow_sides[1]
+            if int(smaller.sum()) <= max(EYE_MIN_PX, eye_total * BROW_TOTAL_EYE_RATIO * 0.6):
+                carved["eyebrows"] = (parts["eyebrows"] | smaller) if "eyebrows" in parts else smaller
+    elif len(brow_sides) == 1:
+        a1 = int(brow_sides[0].sum())
+        if a1 <= max(EYE_MIN_PX, eye_total * BROW_TOTAL_EYE_RATIO * 0.6):
+            carved["eyebrows"] = (parts["eyebrows"] | brow_sides[0]) if "eyebrows" in parts else brow_sides[0]
 
-    mouth_region = _ellipse(geo.mid_x, geo.mouth_y, gap * 0.45, gap * 0.22)
-    # 嘴线多是低频的明度差，色差证据常常不够：单独用明度下限再判一次。
-    mouth_evidence = mouth_region & (lum < skin_lum - FACE_FEATURE_DROP * 0.6) & base
+    mouth_region = _ellipse(geo.mid_x, geo.mouth_y, gap * 0.50, gap * 0.26)
+    # 嘴线多是低频的明度差或淡粉色差：先常规阈值，未命中时放宽到细嘴线阈值。
+    mouth_evidence = mouth_region & (lum < skin_lum - FACE_FEATURE_DROP * 0.55) & base
+    if int(mouth_evidence.sum()) < MOUTH_MIN_PX:
+        # 淡色二次元细微笑线：相对脸部肤色有轻微明度下降或唇色红度偏移
+        mouth_evidence = mouth_region & (
+            (lum < skin_lum - max(6.0, FACE_FEATURE_DROP * 0.35))
+            | (dist > FACE_FEATURE_DIST * 0.65)
+        ) & base
     mouth = None
-    if int(mouth_evidence.sum()) >= MOUTH_MIN_PX:
+    if int(mouth_evidence.sum()) >= max(6, MOUTH_MIN_PX // 2):
         num, labels, stats, _ = cv2.connectedComponentsWithStats(
             mouth_evidence.astype(np.uint8), connectivity=8)
         best, best_area = -1, 0
+        min_mouth = max(6, MOUTH_MIN_PX // 2)
         for label in range(1, num):
             area = int(stats[label, cv2.CC_STAT_AREA])
-            if area >= MOUTH_MIN_PX and area > best_area:
+            bw = int(stats[label, cv2.CC_STAT_WIDTH])
+            bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+            # 排除过高竖条（如垂直阴影）
+            if area >= min_mouth and bw >= bh * 0.8 and area > best_area:
                 best, best_area = label, area
         if best > 0:
             mouth = labels == best

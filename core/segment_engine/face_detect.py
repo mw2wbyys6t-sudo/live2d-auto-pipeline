@@ -164,9 +164,8 @@ def find_yunet_model(dirs: Optional[Sequence[Path]] = None) -> Optional[Path]:
 
 
 #: 已复制到 ASCII 路径的权重缓存：``源路径:mtime`` -> 可打开的路径。
-#: Windows 上 OpenCV 的 ONNX importer 打不开含中文的路径（实测本项目目录
-#: ``F:\\前沿虚拟偶像\\...`` 直接报 ``Can't read ONNX file``），此时把权重
-#: 复制到临时目录再加载，避免每次都重复拷贝。
+#: Windows 上 OpenCV 的 ONNX importer 打不开含非 ASCII 字符的路径（直接报
+#: ``Can't read ONNX file``），此时把权重复制到 ASCII 临时目录再加载，避免每次都重复拷贝。
 _MODEL_PATH_CACHE: dict[str, str] = {}
 
 
@@ -174,7 +173,7 @@ def _openable_model_path(model: Path) -> Optional[str]:
     """返回 OpenCV 能打开的权重路径（必要时复制到 ASCII 临时目录）。
 
     OpenCV 5 的 ``ONNXImporter2`` 在 Windows 上把路径按本地编码处理，遇到
-    ``F:\\前沿虚拟偶像\\...`` 这类非 ASCII 目录会抛 ``Can't read ONNX file``；
+    含中文或其它非 ASCII 字符的目录会抛 ``Can't read ONNX file``；
     :func:`detect_face_yunet` 把它吞成 ``None``，于是整条链路静默退回肤色
     启发式——实测眼睛锚点落到额头顶（y≈105，真实约 150），眼睛层里全是发丝。
 
