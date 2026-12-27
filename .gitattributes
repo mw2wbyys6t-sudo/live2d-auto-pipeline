@@ -1,0 +1,4 @@
+models/**/*.json -text
+models/**/*.txt -text
+models/*.json -text
+models/*.txt -text

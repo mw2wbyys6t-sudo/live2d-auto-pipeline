@@ -575,6 +575,9 @@ def release_path_protected(path: Path) -> bool:
 
 
 def release_path_excluded(path: Path, relative: Path) -> bool:
+    # Required by torch._inductor even for CPU inference.
+    if relative.as_posix().endswith("/torch/_inductor/test_operators.py"):
+        return False
     if release_path_protected(relative):
         return False
     name = path.name.lower()
@@ -646,7 +649,7 @@ def prune_bytecode(root_dir: Path) -> int:
         return 0
     removed = 0
     for path in sorted(root_dir.rglob("__pycache__"), key=lambda p: -len(str(p))):
-        if path.is_dir() and not release_path_protected(path.relative_to(root_dir)):
+        if path.is_dir() and not path.is_symlink() and not getattr(path, "is_junction", lambda: False)():
             shutil.rmtree(path, ignore_errors=True)
             removed += 1
     for path in list(root_dir.rglob("*.pyc")) + list(root_dir.rglob("*.pyo")):
@@ -809,7 +812,10 @@ def smoke_test(bundle: Path) -> dict:
     for key in ("LIVE2D_DATA_DIR", "LIVE2D_OPTIONAL_DATA_DIR", "LIVE2D_DIFFUSION_PACKAGES"):
         env.pop(key, None)
     env["HF_HUB_OFFLINE"] = "1"
-    proc = subprocess.run([str(py), "-B", "-c", code], capture_output=True, text=True,
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="studio-smoke-") as isolated:
+        env["LIVE2D_DATA_DIR"] = isolated
+        proc = subprocess.run([str(py), "-B", "-c", code], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=900, env=env)
     line = ""
     for out in (proc.stdout, proc.stderr):

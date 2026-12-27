@@ -64,7 +64,9 @@ def test_self_split_methods_map_to_honest_sources():
     assert source_for_method("sam2_groundingdino") == SOURCE_SEMANTIC_HSV_FALLBACK
 
 
-def test_self_split_layer_reports_evidence(tmp_path):
+def test_self_split_layer_reports_evidence(tmp_path, monkeypatch):
+    # Exercise the no-weight fallback even on a machine with local ISNet.
+    monkeypatch.setattr(SemanticSegmenter, "_segment_isnet", lambda self, image: [])
     seg = SemanticSegmenter(model_type="self_split")
     result = seg.layer(_character(), output_dir=str(tmp_path))
     assert result["success"] is True

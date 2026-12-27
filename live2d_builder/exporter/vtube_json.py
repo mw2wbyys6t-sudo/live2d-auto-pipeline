@@ -65,7 +65,7 @@ def build_vtube_json(character_name: str, model_file: str,
         "FileReferences": {
             "Icon": icon,
             "Model": model_file,
-            "IdleAnimation": idle_animation,
+            "IdleAnimation": idle_animation.replace("\\", "/").rsplit("/", 1)[-1],
             "IdleAnimationWhenTrackingLost": "",
         },
         "ModelSaveMetadata": _vts_timestamp(),

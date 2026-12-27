@@ -23,6 +23,20 @@ class PruneReleaseTreeTests(unittest.TestCase):
         path.write_text("x", encoding="utf-8")
         return path
 
+    def test_license_package_keeps_source_but_drops_interpreter_cache(self):
+        source = self.write("python/packaging/licenses/_spdx.py")
+        cache = self.write("python/packaging/licenses/__pycache__/_spdx.cpython-314.pyc")
+        bundle.prune_bytecode(self.root)
+        self.assertTrue(source.exists())
+        self.assertFalse(cache.exists())
+
+    def test_required_inductor_operator_survives_pruning(self):
+        runtime = self.write("python/Lib/diffusion-packages/torch/_inductor/test_operators.py")
+        unrelated = self.write("app/core/test_operators.py")
+        bundle.prune_release_tree(self.root)
+        self.assertTrue(runtime.exists())
+        self.assertFalse(unrelated.exists())
+
     def test_library_private_test_suffix_is_preserved(self):
         # scipy.stats._page_trend_test 是 sklearn 运行时依赖，不能当测试文件删。
         kept = self.write("scipy/stats/_page_trend_test.py")
