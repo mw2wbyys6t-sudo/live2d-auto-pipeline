@@ -175,10 +175,9 @@ class PhysicsBuilder:
                 inputs=[
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 10.0},
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 5.0},
-                    # 点头与歪头也必须驱动摆：只吃 AngleX 时，头部一歪头发像
+                    # 歪头也必须驱动横摆：只吃 AngleX 时，头部一歪头发像
                     # 刚体一样跟着转过去，正是"发丝不跟手"的观感来源。
                     {"target": "Parameter", "id": "ParamAngleZ", "weight": 7.0},
-                    {"target": "Parameter", "id": "ParamAngleY", "weight": 3.0},
                 ],
                 outputs=[
                     {"target": "Parameter", "id": "ParamHairSwing", "weight": 100, "scale": 1.0, "reflect": False},
@@ -205,7 +204,6 @@ class PhysicsBuilder:
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 11.0},
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 6.0},
                     {"target": "Parameter", "id": "ParamAngleZ", "weight": 7.0},
-                    {"target": "Parameter", "id": "ParamAngleY", "weight": 3.0},
                 ],
                 outputs=[
                     {"target": "Parameter", "id": param_id,
@@ -228,7 +226,6 @@ class PhysicsBuilder:
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 8.0},
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 8.0},
                     {"target": "Parameter", "id": "ParamAngleZ", "weight": 6.0},
-                    {"target": "Parameter", "id": "ParamAngleY", "weight": 3.0},
                 ],
                 # 后发写自己的参数：HairFront 已经占了 ParamHairSwing。
                 # 两个组写同一参数时内核只保留一条，后发的慢摆会被整条丢掉
@@ -260,7 +257,6 @@ class PhysicsBuilder:
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 9.0},
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 7.0},
                     {"target": "Parameter", "id": "ParamAngleZ", "weight": 6.0},
-                    {"target": "Parameter", "id": "ParamAngleY", "weight": 3.0},
                 ],
                 outputs=[
                     {"target": "Parameter", "id": param_id,
@@ -269,6 +265,23 @@ class PhysicsBuilder:
                 pendulums=[
                     {"length": 0.55, "damping": 0.88, "stiffness": 0.24, "mass": 1.0},
                     {"length": 0.75, "damping": 0.93, "stiffness": 0.14, "mass": 0.9},
+                ],
+                vertices=3,
+                normalization_angle=90.0,
+            ))
+
+        # Pitch drives a separate vertical bend shared by the fringe pieces.
+        if has_generic_front or any(matches_keywords(n, HAIR_FRONT_SIDE_L_KEYWORDS +
+                                                      HAIR_FRONT_SIDE_R_KEYWORDS) for n in hair_layers):
+            groups.append(self._make_pendulum_group(
+                group_id="HairPitch",
+                name="前发纵向回摆 (Hair Pitch)",
+                inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 3.0}],
+                outputs=[{"target": "Parameter", "id": "ParamHairPitch",
+                          "weight": 100, "scale": 1.0, "reflect": False}],
+                pendulums=[
+                    {"length": 0.3, "damping": 0.85, "stiffness": 0.30, "mass": 1.0},
+                    {"length": 0.5, "damping": 0.90, "stiffness": 0.20, "mass": 0.8},
                 ],
                 vertices=3,
                 normalization_angle=90.0,

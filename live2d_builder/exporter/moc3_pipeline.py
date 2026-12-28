@@ -1110,7 +1110,7 @@ def _hair_sway_deform(points, rect, mesh_rect, values, options):
         free = max(0.0, y - top - 0.28 * height)
         angle = math.radians(values.get("roll_deg", 0.0) * 0.72)
         out.append((x + swing * HAIR_SWAY * width * depth ** 1.5 + free * math.sin(angle),
-                    y + free * (math.cos(angle) - 1.0)))
+                    y + free * (math.cos(angle) - 1.0) - values.get("pitch", 0.0) * height * .04 * depth ** 2))
     return out
 
 
@@ -1785,6 +1785,10 @@ def _profile_grids(profile: str,
     if profile == "eye" and options.get("eye_side") and "ParamAngleX" in parameters_by_id:
         roles = (*roles, "yaw")
         param_ids = (*param_ids, "ParamAngleX")
+    if (profile == "hair_sway" and "ParamHairPitch" in parameters_by_id
+            and tuple(param_ids) in (("ParamHairSwing",), ("ParamHairSwingFrontL",), ("ParamHairSwingFrontR",))):
+        roles = (*roles, "pitch")
+        param_ids = (*param_ids, "ParamHairPitch")
     if profile == "hair_sway" and options.get("gravity_follow") and "ParamAngleZ" in parameters_by_id:
         roles = (*roles, "roll_deg")
         param_ids = (*param_ids, "ParamAngleZ")

@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 前发纵向物理
+
+Linux Xvfb。私有 hairtrace.py 在 60 Hz 对各轴分别输入 1 秒正弦再停 3 秒。参考模型单独点头前后发主横摆峰峰值 0，前发纵向峰峰值 0.5595，绝对峰第 30 帧。edge03 旧模型前后及右侧发横摆峰峰值 0.6882、0.6922、0.7454。python -B ../studio-check/hair-build.py pitch 后三项为 0，前发纵向 0.6882，绝对峰第 7 帧，末帧残差 0。不同模型参数尺度不直接对标。左右转头、侧倾横摆峰峰值不变。Node pitch-web.cjs 计算纵向 0.688225，未运行 WebGL。pitch-frames.py 在 680×1020 输入 ±0.34 变化 11566、11707 像素，回中零差异，cmp 两版 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 477 项及 4 子测试。audit-playback.py edge03/pitch-validation 解码 30 段 1110 帧，两项静态回读一致，ZIP 校验通过。32 项待复核，真人和桌宠未运行。
+
 ## 下眼缘分层
 
 Linux Xvfb，demo_input.png。edge01 缺少权重路径，HSV 回退未用于对照。设置 LIVE2D_MODELS_DIR=/workspace/studio-check/weights 后 python -B ../studio-check/production.py edge02 和 edge03 使用 ISNet CPU。edge02 眼角杂点明显，edge03 保留两侧各 14% 眼角，仅处理下方约 30%。edgemetric.py edge03 对比 kneefade，脸层减少 24 个源像素，合成预览逐像素一致。与 lidverified 相比 Core 400×600 静止帧变化 111 像素，平均绝对通道差 0.00597。edge-pixels.py 在 680×1020 取 y=[171,176)，x=[305,319) 和 [360,374)，半闭及全闭每像素 RGB 均值的标准差由 9.28/7.32 至 6.30/6.45，仅作局部残点指标。edge-poses.py edge03 验证双眼闭合偏航 0、±30 度视线切换零差异，单闭仅另一侧变化，回中差异 0。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 475 项及 4 子测试。 audit-playback.py edge03/validation 解码 30 段 1110 帧，另两项静态回读一致。ZIP 校验通过，32 项待复核，真人及桌宠未运行。

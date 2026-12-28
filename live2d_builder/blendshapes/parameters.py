@@ -52,6 +52,7 @@ STANDARD_PARAMETERS: List[Dict[str, Any]] = [
     {"id": "ParamTears",       "name": "Tears",       "min": 0.0,   "max": 1.0,  "default": 0.0, "groups": ["eyes"]},
     {"id": "ParamTearsL",      "name": "Tears L",     "min": 0.0,   "max": 1.0,  "default": 0.0, "groups": ["eyes"]},
     {"id": "ParamTearsR",      "name": "Tears R",     "min": 0.0,   "max": 1.0,  "default": 0.0, "groups": ["eyes"]},
+    {"id": "ParamHairPitch", "name": "Hair Pitch", "min": -1.0, "max": 1.0, "default": 0.0, "groups": ["hair_front"]},
     {"id": "ParamHairSwing",   "name": "Hair Swing",  "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["hair_front"]},
     # 前发左右两缕各有自己的摆链：与整块前发共用 ParamHairSwing 时内核只保留
     # 一条输出，两缕的相位差会被抹平（与后发左右束同一个坑）。
