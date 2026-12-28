@@ -287,7 +287,8 @@ def eye_track_keyforms(mesh: Dict[str, Any], vertices: List[List[float]],
     for i_y, key_y in enumerate(keys[1]):
         for i_x, key_x in enumerate(keys[0]):
             dx = _key_fraction(parameters_by_id[EYE_TRACK_AXES[0]], key_x) * amp_x
-            dy = _key_fraction(parameters_by_id[EYE_TRACK_AXES[1]], key_y) * amp_y
+            # ParamEyeBallY 正值表示向上，画布 Y 轴向下。
+            dy = -_key_fraction(parameters_by_id[EYE_TRACK_AXES[1]], key_y) * amp_y
             shapes.append(KeyformShape(
                 key_value=float(i_x + len(keys[0]) * i_y),   # 展平序号（仅备注）
                 vertices=[(x + dx, y + dy) for x, y in vertices]))

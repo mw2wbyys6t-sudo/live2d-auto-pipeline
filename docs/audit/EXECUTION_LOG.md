@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 纵向注视方向修正
+
+Linux Xvfb 下 python -B ../studio-check/cap-build.py gazeup，41 网格、28 表情。私有 smoothcap 与 gazeup 两版 compare-native.py、web-pose.cjs 和 pose-errors.py 各对照 14 个姿态。按宽 600 高 900 换算，Y=1 时 Core 双眼差分重心纵向从 +0.74/+0.43 变为 -1.18/-0.72，网页网格位移 -1.50/-1.60。网页模拟纹理和裁剪，未验证浏览器 WebGL。cmp 静态 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 465 项和 4 子测试。audit-playback.py kneefade/gazeup-validation 解码 30 段共 1110 帧，另两项静态回读一致。交付完成后 unzip -tq 通过。
+
 ## 注视输入释放
 
 Linux Node 24，按 package-lock.json 的 SHA512 核验并补齐本地 @mediapipe/tasks-vision 0.10.22-rc.20250304，未改依赖声明。修复前每 40ms 重复 clear 导致混合器基础偏航 -12 被 0 覆盖。修复后 web 下 bash ../../studio-check/gaze-test.sh 编译并执行 gaze-controller、parameter-mixer、use-pointer-gaze 三组测试，16 项通过。node_modules/.bin/tsc --noEmit --incremental false 及 npm test 退出 0，后者 4 项通过。私有 player-check.cjs 与仓库播放器测试用模拟 400×600 画布及指针坐标，120 帧后偏航 11.5148，离开后再跑 480 帧并重复清除，恢复 -12。未初始化 WebGL 或调用桌宠窗口。
