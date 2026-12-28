@@ -272,14 +272,15 @@ def gaze_directions(bindings):
     for mesh in bindings.get("meshes", []):
         forms = mesh.get("keyforms") or {}
         axes = forms.get("axes", [])
-        if [axis[0] for axis in axes] != ["ParamEyeBallX", "ParamEyeBallY"]:
+        if [axis[0] for axis in axes[:2]] != ["ParamEyeBallX", "ParamEyeBallY"]:
             continue
-        xs, ys = (axis[1] for axis in axes)
+        xs, ys = (axis[1] for axis in axes[:2])
+        plane = len(xs) * len(ys)
         frames = forms.get("vertices", [])
         size = len(mesh["vertices"])
-        if (not size or size % 2 or len(frames) != len(xs) * len(ys)
+        if (not size or size % 2 or len(frames) != math.prod(len(keys) for _, keys in axes)
                 or any(len(frame) != size for frame in frames)
-                or any(len(keys) < 2 or keys != sorted(set(keys)) for keys in (xs, ys))
+                or any(len(keys) < 2 or keys != sorted(set(keys)) for _, keys in axes)
                 or not all(math.isfinite(v) for frame in frames for v in frame)):
             results[mesh["id"]] = {"passed": False, "error": "invalid_grid"}
             continue
@@ -288,7 +289,7 @@ def gaze_directions(bindings):
         right = min(centers[i][0] - centers[i-1][0]
                     for i in range(len(frames)) if i % width)
         up = min(centers[i-width][1] - centers[i][1]
-                 for i in range(width, len(frames)))
+                 for i in range(width, len(frames)) if i % plane >= width)
         results[mesh["id"]] = {"passed": right > 0 and up > 0,
                                "min_right": right, "min_up": up}
     return results

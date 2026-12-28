@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 闭眼时隐藏眼球残影
+
+Linux Xvfb。私有 blinkprobe.py 680×1020 原生回放，注视从 (0,0) 到 (1,-1)，完全闭眼时眼区变化像素 gazeup 和仅变形器透明度试验 lidfade 均为 45，弃用后者。python -B ../studio-check/cap-build.py lidmesh 改用网格透明度，变化为 0，全开保持 502。lid-poses.py lidmesh 比较相反对角注视，双眼闭合偏航 0、±30 度变化均为 0，左右单闭变化分别为 (0,305)、(287,0)，回中差异 0。Node lid-web.cjs 模拟纹理及裁剪，开合 0、0.06、0.12、1 对应六个网格透明度 0、0.5、1、1，未验证 WebGL。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 473 项及 4 子测试。 lid-check.py lidverified 重新执行含多层注视方向检查的验收，ZIP 校验和方向检查通过。audit-playback.py kneefade/lidverified-validation 解码 30 段 1110 帧，两项静态回读一致。32 项待复核，真人和桌宠未运行。
+
 ## 注视方向验收
 
 Linux Xvfb。对 gazeup-eye0 的局部纹理用 OpenCV TM_CCOEFF_NORMED 在 10 至 13 号三倍放大图内匹配，水平位移均约 7 像素，垂直位移相差约 1 像素，保留当前幅度。gaze_directions 对 smoothcap 四个网格全部报错，gazeup 全部通过。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 471 项及 4 子测试。python -B ../studio-check/grid-check.py gridcheck 后 audit-playback.py kneefade/gridcheck-validation 解码 30 段 1110 帧，两项静态回读一致。ZipFile.testzip 通过，包内 quality-report.json 确认四项方向通过，原 model/ 文件逐字节一致。未验证真人和桌宠。

@@ -3195,7 +3195,7 @@ def build_rig_spec(
     if static:
         log.info(f"rotation 变形器为静态姿态（条目里没有参数绑定）：{static}")
 
-    specs = _attach_eye_clipping(specs)
+    specs = _fade_closed_eyes(_attach_eye_clipping(specs), params_by_id)
     return RigSpec(
         meshes=specs,
         parameters=params,
@@ -3206,6 +3206,35 @@ def build_rig_spec(
         uncompiled_deformers=uncompiled,
         static_deformers=static,
     )
+
+
+def _fade_closed_eyes(meshes, params):
+    """Keep the warp invertible but hide its compressed contents over a closed lid."""
+    lids = {m.mesh_id for m in meshes if m.opacity > 0}
+    result = []
+    for mesh in meshes:
+        side = {"EyeBlink_L": "left", "EyeBlink_R": "right"}.get(mesh.deformer_id)
+        if not side or f"eyelid_{side}" not in lids:
+            result.append(mesh)
+            continue
+        pid = f"ParamEye{side[0].upper()}Open"
+        if pid not in params or params[pid].default != 1 or params[pid].minimum != 0:
+            result.append(mesh)
+            continue
+        axes = tuple(mesh.keyform_axes)
+        if mesh.keyform_parameter_id or any(axis == pid for axis, _ in axes):
+            result.append(mesh)
+            continue
+        base = mesh.keyform_shapes or [KeyformShape(0, mesh.vertices)]
+        shapes = []
+        for opening in (0., .12, 1.):
+            for shape in base:
+                opacity = mesh.opacity if shape.opacity is None else shape.opacity
+                shapes.append(replace(shape, key_value=float(len(shapes)),
+                                      opacity=opacity if opening else 0.))
+        result.append(replace(mesh, keyform_axes=axes + ((pid, (0., .12, 1.)),),
+                              keyform_shapes=shapes))
+    return result
 
 
 def _attach_eye_clipping(meshes):

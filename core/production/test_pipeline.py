@@ -232,3 +232,14 @@ def test_exported_gaze_grid_direction(defect):
     assert check["detail"]["iris"]["passed"] == (defect == "none")
     assert any(item["id"] == "gaze_directions" and item["severity"] == "blocker"
                for item in report["issues"]) == (defect != "none")
+
+
+def test_gaze_checks_each_blink_plane_separately():
+    from core.production.pipeline import gaze_directions
+
+    axes = [[name, [0, 1]] for name in ("ParamEyeBallX", "ParamEyeBallY", "ParamEyeLOpen")]
+    frames = [[x, -y] for _ in range(2) for y in range(2) for x in range(2)]
+    mesh = {"id": "iris", "vertices": [0, 0], "keyforms": {"axes": axes, "vertices": frames}}
+    assert gaze_directions({"meshes": [mesh]})["iris"]["passed"]
+    frames[-1] = frames[-3]
+    assert not gaze_directions({"meshes": [mesh]})["iris"]["passed"]
