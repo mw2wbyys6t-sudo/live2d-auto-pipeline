@@ -386,15 +386,64 @@ def split_limb_parts(
     return result, warnings
 
 
+def _chromatic_iris(mask, rgb):
+    """Recover a compact coloured disc including enclosed catchlights."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return None
+    box = np.s_[ys.min():ys.max()+1, xs.min():xs.max()+1]
+    eye = mask[box]
+    h, w = eye.shape
+    if h < 8 or w < 10:
+        return None
+    patch = rgb[box][..., :3].astype(np.int16)
+    colour = eye & (np.ptp(patch, axis=2) >= 36)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(colour.astype("uint8"))
+    if count < 2:
+        return None
+    idx = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+    left, top, width, height, area = stats[idx]
+    cx, cy = centers[idx]
+    if not (.18 <= area / eye.sum() <= .72 and .55 <= width/height <= 1.65
+            and .2*w <= cx <= .8*w and .2*h <= cy <= .85*h):
+        return None
+    points = cv2.findNonZero((labels == idx).astype("uint8"))
+    hull = np.zeros_like(eye, dtype="uint8")
+    cv2.fillConvexPoly(hull, cv2.convexHull(points), 1)
+    disc = eye & hull.astype(bool)
+    if area < .62 * disc.sum() or disc.sum() > .78 * eye.sum():
+        return None
+    # The dark limbus is often achromatic. Recover its lateral edges
+    # and the glint inside the disc without admitting the upper lash.
+    y, x = np.ogrid[:h, :w]
+    dx = (x - (left + (width - 1) / 2)) / (width * .5 + 1)
+    dy = (y - (top + (height - 1) / 2)) / (height * .5 + 1)
+    interior = (dx**2 + dy**2 <= 1) & (y >= top)
+    rim = cv2.dilate(hull, np.ones((3, 3), np.uint8)) > 0
+    disc |= eye & interior & (rim | (dx**2 + dy**2 < .72))
+    if disc.sum() > .78 * eye.sum():
+        return None
+    outside = patch[eye & ~disc].mean(axis=1)
+    if (outside > 150).sum() < .08 * eye.sum():
+        return None
+    result = np.zeros_like(mask)
+    result[box] = disc
+    return result
+
+
 def split_eye_parts(
     part_masks: Dict[str, np.ndarray],
     image_rgb: np.ndarray,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
     """Split each eye mask into sclera (``eyewhite_*``) and iris (``irides_*``).
 
-    The split is luminance-based inside an already-detected eye mask, so no
-    extra detector pass is needed. If the two clusters are not separable, the
-    original eye mask is kept rather than inventing parts.
+    Within a high-contrast eye, prefer a compact chromatic disc. Fall back
+    to luminance for neutral eyes and keep the input when neither split
+    has enough evidence.
     """
     result: Dict[str, np.ndarray] = dict(part_masks)
     warnings: List[str] = []
@@ -426,8 +475,10 @@ def split_eye_parts(
             continue
 
         threshold = (low + high) / 2.0
-        iris = mask & (luminance <= threshold)
-        sclera = mask & (luminance > threshold)
+        iris = _chromatic_iris(mask, rgb)
+        if iris is None:
+            iris = mask & (luminance <= threshold)
+        sclera = mask & ~iris
         iris_ratio = float(iris.sum()) / max(1, int(mask.sum()))
         if not iris.any() or not sclera.any() or not 0.08 <= iris_ratio <= 0.8:
             result[name] = mask

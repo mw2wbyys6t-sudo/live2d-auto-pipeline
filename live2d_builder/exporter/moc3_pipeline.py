@@ -245,6 +245,11 @@ def _key_fraction(param: ParameterSpec, value: float) -> float:
     return float(value) / span
 
 
+def _eye_track_width(iris_width, eye_width):
+    """Maintain readable gaze when a coloured disc excludes the lash line."""
+    return max(iris_width, min(1.55 * iris_width, .75 * eye_width))
+
+
 def eye_track_keyforms(mesh: Dict[str, Any], vertices: List[List[float]],
                        parameters_by_id: Dict[str, ParameterSpec]):
     """眼球网格 -> ``(轴, 逐键形状)``；不适用时返回 ``((), [])``。
@@ -2884,6 +2889,17 @@ def build_rig_spec(
         pass
 
     eye_track_spans = {}
+    eye_widths = {}
+    for source_name, source_mesh in meshes.items():
+        if not source_name.lower().startswith(("eyewhite_", "eye_white_")):
+            continue
+        coords = source_mesh.get("vertices")
+        if coords is None or not len(coords):
+            continue
+        for bone in (source_mesh.get("weights") or {}).get("bone_names", []):
+            if bone in ("Eye_L", "Eye_R"):
+                xs = [float(v[0]) for v in coords]
+                eye_widths["Eyeball_" + bone[-1]] = max(xs) - min(xs)
     for source_name, source_mesh in meshes.items():
         if not source_name.lower().startswith(("irides", "iris", "eye_iris")):
             continue
@@ -2892,9 +2908,11 @@ def build_rig_spec(
             continue
         for owner in (source_mesh.get("weights") or {}).get("bone_names", []):
             if owner in ("Eyeball_L", "Eyeball_R"):
-                eye_track_spans[owner] = tuple(
+                width, height = (
                     max(float(v[j]) for v in coords)-min(float(v[j]) for v in coords)
                     for j in (0, 1))
+                eye_track_spans[owner] = (
+                    _eye_track_width(width, eye_widths.get(owner, 0)), height)
     for order, (name, mesh) in enumerate(meshes.items()):
         width = float(mesh.get("width") or 0)
         height = float(mesh.get("height") or 0)

@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 彩色虹膜和注视幅度
+
+Linux Xvfb、ISNet CPU、docs/assets/demo_input.png。python -B ../studio-check/production.py iris2 后用 gaze-build.py focus 重建绑定与验证，均退出 0。43 个 PNG 校验，PSD 回读 41 个像素层，分层静态合成与 atlas4 SHA256 一致。studio-check/focus.py 使用 680×1020 Core，三行五列注视点，focus.png 每对上旧下新。focus-check.log 正中高度左右极值间，眼区上五行最大通道变化超过 20 的像素从 44/41 降为 11/19，蓝色像素质心水平位移从 4.61/4.66 到 5.04/4.93。口径仅适用于该蓝眼样本。audit-playback.py iris2/focus-validation 核对 30 段共 1110 帧及两项静止帧回读，ZIP 通过 unzip -t。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，439 passed、4 subtests。日志 focus.log、focus-tests.log、focus-playback.log。
+
 ## 眼角编辑与身体渲染稳定性
 
 Linux Xvfb / CPU ISNet / Cubism Core，docs/assets/demo_input.png。python -B ../studio-check/production.py atlas4、atlas-control.py、atlas-ab.py 退出 0。对照只关闭眼角碎片转移。旧组 eyelid 与 lid-clean 的裙摆切分列为 299 和 298，新组 atlas-control 与 atlas4 均为 300。画面下方 70% 的 RGB 差异像素，400×600 静止、闭眼、侧倾从 8711、8711、8658 降至 0、0、2，剩余最大通道差 1。680×1020 三组均降至 0。静止帧全画面仍有 1914 和 351 个差异像素。两项改动共同验证，未分离各自贡献。新两组图集均为 2048×512，合成预览与 lid-clean 一致。每组 43 PNG 校验、PSD 41 像素层回读。atlas4 候选 ZIP 通过 unzip -t。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，433 passed、4 subtests。日志见 studio-check/atlas4.log、atlas-ab.log、atlas-final-tests.log。
