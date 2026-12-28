@@ -1117,7 +1117,11 @@ def _hair_sway_deform(points, rect, mesh_rect, values, options):
     out = []
     for x, y in points:
         depth = min(1.0, max(0.0, (y - top) / height))
-        out.append((x + swing * HAIR_SWAY * width * depth ** 1.5, y))
+        # 发根随头转，垂下的长度逐渐抵消父级侧倾，保留独立物理摆动。
+        free = max(0.0, y - top - 0.28 * height)
+        angle = math.radians(values.get("roll_deg", 0.0) * 0.72)
+        out.append((x + swing * HAIR_SWAY * width * depth ** 1.5 + free * math.sin(angle),
+                    y + free * (math.cos(angle) - 1.0)))
     return out
 
 
@@ -1774,6 +1778,9 @@ def _profile_grids(profile: str,
     if profile == "eye" and options.get("eye_side") and "ParamAngleX" in parameters_by_id:
         roles = (*roles, "yaw")
         param_ids = (*param_ids, "ParamAngleX")
+    if profile == "hair_sway" and options.get("gravity_follow") and "ParamAngleZ" in parameters_by_id:
+        roles = (*roles, "roll_deg")
+        param_ids = (*param_ids, "ParamAngleZ")
     if len(param_ids) != len(roles):
         return (), []
     params = [parameters_by_id.get(pid) for pid in param_ids]
@@ -1794,7 +1801,7 @@ def _profile_grids(profile: str,
         values = {}
         for role, (pid, keys), slot in zip(roles, axes, combination):
             param = parameters_by_id[pid]
-            values[role] = _centered_fraction(param, keys[slot])
+            values[role] = keys[slot] if role == "roll_deg" else _centered_fraction(param, keys[slot])
         grids.append(DeformerGrid(float(index),
                                   deform(base, rect, mesh_rect, values, options)))
     return axes, grids
@@ -2133,6 +2140,12 @@ def build_deformers(specs: List[MeshSpec],
             if profile == "hair_sway":
                 # 自适应分割数：长发/宽发束按自身尺寸补足控制点，作者表的值是下限。
                 n_rows, n_cols = adaptive_hair_grid(mesh_rect, n_rows, n_cols)
+                options["gravity_follow"] = (
+                    name.startswith(("HairBackSwing", "HairSideSwing"))
+                    and parents.get(name) == "HeadRig"
+                    and parents.get("HeadRig") == "HeadRotationZ"
+                    and mesh_rect[3] - mesh_rect[1] > 1.6 * (mesh_rect[2] - mesh_rect[0])
+                )
             if profile == "mouth_cavity" and layer_opacity is not None:
                 cav_op = layer_opacity.get("mouth_cavity")
                 if cav_op is None:

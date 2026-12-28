@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 长发侧倾补偿
+
+Linux Xvfb，复用 demo_input 的 iris2 分层。首次 gravity 方向反了，弃用。python -B ../studio-check/gaze-build.py drape 退出 0。对照 focus，400×600 head_roll 第 9、14、22、27 帧，y∈[182,288) 与背景灰度差大于 20 的轮廓右界从 350 到 310，左界从 49 到 88。静止 PNG 相同，仅四项含侧倾动作的抽样图改变。audit-playback.py iris2/drape-validation 解码 30 段 1110 帧，另两项静态回读相等。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，440 项和 4 子测试通过。私有证据在 studio-check/drape*.log、drape-compare.png 与 iris2/focus-validation/review.md。
+
 ## 彩色虹膜和注视幅度
 
 Linux Xvfb、ISNet CPU、docs/assets/demo_input.png。python -B ../studio-check/production.py iris2 后用 gaze-build.py focus 重建绑定与验证，均退出 0。43 个 PNG 校验，PSD 回读 41 个像素层，分层静态合成与 atlas4 SHA256 一致。studio-check/focus.py 使用 680×1020 Core，三行五列注视点，focus.png 每对上旧下新。focus-check.log 正中高度左右极值间，眼区上五行最大通道变化超过 20 的像素从 44/41 降为 11/19，蓝色像素质心水平位移从 4.61/4.66 到 5.04/4.93。口径仅适用于该蓝眼样本。audit-playback.py iris2/focus-validation 核对 30 段共 1110 帧及两项静止帧回读，ZIP 通过 unzip -t。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，439 passed、4 subtests。日志 focus.log、focus-tests.log、focus-playback.log。
