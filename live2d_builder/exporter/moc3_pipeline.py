@@ -1109,8 +1109,11 @@ def _hair_sway_deform(points, rect, mesh_rect, values, options):
         # 发根随头转，垂下的长度逐渐抵消父级侧倾，保留独立物理摆动。
         free = max(0.0, y - top - 0.28 * height)
         angle = math.radians(values.get("roll_deg", 0.0) * 0.72)
+        # Keep the upper attachment still and limit vertical travel on long locks.
+        lift = (values.get("pitch", 0.0) * height * .04 * depth ** 2
+                + values.get("long_pitch", 0.0) * min(12., height * .03) * min(1., free / (.72 * height)) ** 2)
         out.append((x + swing * HAIR_SWAY * width * depth ** 1.5 + free * math.sin(angle),
-                    y + free * (math.cos(angle) - 1.0) - values.get("pitch", 0.0) * height * .04 * depth ** 2))
+                    y + free * (math.cos(angle) - 1.0) - lift))
     return out
 
 
@@ -1785,10 +1788,18 @@ def _profile_grids(profile: str,
     if profile == "eye" and options.get("eye_side") and "ParamAngleX" in parameters_by_id:
         roles = (*roles, "yaw")
         param_ids = (*param_ids, "ParamAngleX")
-    if (profile == "hair_sway" and "ParamHairPitch" in parameters_by_id
-            and tuple(param_ids) in (("ParamHairSwing",), ("ParamHairSwingFrontL",), ("ParamHairSwingFrontR",))):
-        roles = (*roles, "pitch")
-        param_ids = (*param_ids, "ParamHairPitch")
+    if profile == "hair_sway" and len(param_ids) == 1:
+        pitch_id = {
+            "ParamHairSwing": "ParamHairPitch",
+            "ParamHairSwingFrontL": "ParamHairPitch",
+            "ParamHairSwingFrontR": "ParamHairPitch",
+            "ParamHairSwingBack": "ParamHairPitchBack",
+            "ParamHairSwingSideL": "ParamHairPitchSide",
+            "ParamHairSwingSideR": "ParamHairPitchSide",
+        }.get(param_ids[0])
+        if pitch_id and pitch_id in parameters_by_id:
+            roles = (*roles, "pitch" if pitch_id == "ParamHairPitch" else "long_pitch")
+            param_ids = (*param_ids, pitch_id)
     if profile == "hair_sway" and options.get("gravity_follow") and "ParamAngleZ" in parameters_by_id:
         roles = (*roles, "roll_deg")
         param_ids = (*param_ids, "ParamAngleZ")

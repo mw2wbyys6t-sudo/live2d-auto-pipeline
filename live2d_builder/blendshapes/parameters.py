@@ -61,6 +61,8 @@ STANDARD_PARAMETERS: List[Dict[str, Any]] = [
     # 后发单独一条：前发与后发是两条摆链（快摆 vs 慢摆），共用一个参数时内核
     # 只保留一条输出，另一条等于白算 —— 实测导出的 physics3 里 HairFront 与
     # HairBack 都写 ParamHairSwing。
+    {"id": "ParamHairPitchBack", "name": "Hair Pitch Back", "min": -1.0, "max": 1.0, "default": 0.0, "groups": ["hair_back"]},
+    {"id": "ParamHairPitchSide", "name": "Hair Pitch Side", "min": -1.0, "max": 1.0, "default": 0.0, "groups": ["hair_back"]},
     {"id": "ParamHairSwingBack", "name": "Hair Swing Back", "min": -30.0, "max": 30.0, "default": 0.0, "groups": ["hair_back"]},
     # 后发拆成中/左/右三束后，侧束各要一条自己的参数：三条链共用
     # ParamHairSwingBack 时内核只保留一条输出，侧束与中束的相位差被抹平，

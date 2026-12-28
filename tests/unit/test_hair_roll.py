@@ -48,9 +48,9 @@ def test_pitch_chain_has_one_writer_and_no_lateral_input():
         assert len(pitch) == int(layers != ["hair_back"])
         for group in groups:
             sources = [i["id"] for i in group["inputs"]]
-            if group in pitch:
+            if group["id"].startswith("HairPitch"):
                 assert sources == ["ParamAngleY"]
-                assert [o["id"] for o in group["outputs"]] == ["ParamHairPitch"]
+                assert [o["id"] for o in group["outputs"]] == ["Param" + group["id"]]
             else:
                 assert "ParamAngleY" not in sources
 
@@ -69,7 +69,7 @@ def test_exported_pitch_response_in_web_solver():
     if not node or int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 23:
         pytest.skip("TypeScript playback test requires Node 23+")
     builder = PhysicsBuilder()
-    builder.build_hair_physics(["hair_front", "hair_back"])
+    builder.build_hair_physics(["hair_front", "hair_back", "hair_back_right"])
     script = """
         import {readFileSync} from 'node:fs';
         import {parsePhysics3, PhysicsEngine} from './web/lib/live2d-physics.ts';
@@ -77,8 +77,8 @@ def test_exported_pitch_response_in_web_solver():
         const values = {};
         const io = {
             read: key => values[key] ?? 0,
-            range: key => ({min: key === 'ParamHairPitch' ? -1 : -30,
-                            max: key === 'ParamHairPitch' ? 1 : 30, default: 0}),
+            range: key => ({min: key.startsWith('ParamHairPitch') ? -1 : -30,
+                            max: key.startsWith('ParamHairPitch') ? 1 : 30, default: 0}),
             write: (key, value) => {values[key] = value},
         };
         const frames = Number(process.argv[1]);
@@ -88,7 +88,10 @@ def test_exported_pitch_response_in_web_solver():
             const input = process.argv[2] === 'nod' ? 22.5 * Math.sin(phase) ** 2 : 30 * Math.sin(2 * phase);
             values.ParamAngleY = frame > 0 && frame < frames ? input : 0;
             physics.step(1 / 60, io);
-            if (frame >= 0) samples.push([values.ParamHairPitch, values.ParamHairSwing, values.ParamHairSwingBack]);
+            if (frame >= 0) samples.push([
+                values.ParamHairPitch, values.ParamHairPitchBack, values.ParamHairPitchSide,
+                values.ParamHairSwing, values.ParamHairSwingBack, values.ParamHairSwingSideR,
+            ]);
         }
         console.log(JSON.stringify(samples));
     """
@@ -100,7 +103,12 @@ def test_exported_pitch_response_in_web_solver():
             [node, "--experimental-strip-types", "--input-type=module", "-e", script, str(frames), motion],
             cwd=Path(__file__).resolve().parents[2], text=True, input=json.dumps(builder.to_physics3_json())))
         pitch = [abs(row[0]) for row in samples]
-        assert all(front == back == 0 for _, front, back in samples)
+        assert all(row[3:] == [0, 0, 0] for row in samples)
+        for channel in (1, 2):
+            motion_range = [abs(row[channel]) for row in samples]
+            assert .01 < max(motion_range) < 1
+            assert motion_range[-1] < .001
+        assert any(abs(row[1] - row[2]) > .001 for row in samples)
         if motion == "nod":
             assert .03 < max(pitch) < .22
         else:
@@ -109,3 +117,40 @@ def test_exported_pitch_response_in_web_solver():
         last = max(i for i, v in enumerate(pitch) if v > max(pitch) * .05)
         assert 35 <= last - frames <= 70
         assert pitch[-1] < .001
+
+
+def test_long_hair_pitch_preserves_attachment_roll_and_horizontal_swing():
+    rect = (0, 0, 100, 500)
+    for part in ("Back", "SideL", "SideR"):
+        swing = "ParamHairSwing" + part
+        pitch = "ParamHairPitch" + ("Back" if part == "Back" else "Side")
+        params = {key: ParameterSpec(key) for key in (swing, "ParamAngleZ")}
+
+        def sample():
+            return _profile_grids("hair_sway", (swing,), rect, 3, 9, rect, params,
+                                  {"gravity_follow": True})
+
+        _, original = sample()
+        params[pitch] = ParameterSpec(pitch, minimum=-1, maximum=1)
+        axes, grids = sample()
+        assert [key for key, _ in axes] == [swing, pitch, "ParamAngleZ"]
+        assert len(grids) == 27
+        for i, grid in enumerate(grids):
+            neutral = original[(i // 9) * 3 + i % 3].points
+            assert grid.points[:9] == neutral[:9]
+            for (x, y), (x0, y0) in zip(grid.points, neutral):
+                assert x == x0 and abs(y - y0) <= 12.00001
+            assert grid.points[-1][1] == neutral[-1][1] + (1 - (i // 3) % 3) * 12
+
+
+def test_back_and_side_pitch_writers_follow_layer_presence():
+    from live2d_builder.physics.config import PhysicsBuilder
+
+    for layers, expected in [
+        (["hair_front"], ["HairPitch"]),
+        (["hair_back"], ["HairPitchBack"]),
+        (["hair_back_right", "hair_back_left"], ["HairPitchSide"]),
+        (["hair_back", "hair_back_right"], ["HairPitchBack", "HairPitchSide"]),
+    ]:
+        groups = PhysicsBuilder().build_hair_physics(layers)["groups"]
+        assert [g["id"] for g in groups if g["id"].startswith("HairPitch")] == expected

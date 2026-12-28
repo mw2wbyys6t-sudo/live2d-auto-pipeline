@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 后发和侧后发纵向物理
+
+Linux Xvfb。私有 hair-build.py locks 后对长发网格外延控制点增加位移上限，重新运行 hair-build.py lockcap。两版 physics3.json 相同。locktrace.py edge03/locks-rig 在 60 Hz 一秒正弦点头，前、后、侧纵向参数峰峰值为 0.5670、0.4413、0.5048，三条横摆为零，停止 180 帧后回中。lockcap 参数扫描确认三条纵向参数均有可见响应。lock-frames.py 在 680×1020 侧倾 0、±25 度并组合俯仰与横摆，纵向参数 ±1、±0.25 相对 0，中央肩部区域 x=[265,415)、y=[220,280) 无 alpha 从 >240 变成 <15 的像素，顶部 130 行至多 3 像素变化，回中差异 0。见 studio-check/lock-extremes.png，肩外侧模糊仍明显。cmp 与 gentle 版 rest.png 相同。 pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 480 项和 4 子测试，含网页求解器五档测试。audit-playback.py edge03/lockcap-validation 解码 30 段 1110 帧，另两项静态回读一致。ZIP 校验通过。32 项待复核，真人及桌宠未运行。
+
 ## 前发小幅回摆
 
 Linux Xvfb，60 Hz。私有 low.cjs 在网页物理求解器上调整前发摆链，归一化位置上界从 90 降至 6，横向归零阈值从 0.09 降至 0.006。hair-build.py gentle 后使用 NativePreview 对照参考。tempo.py 七档正弦和 pulsenod.py 三档单次动作参与调参，峰值时刻和最后超出绝对峰 5% 的时刻误差均不超过 1 帧。单次 48/72/96 帧动作结束后的末次超阈帧偏移由 34/15/29 变为 50/46/44，参考 49/46/43。独立 holdnod.py 负半幅 sin⁴ 输入 39/63/87 帧，参考与新版绝对峰均为 31/44/56，末次超阈帧偏移旧版 83/10/36、新版 48/41/21、参考 48/41/20。见 studio-check/gentle-response.png。与 settle 版 cmp 比较 moc3 和 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 478 项及 4 子测试，包含 Node 24 五档物理测试。未测 WebGL。 audit-playback.py edge03/gentle-validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过。32 项待复核，真人和桌宠未运行。

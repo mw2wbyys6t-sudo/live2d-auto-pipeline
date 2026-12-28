@@ -288,6 +288,25 @@ class PhysicsBuilder:
                 normalization_angle=6.0,
             ))
 
+        # The side locks have matching vertical inertia and separate lateral swings.
+        for suffix, active, length, stiffness in (
+            ("Back", any(matches_keywords(n, HAIR_BACK_KEYWORDS) and not
+                         matches_keywords(n, HAIR_SIDE_L_KEYWORDS + HAIR_SIDE_R_KEYWORDS)
+                         for n in hair_layers), 1.85, 0.10),
+            ("Side", any(matches_keywords(n, HAIR_SIDE_L_KEYWORDS + HAIR_SIDE_R_KEYWORDS)
+                         for n in hair_layers), 1.40, 0.09),
+        ):
+            if active:
+                groups.append(self._make_pendulum_group(
+                    group_id=f"HairPitch{suffix}", name=f"Hair Pitch {suffix}",
+                    inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 99.0}],
+                    outputs=[{"target": "Parameter", "id": f"ParamHairPitch{suffix}",
+                              "weight": 100, "scale": 0.70, "reflect": False}],
+                    pendulums=[{"length": length, "damping": 0.91,
+                                "stiffness": stiffness, "mass": 1.0}],
+                    vertices=2, normalization_angle=6.0,
+                ))
+
         self._groups.extend(groups)
         log.info(f"Built hair physics: {len(groups)} group(s)")
         return {"groups": groups}
