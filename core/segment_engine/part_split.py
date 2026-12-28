@@ -831,7 +831,10 @@ def split_garment_details(
     in the manifest.
     """
     width = int(size[0])
-    midline = estimate_midline(part_masks, width)
+    # A face edit must not move the hem split on an unchanged torso.
+    torso = {k: part_masks[k] for k in ("neck", "clothes_top") if k in part_masks
+             and part_masks[k] is not None and np.any(part_masks[k])}
+    midline = estimate_midline(torso or part_masks, width)
 
     result: Dict[str, np.ndarray] = {}
     derived: List[str] = []

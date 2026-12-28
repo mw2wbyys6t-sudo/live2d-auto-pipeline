@@ -108,13 +108,19 @@ class TextureAtlas:
             )
             padding = 0
 
+        # Reserve whole 4x4 cells so repacking keeps the sampling phase
+        # of unchanged tiles through the first two mip levels.
+        def reserve(span):
+            size = span + padding * 2
+            return (size + 3) // 4 * 4 if padding and self.max_size % 4 == 0 else size
+
         rects: List[Tuple[str, int, int]] = []
         for name, (bx, by, bw, bh) in crops.items():
             if bw > self.max_size or bh > self.max_size:
                 raise RuntimeError(
                     f"Layer {name} ({bw}x{bh}) exceeds max atlas size {self.max_size}"
                 )
-            rects.append((name, bw + padding * 2, bh + padding * 2))
+            rects.append((name, reserve(bw), reserve(bh)))
 
         rects.sort(key=lambda r: (r[2], r[1]), reverse=True)
 
@@ -159,27 +165,22 @@ class TextureAtlas:
                 if name not in placements:
                     continue
                 bx, by, bw, bh = crops[name]
-                rx, ry, packed_w, packed_h = placements[name]
+                rx, ry, _, _ = placements[name]
                 x, y = rx + padding, ry + padding
-                w = packed_w - padding * 2
-                h = packed_h - padding * 2
+                w, h = bw, bh
                 if w <= 0 or h <= 0:
                     continue
                 content = img.crop((bx, by, bx + bw, by + bh))
-                resized = (
-                    content.resize((w, h), Image.LANCZOS)
-                    if (w, h) != content.size else content
-                )
                 if self.rgb_padding:
                     from core.utils.image_utils import rgb_edge_padding
 
-                    resized = rgb_edge_padding(resized, self.rgb_padding)
+                    content = rgb_edge_padding(content, self.rgb_padding)
                 # The tile already includes alpha. A second mask would square
                 # translucent coverage on pages without packing margins.
                 if not padding:
-                    atlas.paste(resized, (x, y))
+                    atlas.paste(content, (x, y))
                 else:
-                    pixels = np.asarray(resized)
+                    pixels = np.asarray(content)
                     extended = np.pad(
                         pixels,
                         ((padding, padding), (padding, padding), (0, 0)),

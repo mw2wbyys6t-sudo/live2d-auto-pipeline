@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 眼角编辑与身体渲染稳定性
+
+Linux Xvfb / CPU ISNet / Cubism Core，docs/assets/demo_input.png。python -B ../studio-check/production.py atlas4、atlas-control.py、atlas-ab.py 退出 0。对照只关闭眼角碎片转移。旧组 eyelid 与 lid-clean 的裙摆切分列为 299 和 298，新组 atlas-control 与 atlas4 均为 300。画面下方 70% 的 RGB 差异像素，400×600 静止、闭眼、侧倾从 8711、8711、8658 降至 0、0、2，剩余最大通道差 1。680×1020 三组均降至 0。静止帧全画面仍有 1914 和 351 个差异像素。两项改动共同验证，未分离各自贡献。新两组图集均为 2048×512，合成预览与 lid-clean 一致。每组 43 PNG 校验、PSD 41 像素层回读。atlas4 候选 ZIP 通过 unzip -t。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，433 passed、4 subtests。日志见 studio-check/atlas4.log、atlas-ab.log、atlas-final-tests.log。
+
 ## 闭眼轮廓和眼角分层
 
 Linux Xvfb / CPU ISNet / Cubism Core，docs/assets/demo_input.png。python -B ../studio-check/production.py lid-clean 退出 0，ZIP 通过 unzip -t。收紧碎片位置后 layers-only.py lid-verify 再生成的 43 个 PNG 逐字节一致。PSD 回读 41 个像素层。studio-check/eyes-clean.py 对比 crease3/lip2-rig 与 lid-clean/rig，680×1020 下三种偏航各五种睁闭组合。eye-clean.png 每对上下为旧、新。eyelid-check.log 中不透明睫毛深色像素（通道均值<128）左右从 80/47 变为 65/58。图层合成预览 SHA256 不变，400×600 Core 静止帧仍有 11485 个像素不同，全图 RGB MAE 0.152，39 个像素最大通道差超过 50。python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests 退出 0，430 passed、4 subtests。日志 lid-clean.log、lid-final-tests.log。
