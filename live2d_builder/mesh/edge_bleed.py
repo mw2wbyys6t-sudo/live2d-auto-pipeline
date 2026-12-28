@@ -73,3 +73,19 @@ def bleed_layers(layers: Dict[str, Image.Image],
                  radius: int = EDGE_BLEED_PX) -> Dict[str, Image.Image]:
     """逐层外扩；保持原有键序（层序就是绘制顺序）。"""
     return {name: bleed_rgba(img, radius) for name, img in layers.items()}
+
+
+def soften_feature_margin(source: Image.Image, expanded: Image.Image) -> Image.Image:
+    """Keep mesh padding but attenuate added coverage around thin facial marks."""
+    alpha = source.convert("RGBA").getchannel("A")
+    box = alpha.getbbox()
+    if not box or min(box[2] - box[0], box[3] - box[1]) > 4:
+        return expanded
+    before = np.asarray(alpha)
+    after = np.array(expanded.getchannel("A"))
+    ring = (before == 0) & (after > 0)
+    # Preserve nonzero support for atlas cropping and UVs.
+    after[ring] = np.maximum(1, after[ring] // 8)
+    result = expanded.copy()
+    result.putalpha(Image.fromarray(after))
+    return result

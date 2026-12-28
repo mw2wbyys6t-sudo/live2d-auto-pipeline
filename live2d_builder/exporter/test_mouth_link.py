@@ -39,3 +39,19 @@ def test_cavity_follows_lip_corners(form, size):
                                   dict(lip_rect=lips, rest_opacity=0))
     assert cavity == line
     assert abs(line[0][1]) <= 1.92
+
+
+def test_thin_lip_cavity_joins_ink_and_rounds_lower_corners():
+    lip = (2, 0, 17, 5)
+    box = (0, 3, 19, 18)
+    opts = dict(lip_rect=lip, rest_opacity=0, thin_lip=True)
+    points = [(9.5, 3), (0, 18), (9.5, 18), (19, 18)]
+    assert _mouth_cavity_deform(points, box, box, {"open": 0}, opts) == points
+    heights = []
+    for value in (.08, .4, 1):
+        top, left, bottom, right = _mouth_cavity_deform(
+            points, box, box, {"open": value}, opts)
+        assert top[1] == 2.5
+        assert top[1] < left[1] == right[1] < bottom[1] < 18
+        heights.append(bottom[1])
+    assert heights[0] < heights[1] < heights[2]

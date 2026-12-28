@@ -18,7 +18,7 @@ from PIL import Image
 
 from core.logger import get_logger
 from core.segment_engine.composer import LayerComposer
-from live2d_builder.mesh.edge_bleed import EDGE_BLEED_PX, bleed_layers
+from live2d_builder.mesh.edge_bleed import EDGE_BLEED_PX, bleed_layers, soften_feature_margin
 from live2d_builder.mesh.generator import MeshGenerator
 from live2d_builder.mesh.uv_unwrapper import UVUnwrapper
 from live2d_builder.bones.deformers import (
@@ -208,6 +208,7 @@ class Live2DBuilder:
         # 每层沿轮廓外扩 1px：网格轮廓落在最外侧像素中心，不吃这一圈的话每个
         # 部件沿轮廓少画约 1px，相邻部件之间漏出背景 —— 实测躯干 477/506/833
         # 三行整行丢失，静止就是一条细亮缝，动画里随部件位移时隐时现。
+        marks = {key: layers[key] for key in ("mouth", "nose") if key in layers}
         layers = bleed_layers(layers, EDGE_BLEED_PX)
         if self.spine_postprocess:
             from core.utils.image_utils import rgb_edge_padding
@@ -290,6 +291,8 @@ class Live2DBuilder:
         self._physics3 = self._generate_physics(layers)
 
         # Step 8: Export
+        for key, source in marks.items():
+            layers[key] = soften_feature_margin(source, layers[key])
         log.step(8, self.TOTAL_STEPS, "Exporting model3.json")
         builder_result = {
             "layers": layers,

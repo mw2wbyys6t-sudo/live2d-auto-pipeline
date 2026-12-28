@@ -1310,7 +1310,17 @@ def _mouth_cavity_deform(points, rect, mesh_rect, values, options):
         lip_cx = (lip[0] + lip[2]) * .5
         ratio = (lip[2] - lip[0]) / max(1e-6, mesh_rect[2] - mesh_rect[0])
         width = min(1., max(.7, ratio))
-        aligned = [(lip_cx + (x - cx) * width, y) for x, y in opened]
+        # A generated cavity begins below the original two-pixel lip.
+        # Anchor it at the ink centre and round the lower corners.
+        rise = 0.0
+        if options.get("thin_lip"):
+            rise = min(2., max(0., top - (lip[1] + lip[3]) * .5))
+        half = max(1e-6, (mesh_rect[2] - mesh_rect[0]) * .5)
+        aligned = []
+        for x, y in opened:
+            side = min(1., abs(x - cx) / half)
+            lift = (.13 + .16 * side ** 2) * (y - top) if rise else 0.
+            aligned.append((lip_cx + (x - cx) * width, y - rise - lift))
         return _mouth_deform(aligned, rect, lip,
                              {**values, "open": 0.0}, options)
     return opened
@@ -2162,6 +2172,9 @@ def build_deformers(specs: List[MeshSpec],
                         and parents.get(name) == parents.get("MouthOpen")
                         and tuple(param_ids) == ("ParamMouthOpenY",)):
                     options["lip_rect"] = _rest_rect(lips)
+                    if options["lip_rect"][3] - options["lip_rect"][1] <= 7:
+                        options["thin_lip"] = True
+                        n_cols = max(n_cols, 5)
                     n_cols = max(n_cols, 3)
             missing_elbow_pivot = False
             if profile in BODY_LEAN_PROFILES and body_rect is not None:

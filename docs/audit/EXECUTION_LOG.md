@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 细嘴线和鼻部边缘
+
+Linux Xvfb，复用 demo_input 的 facepivot 分层，python -B ../studio-check/lip-build.py lipcurve 退出 0，ZIP 校验通过。softlip 仅减弱外扩，张口时出现间隙。lipjoin 上移合成口腔，lipcurve 收短下沿。图集 RGB 相同，110 个 alpha 改变，绑定网格相同，仅 MouthCavity 变形器不同。lip-view.py 以官方 Core 680×1020 比较六个姿态。lip-audit.py 对比 Lanczos 缩放原图与 400×600 静止渲染，嘴部 [193,207)×[114,122) 通道 MAE 18.61→5.97，鼻部 [196,204)×[102,111) 12.13→4.41。私有证据 studio-check/facepivot/lip-audit.json、lip-shapes.png、lipcurve.png。audit-playback.py facepivot/lipcurve-validation 解码 30 段 1110 帧，两次静态回读一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，452 项及 4 子测试通过。
+
 ## 转头轴向与下巴轮廓
 
 Linux Xvfb，ISNet CPU，docs/assets/demo_input.png，python -B ../studio-check/production.py facepivot 退出 0，ZIP 校验通过。audit-playback.py facepivot/validation 解码 30 段 1110 帧，另两项静止回读一致。combined-turn.py 抽查 15 帧与 jawarc 一致，仍待复核。试验 yawdepth 纠正头部轴向并在共享头部场中增加脸部曲面位移，chinfield 收窄下巴填充，jawarc 迁回下巴线，facepivot 增加形状守卫。verify-turn.py 验证 43 张 PNG、PSD 41 像素层，颈部向脸层迁移 58 个源像素，合成预览与 lockshade 逐像素一致。400×600 Core 静止图 448 像素有变化，平均绝对通道差 0.01174。
