@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 前发小幅回摆
+
+Linux Xvfb，60 Hz。私有 low.cjs 在网页物理求解器上调整前发摆链，归一化位置上界从 90 降至 6，横向归零阈值从 0.09 降至 0.006。hair-build.py gentle 后使用 NativePreview 对照参考。tempo.py 七档正弦和 pulsenod.py 三档单次动作参与调参，峰值时刻和最后超出绝对峰 5% 的时刻误差均不超过 1 帧。单次 48/72/96 帧动作结束后的末次超阈帧偏移由 34/15/29 变为 50/46/44，参考 49/46/43。独立 holdnod.py 负半幅 sin⁴ 输入 39/63/87 帧，参考与新版绝对峰均为 31/44/56，末次超阈帧偏移旧版 83/10/36、新版 48/41/21、参考 48/41/20。见 studio-check/gentle-response.png。与 settle 版 cmp 比较 moc3 和 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 478 项及 4 子测试，包含 Node 24 五档物理测试。未测 WebGL。 audit-playback.py edge03/gentle-validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过。32 项待复核，真人和桌宠未运行。
+
 ## 前发回摆时序
 
 Linux Xvfb，私有 nod.py、tempo.py 与 pulsenod.py 通过 NativePreview 读取 60 Hz 物理参数。前 120 帧暖机，结束后采样 180 帧。nod、tempo 两版在 90 和 105 帧周期有回摆过长问题，均未采用。hair-build.py settle 采用七档校准结果。周期 30/45/60/75/90/105/120 帧，参考 FrontHairY1 绝对峰帧为 20/46/30/33/10/10/10，新 ParamHairPitch 为 20/46/30/34/10/10/11。停止输入后最后超过自身绝对峰 5% 的帧偏移，参考 46/42/55/55/55/54/54，新版 42/41/53/55/54/53/38。独立单次 0.75 倍正弦平方输入 48/72/96 帧，参数相关系数由 0.805/0.818/0.825 变为 0.974/0.954/0.926，末次超阈参考 49/46/43，新版 34/15/29。见 studio-check/hair-response.png。与 pitch 版 cmp 比较 moc3 和 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 478 项及 4 子测试，含 Node 24 加载网页物理求解器测试两个周期。未测 WebGL。 audit-playback.py edge03/settle-validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过，32 项待复核，真人和桌宠未运行。

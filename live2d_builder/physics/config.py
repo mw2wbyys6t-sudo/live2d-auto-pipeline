@@ -271,19 +271,21 @@ class PhysicsBuilder:
             ))
 
         # Pitch drives a separate vertical bend shared by the fringe pieces.
+        # A small normalization range lowers the solver’s horizontal snap threshold
+        # for gentle nods. Keep input weight high to preserve motion at full pitch.
         if has_generic_front or any(matches_keywords(n, HAIR_FRONT_SIDE_L_KEYWORDS +
                                                       HAIR_FRONT_SIDE_R_KEYWORDS) for n in hair_layers):
             groups.append(self._make_pendulum_group(
                 group_id="HairPitch",
                 name="前发纵向回摆 (Hair Pitch)",
-                inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 11.0}],
+                inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 99.0}],
                 outputs=[{"target": "Parameter", "id": "ParamHairPitch",
-                          "weight": 100, "scale": 0.485, "reflect": False}],
+                          "weight": 100, "scale": 0.764, "reflect": False}],
                 pendulums=[
-                    {"length": 1.1, "damping": 0.97, "stiffness": 0.105, "mass": 1.0},
+                    {"length": 1.05, "damping": 0.91, "stiffness": 0.08, "mass": 1.0},
                 ],
                 vertices=2,
-                normalization_angle=90.0,
+                normalization_angle=6.0,
             ))
 
         self._groups.extend(groups)

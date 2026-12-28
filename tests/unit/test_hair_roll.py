@@ -84,19 +84,27 @@ def test_exported_pitch_response_in_web_solver():
         const frames = Number(process.argv[1]);
         const samples = [];
         for (let frame = -120; frame <= 240; frame++) {
-            values.ParamAngleY = frame > 0 && frame < frames ? 30 * Math.sin(frame * 2 * Math.PI / frames) : 0;
+            const phase = Math.PI * frame / frames;
+            const input = process.argv[2] === 'nod' ? 22.5 * Math.sin(phase) ** 2 : 30 * Math.sin(2 * phase);
+            values.ParamAngleY = frame > 0 && frame < frames ? input : 0;
             physics.step(1 / 60, io);
             if (frame >= 0) samples.push([values.ParamHairPitch, values.ParamHairSwing, values.ParamHairSwingBack]);
         }
         console.log(JSON.stringify(samples));
     """
-    for frames, expected_peak in [(60, 30), (105, 10)]:
+    for motion, frames, expected_peak in [
+        ("cycle", 60, 30), ("cycle", 105, 10),
+        ("nod", 48, 37), ("nod", 72, 19), ("nod", 96, 21),
+    ]:
         samples = json.loads(subprocess.check_output(
-            [node, "--experimental-strip-types", "--input-type=module", "-e", script, str(frames)],
+            [node, "--experimental-strip-types", "--input-type=module", "-e", script, str(frames), motion],
             cwd=Path(__file__).resolve().parents[2], text=True, input=json.dumps(builder.to_physics3_json())))
         pitch = [abs(row[0]) for row in samples]
         assert all(front == back == 0 for _, front, back in samples)
-        assert .08 < max(pitch) < .5
+        if motion == "nod":
+            assert .03 < max(pitch) < .22
+        else:
+            assert .08 < max(pitch) < .5
         assert abs(pitch.index(max(pitch)) - expected_peak) <= 6
         last = max(i for i, v in enumerate(pitch) if v > max(pitch) * .05)
         assert 35 <= last - frames <= 70
