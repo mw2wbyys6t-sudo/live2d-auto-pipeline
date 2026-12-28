@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GazeController } from './gaze-controller';
+import { ParameterMixer } from './parameter-mixer';
 
 test('eyes respond before the head and body and remain within bounds', () => {
   const gaze = new GazeController();
@@ -69,4 +70,31 @@ test('clear releases all axes at zero and leaves no velocity for the next target
     for (const controller of [gaze, fresh]) controller.setTarget({ x: -.6, y: .8 });
     assert.deepEqual(gaze.step(1 / fps), fresh.step(1 / fps));
   }
+});
+
+test('disabled pet polling does not override the underlying head motion', () => {
+  const gaze = new GazeController();
+  const mixer = new ParameterMixer();
+  const id = 'ParamAngleX';
+  mixer.configure([{ id, name: 'Yaw', group: 'Head', min: -30, max: 30, default: 0 }]);
+  const base = new Map([[id, -12]]);
+  let now = 0;
+  const tick = () => {
+    now += .04;
+    const values = gaze.step(.04);
+    if (values) mixer.publish('gaze', values, now, { priority: 55, ttl: .12, fadeIn: 0 });
+    return mixer.sample(base, now).get(id) ?? base.get(id)!;
+  };
+  gaze.setTarget({ x: 1, y: 0 });
+  for (let i = 0; i < 50; i++) tick();
+  assert.ok(tick() > 20);
+  for (let i = 0; i < 160; i++) {
+    gaze.clear();
+    tick();
+  }
+  assert.equal(tick(), -12);
+  assert.equal(mixer.controls(id, now), false);
+  gaze.clear();
+  assert.equal(gaze.active, false);
+  assert.equal(gaze.step(.04), null);
 });

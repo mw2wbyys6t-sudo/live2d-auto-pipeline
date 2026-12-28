@@ -36,7 +36,13 @@ export class GazeController {
     this.enabled = true;
     this.returning = false;
   }
-  clear() { this.enabled = false; this.returning = true; this.target = { x: 0, y: 0 }; }
+  clear() {
+    // Pet tracking polls while disabled. Never reacquire an idle mixer source.
+    if (!this.enabled) return;
+    this.enabled = false;
+    this.returning = true;
+    this.target = { x: 0, y: 0 };
+  }
   get active() { return this.enabled || this.returning; }
   reset() {
     this.eyeX = axis(); this.eyeY = axis(); this.headX = axis(); this.headY = axis();

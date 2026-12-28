@@ -1,4 +1,5 @@
-import { useEffect, useRef, type PointerEvent } from 'react';
+import { usePointerGaze } from '../../../lib/use-pointer-gaze';
+import { useEffect, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import { Box, Camera, Download, Loader2, Mic, Network, RefreshCw } from 'lucide-react';
 import { useWorkbench } from '../../../lib/workbench-context';
@@ -35,11 +36,7 @@ export default function PreviewStage({mode}:{mode?:string}) {
     setActive(active);
   }, [active, setActive]);
 
-  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    // Pointer gaze remains available during idle. The input mixer resolves
-    // camera, motion and pointer priorities independently for each parameter.
-    rt.playerRef.current?.setGazePoint(e.clientX, e.clientY);
-  };
+  const pointerGaze = usePointerGaze(rt.playerRef);
 
   const saveFrame = () => {
     const player = rt.playerRef.current;
@@ -107,8 +104,7 @@ export default function PreviewStage({mode}:{mode?:string}) {
       {active&&mode==='debug'&&<CapturePanel/>}
       <div
         ref={containerRef}
-        onPointerMove={onPointerMove}
-        onPointerLeave={() => rt.playerRef.current?.clearGazeTarget()}
+        {...pointerGaze}
         className={`stage-frame ${BG_CLASS[rt.bg] || BG_CLASS.dark}`}
       >
         {active && rt.modelUrl && (

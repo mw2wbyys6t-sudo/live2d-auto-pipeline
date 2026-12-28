@@ -1,3 +1,4 @@
+import { usePointerGaze } from '../lib/use-pointer-gaze';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import dynamic from 'next/dynamic';
 import Head from 'next/head';
@@ -31,6 +32,7 @@ export default function ProductionPage() {
   const [previewError, setPreviewError] = useState('');
   const [fps, setFps] = useState(0);
   const canvas = useRef<Live2DPlayer|null>(null);
+  const pointerGaze = usePointerGaze(canvas);
   const clock = useRef(0);
   const directory = useRef<HTMLInputElement>(null);
   const [revision, setRevision] = useState(0);
@@ -201,7 +203,7 @@ export default function ProductionPage() {
           </button>)}
         </div>
         {(list?.total||0)>100&&<nav className="flex items-center justify-between gap-2 text-xs" aria-label="生产队列分页"><button className="btn-ghost" disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-100))}>上一页</button><span>{Math.floor(offset/100)+1} / {Math.ceil((list?.total||0)/100)}</span><button className="btn-ghost" disabled={offset+100>=(list?.total||0)} onClick={()=>setOffset(offset+100)}>下一页</button></nav>}
-        <section className="production-preview relative min-h-80 flex-1" aria-label="生产模型预览" onPointerMove={e => canvas.current?.setGazePoint(e.clientX, e.clientY)} onPointerLeave={() => canvas.current?.clearGazeTarget()}>
+        <section className="production-preview relative min-h-80 flex-1" aria-label="生产模型预览" {...pointerGaze}>
           {typeof model === 'string' && job ? <ModelCanvas key={job.id+model} onReady={player=>{canvas.current=player;}} modelUrl={productionClient.artifact(job.id, model)} wireframe={wireframe} onError={setPreviewError} onFrame={() => { if (performance.now() - clock.current > 1000) { clock.current = performance.now(); setFps(canvas.current?.fps || 0); } }} />
             : typeof source === 'string' && job ? <img src={productionClient.artifact(job.id, source)} alt="当前生产任务的原始立绘" className="h-full max-h-[50vh] w-full object-contain p-5" />
               : <p className="absolute inset-0 flex items-center justify-center p-6 text-center text-xs text-haze-500">选择任务后查看原图、分层进度与真实绑定预览。</p>}

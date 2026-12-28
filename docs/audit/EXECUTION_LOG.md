@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 注视输入释放
+
+Linux Node 24，按 package-lock.json 的 SHA512 核验并补齐本地 @mediapipe/tasks-vision 0.10.22-rc.20250304，未改依赖声明。修复前每 40ms 重复 clear 导致混合器基础偏航 -12 被 0 覆盖。修复后 web 下 bash ../../studio-check/gaze-test.sh 编译并执行 gaze-controller、parameter-mixer、use-pointer-gaze 三组测试，16 项通过。node_modules/.bin/tsc --noEmit --incremental false 及 npm test 退出 0，后者 4 项通过。私有 player-check.cjs 与仓库播放器测试用模拟 400×600 画布及指针坐标，120 帧后偏航 11.5148，离开后再跑 480 帧并重复清除，恢复 -12。未初始化 WebGL 或调用桌宠窗口。
+
 ## 注视回中和重复姿态校验
 
 Linux Xvfb，python -B ../studio-check/pose-check.py posecheck 复用 smoothcap 模型，校验及交付完成，ZIP 校验通过。pose-report.py 汇总 27 项非物理脚本回放，150 次默认姿态和 77 次相同输入比较无失败。audit-playback.py kneefade/posecheck-validation 解码 30 段 1110 帧，另两项静止回读一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 记录 463 项和 4 子测试通过。web 下 tsc 严格编译 gaze-controller 和测试后 node --test 通过 5 项。Node 24 控制器按 60 Hz 注视 (1,-1) 两秒后清除，studio-check/pose-path.json 经 pose-core.py 送入 Core 6.0.1，共 346 帧，400×600 相对中性最多 34512 像素改变，末帧 0，见 pose-core.log。未经过网页输入混合器或操作系统鼠标事件。
