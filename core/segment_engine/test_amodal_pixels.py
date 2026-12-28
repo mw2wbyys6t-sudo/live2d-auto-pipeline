@@ -286,3 +286,17 @@ def test_flat_and_short_locks_keep_original_fill():
         out = flat.copy()
         assert AmodalCompleter._shade_long_lock(flat, known, ~known, out) == 0
         assert np.array_equal(flat, out)
+
+
+def test_chin_fill_stays_inside_jaw_and_preserves_feature_holes():
+    face = np.zeros((100, 80), bool)
+    face[10:70, 10:70] = True
+    face[70:74, 30:50] = True
+    face[71, 38] = False
+    neck = np.zeros_like(face)
+    neck[74:90, 30:50] = True
+    fill = ~face
+    result = LayerComposer._limit_chin_fill(face, fill, neck)
+    assert result[71, 38] and result[25, 9]
+    assert not result[71, 29] and not result[74:].any()
+    assert np.array_equal(LayerComposer._limit_chin_fill(face, fill, ~neck), fill)

@@ -307,23 +307,12 @@ def eye_track_keyforms(mesh: Dict[str, Any], vertices: List[List[float]],
 #: 带键形模型做过官方内核加载 + 两端取帧逐像素比对。
 MESH_KEYFORMS_ENABLED = True
 
-# 头部整体：ParamAngleX / ParamAngleY 在 Live2D 里不是纯旋转，而是**点头/转头的
-# 透视复合** —— 正面轮廓按 cos θ 各向异性压扁（转头压水平、点头压垂直，与压扁方向
-# 交叉的弧位移 ∝ sin θ 模拟颈关节在枢轴下方），且离枢轴远的点深度变化大、透视缩放
-# 更强（远侧比近侧扁，非仿射）。只有 Z 是无歧义的刚体旋转。所以头部网格升级为
-# **(X, Y, Z) 三轴带**，每个键形 = [绕 Head 关节旋转 Z] ∘ [点头/转头的透视压缩]。
-#
-# 轴序按 F-06 实测定论（第一个轴步长为 1）：index = i_X + kX·i_Y + kX·kY·i_Z。
-# 幅度取网格自身尺寸的比例（相对值，随网格自适应；美术可调），并且**必须 X/Y/Z
-# 三参数都已声明才会生效** —— 这让本次升级是显式 opt-in，不会悄然改变既有导出。
-#
-# Z 仍留在这条带里：把 Z 搬进 rotation 变形器要求它成为 HeadRig 的父级，而
-# 「warp → rotation → warp」的顶点空间还没有用官方 Core 实测通（见
-# ``bones/deformers.py`` 的 ``HEAD_ROTATION`` 注释）。今天 Z 由 HeadRig 这条
-# warp 的 angle_z 单次承担，网格侧不再同时烘一份。
+# Cubism 输入 X 控制左右转头，Y 控制抬头和低头。两条路径共用投影公式。
+# 独立网格以 X 为最快变化轴，Z 随三轴键形烘焙。
+# 层级路径由 HeadRig 处理 XY，父级 HeadRotationZ 单独负责侧倾。
 HEAD_ANGLE_AXES = ("ParamAngleX", "ParamAngleY", "ParamAngleZ")
-HEAD_SHIFT_X = 0.04          # 转头(ParamAngleY)的水平弧位移 = 网格宽 × 比例 × sin θ
-HEAD_SHIFT_Y = 0.03          # 点头(ParamAngleX)的垂直弧位移 = 网格高 × 比例 × sin θ
+HEAD_SHIFT_X = 0.04          # 转头(ParamAngleX)的水平弧位移 = 网格宽 × 比例 × sin θ
+HEAD_SHIFT_Y = 0.03          # 点头(ParamAngleY)的垂直弧位移 = 网格高 × 比例 × sin θ
 HEAD_DEPTH_SPANS = 4.0       # 透视参考深度 = 网格最大跨度的 4 倍（相机距离的近似）
 
 
@@ -337,11 +326,11 @@ def _head_transform(x, y, px, py, shift_x, shift_y,
                     sin_x, cos_x, sin_y, cos_y, sin_z, cos_z, depth, weight):
     """线性蒙皮：v' = v + w·(T(v) − v)，T = 绕 Head 关节的 点头/转头/侧转 复合。
 
-    * 点头 θx（ParamAngleX）：垂直偏移 × cos θx（上下轮廓压扁）；
-    * 转头 θy（ParamAngleY）：水平偏移 × cos θy（左右轮廓压扁）；
+    * 点头 θy（ParamAngleY）：垂直偏移按 cos θy 缩放（上下轮廓压扁）；
+    * 转头 θx（ParamAngleX）：水平偏移按 cos θx 缩放（左右轮廓压扁）；
     * 侧转 θz（ParamAngleZ）：绕枢轴刚体旋转（模型空间逆时针，同 ``_blend``）；
     * 弧位移 ∝ sin θ：颈关节在枢轴下方，头绕它转动时整体平移 —— 点头推垂直、
-      转头推水平（与压扁方向交叉，和真人转头时头心划弧一致）；
+      转头推水平；
     * 透视 p = 1 + z/depth：转动把一侧推近、另一侧推远，近大远小。压缩量随顶点
       距枢轴的距离连续变化 —— 非仿射部分（keyform 存的是逐顶点位置，装得下）；
       竖直特征线因此倾斜，剪切效果由此而来，无需显式剪切项。
@@ -352,13 +341,12 @@ def _head_transform(x, y, px, py, shift_x, shift_y,
     if weight <= 0.0:
         return [x, y]
     dx, dy = x - px, y - py
-    # 深度：两个轴的转动各贡献一份（扁平卡近似，静止深度记 0；θy > 0 时枢轴右侧
-    # 远去、左侧近来 —— 近侧选哪边只是约定，耦合关系才是要点）
-    z = -(dx * sin_y + dy * sin_x)
+    # Cubism 的 X 是左右转头，Y 正值抬头。画布 y 向下。
+    # 头颅有厚度，只对投影缩短量施加部分权重。
+    z = -(dx * sin_x - dy * sin_y)
     p = 1.0 + z / depth
-    # 弧位移加在枢轴深度上（枢轴处 p = 1），不参与透视缩放
-    tx = px + dx * cos_y * p + shift_x * sin_y
-    ty = py + dy * cos_x * p + shift_y * sin_x
+    tx = px + dx * (.55 + .45 * cos_x) * p + shift_x * sin_x
+    ty = py + dy * (.65 + .35 * cos_y) * p - shift_y * sin_y
     rx, ry = tx - px, ty - py
     return [x + weight * (px + cos_z * rx - sin_z * ry - x),
             y + weight * (py + sin_z * rx + cos_z * ry - y)]
@@ -1349,6 +1337,14 @@ def _apply_head(points, values, options):
         tx, ty = _head_transform(x, y, px, py, shift_x, shift_y,
                                  sin_x, cos_x, sin_y, cos_y, sin_z, cos_z,
                                  depth, 1.0)
+        face = options.get("face_rect")
+        if face:
+            left, top, right, bottom = face
+            u = (2*x - left - right) / (right - left)
+            v = (2*y - top - bottom) / (bottom - top)
+            relief = math.exp(-1.5*u*u - 1.2*v*v)
+            tx += .22 * (right - left) * sin_x * relief
+            ty -= .15 * (bottom - top) * sin_y * relief
         out.append((tx, ty))
     return out
 
@@ -2129,6 +2125,13 @@ def build_deformers(specs: List[MeshSpec],
                 mesh_rect = _rest_rect(members)
             options = dict(entry)
             param_ids = _profile_parameter_ids(entry)
+            if profile == "head_xy":
+                face = next((m for m in members if m.mesh_id == "face"), None)
+                if face and face.vertices:
+                    box = _rest_rect([face])
+                    if box[2] > box[0] and box[3] > box[1]:
+                        options["face_rect"] = box
+                        n_cols, n_rows = max(n_cols, 11), max(n_rows, 17)
             if profile == "eye" and name in ("EyeBlink_L", "EyeBlink_R") and parents.get(name) == "HeadRig":
                 peer = "EyeBlink_R" if name == "EyeBlink_L" else "EyeBlink_L"
                 if members_by_name.get(peer) and parents.get(peer) == "HeadRig":

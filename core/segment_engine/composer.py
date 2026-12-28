@@ -686,6 +686,8 @@ class LayerComposer:
                 if part in self.FACE_PARTS:
                     occluded_mask |= actual_features & (img_arr[...,3]>=250)
                     occluded_by=list(dict.fromkeys([*occluded_by,*(p for p in self.FACE_FEATURE_PARTS if p in part_masks)]))
+            if part in self.FACE_PARTS and "neck" in part_masks:
+                occluded_mask = self._limit_chin_fill(mask, occluded_mask, part_masks["neck"])
             if spine_postprocess:
                 occluded_mask = spine_fills[part]
                 occluded_by = list(dict.fromkeys(
@@ -2232,6 +2234,26 @@ class LayerComposer:
             )
             rgba[..., 3:4] = combined_alpha * 255
         return np.clip(np.rint(rgba), 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _limit_chin_fill(face, fill, neck):
+        """Do not extend a visible chin sideways into the hair at neck height."""
+        rows = np.flatnonzero(face.any(axis=1))
+        collar = np.flatnonzero(neck.any(axis=1))
+        if not rows.size or not collar.size:
+            return fill
+        height = rows[-1] - rows[0] + 1
+        if abs(collar[0] - rows[-1]) > .15 * height:
+            return fill
+        result = fill.copy()
+        start = max(rows[0], rows[-1] - int(.12 * height))
+        for y in range(start, rows[-1] + 1):
+            cols = np.flatnonzero(face[y])
+            if cols.size:
+                result[y, :cols[0]] = False
+                result[y, cols[-1]+1:] = False
+        result[rows[-1]+1:] = False
+        return result
 
     @staticmethod
     def _fill_holes(mask: np.ndarray) -> np.ndarray:

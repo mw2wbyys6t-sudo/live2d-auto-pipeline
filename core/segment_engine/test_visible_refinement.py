@@ -242,3 +242,23 @@ def test_recover_detached_highlight_only_inside_mirrored_lock():
     assert parts["hair_back"][50, 24] and parts["hair_back"][55, 19]
     assert skirt[70, 29] and skirt[50, 15]
     assert np.array_equal(before, np.sum(list(parts.values()), axis=0))
+
+
+@pytest.mark.parametrize("shape", ["jaw", "stripe", "half"])
+def test_chin_arc_stays_with_face_only_for_two_sided_curve(shape):
+    face = np.zeros((60, 60), bool)
+    neck = np.zeros_like(face)
+    face[5:30, 10:50] = True
+    neck[30:50, 15:45] = True
+    rgba = np.full((60, 60, 4), 210, np.uint8)
+    for x in range(21, 39):
+        if shape == "half" and x >= 30:
+            break
+        y = 30 if shape == "stripe" else 30 + min(x - 21, 38 - x) // 2
+        rgba[y, x, :3] = 30
+    before = face | neck
+    report = {}
+    vr._recover_chin_arc({"face": face, "neck": neck}, rgba, report)
+    assert bool(face[34, 30]) == (shape == "jaw")
+    assert ("chin_arc_pixels" in report) == (shape == "jaw")
+    assert np.array_equal(before, face | neck) and not (face & neck).any()

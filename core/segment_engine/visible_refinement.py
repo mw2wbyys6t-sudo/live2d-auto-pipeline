@@ -514,6 +514,44 @@ def _recover_paired_hair(parts, rgba, report):
     report["paired_hair_pixels"] = int(match.sum())
 
 
+def _recover_chin_arc(parts, rgba, report):
+    """Keep a dark jaw line that crosses into the neck attached to the face."""
+    face, neck = parts.get("face"), parts.get("neck")
+    if face is None or neck is None or not face.any() or not neck.any():
+        return
+    y, x = np.where(neck)
+    width = int(np.ptp(x)) + 1
+    top = int(y.min())
+    if width < 12 or abs(np.where(face)[0].max() - top) > .2 * width:
+        return
+    light = cv2.cvtColor(rgba[..., :3], cv2.COLOR_RGB2GRAY)
+    tone = np.median(light[neck])
+    if tone < 80:
+        return
+    ink = neck & (light < tone * .72)
+    ink[top + round(.3 * width):] = False
+    centre = (x.min() + x.max()) / 2
+    for arc in _components(ink, 6):
+        ys, xs = np.where(arc)
+        if not (.3 * width < np.ptp(xs) < .87 * width
+                and xs.min() < centre < xs.max() and ys.min() <= top + 1):
+            continue
+        if ys.max() <= top + 1 or not np.any((ys == ys.max()) & (np.abs(xs - centre) <= width * .15)):
+            continue
+        contact = np.where(arc & _near(face, 1))[1]
+        if not contact.size or not contact.min() < centre < contact.max():
+            continue
+        patch = arc.copy()
+        for col in np.unique(xs):
+            last = ys[xs == col].max()
+            patch[top:last+1, col] = neck[top:last+1, col]
+        if patch.sum() <= .25 * neck.sum():
+            face |= patch
+            neck &= ~patch
+            report["chin_arc_pixels"] = int(patch.sum())
+            return
+
+
 def _separate_eye_fragments(parts, report):
     """Keep small peripheral face fragments out of the blink deformer."""
     if "face" not in parts:
@@ -603,6 +641,7 @@ def refine(parts, rgba, fg, raster, *, allow_prompts=True):
     if fragments is not None:
         shirt |= fragments & ~np.logical_or.reduce(list(out.values()))
         report["reassigned_shirt_fragments"] = int((fragments & ~shirt).sum())
+    _recover_chin_arc(out, rgba, report)
     _separate_eye_fragments(out, report)
     report["unowned_after"] = int((fg & ~np.logical_or.reduce(list(out.values()))).sum())
     report["wall_seconds"] = round(perf_counter()-started, 4)

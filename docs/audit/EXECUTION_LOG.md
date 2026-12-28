@@ -1,5 +1,11 @@
 # 审计执行日志
 
+## 转头轴向与下巴轮廓
+
+Linux Xvfb，ISNet CPU，docs/assets/demo_input.png，python -B ../studio-check/production.py facepivot 退出 0，ZIP 校验通过。audit-playback.py facepivot/validation 解码 30 段 1110 帧，另两项静止回读一致。combined-turn.py 抽查 15 帧与 jawarc 一致，仍待复核。试验 yawdepth 纠正头部轴向并在共享头部场中增加脸部曲面位移，chinfield 收窄下巴填充，jawarc 迁回下巴线，facepivot 增加形状守卫。verify-turn.py 验证 43 张 PNG、PSD 41 像素层，颈部向脸层迁移 58 个源像素，合成预览与 lockshade 逐像素一致。400×600 Core 静止图 448 像素有变化，平均绝对通道差 0.01174。
+
+私有 studio-check/turn-view.py facepivot 调用 Cubism Core 6.0.1，680×1020 取五姿态。turn-metrics.py 以各自中性口部为模板。X ±30 从旧版垂直 -3/+11 变成水平 -14/+15，Y ±30 从旧版水平 -6/+6 变成垂直 +15/-12，正交方向偏移均为 0。jawarc 与 facepivot 五姿态截图字节一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，449 项和 4 子测试通过。
+
 ## 长发遮挡区补色
 
 Linux Xvfb，ISNet CPU，docs/assets/demo_input.png。python -B ../studio-check/production.py lockshade 退出 0，ZIP 校验通过。audit-playback.py lockshade/validation 解码 30 段 1110 帧，两项静止回读相等。对比 fringe，两侧后发补绘 7251 和 7256 像素，边界 RGB MAE 从 38.183、47.131 降至 25.756、31.975。43 PNG 校验、PSD 回读 41 像素层，源发丝和 alpha 不变，静态合成逐像素相同。Core 静止渲染 1562 像素变化，全图通道平均绝对差 0.01694。私有证据 studio-check/strand-eval.py、compare-lock.py、lock-compare.png。pytest drivers/live2d_runtime core live2d_builder scripts tests 返回 0，443 项和 4 子测试通过。
