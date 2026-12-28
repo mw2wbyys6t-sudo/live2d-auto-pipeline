@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 注视方向验收
+
+Linux Xvfb。对 gazeup-eye0 的局部纹理用 OpenCV TM_CCOEFF_NORMED 在 10 至 13 号三倍放大图内匹配，水平位移均约 7 像素，垂直位移相差约 1 像素，保留当前幅度。gaze_directions 对 smoothcap 四个网格全部报错，gazeup 全部通过。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 471 项及 4 子测试。python -B ../studio-check/grid-check.py gridcheck 后 audit-playback.py kneefade/gridcheck-validation 解码 30 段 1110 帧，两项静态回读一致。ZipFile.testzip 通过，包内 quality-report.json 确认四项方向通过，原 model/ 文件逐字节一致。未验证真人和桌宠。
+
 ## 纵向注视方向修正
 
 Linux Xvfb 下 python -B ../studio-check/cap-build.py gazeup，41 网格、28 表情。私有 smoothcap 与 gazeup 两版 compare-native.py、web-pose.cjs 和 pose-errors.py 各对照 14 个姿态。按宽 600 高 900 换算，Y=1 时 Core 双眼差分重心纵向从 +0.74/+0.43 变为 -1.18/-0.72，网页网格位移 -1.50/-1.60。网页模拟纹理和裁剪，未验证浏览器 WebGL。cmp 静态 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 465 项和 4 子测试。audit-playback.py kneefade/gazeup-validation 解码 30 段共 1110 帧，另两项静态回读一致。交付完成后 unzip -tq 通过。

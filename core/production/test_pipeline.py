@@ -209,3 +209,26 @@ def test_source_highlights_ignore_transparency_and_detect_chunk_boundary():
     image.paste((255, 255, 255, 255), (20, 70, 40, 71))
     result = _source_highlight_rows(image)
     assert result["rows"] == [{"y": 131, "pixels": 120, "x_min": 20, "x_max": 139}]
+
+
+@pytest.mark.parametrize("defect", ["none", "reverse_y", "frozen_x", "corner", "missing", "nan"])
+def test_exported_gaze_grid_direction(defect):
+    keys = [-1, 0, 1]
+    frames = [[x, -y, x + 1, -y] for y in keys for x in keys]
+    if defect == "reverse_y":
+        frames = frames[6:] + frames[3:6] + frames[:3]
+    elif defect == "frozen_x":
+        frames[1] = frames[0]
+    elif defect == "corner":
+        frames[-1] = frames[-4]
+    elif defect == "missing":
+        frames.pop()
+    elif defect == "nan":
+        frames[3][1] = float("nan")
+    forms = {"axes": [["ParamEyeBallX", keys], ["ParamEyeBallY", keys]], "vertices": frames}
+    bindings = {"meshes": [{"id": "iris", "vertices": frames[4], "keyforms": forms}]}
+    report = quality_report(*healthy(), psd_readback=True, bindings=bindings)
+    check = next(item for item in report["checks"] if item["id"] == "gaze_directions")
+    assert check["detail"]["iris"]["passed"] == (defect == "none")
+    assert any(item["id"] == "gaze_directions" and item["severity"] == "blocker"
+               for item in report["issues"]) == (defect != "none")

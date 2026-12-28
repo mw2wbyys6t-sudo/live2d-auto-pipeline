@@ -264,7 +264,37 @@ def _rig(root, output, source, previous, tier):
             "capabilities": graph["capabilities"]}
 
 
-def quality_report(manifest, meta, *, psd_readback=False):
+def gaze_directions(bindings):
+    """Check exported XY grids in canvas coordinates, X varying fastest."""
+    from statistics import fmean
+
+    results = {}
+    for mesh in bindings.get("meshes", []):
+        forms = mesh.get("keyforms") or {}
+        axes = forms.get("axes", [])
+        if [axis[0] for axis in axes] != ["ParamEyeBallX", "ParamEyeBallY"]:
+            continue
+        xs, ys = (axis[1] for axis in axes)
+        frames = forms.get("vertices", [])
+        size = len(mesh["vertices"])
+        if (not size or size % 2 or len(frames) != len(xs) * len(ys)
+                or any(len(frame) != size for frame in frames)
+                or any(len(keys) < 2 or keys != sorted(set(keys)) for keys in (xs, ys))
+                or not all(math.isfinite(v) for frame in frames for v in frame)):
+            results[mesh["id"]] = {"passed": False, "error": "invalid_grid"}
+            continue
+        centers = [(fmean(frame[::2]), fmean(frame[1::2])) for frame in frames]
+        width = len(xs)
+        right = min(centers[i][0] - centers[i-1][0]
+                    for i in range(len(frames)) if i % width)
+        up = min(centers[i-width][1] - centers[i][1]
+                 for i in range(width, len(frames)))
+        results[mesh["id"]] = {"passed": right > 0 and up > 0,
+                               "min_right": right, "min_up": up}
+    return results
+
+
+def quality_report(manifest, meta, *, psd_readback=False, bindings=None):
     """Fail closed on known defects and preserve all unexecuted acceptance work."""
     checks, issues = [], []
 
@@ -273,6 +303,10 @@ def quality_report(manifest, meta, *, psd_readback=False):
         if not passed:
             issues.append({"id": name, "severity": "blocker", "scope": "artifact", "detail": detail})
 
+    if bindings is not None:
+        gaze = gaze_directions(bindings)
+        if gaze:
+            check("gaze_directions", all(item["passed"] for item in gaze.values()), gaze)
     check("psd_readback", psd_readback)
     missing = manifest.get("missing_required") or []
     check("required_parts", not missing and manifest.get("rig_ready") is True,
@@ -329,7 +363,10 @@ def quality_report(manifest, meta, *, psd_readback=False):
 def _validation(root, output, source, previous, tier):
     manifest = _read(_previous(root, previous, "layers", "manifest"))
     meta = _read(_previous(root, previous, "rig", "metadata"))
-    report = quality_report(manifest, meta, psd_readback=previous["layers"].get("psd_readback") is True)
+    bindings = (_read(_previous(root, previous, "rig", "bindings"))
+                if previous["rig"].get("bindings") else None)
+    report = quality_report(manifest, meta, bindings=bindings,
+                            psd_readback=previous["layers"].get("psd_readback") is True)
     if tier != "fast" and (meta.get("moc3") or {}).get("official_core_consistent") is True:
         try:
             # Native GL can terminate a process that already ran image/rig stages.
