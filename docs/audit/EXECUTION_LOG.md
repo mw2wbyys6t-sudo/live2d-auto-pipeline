@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 后发内缘衔接
+
+Linux Xvfb，ISNet CPU，私有 production.py 依次构建 contourhair、flowhair、flowguard、flowtone。flowhair 过度收缩较粗发束，原有测试失败，恢复按粗细保留重叠区。flowguard 两侧补绘评分较高但中性杂点增多，采用 flowtone。inspect-contour.py 比较 taper05 和 flowtone，在 284 至 323 行双侧单像素宽横截面数从 9/33 降至 1/0，补绘内容分数 0.7680/0.7125 至 0.8069/0.7864。flow-metrics.py 验证后发源像素与静态合成不变。43 PNG 校验，PSD 41 像素层。tone-report.py 对照原生 400×600 静止帧，991 像素变化，平均绝对通道差 0.00517，最大 114。见 studio-check/hair-flow-comparison.png。tone-check.py 和 edgealpha.py 在侧倾 +25 度、纵向 0.20 至 0.30 相对 0 时，680×1020 的肩区有一像素从 alpha>240 到 <15，属于 221 像素的八连通透明区。400×600 和 540×810 未检出。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 489 项和 4 子测试。 audit-playback.py flowtone/validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过。32 项待复核，真人和桌宠未运行。
+
 ## 长后发遮挡区纹理
 
 Linux Xvfb，LIVE2D_MODELS_DIR 指向工作区已有权重，ISNet CPU，python -B ../studio-check/production.py taper01 至 taper05。第一版过细且 3 个短层测试失败，恢复短层原处理。第二版沿主方向连接发束，第三版沿发束插值，第四版端点连续取样，第五版对色相集中的发束抑制灰线。taper-metrics.py taper05 对比 edge03，源像素及合成差异 0，补绘像素从 7251/7257 至 3503/3522。taper-color.py 测得补绘内容分数 0.5303/0.5189 至 0.7680/0.7125。行 230 至 294 补绘区 RGB 均值大于 100 且通道极差小于 35 的像素从第四版 256/266 至第五版 13/33。taper-frames.py taper05 在 680×1020 侧倾 0、±25 度、纵向 ±1 与 ±0.25 的组合中，中央肩区未见 alpha 从 >240 到 <15，回中差异 0。见 studio-check/shoulder-compare.png。相较 lockcap 的 400×600 静止帧变化 4182 像素，平均绝对通道差 0.02467，最大 33。43 PNG 校验，PSD 41 像素层。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 486 项和 4 子测试。 audit-playback.py taper05/validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过。右侧后发仍标记补绘复核，32 项待复核，真人及桌宠未运行。

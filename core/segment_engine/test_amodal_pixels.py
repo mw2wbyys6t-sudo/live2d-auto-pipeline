@@ -378,3 +378,47 @@ def test_lock_transfer_limits_neutral_streaks_only_on_colored_hair(colored):
         assert np.all(stripe[:, 2] > stripe[:, 0] + 40)
     else:
         assert np.all(np.ptp(stripe, axis=1) == 0)
+
+
+def test_long_lock_does_not_project_single_pixel_bridge_between_tips():
+    pytest.importorskip("cv2")
+    visible = np.zeros((320, 90), bool)
+    visible[5:310, 25:44] = True
+    visible[90:106, 62] = True
+    visible[170:185, 62] = True
+    fill = ~visible
+    result = LayerComposer._limit_lock_fill(visible, fill, np.zeros_like(visible))
+    assert not result[122:154, 62].any()
+    assert result[106, 62] and result[169, 62]
+
+
+def test_long_lock_dark_contour_fades_at_bright_attachment():
+    pytest.importorskip("cv2")
+    source = np.zeros((180, 70, 3), np.uint8)
+    visible = np.zeros(source.shape[:2], bool)
+    visible[10:170, 28:48] = True
+    source[visible] = (90, 130, 185)
+    source[10:170, 44:48] = (10, 20, 35)
+    occ = np.zeros_like(visible)
+    occ[40:140, 24:28] = True
+    prediction = np.zeros_like(source)
+    AmodalCompleter._shade_long_lock(source, visible, occ, prediction)
+    assert prediction[90, 27, 2] > 155
+    assert prediction[90, 24, 2] < 70
+    assert not prediction[~occ].any()
+
+
+def test_lock_attachment_does_not_repeat_neutral_edge_pixel():
+    pytest.importorskip("cv2")
+    visible = np.zeros((180, 70), bool)
+    visible[10:170, 28:48] = True
+    source = np.zeros((*visible.shape, 3), np.uint8)
+    source[visible] = (65, 110, 175)
+    source[10:170, 44:48] = (10, 20, 35)
+    source[90, 28] = (220, 220, 220)
+    occ = np.zeros_like(visible)
+    occ[40:140, 24:28] = True
+    prediction = np.full_like(source, (65, 110, 175))
+    AmodalCompleter._shade_long_lock(source, visible, occ, prediction)
+    red, _, blue = prediction[90, 27].astype(int)
+    assert blue - red > 40

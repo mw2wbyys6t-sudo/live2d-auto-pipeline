@@ -2265,7 +2265,16 @@ class LayerComposer:
         kernel = np.ones((2 * (height // 6) + 1, 1), np.uint8)
         bridge = cv2.morphologyEx(aligned, cv2.MORPH_CLOSE, kernel,
                                   borderType=cv2.BORDER_CONSTANT, borderValue=0)[rows, cols]
-        result[box] &= enclosed[box] | (bridge > 0) | (distance <= np.clip(local * .6, 1.5, radius * .6))
+        # Reject isolated projection lines and round short steps in the inferred
+        # contour. Keep the original contact strip and never cross the occluder.
+        bridge = cv2.morphologyEx(bridge, cv2.MORPH_OPEN, np.ones((1, 3), np.uint8))
+        support = (bridge > 0) | (distance <= np.clip(local * .6, 1.5, radius * .6))
+        support &= (visible > 0) | fill[box]
+        smooth = cv2.GaussianBlur(support.astype(np.float32), (0, 0),
+                                  sigmaX=radius / 4, sigmaY=radius * .85,
+                                  borderType=cv2.BORDER_CONSTANT)
+        overlap = np.clip(local * .5, 1.5, 4.)
+        result[box] &= enclosed[box] | (distance <= overlap) | (smooth >= .58)
         return result
 
     @staticmethod

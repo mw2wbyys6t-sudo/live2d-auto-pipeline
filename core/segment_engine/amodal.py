@@ -331,7 +331,16 @@ class AmodalCompleter:
             _transfer_lock_texture(rgb[box], known, occ, tone, distance)
         width = np.clip(np.ptp(y) / 180, 1, 4)
         shade = .90 * np.exp(-(edge[occ] - 1) / width)
-        prediction[occ] = np.clip(tone + (ink - tone) * shade[:, None], 0, 255)
+        shaded = tone + (ink - tone) * shade[:, None]
+        # Ease the dark contour into the actual strand at its attachment.
+        contact = np.clip(1.5 - distance[occ] * .65, 0, .75)[:, None]
+        anchor = palette[labels[occ]]
+        # Avoid extending neutral garment edges or skin into a saturated lock.
+        hue = np.median(samples - samples.mean(axis=1, keepdims=True), axis=0)
+        if np.ptp(hue) > 35:
+            aligned = (anchor - anchor.mean(axis=1, keepdims=True)) @ hue
+            contact[aligned < .55 * (hue @ hue)] = 0
+        prediction[occ] = np.clip(shaded + (anchor - shaded) * contact, 0, 255)
         return int(occ.sum())
 
     def complete(
