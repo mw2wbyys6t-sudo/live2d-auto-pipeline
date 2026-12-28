@@ -1245,6 +1245,7 @@ def _split_at_midheight(
     min_height_px: int,
     min_ratio: float,
     min_px: int,
+    *, knee: bool = False, image_rgb: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """按高度中点把一条肢体切成上下两段；不满足可动条件时返回 ``None``。
 
@@ -1262,7 +1263,7 @@ def _split_at_midheight(
 
     total = int(mask.sum())
     minimum = max(min_px, int(total * min_ratio))
-    cut = top + height // 2
+    cut = _knee_cut(mask, top, height, image_rgb) if knee else top + height // 2
     upper = np.zeros(mask.shape, dtype=bool)
     lower = np.zeros(mask.shape, dtype=bool)
     upper[top:cut, :] = mask[top:cut, :]
@@ -1470,10 +1471,62 @@ def split_limb_segments(
     return result, warnings
 
 
+def _knee_cut(mask, top, height, image_rgb=None):
+    """Prefer a persistent waist between thigh and calf near mid-height."""
+    fallback = top + height // 2
+    if height < 60:
+        return fallback
+    widths = np.count_nonzero(mask[top:top + height], axis=1)
+    radius = max(2, round(.02 * height))
+    window = 2 * radius + 1
+    smooth = np.convolve(widths, np.ones(window) / window, mode="same")
+    lo, hi = round(.40 * height), round(.60 * height)
+    index = lo + int(np.argmin(smooth[lo:hi]))
+    # Centre a broad minimum instead of picking its first noisy row.
+    valley = np.flatnonzero(smooth[lo:hi] <= smooth[index] + .6) + lo
+    if np.ptp(valley) > height * .10:
+        return fallback
+    index = int(np.median(valley))
+    span = round(.12 * height)
+    width = smooth[index]
+    if width < 5 or width > height * .35:
+        return fallback
+    if min(smooth[index-span], smooth[index+span]) < width * 1.06:
+        return fallback
+    if np.min(widths[index-span:index+span+1]) < width * .85:
+        return fallback
+    # Avoid dividing the painted kneecap. Look for a persistent return to
+    # lighter skin in the centre of the limb, away from the ink contour.
+    row = top + index
+    if image_rgb is None or image_rgb.shape[:2] != mask.shape or image_rgb.ndim != 3:
+        return fallback
+    end = min(row + round(.65 * width), top + hi)
+    centres = []
+    for y in range(row, end):
+        cols = np.flatnonzero(mask[y])
+        # Ignore isolated narrow fragments beside the leg.
+        if cols.size:
+            cols = max(np.split(cols, np.flatnonzero(np.diff(cols) > 1) + 1), key=len)
+        if cols.size < width * .85:
+            return fallback
+        core = cols[cols.size // 3: 2 * cols.size // 3]
+        centres.append(np.median(image_rgb[y, core, :3], axis=0))
+    if len(centres) < 6:
+        return fallback
+    level = np.mean(centres, axis=1)
+    step = int(np.argmax(np.diff(level))) + 1
+    if (step >= 2 and step + 3 <= len(level)
+            and level[step:].min() - np.median(level[:step]) > 14
+            and level[step] - level[step-1] > 6):
+        return row + step + 1
+    return fallback
+
+
 def split_leg_segments(
     part_masks: Dict[str, np.ndarray],
+    image_rgb: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
-    """把 ``leg_L`` / ``leg_R`` 在膝盖（高度中点）拆成大腿/小腿。
+    """把 ``leg_L`` / ``leg_R`` 在膝盖（轮廓收窄处，缺少证据时取高度中点）拆成大腿/小腿。
 
     与手臂同理：膝部是大腿/小腿两级动作的分界。腿太矮或两段过小时不拆，
     原层原样保留（缺段会在 manifest 里按 limb chain 报未齐全）。
@@ -1489,7 +1542,7 @@ def split_leg_segments(
 
         split = _split_at_midheight(
             mask, LEG_SEGMENT_MIN_HEIGHT_PX, LEG_SEGMENT_MIN_RATIO,
-            LEG_SEGMENT_MIN_PX)
+            LEG_SEGMENT_MIN_PX, knee=True, image_rgb=image_rgb)
         if split is None:
             result[key] = mask
             continue
@@ -1614,7 +1667,7 @@ def refine_part_masks(
         warnings.extend(more)
     result, more = split_limb_segments(result, joint_records=joint_records, image_rgb=image_rgb)
     warnings.extend(more)
-    result, more = split_leg_segments(result)
+    result, more = split_leg_segments(result, image_rgb=image_rgb)
     warnings.extend(more)
     if detail == "high":
         result, more = split_skirt_inner(result)

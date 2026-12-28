@@ -89,3 +89,36 @@ def soften_feature_margin(source: Image.Image, expanded: Image.Image) -> Image.I
     result = expanded.copy()
     result.putalpha(Image.fromarray(after))
     return result
+
+
+def blend_knee_overlap(thigh, calf):
+    """Fade duplicated calf texels inside the opaque thigh cap."""
+    box = calf.getbbox()
+    if not box:
+        return calf
+    x0, y0, x1, y1 = box
+    band = (x0, y0, x1, min(y1, y0 + x1 - x0))
+    lower = np.array(calf.crop(band))
+    upper = np.asarray(thigh.crop(band))
+    cols = np.flatnonzero(lower[0, :, 3] > 128)
+    if cols.size < 10:
+        return calf
+    radius = cols.size / 2
+    centre = (cols[0] + cols[-1]) / 2
+    y, x = np.ogrid[:lower.shape[0], :lower.shape[1]]
+    distance = np.hypot(x - centre, y) / radius
+    core = distance < .95
+    duplicate = (upper[..., 3] == 255) & (lower[..., 3] == 255)
+    duplicate &= np.all(upper[..., :3] == lower[..., :3], axis=2)
+    # The first row is the one-pixel bleed from the calf edge. It can
+    # differ slightly from the underlying original thigh texel.
+    if lower.shape[0] > 1:
+        duplicate[0] |= (duplicate[1] & (upper[0, :, 3] == 255)
+                         & np.all(lower[0] == lower[1], axis=1))
+    if np.count_nonzero(duplicate & core) < .85 * core.sum():
+        return calf
+    fade = np.clip((distance - .48) / .47, 0., 1.)
+    lower[duplicate, 3] = np.maximum(1, np.rint(255 * fade[duplicate]))
+    result = calf.copy()
+    result.paste(Image.fromarray(lower), (x0, y0))
+    return result

@@ -1,5 +1,11 @@
 # 审计执行日志
 
+## 膝关节定位与重叠纹理
+
+Linux Xvfb，ISNet CPU，docs/assets/demo_input.png。python -B ../studio-check/production.py kneefade 生成全部阶段，环境重连后根据 delivery/stage-result.json 与 ZIP SHA256 核实，原进程退出码未取回。43 PNG 校验，PSD 41 像素层，合成预览与 facepivot 相同。400×600 Core 静止图与 lipcurve 有 1777 像素变化，平均绝对通道差 0.01886。audit-playback.py kneefade/validation 解码 30 段 1110 帧，另两次静态回读相等，ZIP 校验通过。pytest drivers/live2d_runtime core live2d_builder scripts tests 记录 459 项及 4 子测试通过，见 studio-check/kneefade-tests.log。
+
+私有 studio-check/knee-core.py 与 knee-right.py 检查双侧 ±80、±45 和 0 度。kneeline 切中阴影，patella 双侧不一致，kneecap 外扩首行残线，kneefade 改用连续段采色及首行重叠处理。knee-pink.py 在 680×1020 左膝区域 [359,398)×[704,750) 以 R>210 且 R-G>42 计数，五姿势从 341/350/350/350/223 到 331/350/350/339/286。极值保留改善，部分角度减少，不能当作解剖正确率。kneefade-compare.png 对比 limbs 第 0、9、18、27 帧。
+
 ## 细嘴线和鼻部边缘
 
 Linux Xvfb，复用 demo_input 的 facepivot 分层，python -B ../studio-check/lip-build.py lipcurve 退出 0，ZIP 校验通过。softlip 仅减弱外扩，张口时出现间隙。lipjoin 上移合成口腔，lipcurve 收短下沿。图集 RGB 相同，110 个 alpha 改变，绑定网格相同，仅 MouthCavity 变形器不同。lip-view.py 以官方 Core 680×1020 比较六个姿态。lip-audit.py 对比 Lanczos 缩放原图与 400×600 静止渲染，嘴部 [193,207)×[114,122) 通道 MAE 18.61→5.97，鼻部 [196,204)×[102,111) 12.13→4.41。私有证据 studio-check/facepivot/lip-audit.json、lip-shapes.png、lipcurve.png。audit-playback.py facepivot/lipcurve-validation 解码 30 段 1110 帧，两次静态回读一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，452 项及 4 子测试通过。
