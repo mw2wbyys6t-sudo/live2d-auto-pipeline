@@ -91,18 +91,18 @@ def soften_feature_margin(source: Image.Image, expanded: Image.Image) -> Image.I
     return result
 
 
-def blend_knee_overlap(thigh, calf):
-    """Fade duplicated calf texels inside the opaque thigh cap."""
+def prepare_knee_overlap(thigh, calf):
+    """Blend the duplicated joint centre and round the hidden thigh cap."""
     box = calf.getbbox()
     if not box:
-        return calf
+        return thigh, calf
     x0, y0, x1, y1 = box
     band = (x0, y0, x1, min(y1, y0 + x1 - x0))
     lower = np.array(calf.crop(band))
     upper = np.asarray(thigh.crop(band))
     cols = np.flatnonzero(lower[0, :, 3] > 128)
     if cols.size < 10:
-        return calf
+        return thigh, calf
     radius = cols.size / 2
     centre = (cols[0] + cols[-1]) / 2
     y, x = np.ogrid[:lower.shape[0], :lower.shape[1]]
@@ -116,9 +116,26 @@ def blend_knee_overlap(thigh, calf):
         duplicate[0] |= (duplicate[1] & (upper[0, :, 3] == 255)
                          & np.all(lower[0] == lower[1], axis=1))
     if np.count_nonzero(duplicate & core) < .85 * core.sum():
-        return calf
+        return thigh, calf
     fade = np.clip((distance - .48) / .47, 0., 1.)
     lower[duplicate, 3] = np.maximum(1, np.rint(255 * fade[duplicate]))
     result = calf.copy()
     result.paste(Image.fromarray(lower), (x0, y0))
-    return result
+    # A split row or a thigh extending far below the pivot is not a round
+    # overlap cap. Keep the existing lower-layer blend in these cases.
+    if np.ptp(cols) + 1 != cols.size or thigh.getbbox()[3] - y0 > 1.35 * radius:
+        return thigh, result
+    # Trim only where the calf remains fully opaque. Preserve nonzero
+    # support so atlas packing and the mesh UVs stay unchanged.
+    trim = (lower[..., 3] == 255) & (upper[..., 3] > 0) & (y > 0)
+    coverage = np.clip(radius * (1 - distance) + .5, 0., 1.)
+    cap = upper.copy()
+    cap[trim, 3] = np.maximum(1, np.rint(upper[trim, 3] * coverage[trim]))
+    rounded = thigh.copy()
+    rounded.paste(Image.fromarray(cap), (x0, y0))
+    return rounded, result
+
+
+def blend_knee_overlap(thigh, calf):
+    """Return just the calf for callers using the original interface."""
+    return prepare_knee_overlap(thigh, calf)[1]

@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 膝部外轮廓
+
+Linux Xvfb，沿用 kneefade 的 demo_input 分层。python -B ../studio-check/cap-build.py smoothcap 退出 0，ZIP 校验通过。audit-playback.py kneefade/smoothcap-validation 解码 30 段 1110 帧，另两项静止回读一致。首版 capround 与加保护后的 smoothcap 图集 SHA256 相同。对比 kneefade，bindings.json 字节相同，图集仅 380 个 alpha 改变，400×600 静止图 131 个像素变化，通道最大差 9。私有 studio-check/cap-sweep.py 显式归零另一腿，官方 Core 680×1020 每侧 -80 至 80 度步长 10。kneefade/cap-isolated.json 与 cap-isolated.png 为独立扫描，旧 cap-sweep.png 的右腿受左腿残留输入干扰，不用于结论。双侧中心半径 19 像素内 34 个姿态的最小 alpha 均为 255。pytest drivers/live2d_runtime core live2d_builder scripts tests 记录 461 项及 4 子测试通过，见 smoothcap-tests.log。
+
 ## 膝关节定位与重叠纹理
 
 Linux Xvfb，ISNet CPU，docs/assets/demo_input.png。python -B ../studio-check/production.py kneefade 生成全部阶段，环境重连后根据 delivery/stage-result.json 与 ZIP SHA256 核实，原进程退出码未取回。43 PNG 校验，PSD 41 像素层，合成预览与 facepivot 相同。400×600 Core 静止图与 lipcurve 有 1777 像素变化，平均绝对通道差 0.01886。audit-playback.py kneefade/validation 解码 30 段 1110 帧，另两次静态回读相等，ZIP 校验通过。pytest drivers/live2d_runtime core live2d_builder scripts tests 记录 459 项及 4 子测试通过，见 studio-check/kneefade-tests.log。

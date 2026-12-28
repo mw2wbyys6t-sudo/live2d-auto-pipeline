@@ -18,7 +18,7 @@ from PIL import Image
 
 from core.logger import get_logger
 from core.segment_engine.composer import LayerComposer
-from live2d_builder.mesh.edge_bleed import EDGE_BLEED_PX, bleed_layers, soften_feature_margin, blend_knee_overlap
+from live2d_builder.mesh.edge_bleed import EDGE_BLEED_PX, bleed_layers, soften_feature_margin, prepare_knee_overlap
 from live2d_builder.mesh.generator import MeshGenerator
 from live2d_builder.mesh.uv_unwrapper import UVUnwrapper
 from live2d_builder.bones.deformers import (
@@ -294,7 +294,8 @@ class Live2DBuilder:
         for side in ("L", "R"):
             thigh, calf = f"thigh_{side}", f"calf_{side}"
             if thigh in layers and calf in layers:
-                layers[calf] = blend_knee_overlap(layers[thigh], layers[calf])
+                layers[thigh], layers[calf] = prepare_knee_overlap(
+                    layers[thigh], layers[calf])
         for key, source in marks.items():
             layers[key] = soften_feature_margin(source, layers[key])
         log.step(8, self.TOTAL_STEPS, "Exporting model3.json")
