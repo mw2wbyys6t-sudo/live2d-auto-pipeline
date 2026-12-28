@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 前发回摆时序
+
+Linux Xvfb，私有 nod.py、tempo.py 与 pulsenod.py 通过 NativePreview 读取 60 Hz 物理参数。前 120 帧暖机，结束后采样 180 帧。nod、tempo 两版在 90 和 105 帧周期有回摆过长问题，均未采用。hair-build.py settle 采用七档校准结果。周期 30/45/60/75/90/105/120 帧，参考 FrontHairY1 绝对峰帧为 20/46/30/33/10/10/10，新 ParamHairPitch 为 20/46/30/34/10/10/11。停止输入后最后超过自身绝对峰 5% 的帧偏移，参考 46/42/55/55/55/54/54，新版 42/41/53/55/54/53/38。独立单次 0.75 倍正弦平方输入 48/72/96 帧，参数相关系数由 0.805/0.818/0.825 变为 0.974/0.954/0.926，末次超阈参考 49/46/43，新版 34/15/29。见 studio-check/hair-response.png。与 pitch 版 cmp 比较 moc3 和 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 478 项及 4 子测试，含 Node 24 加载网页物理求解器测试两个周期。未测 WebGL。 audit-playback.py edge03/settle-validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过，32 项待复核，真人和桌宠未运行。
+
 ## 前发纵向物理
 
 Linux Xvfb。私有 hairtrace.py 在 60 Hz 对各轴分别输入 1 秒正弦再停 3 秒。参考模型单独点头前后发主横摆峰峰值 0，前发纵向峰峰值 0.5595，绝对峰第 30 帧。edge03 旧模型前后及右侧发横摆峰峰值 0.6882、0.6922、0.7454。python -B ../studio-check/hair-build.py pitch 后三项为 0，前发纵向 0.6882，绝对峰第 7 帧，末帧残差 0。不同模型参数尺度不直接对标。左右转头、侧倾横摆峰峰值不变。Node pitch-web.cjs 计算纵向 0.688225，未运行 WebGL。pitch-frames.py 在 680×1020 输入 ±0.34 变化 11566、11707 像素，回中零差异，cmp 两版 rest.png 一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 477 项及 4 子测试。audit-playback.py edge03/pitch-validation 解码 30 段 1110 帧，两项静态回读一致，ZIP 校验通过。32 项待复核，真人和桌宠未运行。

@@ -276,14 +276,13 @@ class PhysicsBuilder:
             groups.append(self._make_pendulum_group(
                 group_id="HairPitch",
                 name="前发纵向回摆 (Hair Pitch)",
-                inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 3.0}],
+                inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 11.0}],
                 outputs=[{"target": "Parameter", "id": "ParamHairPitch",
-                          "weight": 100, "scale": 1.0, "reflect": False}],
+                          "weight": 100, "scale": 0.485, "reflect": False}],
                 pendulums=[
-                    {"length": 0.3, "damping": 0.85, "stiffness": 0.30, "mass": 1.0},
-                    {"length": 0.5, "damping": 0.90, "stiffness": 0.20, "mass": 0.8},
+                    {"length": 1.1, "damping": 0.97, "stiffness": 0.105, "mass": 1.0},
                 ],
-                vertices=3,
+                vertices=2,
                 normalization_angle=90.0,
             ))
 

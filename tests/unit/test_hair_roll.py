@@ -53,3 +53,51 @@ def test_pitch_chain_has_one_writer_and_no_lateral_input():
                 assert [o["id"] for o in group["outputs"]] == ["ParamHairPitch"]
             else:
                 assert "ParamAngleY" not in sources
+
+
+def test_exported_pitch_response_in_web_solver():
+    """Feed the actual generated physics document to the TypeScript player solver."""
+    import json
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    import pytest
+    from live2d_builder.physics.config import PhysicsBuilder
+
+    node = shutil.which("node")
+    if not node or int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 23:
+        pytest.skip("TypeScript playback test requires Node 23+")
+    builder = PhysicsBuilder()
+    builder.build_hair_physics(["hair_front", "hair_back"])
+    script = """
+        import {readFileSync} from 'node:fs';
+        import {parsePhysics3, PhysicsEngine} from './web/lib/live2d-physics.ts';
+        const physics = new PhysicsEngine(parsePhysics3(JSON.parse(readFileSync(0, 'utf8'))));
+        const values = {};
+        const io = {
+            read: key => values[key] ?? 0,
+            range: key => ({min: key === 'ParamHairPitch' ? -1 : -30,
+                            max: key === 'ParamHairPitch' ? 1 : 30, default: 0}),
+            write: (key, value) => {values[key] = value},
+        };
+        const frames = Number(process.argv[1]);
+        const samples = [];
+        for (let frame = -120; frame <= 240; frame++) {
+            values.ParamAngleY = frame > 0 && frame < frames ? 30 * Math.sin(frame * 2 * Math.PI / frames) : 0;
+            physics.step(1 / 60, io);
+            if (frame >= 0) samples.push([values.ParamHairPitch, values.ParamHairSwing, values.ParamHairSwingBack]);
+        }
+        console.log(JSON.stringify(samples));
+    """
+    for frames, expected_peak in [(60, 30), (105, 10)]:
+        samples = json.loads(subprocess.check_output(
+            [node, "--experimental-strip-types", "--input-type=module", "-e", script, str(frames)],
+            cwd=Path(__file__).resolve().parents[2], text=True, input=json.dumps(builder.to_physics3_json())))
+        pitch = [abs(row[0]) for row in samples]
+        assert all(front == back == 0 for _, front, back in samples)
+        assert .08 < max(pitch) < .5
+        assert abs(pitch.index(max(pitch)) - expected_peak) <= 6
+        last = max(i for i, v in enumerate(pitch) if v > max(pitch) * .05)
+        assert 35 <= last - frames <= 70
+        assert pitch[-1] < .001
