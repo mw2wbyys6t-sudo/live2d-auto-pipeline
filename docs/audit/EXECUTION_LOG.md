@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 下眼缘分层
+
+Linux Xvfb，demo_input.png。edge01 缺少权重路径，HSV 回退未用于对照。设置 LIVE2D_MODELS_DIR=/workspace/studio-check/weights 后 python -B ../studio-check/production.py edge02 和 edge03 使用 ISNet CPU。edge02 眼角杂点明显，edge03 保留两侧各 14% 眼角，仅处理下方约 30%。edgemetric.py edge03 对比 kneefade，脸层减少 24 个源像素，合成预览逐像素一致。与 lidverified 相比 Core 400×600 静止帧变化 111 像素，平均绝对通道差 0.00597。edge-pixels.py 在 680×1020 取 y=[171,176)，x=[305,319) 和 [360,374)，半闭及全闭每像素 RGB 均值的标准差由 9.28/7.32 至 6.30/6.45，仅作局部残点指标。edge-poses.py edge03 验证双眼闭合偏航 0、±30 度视线切换零差异，单闭仅另一侧变化，回中差异 0。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 475 项及 4 子测试。 audit-playback.py edge03/validation 解码 30 段 1110 帧，另两项静态回读一致。ZIP 校验通过，32 项待复核，真人及桌宠未运行。
+
 ## 闭眼时隐藏眼球残影
 
 Linux Xvfb。私有 blinkprobe.py 680×1020 原生回放，注视从 (0,0) 到 (1,-1)，完全闭眼时眼区变化像素 gazeup 和仅变形器透明度试验 lidfade 均为 45，弃用后者。python -B ../studio-check/cap-build.py lidmesh 改用网格透明度，变化为 0，全开保持 502。lid-poses.py lidmesh 比较相反对角注视，双眼闭合偏航 0、±30 度变化均为 0，左右单闭变化分别为 (0,305)、(287,0)，回中差异 0。Node lid-web.cjs 模拟纹理及裁剪，开合 0、0.06、0.12、1 对应六个网格透明度 0、0.5、1、1，未验证 WebGL。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 473 项及 4 子测试。 lid-check.py lidverified 重新执行含多层注视方向检查的验收，ZIP 校验和方向检查通过。audit-playback.py kneefade/lidverified-validation 解码 30 段 1110 帧，两项静态回读一致。32 项待复核，真人和桌宠未运行。

@@ -435,6 +435,40 @@ def _chromatic_iris(mask, rgb):
     return result
 
 
+def _lower_eye_edge(mask, face, rgb):
+    """Recover antialiased lower lashes and sclera fringes left on the face."""
+    try:
+        import cv2
+    except ImportError:
+        return np.zeros_like(mask)
+
+    ys, xs = np.nonzero(mask)
+    height = int(np.ptp(ys)) + 1
+    if height < 8 or np.ptp(xs) < 10:
+        return np.zeros_like(mask)
+    radius = max(1, min(3, round(height / 18)))
+    ring = cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8),
+                      iterations=radius).astype(bool) & ~mask & face
+    ring[:int(ys.min() + .70 * height)] = False
+    # Leave the canthi and adjacent hair strands in their original layers.
+    inset = max(1, round(.14 * (np.ptp(xs) + 1)))
+    ring[:, :xs.min() + inset] = False
+    ring[:, xs.max() + 1 - inset:] = False
+    # Sample skin below the eye, outside the transition band.
+    patch = np.s_[ys.max()+radius+1:ys.max()+radius+1+height//3, xs.min():xs.max()+1]
+    skin = rgb[patch][face[patch], :3]
+    if len(skin) < 12:
+        return np.zeros_like(mask)
+    tone = np.median(skin, axis=0)
+    if tone[0] - tone[2] < 12:
+        return np.zeros_like(mask)
+    colors = rgb[ring, :3].astype(float)
+    neutral = np.ptp(colors, axis=1) < .65 * np.ptp(tone)
+    ring[ring] = (neutral & (colors[:, 2] > tone[2] + 18)) | (
+        (colors.mean(axis=1) < tone.mean() - 32) & (np.ptp(colors, axis=1) < 48))
+    return ring
+
+
 def split_eye_parts(
     part_masks: Dict[str, np.ndarray],
     image_rgb: np.ndarray,
@@ -487,6 +521,10 @@ def split_eye_parts(
                 "eye_ratio_abnormal", name))
             continue
 
+        if "face" in result and result["face"].dtype == np.bool_:
+            fringe = _lower_eye_edge(mask, result["face"], rgb)
+            result["face"] = result["face"] & ~fringe
+            sclera = sclera | fringe
         result[f"irides_{side}"] = iris
         result[f"eyewhite_{side}"] = sclera
 
