@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 注视回中和重复姿态校验
+
+Linux Xvfb，python -B ../studio-check/pose-check.py posecheck 复用 smoothcap 模型，校验及交付完成，ZIP 校验通过。pose-report.py 汇总 27 项非物理脚本回放，150 次默认姿态和 77 次相同输入比较无失败。audit-playback.py kneefade/posecheck-validation 解码 30 段 1110 帧，另两项静止回读一致。pytest drivers/live2d_runtime core live2d_builder scripts tests 记录 463 项和 4 子测试通过。web 下 tsc 严格编译 gaze-controller 和测试后 node --test 通过 5 项。Node 24 控制器按 60 Hz 注视 (1,-1) 两秒后清除，studio-check/pose-path.json 经 pose-core.py 送入 Core 6.0.1，共 346 帧，400×600 相对中性最多 34512 像素改变，末帧 0，见 pose-core.log。未经过网页输入混合器或操作系统鼠标事件。
+
 ## 膝部外轮廓
 
 Linux Xvfb，沿用 kneefade 的 demo_input 分层。python -B ../studio-check/cap-build.py smoothcap 退出 0，ZIP 校验通过。audit-playback.py kneefade/smoothcap-validation 解码 30 段 1110 帧，另两项静止回读一致。首版 capround 与加保护后的 smoothcap 图集 SHA256 相同。对比 kneefade，bindings.json 字节相同，图集仅 380 个 alpha 改变，400×600 静止图 131 个像素变化，通道最大差 9。私有 studio-check/cap-sweep.py 显式归零另一腿，官方 Core 680×1020 每侧 -80 至 80 度步长 10。kneefade/cap-isolated.json 与 cap-isolated.png 为独立扫描，旧 cap-sweep.png 的右腿受左腿残留输入干扰，不用于结论。双侧中心半径 19 像素内 34 个姿态的最小 alpha 均为 255。pytest drivers/live2d_runtime core live2d_builder scripts tests 记录 461 项及 4 子测试通过，见 smoothcap-tests.log。

@@ -166,3 +166,31 @@ def test_physics_dictionary_names_and_disabled_links(tmp_path):
     targets = _physics_targets(manifest, document)
     frames = [{"input_parameters": {}, "evaluated_parameters": {"activeOut": i}} for i in (0, 1)]
     assert _physics_response("hair_physics", targets, frames) == {"activeOut": 1}
+
+
+def test_repeat_pose_detects_drift_even_when_changed_pixel_count_is_constant():
+    import numpy as np
+    from core.production.action_matrix import _check_repeat_pose
+
+    defaults = {"x": 0, "eye": 1}
+    seen, failures = {}, []
+    pixels = np.array([[[100, 0, 0, 255], [0, 0, 0, 255]]], dtype=np.uint8)
+    first, held, drift = {}, {}, {}
+    _check_repeat_pose(0, {"x": .7, "eye": 1}, defaults, pixels, 1, seen, first, failures)
+    _check_repeat_pose(1, {"eye": 1, "x": .7}, defaults, pixels.copy(), 1, seen, held, failures)
+    assert not first and held["pose_reference"] == 0 and not failures
+    _check_repeat_pose(2, {"x": .7, "eye": 1}, defaults, pixels[:, ::-1], 1, seen, drift, failures)
+    assert failures == [{"reason": "repeated_pose_mismatch", "frame": 2, "reference_frame": 0}]
+
+
+def test_default_pose_checks_every_return_against_rest():
+    from core.production.action_matrix import _check_repeat_pose
+
+    defaults = {"x": 0, "eye": 1}
+    seen, failures = {}, []
+    for index, changed in enumerate([0, 4, 0]):
+        record = {}
+        _check_repeat_pose(index, defaults, defaults, None, changed, seen, record, failures)
+        assert record["pose_reference"] == "rest"
+    assert not seen
+    assert failures == [{"reason": "default_pose_mismatch", "frame": 1, "changed_pixels": 4}]

@@ -54,3 +54,19 @@ test('rapid target changes, long frames and invalid input remain stable', () => 
   gaze.setTarget({ x: NaN, y: Infinity });
   assert.ok(Object.values(gaze.step(1 / 60)!).every(Number.isFinite));
 });
+
+test('clear releases all axes at zero and leaves no velocity for the next target', () => {
+  for (const fps of [30, 60, 120]) {
+    const gaze = new GazeController();
+    gaze.setTarget({ x: 1, y: -1 });
+    for (let i = 0; i < fps * 2; i++) gaze.step(1 / fps);
+    gaze.clear();
+    let last = gaze.step(1 / fps)!;
+    for (let i = 0; gaze.active && i < fps * 6; i++) last = gaze.step(1 / fps)!;
+    assert.ok(Object.values(last).every(value => value === 0));
+    assert.equal(gaze.step(1 / fps), null);
+    const fresh = new GazeController();
+    for (const controller of [gaze, fresh]) controller.setTarget({ x: -.6, y: .8 });
+    assert.deepEqual(gaze.step(1 / fps), fresh.step(1 / fps));
+  }
+});

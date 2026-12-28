@@ -69,14 +69,18 @@ export class GazeController {
     const ey = clamp(this.eyeY.value + micro * Math.sin(this.clock * 5.3 + 0.7));
     const convergence = this.target.distance && this.target.distance > 0
       ? clamp(0.035 / this.target.distance, 0, 0.06) : 0;
-    const result = {
+    const result: Record<string, number> = {
       ParamEyeBallX: ex, ParamEyeBallY: ey,
       ParamEyeBallLX: clamp(ex + convergence), ParamEyeBallRX: clamp(ex - convergence),
       ParamEyeBallLY: ey, ParamEyeBallRY: ey,
       ParamAngleX: this.headX.value, ParamAngleY: this.headY.value,
       ParamBodyAngleX: this.bodyX.value, ParamBodyAngleY: this.bodyY.value,
     };
-    if (this.returning && Math.max(...Object.values(result).map(Math.abs)) < 0.0001) this.returning = false;
+    if (this.returning && Math.max(...Object.values(result).map(Math.abs)) < 0.0001) {
+      // Emit exact neutral once before releasing the mixer input.
+      this.reset();
+      for (const key of Object.keys(result)) result[key] = 0;
+    }
     return result;
   }
 }

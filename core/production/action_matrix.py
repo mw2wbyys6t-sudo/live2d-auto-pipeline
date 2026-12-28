@@ -228,6 +228,27 @@ def _reset(worker, defaults, scale=1.0):
         worker.session.update(0)
 
 
+def _check_repeat_pose(index, current, defaults, rgba, changed, seen, record, failures):
+    """Compare deterministic frames before compositing or video compression."""
+    key = tuple(sorted((pid, value) for pid, value in current.items()
+                       if value != defaults[pid]))
+    if not key:
+        record["pose_reference"] = "rest"
+        if changed:
+            failures.append({"reason": "default_pose_mismatch", "frame": index,
+                             "changed_pixels": changed})
+        return
+    digest = hashlib.sha256(rgba.tobytes()).digest()
+    if key not in seen:
+        seen[key] = (index, digest)
+        return
+    first, expected = seen[key]
+    record["pose_reference"] = first
+    if digest != expected:
+        failures.append({"reason": "repeated_pose_mismatch", "frame": index,
+                         "reference_frame": first})
+
+
 def _edge_contacts(mask):
     return [side for side, edge in (("left", mask[:, 0]), ("right", mask[:, -1]),
             ("top", mask[0]), ("bottom", mask[-1])) if edge.any()]
@@ -436,6 +457,8 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
             changed_max = 0
             contact_count = 0
             previous = None
+            seen_poses = {}
+            deterministic = not physics and name != "human_retarget"
             selected = set(round(i*(len(timeline)-1)/8) for i in range(9))
             try:
                 if videos:
@@ -461,6 +484,9 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
                               "mean_absolute_frame_delta": delta, "render_ms": frame["render_ms"]}
                     if physics:
                         record["evaluated_parameters"] = {key: worker.session.get_parameter_value(i) for i, key in enumerate(defaults)}
+                    if deterministic:
+                        _check_repeat_pose(index, current, defaults, rgba, changed,
+                                           seen_poses, record, failed)
                     frames.append(record)
                     rgb = _rgb(rgba)
                     if writer is not None:
@@ -511,6 +537,10 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
                                             "visible_response_pixels": changed_max, "edge_contact_frames": contact_count, "failures": failed},
                           evidence=[name+"/contact.jpg", name+"/parameters-and-checks.json"] +
                                    ([name+"/"+video_path.name] if videos else []))
+            if deterministic:
+                action["automatic_checks"].update(
+                    rest_comparisons=sum(f.get("pose_reference") == "rest" for f in frames),
+                    repeat_comparisons=sum(isinstance(f.get("pose_reference"), int) for f in frames))
             if name.startswith("pointer_") or name in ("stable_fixation", "gaze_return"):
                 action.setdefault("remaining", []).append("Actual pointer event delivery and GazeController response")
             if physics:
