@@ -62,6 +62,64 @@ def _plane_rate(lum: np.ndarray, mask: np.ndarray) -> float:
     return float(np.hypot(coef[0], coef[1]))
 
 
+def lock_columns(visible):
+    """Column indices in a sheared frame aligned with the visible strand."""
+    ys, xs = np.nonzero(visible)
+    mid = (ys.min() + ys.max()) * .5
+    low = ys > mid
+    slope = (np.median(xs[low]) - np.median(xs[~low])) / (
+        np.median(ys[low]) - np.median(ys[~low]))
+    height, width = visible.shape
+    offsets = np.rint(np.arange(height) * np.clip(slope, -.6, .6)).astype(int)
+    return np.arange(width)[None, :] + offsets.max() - offsets[:, None]
+
+
+def _transfer_lock_texture(source, known, occ, tone, distance):
+    """Interpolate colours along the lock only between supported endpoints."""
+    height, width = known.shape
+    cols = lock_columns(known)
+    rows = np.arange(height, dtype=np.int32)[:, None]
+    aligned = np.zeros((height, int(cols.max()) + 1), bool)
+    aligned[rows, cols] = known
+    above = np.maximum.accumulate(np.where(aligned, rows, -1), axis=0)
+    below = np.minimum.accumulate(np.where(aligned, rows, height)[::-1], axis=0)[::-1]
+    y, x = np.nonzero(occ)
+    c = cols[y, x]
+    a, b = above[y, c], below[y, c]
+    valid = (a >= 0) & (b < height) & (b - a <= height // 3 + 1) & (b - a >= 5)
+    a, b, c = a[valid], b[valid], c[valid]
+    if not len(a):
+        return
+
+    def sample(endpoint, direction):
+        # A single boundary pixel may contain skin or garment antialiasing.
+        # Follow the same strand inward, stopping at the next visibility break.
+        indices = endpoint[:, None] + direction * np.arange(7)
+        indices = np.clip(indices, 0, height - 1)
+        supported = np.logical_and.accumulate(aligned[indices, c[:, None]], axis=1)
+        colors = source[indices, np.clip(c[:, None] - cols[indices, 0], 0, width - 1)]
+        return np.nanmedian(np.where(supported[..., None], colors, np.nan), axis=1)
+
+    start = sample(a, -1)
+    end = sample(b, 1)
+    t = ((y[valid] - a) / (b - a))[:, None]
+    mix = np.clip(distance[occ][valid, None] / 3, 0, .94)
+    transfer = (1 - t) * start + t * end
+    # Neutral seams can persist for several rows along a garment boundary.
+    # Only tint those samples when the visible lock has a consistent strong hue.
+    palette = source[known].astype(np.float32)
+    chroma = palette - palette.mean(axis=1, keepdims=True)
+    hue = np.median(chroma, axis=0)
+    strength = np.ptp(hue)
+    if strength > 35 and np.mean(chroma @ hue > .35 * (hue @ hue)) > .75:
+        neutral = np.clip(1 - np.ptp(transfer, axis=1) / strength, 0, 1)[:, None]
+        level = transfer.mean(axis=1, keepdims=True)
+        midtone = np.median(palette.mean(axis=1))
+        target = np.minimum(level, midtone * 1.15) + hue
+        transfer += neutral * np.clip(level / 90, 0, 1) * (target - transfer)
+    tone[valid] += mix * (np.clip(transfer, 0, 255) - tone[valid])
+
+
 class AmodalCompleter:
     """Complete occluded regions of character layers.
 
@@ -269,6 +327,8 @@ class AmodalCompleter:
         # Fade source transfer away from contact to avoid stretching highlights.
         blend = (.76 * np.exp(-distance[occ] / 5))[:, None]
         tone = prediction[occ] * (1 - blend) + near[occ] * blend
+        if height >= 80:
+            _transfer_lock_texture(rgb[box], known, occ, tone, distance)
         width = np.clip(np.ptp(y) / 180, 1, 4)
         shade = .90 * np.exp(-(edge[occ] - 1) / width)
         prediction[occ] = np.clip(tone + (ink - tone) * shade[:, None], 0, 255)

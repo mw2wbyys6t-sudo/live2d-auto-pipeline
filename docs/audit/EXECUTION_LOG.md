@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 长后发遮挡区纹理
+
+Linux Xvfb，LIVE2D_MODELS_DIR 指向工作区已有权重，ISNet CPU，python -B ../studio-check/production.py taper01 至 taper05。第一版过细且 3 个短层测试失败，恢复短层原处理。第二版沿主方向连接发束，第三版沿发束插值，第四版端点连续取样，第五版对色相集中的发束抑制灰线。taper-metrics.py taper05 对比 edge03，源像素及合成差异 0，补绘像素从 7251/7257 至 3503/3522。taper-color.py 测得补绘内容分数 0.5303/0.5189 至 0.7680/0.7125。行 230 至 294 补绘区 RGB 均值大于 100 且通道极差小于 35 的像素从第四版 256/266 至第五版 13/33。taper-frames.py taper05 在 680×1020 侧倾 0、±25 度、纵向 ±1 与 ±0.25 的组合中，中央肩区未见 alpha 从 >240 到 <15，回中差异 0。见 studio-check/shoulder-compare.png。相较 lockcap 的 400×600 静止帧变化 4182 像素，平均绝对通道差 0.02467，最大 33。43 PNG 校验，PSD 41 像素层。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 486 项和 4 子测试。 audit-playback.py taper05/validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过。右侧后发仍标记补绘复核，32 项待复核，真人及桌宠未运行。
+
 ## 后发和侧后发纵向物理
 
 Linux Xvfb。私有 hair-build.py locks 后对长发网格外延控制点增加位移上限，重新运行 hair-build.py lockcap。两版 physics3.json 相同。locktrace.py edge03/locks-rig 在 60 Hz 一秒正弦点头，前、后、侧纵向参数峰峰值为 0.5670、0.4413、0.5048，三条横摆为零，停止 180 帧后回中。lockcap 参数扫描确认三条纵向参数均有可见响应。lock-frames.py 在 680×1020 侧倾 0、±25 度并组合俯仰与横摆，纵向参数 ±1、±0.25 相对 0，中央肩部区域 x=[265,415)、y=[220,280) 无 alpha 从 >240 变成 <15 的像素，顶部 130 行至多 3 像素变化，回中差异 0。见 studio-check/lock-extremes.png，肩外侧模糊仍明显。cmp 与 gentle 版 rest.png 相同。 pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 480 项和 4 子测试，含网页求解器五档测试。audit-playback.py edge03/lockcap-validation 解码 30 段 1110 帧，另两项静态回读一致。ZIP 校验通过。32 项待复核，真人及桌宠未运行。

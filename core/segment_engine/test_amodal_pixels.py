@@ -300,3 +300,81 @@ def test_chin_fill_stays_inside_jaw_and_preserves_feature_holes():
     assert result[71, 38] and result[25, 9]
     assert not result[71, 29] and not result[74:].any()
     assert np.array_equal(LayerComposer._limit_chin_fill(face, fill, ~neck), fill)
+
+
+def test_long_lock_overlap_tapers_without_removing_enclosed_fill():
+    pytest.importorskip("cv2")
+    mask = np.zeros((360, 80), bool)
+    mask[10:190, 20:52] = True
+    mask[190:350, 35:37] = True
+    enclosed = np.zeros_like(mask)
+    enclosed[60:100, 25:48] = True
+    mask[enclosed] = False
+    fill = ~mask
+    fill[:, :16] = False
+    original = fill.copy()
+    result = LayerComposer._limit_lock_fill(mask, fill, enclosed)
+    assert result[enclosed].all()
+    assert result[130, 55] and not result[300, 40]
+    assert result[300, 37] and not result[354, 35]
+    assert not np.any(result & ~fill)
+    np.testing.assert_array_equal(fill, original)
+    np.testing.assert_array_equal(
+        LayerComposer._limit_lock_fill(mask[:, ::-1], fill[:, ::-1], enclosed[:, ::-1]),
+        result[:, ::-1])
+
+
+def test_lock_overlap_keeps_short_and_sparse_masks():
+    mask = np.zeros((60, 60), bool)
+    for rect in (np.s_[10:40, 10:40], np.s_[2:58, 10:12]):
+        mask.fill(False)
+        mask[rect] = True
+        np.testing.assert_array_equal(LayerComposer._limit_lock_fill(mask, ~mask, mask), ~mask)
+
+
+def test_interrupted_lock_rejoins_only_with_support_on_both_ends():
+    pytest.importorskip("cv2")
+    mask = np.zeros((300, 84), bool)
+    mask[20:280, 24:45] = True
+    mask[130:169, 24:40] = False
+    fill = ~mask
+    result = LayerComposer._limit_lock_fill(mask, fill, np.zeros_like(mask))
+    assert result[150, 25]
+    assert not result[150, 19]
+    assert not result[299, 25]
+
+
+def test_lock_texture_tracks_slanted_stripes_without_sampling_occluder():
+    from core.segment_engine.amodal import _transfer_lock_texture
+
+    y, x = np.indices((150, 100))
+    offset = x - np.rint(.4 * y)
+    lock = (offset >= 12) & (offset < 32)
+    gap = lock & (y >= 60) & (y < 90)
+    known = lock & ~gap
+    pixels = np.full((*lock.shape, 3), (255, 0, 0), np.uint8)
+    pixels[known] = (60, 110, 180)
+    pixels[known & (offset == 20)] = (10, 20, 30)
+    pixels[known & ((y == 59) | (y == 90))] = (255, 230, 190)
+    tone = np.zeros((gap.sum(), 3), np.float32)
+    _transfer_lock_texture(pixels, known, gap, tone, np.full(lock.shape, 4.))
+    assert np.max(tone[offset[gap] == 20, 2]) < 40
+    assert np.min(tone[offset[gap] == 22, 2]) > 150
+    assert tone[:, 0].max() <= 60
+
+
+@pytest.mark.parametrize("colored", [True, False])
+def test_lock_transfer_limits_neutral_streaks_only_on_colored_hair(colored):
+    from core.segment_engine.amodal import _transfer_lock_texture
+
+    known = np.ones((120, 30), bool)
+    known[50:70] = False
+    source = np.full((120, 30, 3), (70, 95, 145) if colored else (110, 110, 110), np.uint8)
+    source[:, 12] = 160
+    tone = np.zeros((20 * 30, 3), np.float32)
+    _transfer_lock_texture(source, known, ~known, tone, np.full(known.shape, 5.))
+    stripe = tone.reshape(20, 30, 3)[:, 12]
+    if colored:
+        assert np.all(stripe[:, 2] > stripe[:, 0] + 40)
+    else:
+        assert np.all(np.ptp(stripe, axis=1) == 0)

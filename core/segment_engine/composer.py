@@ -20,7 +20,7 @@ from PIL import Image
 
 from core.logger import get_logger
 from core.segment_engine import face_detect
-from core.segment_engine.amodal import AmodalCompleter
+from core.segment_engine.amodal import AmodalCompleter, lock_columns
 from core.segment_engine.part_split import (
     DEGRADATION_CODES,
     attach_depths,
@@ -674,6 +674,8 @@ class LayerComposer:
                     front = np.asarray(part_masks[other], dtype=bool)
                     occluded_mask |= front & completion_domain
             occluded_mask &= ~mask
+            if part in ("hair_back", "hair_back_left", "hair_back_right"):
+                occluded_mask = self._limit_lock_fill(mask, occluded_mask, enclosed)
             if portrait:
                 occluded_mask &= img_arr[...,3] >= 250
                 if part == 'neck' and 'face' in part_masks and portrait_info.get("jaw"):
@@ -2234,6 +2236,37 @@ class LayerComposer:
             )
             rgba[..., 3:4] = combined_alpha * 255
         return np.clip(np.rint(rgba), 0, 255).astype(np.uint8)
+
+    @staticmethod
+    def _limit_lock_fill(mask, fill, enclosed):
+        """Keep a narrow overlap along long locks without inflating isolated tips."""
+        ys, xs = np.nonzero(mask)
+        if xs.size < 256 or np.ptp(ys) < 80 or np.ptp(ys) < 1.6 * (np.ptp(xs) + 1):
+            return fill
+        try:
+            import cv2
+        except ImportError:
+            return fill
+        left, top, width, height = cv2.boundingRect((mask | fill).astype(np.uint8))
+        box = np.s_[top:top+height, left:left+width]
+        visible = mask[box].astype(np.uint8)
+        thickness = cv2.distanceTransform(np.pad(visible, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        radius = int(np.clip(round(height / 30), 4, 28))
+        local = cv2.dilate(thickness, cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
+        distance = cv2.distanceTransform(1 - visible, cv2.DIST_L2, 5)
+        result = fill.copy()
+        # Reconnect an interrupted strand only where visible hair supports both ends.
+        # Align rows to the overall lean before closing vertical gaps.
+        cols = lock_columns(visible)
+        rows = np.arange(height)[:, None]
+        aligned = np.zeros((height, int(cols.max()) + 1), np.uint8)
+        aligned[rows, cols] = visible
+        kernel = np.ones((2 * (height // 6) + 1, 1), np.uint8)
+        bridge = cv2.morphologyEx(aligned, cv2.MORPH_CLOSE, kernel,
+                                  borderType=cv2.BORDER_CONSTANT, borderValue=0)[rows, cols]
+        result[box] &= enclosed[box] | (bridge > 0) | (distance <= np.clip(local * .6, 1.5, radius * .6))
+        return result
 
     @staticmethod
     def _limit_chin_fill(face, fill, neck):
