@@ -1,5 +1,11 @@
 # 审计执行日志
 
+## 长发遮挡区补色
+
+Linux Xvfb，ISNet CPU，docs/assets/demo_input.png。python -B ../studio-check/production.py lockshade 退出 0，ZIP 校验通过。audit-playback.py lockshade/validation 解码 30 段 1110 帧，两项静止回读相等。对比 fringe，两侧后发补绘 7251 和 7256 像素，边界 RGB MAE 从 38.183、47.131 降至 25.756、31.975。43 PNG 校验、PSD 回读 41 像素层，源发丝和 alpha 不变，静态合成逐像素相同。Core 静止渲染 1562 像素变化，全图通道平均绝对差 0.01694。私有证据 studio-check/strand-eval.py、compare-lock.py、lock-compare.png。pytest drivers/live2d_runtime core live2d_builder scripts tests 返回 0，443 项和 4 子测试通过。
+
+试跑复用历史 contour 名称导致 contour.log 被重定向覆盖，阶段不可变检查拒绝运行。原五份 stage-result.json 存在，历史交付 ZIP 与记录 SHA256 一致。另存 contour-stage-summary.log，原控制台输出未恢复。私有脚本改为拒绝已存在目录。
+
 ## 腰侧发丝归属
 
 Linux Xvfb、ISNet CPU、docs/assets/demo_input.png。python -B ../studio-check/production.py fringe 退出 0，ZIP 校验通过，audit-playback.py fringe/validation 解码 30 段 1110 帧，另两项静止回读相等。早期 outline 仅回收 2 像素，改为检查整个碎片与镜像发束邻接后回收 85 像素。studio-check/fragments.py、check-fringe.py 对比 iris2，裙装主连通域 2095 像素逐点相同，独立碎片 32→3，130→49 像素。43 PNG 校验、PSD 41 像素层回读。合成预览新增 5 个与源图同色的像素。400×600 Core 静止图与 drape 有 785 像素不同，通道差超过 20 的 87 像素局限左腰。head_roll 第 9、14 帧区域 [104,127)×[270,305) 非背景像素 100→4。私有对照 studio-check/fringe-compare.png。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，441 项和 4 子测试通过。

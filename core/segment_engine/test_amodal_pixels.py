@@ -253,3 +253,36 @@ def test_waist_extension_uses_only_shirt_colour():
     assert obj.last_completion_info["correction"]["waist_extension_pixels"] == 60
     assert (result[50:52, 5:35, :3] == (45, 60, 90)).all()
     np.testing.assert_array_equal(result[visible, :3], arr[visible])
+
+
+def test_back_lock_shading_uses_only_visible_strand_and_preserves_alpha():
+    pytest.importorskip("cv2")
+    rgba = np.full((100, 80, 4), 255, np.uint8)
+    visible = np.zeros((100, 80), bool)
+    visible[10:90, 30:42] = True
+    rgba[visible] = (90, 124, 180, 200)
+    rgba[10:90, 40:42, :3] = (12, 20, 42)
+    hidden = np.zeros_like(visible)
+    hidden[10:90, 20:30] = True
+    results = []
+    for colour in (0, 255):
+        rgba[hidden, :3] = colour
+        model = AmodalCompleter()
+        result = np.array(model.complete(Image.fromarray(rgba), visible, hidden,
+                                         part="hair_back", strategy="classical"))
+        assert model.last_completion_info["correction"]["strand_pixels"] == hidden.sum()
+        assert np.array_equal(result[visible], rgba[visible])
+        assert np.all(result[hidden, 3] == 255)
+        assert result[50, 20, 2] < result[50, 28, 2]
+        results.append(result[hidden])
+    assert np.array_equal(*results)
+
+
+def test_flat_and_short_locks_keep_original_fill():
+    flat = np.full((60, 60, 3), 120, np.uint8)
+    mask = np.zeros(flat.shape[:2], bool)
+    mask[:, :10] = True
+    for known in (mask, mask.T):
+        out = flat.copy()
+        assert AmodalCompleter._shade_long_lock(flat, known, ~known, out) == 0
+        assert np.array_equal(flat, out)

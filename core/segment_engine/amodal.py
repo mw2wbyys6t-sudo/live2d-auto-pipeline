@@ -241,6 +241,39 @@ class AmodalCompleter:
             changed += int(active.sum())
         return changed
 
+    @staticmethod
+    def _shade_long_lock(rgb, known, occ, prediction):
+        """Continue nearby strand colours and shade the exposed outer contour."""
+        y, x = np.nonzero(known)
+        if x.size < 256 or np.ptp(y) < 1.6 * (np.ptp(x) + 1):
+            return 0
+        # Bound the distance fields and RGB buffers to this lock.
+        left, top, width, height = cv2.boundingRect((known | occ).astype(np.uint8))
+        box = np.s_[top:top + height, left:left + width]
+        known, occ = known[box], occ[box]
+        prediction = prediction[box]
+        samples = rgb[box][known].astype(np.float32)
+        light = samples @ np.array([.299, .587, .114])
+        dark, high = np.percentile(light, [8, 90])
+        if high - dark < 30:
+            return 0
+        ink = np.median(samples[light <= dark], axis=0)
+        # Labels index only the visible lock, never the foreground occluder.
+        distance, labels = cv2.distanceTransformWithLabels(
+            (~known).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        palette = np.zeros((labels.max() + 1, 3), np.float32)
+        palette[labels[known]] = samples
+        near = cv2.GaussianBlur(palette[labels], (5, 5), 1.1)
+        edge = cv2.distanceTransform(np.pad((known | occ).astype(np.uint8), 1),
+                                     cv2.DIST_L2, 5)[1:-1, 1:-1]
+        # Fade source transfer away from contact to avoid stretching highlights.
+        blend = (.76 * np.exp(-distance[occ] / 5))[:, None]
+        tone = prediction[occ] * (1 - blend) + near[occ] * blend
+        width = np.clip(np.ptp(y) / 180, 1, 4)
+        shade = .90 * np.exp(-(edge[occ] - 1) / width)
+        prediction[occ] = np.clip(tone + (ink - tone) * shade[:, None], 0, 255)
+        return int(occ.sum())
+
     def complete(
         self,
         image: Image.Image,
@@ -390,6 +423,9 @@ class AmodalCompleter:
         if waistband is not None and self.last_method != "lama_onnx":
             correction["waist_extension_pixels"] = self._extend_waist(
                 out_rgb, known, occ, waistband)
+        if part == "hair_back" and HAS_CV2 and self.last_method != "lama_onnx":
+            correction["strand_pixels"] = self._shade_long_lock(
+                arr[..., :3], known, occ, out_rgb)
         out_alpha = np.zeros((h, w), dtype=np.uint8)
         out_alpha[vis] = arr[vis, 3]
         out_alpha[occ] = 255

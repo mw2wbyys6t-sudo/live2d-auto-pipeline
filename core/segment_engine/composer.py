@@ -728,6 +728,8 @@ class LayerComposer:
                         **({"waistband": part_masks["waistband"]}
                            if part == "clothes_top" and "waistband" in part_masks
                            and type(self.amodal) is AmodalCompleter else {}),
+                        **({"part": "hair_back"} if part in ("hair_back", "hair_back_left", "hair_back_right")
+                           and type(self.amodal) is AmodalCompleter else {}),
                         **({"part": "face"} if portrait and part in self.FACE_PARTS else {}),
                     )
                     completed_arr = np.array(completed_layer)
