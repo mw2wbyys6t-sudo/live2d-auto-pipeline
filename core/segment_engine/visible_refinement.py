@@ -492,7 +492,21 @@ def _recover_paired_hair(parts, rgba, report):
     delta = np.abs(rgba[y, x, :3].astype(np.int16) - rgba[y, mirror[x], :3]).max(axis=1)
     if np.median(delta) > 12 or np.percentile(delta, 90) > 40:
         return
+    # Mirrored highlights and outlines can differ sharply. Reclaim only
+    # detached skirt fragments entirely adjacent to the newly recovered lock.
     match[y[delta > 80], x[delta > 80]] = False
+    if "clothes_bottom" in parts and match.any():
+        skirt = parts["clothes_bottom"] & ~match
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(skirt.astype("uint8"))
+        if count > 2:
+            areas = stats[:, cv2.CC_STAT_AREA]
+            small = areas <= min(areas[1:].max() * .02, match.sum() * .005)
+            small[0] = False
+            eligible = _near(match, 1)
+            small[np.unique(labels[skirt & ~eligible])] = False
+            recovered = small[labels]
+            match |= recovered
+            report["hair_outline_pixels"] = int(recovered.sum())
     for key in ("clothes_top", "clothes_bottom"):
         if key in parts:
             parts[key] &= ~match

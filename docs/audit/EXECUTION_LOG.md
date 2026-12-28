@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 腰侧发丝归属
+
+Linux Xvfb、ISNet CPU、docs/assets/demo_input.png。python -B ../studio-check/production.py fringe 退出 0，ZIP 校验通过，audit-playback.py fringe/validation 解码 30 段 1110 帧，另两项静止回读相等。早期 outline 仅回收 2 像素，改为检查整个碎片与镜像发束邻接后回收 85 像素。studio-check/fragments.py、check-fringe.py 对比 iris2，裙装主连通域 2095 像素逐点相同，独立碎片 32→3，130→49 像素。43 PNG 校验、PSD 41 像素层回读。合成预览新增 5 个与源图同色的像素。400×600 Core 静止图与 drape 有 785 像素不同，通道差超过 20 的 87 像素局限左腰。head_roll 第 9、14 帧区域 [104,127)×[270,305) 非背景像素 100→4。私有对照 studio-check/fringe-compare.png。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，441 项和 4 子测试通过。
+
 ## 长发侧倾补偿
 
 Linux Xvfb，复用 demo_input 的 iris2 分层。首次 gravity 方向反了，弃用。python -B ../studio-check/gaze-build.py drape 退出 0。对照 focus，400×600 head_roll 第 9、14、22、27 帧，y∈[182,288) 与背景灰度差大于 20 的轮廓右界从 350 到 310，左界从 49 到 88。静止 PNG 相同，仅四项含侧倾动作的抽样图改变。audit-playback.py iris2/drape-validation 解码 30 段 1110 帧，另两项静态回读相等。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，440 项和 4 子测试通过。私有证据在 studio-check/drape*.log、drape-compare.png 与 iris2/focus-validation/review.md。

@@ -220,3 +220,25 @@ def test_thin_sleeve_extension_does_not_leave_a_floating_shirt_island():
     result, _ = vr.refine(parts, rgba, fg, None, allow_prompts=False)
     assert not result["clothes_top"][78, 25:30].any()
     np.testing.assert_array_equal(np.sum(list(result.values()), axis=0), fg)
+
+
+def test_recover_detached_highlight_only_inside_mirrored_lock():
+    rgba = np.full((100, 100, 4), 100, np.uint8)
+    parts = {k: np.zeros((100, 100), bool)
+             for k in ("hair_front", "hair_back", "clothes_top", "clothes_bottom")}
+    parts["hair_front"][2:12, 30:70] = True
+    parts["hair_back"][12:80, 70:80] = True
+    skirt = parts["clothes_bottom"]
+    skirt[12:80, 20:30] = True
+    skirt[65:90, 30:65] = True
+    rgba[50, 24, :3] = 240
+    rgba[70, 29, :3] = 240
+    skirt[50, 15] = True
+    skirt[55, 19] = True
+    before = np.sum(list(parts.values()), axis=0)
+    report = {}
+    vr._recover_paired_hair(parts, rgba, report)
+    assert report["hair_outline_pixels"] == 2
+    assert parts["hair_back"][50, 24] and parts["hair_back"][55, 19]
+    assert skirt[70, 29] and skirt[50, 15]
+    assert np.array_equal(before, np.sum(list(parts.values()), axis=0))
