@@ -426,10 +426,26 @@ def split_eye_parts(
             continue
 
         threshold = (low + high) / 2.0
-        iris = mask & (luminance <= threshold)
-        sclera = mask & (luminance > threshold)
+        # 动漫彩色虹膜（天蓝/翠绿/浅紫等）亮度高但饱和度远高于眼白：
+        # 按亮度 + 低饱和度识别眼白，避免浅色彩色虹膜被误分到 eyewhite_* 导致眼动时虹膜裂开。
+        eye_rgb = rgb[mask].astype(np.float32)
+        cmax = eye_rgb.max(axis=1)
+        cmin = eye_rgb.min(axis=1)
+        sat_vals = np.where(cmax > 1.0, (cmax - cmin) / np.maximum(cmax, 1.0) * 255.0, 0.0)
+        sat_map = np.zeros(mask.shape, dtype=np.float32)
+        sat_map[mask] = sat_vals
+        sat_thr = max(48.0, float(np.percentile(sat_vals, 35)) + 12.0)
+
+        sclera_cand = mask & (luminance > threshold) & (sat_map <= sat_thr)
+        iris_cand = mask & ~sclera_cand
+        cand_ratio = float(iris_cand.sum()) / max(1, int(mask.sum()))
+        if iris_cand.any() and sclera_cand.any() and 0.12 <= cand_ratio <= 0.85:
+            iris, sclera = iris_cand, sclera_cand
+        else:
+            iris = mask & (luminance <= threshold)
+            sclera = mask & (luminance > threshold)
         iris_ratio = float(iris.sum()) / max(1, int(mask.sum()))
-        if not iris.any() or not sclera.any() or not 0.08 <= iris_ratio <= 0.8:
+        if not iris.any() or not sclera.any() or not 0.08 <= iris_ratio <= 0.85:
             result[name] = mask
             warnings.append(SplitNote(
                 f"{name} 眼白/瞳孔比例异常（{iris_ratio:.0%}），保留整块",

@@ -6,11 +6,13 @@ use crate::{i18n::Lang, theme};
 
 /// Explicit privacy & red-line gates. None of these default to true silently.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct ConsentState {
     pub camera_local_consent: bool,
     pub mic_local_consent: bool,
     pub allow_experimental_moc3: bool,
     pub allow_network_tts: bool,
+    pub voice_cloning_ownership_consent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,13 +154,23 @@ pub fn draw_compliance_content(
                         ),
                     ),
                     (
+                        "Local Neural TTS & Voice Cloning (Kokoro-82M / OpenVoice V2 / sherpa-onnx)",
+                        "Apache-2.0 / MIT · Local",
+                        theme::STATUS_OK,
+                        Color32::from_rgb(24, 52, 46),
+                        lang.pick(
+                            "本地离线神经语音合成（Kokoro-82M v1.1 FP32，Apache-2.0；sherpa-onnx，Apache-2.0）与零样本声音克隆（OpenVoice V2 ONNX，MIT）；所有参考音频与声纹仅存于本机 workspace/voices，不上传云端。",
+                            "Offline neural TTS (Kokoro-82M v1.1 FP32 Apache-2.0, sherpa-onnx Apache-2.0) and zero-shot voice cloning (OpenVoice V2 ONNX MIT); all reference audio & embeddings stay strictly local.",
+                        ),
+                    ),
+                    (
                         "Edge-TTS / Network Providers",
                         "LGPL-3.0 · Online",
                         theme::STATUS_WARN,
                         Color32::from_rgb(56, 42, 24),
                         lang.pick(
-                            "默认优先本地离线方案（Piper / VOICEVOX 等待接入外部运行时）；Edge-TTS 依赖公网且为 LGPL-3.0，须显式授权。",
-                            "Local offline TTS is preferred; Edge-TTS requires internet and is LGPL-3.0 (opt-in).",
+                            "默认优先本地离线神经语音；Edge-TTS 依赖公网且为 LGPL-3.0，须显式授权。",
+                            "Local offline neural TTS is preferred; Edge-TTS requires internet and is LGPL-3.0 (opt-in).",
                         ),
                     ),
                     (
@@ -217,6 +229,18 @@ pub fn draw_compliance_content(
                         lang.pick(
                             "我同意仅在本地开启麦克风音量与口型分析（不录音上传）",
                             "I consent to local-only microphone level & lip-sync analysis",
+                        ),
+                    )
+                    .changed()
+                {
+                    *changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut consent.voice_cloning_ownership_consent,
+                        lang.pick(
+                            "我确认声音克隆所用参考音频为本人声音或已获合法授权（仅本机提取声纹，不上传）",
+                            "I confirm lawful ownership/authorization for voice-cloning reference audio (local only)",
                         ),
                     )
                     .changed()
@@ -337,6 +361,14 @@ mod tests {
         assert!(!c.mic_local_consent);
         assert!(!c.allow_experimental_moc3);
         assert!(!c.allow_network_tts);
+        assert!(!c.voice_cloning_ownership_consent);
+        // Legacy settings JSON without the new voice cloning field must still fail closed.
+        let legacy: ConsentState = serde_json::from_str(
+            r#"{"camera_local_consent":true,"mic_local_consent":false,"allow_experimental_moc3":false,"allow_network_tts":false}"#,
+        )
+        .unwrap();
+        assert!(legacy.camera_local_consent);
+        assert!(!legacy.voice_cloning_ownership_consent);
     }
 
     #[test]

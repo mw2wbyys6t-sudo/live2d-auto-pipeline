@@ -158,3 +158,58 @@ def test_peach_pink_crown_hair_separates_from_face_without_yunet(monkeypatch):
     # Face must stay below the peach crown band
     ys_face = np.nonzero(parts["face"])[0]
     assert int(ys_face.min()) >= 95, f"face merged upward into peach crown (y_min={int(ys_face.min())})"
+
+
+def test_colored_iris_captured_in_eyes_and_saturation_split():
+    """明亮彩色虹膜（翠绿/天蓝）应完整归入 eyes_* 且 split_eye_parts 按饱和度保留在 irides_* 中，绝不渗入 hair_back。"""
+    from PIL import Image
+    from core.segment_engine.part_split import split_eye_parts
+    from core.segment_engine.self_split import SelfSplitSegmenter
+
+    h, w = 360, 240
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    arr[20:105, 45:195] = (251, 209, 195, 255)
+    arr[105:195, 72:168] = (255, 240, 225, 255)
+    # 白色眼白 + 高亮翠绿虹膜（高明度但高饱和度）
+    arr[130:156, 82:112] = (252, 252, 255, 255)
+    arr[130:156, 128:158] = (252, 252, 255, 255)
+    arr[133:153, 89:105] = (80, 215, 130, 255)
+    arr[133:153, 135:151] = (80, 215, 130, 255)
+    arr[195:330, 65:175] = (180, 225, 210, 255)
+
+    parts, _ = SelfSplitSegmenter().segment_detailed(Image.fromarray(arr, "RGBA"))
+    assert "eyes_left" in parts and "eyes_right" in parts
+    hb = parts.get("hair_back", np.zeros((h, w), dtype=bool))
+    assert int(hb[133:153, 89:105].sum()) == 0, "左眼绿虹膜渗入了 hair_back"
+    assert int(hb[133:153, 135:151].sum()) == 0, "右眼绿虹膜渗入了 hair_back"
+
+    split, _ = split_eye_parts(parts, arr[..., :3])
+    assert "irides_left" in split and "eyewhite_left" in split
+    # 翠绿虹膜核心像素应归 irides_left 而非被高明度误划入 eyewhite_left
+    assert int(split["irides_left"][135:151, 91:103].sum()) >= 120
+
+
+def test_protruding_tail_and_uniform_cardigan_sleeves():
+    """纯色宽开衫应沿肩-腋切出外展衣袖到 arms，腰线以下远外侧大型兽尾应归为 tail。"""
+    from core.segment_engine.face_detect import estimate_anchors_from_box
+    from core.segment_engine.self_split import _Comp, _Geometry, _assign_part, _carve_uniform_sleeves
+
+    h, w = 1000, 800
+    fg = np.zeros((h, w), dtype=bool)
+    fg[80:940, 280:520] = True
+    anchors = estimate_anchors_from_box((320, 120, 480, 280))
+    geo = _Geometry(anchors, fg)
+
+    # 1) 远外侧大型白狐尾 -> tail
+    tail_comp = _Comp(label=1, area=18000, bbox=(515, 680, 710, 840), mean_rgb=np.array([210.0, 212.0, 220.0]))
+    _assign_part(tail_comp, geo, fg)
+    assert tail_comp.part == "tail", f"期望归为 tail，实际为 {tail_comp.part}"
+
+    # 2) 纯色宽开衫外展袖管 -> arms
+    ct = np.zeros((h, w), dtype=bool)
+    ct[320:580, 170:630] = True
+    cb = np.zeros((h, w), dtype=bool)
+    cb[580:840, 310:490] = True
+    parts = _carve_uniform_sleeves({"clothes_top": ct, "clothes_bottom": cb}, fg, geo)
+    assert "arms" in parts and int(parts["arms"].sum()) >= 8000
+    assert int(parts["clothes_top"].sum()) < int(ct.sum())

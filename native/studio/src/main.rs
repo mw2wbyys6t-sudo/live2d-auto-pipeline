@@ -34,6 +34,7 @@ mod theme;
 mod tray;
 mod ui_home;
 mod ui_workspace;
+mod voice_presets;
 mod workspace_store;
 
 use std::{
@@ -272,6 +273,7 @@ fn run_audit_25d(manifest: &Path, out_dir: &Path) -> Result<PathBuf, String> {
                 active: true,
                 mouth_open: 0.9,
                 vowel: Some('O'),
+                vowels: None,
             });
         }),
     ];

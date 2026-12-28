@@ -17,6 +17,7 @@ NEW_P0_MODULES = (
     "layer_ir.rs",
     "face_capture.rs",
     "pet_center.rs",
+    "voice_presets.rs",
 )
 
 FORBIDDEN_BINARIES = (".moc3", ".cmo3", ".dll", ".pyd", "live2dcubismcore")
@@ -60,13 +61,14 @@ def main() -> int:
             errors.append(f"production .unwrap() found in new P0 module {path.relative_to(ROOT)}")
 
     # 3. Verify explicit consent checks exist in expected modules
-    required_gates = {
-        "face_capture.rs": "camera_local_consent",
-        "runtime_tools.rs": "mic_local_consent",
-        "rig.rs": "allow_experimental_moc3",
-        "pet_center.rs": "allow_network_tts",
-    }
-    for fname, token in required_gates.items():
+    required_gates = (
+        ("face_capture.rs", "camera_local_consent"),
+        ("runtime_tools.rs", "mic_local_consent"),
+        ("rig.rs", "allow_experimental_moc3"),
+        ("pet_center.rs", "allow_network_tts"),
+        ("pet_center.rs", "voice_cloning_ownership_consent"),
+    )
+    for fname, token in required_gates:
         fpath = SRC / fname
         if not fpath.exists() or token not in fpath.read_text(encoding="utf-8"):
             errors.append(f"missing consent gate {token!r} in {fname}")
@@ -79,7 +81,7 @@ def main() -> int:
 
     print(
         f"RED-LINE CHECK PASSED: {len(list(SRC.glob('*.rs')))} Rust files scanned, "
-        f"0 forbidden binaries/patterns/non-loopback URLs, 4/4 consent gates verified, "
+        f"0 forbidden binaries/patterns/non-loopback URLs, {len(required_gates)}/{len(required_gates)} consent gates verified, "
         f"0 production .unwrap() in {len(NEW_P0_MODULES)} new P0 modules."
     )
     return 0

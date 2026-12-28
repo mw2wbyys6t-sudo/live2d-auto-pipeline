@@ -1,5 +1,115 @@
 # 审计执行日志
 
+## 2026-12-28 · v8 内置 50 种常见离线神经音色库（萝莉/少女/御姐/正太/大叔/播音/英文）与工作台分类检索升级（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求先内置 50 种常见音色（“目前需要先内置50种常见的音色出来，比如说萝莉音等”）。严格遵循真实声学实测原则，**先对本地 `kokoro-multi-lang-v1_1` 全部 103 个真实神经音色（`sid 0..102`）逐一跑出基频 F0（`99.8–313.7 Hz`）与频谱质心（`766–2607 Hz`）建档**（`scratch/kokoro_103_profile.json`），再精准编排 50 种常见音色，保证 **46/46 个中文音色全部采用互不重复的真实独立神经 `speaker_id`**，并保留全部 10 个旧音色 ID 兼容。本轮改动与 v6/v7 一并保持**未提交、未推送**。
+- 主要代码改动（未提交、未推送）：
+  1. **声学音色塑形与角色音效模块（`llm_bridge/tts/voice_fx.py`，新增）**：
+     - 实现零第三方依赖（NumPy + SciPy）的相位声码器时域伸缩 + 多相重采样 [`shift_pitch_and_formant`](llm_bridge/tts/voice_fx.py)（在保持语速不变的前提下同步平移基频与声道共振峰，打造自然不发尖的萝莉/正太/Q版团子/低沉魔王音色）；
+     - 实现 4 种干净角色音效 [`apply_voice_fx`](llm_bridge/tts/voice_fx.py)（`whisper` 轻语气声、`cyber` 赛博 AI、`radio` 复古广播、`ethereal` 空灵混响），全路径有限值与防削波保护。
+  2. **50 种分类内置音色库（`llm_bridge/tts/local_tts.py`、`llm_bridge/tts/voice_studio.py`、`llm_bridge/tts/__init__.py`、`scripts/studio_voice.py`）**：
+     - 7 大创作分组共 **50 种音色**：`loli` 萝莉萌系（8：软萌萝莉/傲娇萝莉/奶声甜萝莉/慵懒猫系萝莉/元气小萝莉/小恶魔萝莉/精灵萌宠/Q版团子）、`girl` 少女偶像（10）、`yujie` 御姐熟女（8）、`boy` 少年正太（6）、`male` 青年大叔（8）、`special` 播音特色（6）、`en` 英文双语（4）；
+     - `scripts/studio_voice.py list-voices` 新增 `--category` 过滤并输出分组统计；克隆流程对基底音色自动关闭预设 FX（`apply_preset_shaping=False`）确保 OpenVoice V2 声纹纯净。
+  3. **Rust 原生工作台 50 音色分类检索面板（`native/studio/src/voice_presets.rs` 新增、`native/studio/src/pet_center.rs`、`native/studio/src/main.rs`、`scripts/check_native_redlines.py`）**：
+     - 新增零 `.unwrap()` 的 `voice_presets.rs`（与 Python 50 音色库 1:1 精确镜像，纳入 `check_native_redlines.py` P0 守卫与 Python/Rust 一致性单测）；
+     - 模式 5「桌宠中心」右侧栏升级为**当前音色摘要条 + 7 分类标签（`全部 50` / `萝莉萌系` / `少女偶像` / `御姐熟女` / `少年正太` / `青年大叔` / `播音特色` / `英文双语` + `★ 已克隆`）+ 实时关键词搜索框 + 带标签/基频与悬停简介的可滚动音色列表**。
+  4. **新增单测**：`llm_bridge/tts/test_voice_clone_and_tts.py`（50 音色完整性与 46/46 唯一中文 speaker、Python↔Rust 1:1 校验、`voice_fx` ±2 半音基频与 4 音效检验、真模型萝莉→御姐→正太→魔王基频阶梯校验）；`native/studio/src/voice_presets.rs`（50 音色唯一性与分类/搜索过滤测试）。
+- 实测命令、退出码与真实声学/界面产物回读（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（36 个 Rust 文件，0 违例，`5/5` 门禁通过，`0` 生产 `.unwrap()` 于 7 个 P0 模块）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`69 passed; 0 failed`**）；Release 编译 `0` warning。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`275 passed`**，含 11/11 语音单测与真模型测试）。
+  - **50/50 全量真实 WAV 合成与逐个回读验证**（`.venv-verify/bin/python scratch/run_50_voices_bench.py`，退出码 **`0`**，总耗时 `86.1s`，报告 `scratch/voice_50_bench/report_50_voices.json`，视觉回读总图 `v8_50_voices_catalog_audit.png`，精选可试听 WAV `v8_loli_soft.wav`、`v8_loli_tsundere.wav`、`v8_yujie_queen.wav`、`v8_boy_shota.wav`、`v8_male_ceo.wav`、`v8_spec_cyber_ai.wav`）：
+    - `50/50` PCM-16 WAV 回读全部有限值、**`0` 削波样本**、**`0` NaN/Inf**；
+    - 实测各分类中位基频呈清晰阶梯分布：`萝莉萌系 (8)` **`326.6 Hz`** (`307.7–358.2 Hz`) > `少女偶像 (10)` **`261.6 Hz`** (`226.4–311.7 Hz`) > `御姐熟女 (8)` **`210.6 Hz`** (`189.0–233.0 Hz`) > `少年正太 (6)` **`166.7 Hz`** (`160.5–186.8 Hz`) > `青年大叔 (8)` **`134.8 Hz`** (`110.6–177.8 Hz`)，`播音特色 (6)` `110.9–262.3 Hz`，`英文双语 (4)` `162.2–240.0 Hz`。
+  - **Xvfb `1280×720` Release GUI 实测**（`.venv-verify/bin/python scratch/run_v8_50voices_gui_audit.py`，退出码 **`0`**，视觉回读 `v8_gui_50_voices_studio.png` 与 `v8_gui_50_voices_loli_tab.png`）：分类标签、搜索框、当前选中 `软萌萝莉 (336Hz)`、可滚动 50 音色列表及 3 个已克隆音色均完整渲染，0 崩溃、0 遮挡 ✅。
+- 证据等级与诚实边界：
+  - **A**（50 种内置离线音色全量 WAV 合成、声学基频分层、零削波回读、Python↔Rust 1:1 镜像与 Xvfb 分类检索界面）：50/50 WAV 真实回读通过、`v8_50_voices_catalog_audit.png` 与 `v8_gui_50_voices_studio.png` 视觉回读通过、`69` Rust + `275` Python 单测全绿。
+  - **B**（主观人耳试听与 Windows 外放调优）：本容器无物理声卡，需用户在 Windows 宿主机实际试听 6 份示范 WAV 及工作台内 50 音色后按个人偏好微调个别音色的默认语速或半音偏移。
+
+## 2026-12-28 · v7 本地离线神经语音合成（Kokoro v1.1）与零样本声音克隆（OpenVoice V2 ONNX）全链路落地（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求制作语音合成与声音克隆能力（“可以实现语音的克隆及自己合成出语音出来”），要求全本地、无外部 API、商业许可洁净、非静音占位、打通 Python 推理与 Rust 原生工作台 `pygmalion-studio` 并驱动 2.5D Live2D 实时口型。本轮改动与 v6 改动一并保持**未提交、未推送**。
+- 模型与运行时许可、来源、哈希与资源实测登记（遵循 `AGENTS.md`；全部模型权重存放于 `.gitignore` 忽略目录 `assets/models/`，零权重入库）：
+  1. **推理运行时**：`sherpa-onnx==2.0.4`（**Apache-2.0**）+ `onnxruntime==1.32.0`（**MIT**）+ `scipy==1.18.1`（BSD-3）+ `numpy==2.5.5`（BSD-3）；**零 PyTorch 依赖**。
+  2. **本地基础神经语音（TTS）**：`kokoro-multi-lang-v1_1`（FP32 ONNX，源自 `hexgrad/Kokoro-82M-v1.1-zh` / `k2-fsa/sherpa-onnx` 发布包 `kokoro-multi-lang-v1_1.tar.bz2`，许可：**Apache-2.0**，允许商用与再分发，无非商用限制；显式排除存在 STFT 0/0 NaN 缺陷的 `kokoro-int8`）：
+     - 本地路径：`assets/models/tts/kokoro-multi-lang-v1_1/`（已核对包内 `LICENSE` 为 Apache-2.0）；
+     - 归档 SHA256（锁定于 `scripts/windows/hashes.json`）：`6875844c082121da6e448dcb1e7f22f579042589e48611907a7d4913e88bed62`；
+     - `model.onnx`：`311 MiB`，SHA256 `99db0bc8fd0c5033d249fe922db16768b71b4a6b26cfd93d206fbf66c76efb5f`；`voices.bin`：`52 MiB`（`103` 个中/英音色，`24,000 Hz`）。
+  3. **零样本声音克隆**：`OpenVoice V2 ONNX`（源自 `Miyauel/openvoice-v2-onnx`，精确转换自 `myshell-ai/OpenVoiceV2@f36e7ed`，许可：**MIT**，已核对本地 `LICENSE` `Copyright (c) 2024 MyShell.ai`，允许商用与再分发；显式拒绝 `k2-fsa/ZipVoice` Emilia 权重因其为 `CC-BY-NC-4.0` 非商用）：
+     - 本地路径：`assets/models/voice_clone/openvoice_v2/`；
+     - `tone_encoder.onnx`：`3.2 MiB`（`3,258,308 B`），SHA256 `48792fdb95ee11599bdf4d3651373a049f2663ee53596027527ffcc6ba3e030f`；
+     - `tone_converter.onnx`：`123 MiB`（`128,054,712 B`），SHA256 `8d03607f8657844f42fed754a2b1488313acf3a33af071ce2413c53f79bf5f6f`（`22,050 Hz`，256 维声纹嵌入）；
+     - 资源实测（CPU `CPUExecutionProvider`）：参考音频声纹提取 `576–605 ms`，6.6s 中文句合成 `6.13 s`（基础）/ `8.46–10.40 s`（含跨性别零样本克隆与相似度复核），无需独显即可离线运行，有 CUDA 时自动优先 `CUDAExecutionProvider`。
+  4. **可选轻量中文回退**：在 `scripts/download_models.py` 与 `scripts/windows/hashes.json` 中一并登记 `--model tts-piper`（`vits-piper-zh_CN-xiao_ya-medium`，**MIT**），所有下载均经 `_download_checked()` 强 SHA256 校验与 `tarfile.extractall(..., filter="data")` 安全解包。
+- 主要代码改动（未提交、未推送）：
+  1. **Python 语音合成、克隆与真音频口型引擎（`llm_bridge/tts/`、`scripts/studio_voice.py`、`drivers/audio/studio.py`）**：
+     - `llm_bridge/tts/lip_sync.py`（新增）：`load_wav_mono`（8/16/24/32-bit PCM & float WAV + 多相重采样，无 ffmpeg 依赖）、`save_wav_pcm16`（原子写出 + NaN/空波形拦截）、`trim_silence`、`estimate_median_f0_hz`、`extract_audio_metrics`、`extract_lip_sync_timeline`（30fps 真实 RMS `mouth_open` + 5 个严格互斥 F1/F2 共振峰频带唯一映射 `A/I/U/E/O`）。
+     - `llm_bridge/tts/voice_clone.py`（新增）：`validate_voice_id`（防路径穿越与 Windows 保留名）、`compute_linear_spectrogram`（对齐 OpenVoice V2 反射填充 384 + 周期 Hann 窗 STFT）、`embedding_cosine_similarity`、`OpenVoiceV2Cloner`（纯 ONNX Runtime 动态张量绑定 + 长音频分段平均声纹）、`VoiceProfileStore`（**fail-closed 合法授权门禁 `consent_confirmed=True`**、原子保存 `profile.json` + `embedding.npy`、`enroll_from_wav`、`blend_profiles`、`delete_profile`）。
+     - `llm_bridge/tts/local_tts.py`（新增）：`LocalNeuralTTSProvider(TTSProvider)`，内置 10 项经基频实测验证的 Kokoro v1.1 中/英音色预设（`zh_female_gentle/clear/bright`、`zh_neutral_alto`、`zh_male_warm/clear/deep`、`en_female_maple/sol/vale`）与 `sid:<0..102>` 直选、`suggest_base_voice_for_f0` 自动匹配基频基底音色。
+     - `llm_bridge/tts/voice_studio.py`（新增）+ `llm_bridge/tts/__init__.py`（更新）：统一门面 `VoiceStudioService`，串联基础合成、零样本音色克隆、双音色融合、删除、声纹余弦相似度复核与 30fps 口型 JSON 导出。
+     - `scripts/studio_voice.py`（新增）：单行 JSON-over-stdout 统一桥接 CLI（`status` / `list-voices` / `clone` / `blend` / `delete` / `synthesize` + 可选 `--play`）。
+     - `drivers/audio/studio.py`（更新）：`tts` 模式改为默认优先本地离线 `LocalNeuralTTSProvider`，未安装时再回退 `EdgeTTSProvider`。
+     - `llm_bridge/tts/test_voice_clone_and_tts.py`（新增）：9 项单测与真模型端到端集成测试（涵盖 WAV 读写重采样、F0 测准、全部 A/I/U/E/O+静音共振峰辨识、ID 安全校验、fail-closed 授权拦截、双音色融合、真模型中英合成与跨性别零样本克隆相似度跃升校验、CLI 子进程测试）。
+  2. **Rust 原生工作台集成与红线门禁（`native/studio/src/`、`scripts/check_native_redlines.py`）**：
+     - `compliance.rs`：新增 `#[serde(default)]` 与 `voice_cloning_ownership_consent: bool`（默认 `false` fail-closed，兼容旧版 `settings.json`），新增 Kokoro/OpenVoice V2/sherpa-onnx 许可卡片与显式声音克隆授权勾选框。
+     - `workspace_store.rs`：`WorkspaceLayout::open` 新增 `voices` 目录并暴露 `voices_dir()`。
+     - `param_mixer.rs` + `main.rs`：`LipSyncInput` 新增连续五元音权重 `vowels: Option<[f32; 5]>`，实现真实音频共振峰平滑驱动 `vowel_a/i/u/e/o` 与 `mouth_open`，兼容原有单音素路径。
+     - `pet_center.rs`：扩展 `TtsEngine::{LocalNeural, VoiceClone, LocalPiper, LocalVoicevox, EdgeTtsOnline}`（`PersistedRoster` 保持 `#[serde(default)]` 兼容旧名单）；升级 `LipSyncPlayer` 支持 30fps 真实音频 `AudioLipSyncTimeline` 帧播放；在模式 5 右侧栏新增可滚动的**本地神经语音合成**与**零样本声音克隆（OpenVoice V2 · MIT）**工作台（非阻塞后台线程调用 `scripts/studio_voice.py`、受 `consent.voice_cloning_ownership_consent` 强门控、支持参考 `.wav` 声纹提取、克隆音色切换/删除、双音色融合、实时声学指标展示与 2.5D 角色同步张嘴）；生产代码 `0` 处 `.unwrap()`。
+     - `scripts/check_native_redlines.py`：升级至 `5/5` 显式隐私/授权门禁校验（纳入 `pet_center.rs` 的 `voice_cloning_ownership_consent`）。
+- 实测命令、退出码与真实声学/界面产物回读（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（35 个 Rust 文件，0 违例，**`5/5` 门禁通过**，`0` 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`68 passed; 0 failed`**）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`273 passed`**，含 9/9 语音合成与克隆测试）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 真模型神经合成 + 跨性别零样本声音克隆 + 双音色融合基准（`.venv-verify/bin/python scratch/run_voice_bench.py`，退出码 **`0`**，报告 `scratch/voice_bench/voice_bench_report.json`，频谱/波形/口型视觉回读图 `v7_voice_clone_acoustic_audit.png`，可播放 WAV 产物 `v7_demo_zh_female.wav`、`v7_demo_zh_male.wav`、`v7_demo_en_female.wav`、`v7_demo_cloned_to_male.wav`、`v7_demo_cloned_blended.wav`）：
+    - 未传 `--consent-confirmed` 克隆请求：被 fail-closed 拦截（退出码 `1`，JSON 错误明示授权要求）✅；
+    - 跨性别克隆（女声基底 `zh_female_gentle` `233.01 Hz` → 深沉男声参考 `ref_male` `139.53 Hz`）：256 维声纹余弦相似度 **`0.5036 → 0.8717`（`+0.3681`）**，中位基频 F0 迁移至 **`140.45 Hz`**（与目标参考仅差 `0.92 Hz`），`6.653s`、`-17.25 dBFS`、`0` 削波、`200` 帧 30fps AEIOU 口型 ✅；
+    - 反向跨性别克隆（男声基底 `zh_male_warm` → 元气女声参考 `ref_female` `266.67 Hz`）：声纹相似度 **`0.3965 → 0.8019`（`+0.4054`）**，F0 迁移至 **`272.22 Hz`**，`6.339s`、`-17.20 dBFS`、`0` 削波 ✅；
+    - 50/50 双音色融合（`demo_ref_male + demo_ref_female`）：F0 **`198.65 Hz`**（精确居中），与融合目标声纹相似度 **`0.7344`**，`6.780s`、`-18.81 dBFS`、`0` 削波 ✅；
+    - `7/7` 份合成与克隆 PCM-16 WAV 回读通过（全部有限值、`0` NaN、`0` 削波样本、`-16.15` 至 `-21.37 dBFS`）。
+  - Xvfb `1280×720` Release GUI 实测（`.venv-verify/bin/python scratch/run_v7_voice_gui_audit.py`，退出码 **`0`**，视觉回读 `v7_gui_voice_clone_studio.png` 与 `v7_gui_voice_clone_scrolled.png`）：
+    - 在模式 5「桌宠中心」点击 `合成语音并驱动口型`，Rust 后台线程成功调用 `scripts/studio_voice.py` 生成真实 WAV（`speech_1798426249545.wav`）与 30fps 口型 JSON（`speech_1798426249545_lipsync.json`），状态栏实时显示 `Kokoro 本地神经语音 完成：7.90s · -26.1dBFS · F0 229Hz`，绿色 `音频共振峰` 徽标点亮，2.5D 角色同步张嘴说话（`Mouth 39%–42%`）同时眼球跟随鼠标，右侧克隆工作台完整列出 3 个已保存克隆音色且未勾选授权时克隆按钮保持禁用，`0` 崩溃、`0` 布局遮挡 ✅。
+- 证据等级与诚实残余缺口：
+  - **A**（本地神经 TTS 合成、OpenVoice V2 零样本声音克隆/融合、fail-closed 授权门禁、30fps 真实音频 AEIOU 共振峰口型与 Rust 工作台端到端集成）：7/7 WAV 回读零削波、双方向跨性别声纹余弦相似度 `+0.368/+0.405` 实测跃升、`v7_voice_clone_acoustic_audit.png` 频谱/口型回读通过、`v7_gui_voice_clone_studio.png` Xvfb 实机按钮触发合成并驱动 2.5D 角色张嘴通过、`68` Rust + `273` Python 单测全绿、`5/5` 门禁通过。
+  - **B**（宿主机物理扬声器外放与真实人声麦克风录音克隆）：当前运行环境为 Linux 无头容器（无声卡/麦克风硬件），`scripts/studio_voice.py --play` 已如实降级提示无扬声器并保留 WAV 文件；Windows 真机 `winsound` 外放听感与真实真人录音样本的零样本克隆主观音质仍需在 Windows 宿主实机听测验收。
+
+## 2026-12-28 · v6 彩色虹膜与闭眼实体化、兽尾/纯色开衫拆分、全身颈/眼白补全与 Rust 2.5D 立体转头深化（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：在 commit `3e0a336` 基础上继续自主推进核心视觉质量突破。首先直接回读 5 角色 v5 Rust 2.5D 实时渲染拼接图（`scratch/v5_live25d_inspect.png`），定位并根治了 4 项单测无法暴露的真实视觉缺陷：
+  1. `demo_catgirl`/`male_jacket`/`gothic_collar`/`fantasy_asym` 眨眼时彩色虹膜仍透出（根因：`self_split.py` 仅按白/墨线抓眼，彩色动漫虹膜被遗留在 `face` 或渗入 `hair_back`、`composer.py` 闭眼图未填内部空洞、`eyewhite_*` 眼白底图补全仅在 `portrait=True` 时运行）；
+  2. `chibi_q` 转头/低头时 `hair_back` 滑出两只绿色“幽灵眼”与下巴颈影黑缝（根因：绿虹膜与下巴暖色阴影被兜底规则归入 `hair_back`，且全身模式未启运动感知型颈部下巴/衣领后伸补全）；
+  3. `chibi_q` 纯色薄荷绿开衫袖管并入 `clothes_top`，`fantasy_asym` 白色狐尾留在 `accessories` 未触发 `Tail` 骨与尾部物理；
+  4. Rust 2.5D 转头（±28°）立体景深偏保守、张嘴以中点拉伸上侵人中。
+- 主要代码改动（未提交、未推送）：
+  1. **完整彩色虹膜/眼白拆分 + 兽尾提升 + 纯色开衫切袖（`core/segment_engine/self_split.py`、`core/segment_engine/part_split.py`）**：
+     - `self_split.py`：将 `"tail"` 注册进 `STANDARD_PARTS`；`_Geometry.in_eye_socket_core` + `_assign_part` 在 `nose`/`hair` 之前直接捕获眼窝核心内彩色动漫虹膜，并增设下颌/颈中轴防渗入 `hair_back` 护栏；`_carve_face_features` 回收 `hair_back` 中孤立眼窝虹膜块、闭合眼轮廓内部空洞并同步从 `hair_back` 扣除；新增 `_carve_uniform_sleeves`（纯色宽开衫沿肩-腋凹口切出双袖）与 `_promote_protruding_tail`（边缘合并后将大型远外侧兽尾提升为独立 `tail` 层、回收孤立下巴颈影至 `neck`）。
+     - `part_split.py`：`split_eye_parts` 升级为**亮度 + 低饱和度**联合拆分（明亮高饱和度天蓝/翠绿/浅紫虹膜完整留在 `irides_*`，避免被亮度阈值切裂进 `eyewhite_*`）。
+  2. **全身运动感知型遮挡补全与实体闭眼（`core/segment_engine/composer.py`）**：
+     - 全身模式启用 `neck` 向上伸入下巴后方（`0.24*fh`）与向下伸入衣领后方（`0.08*fh`）的遮挡补全；
+     - 全身模式放开 `eyewhite_*` 的 `_sclera_base` 眼白底图补全（眼动时虹膜后方不再漏肤色）；
+     - `_synthesize_eyelid` 闭合眼部掩码内部空洞并外扩 1px（裁剪于脸部有效区），补充浅色睫毛兜底，保证闭眼图 100% 实体覆盖整颗眼球。
+  3. **Rust 2.5D 立体转头深化、清晰闭眼与上唇锚定张嘴（`native/studio/src/live_preview.rs`）**：
+     - `deform_vertex_25d` 深化 `C^∞` 高斯颅骨景深（`rz 0.40→0.54`、`yaw 0.65→0.78`、`pitch 0.55→0.66`、`focal 4.2→3.55`），新增 `HeadBase` 3/4 颊轮廓内收与下颌转向微雕（严格保正定 Jacobian），提升前发/侧发视差层级；
+     - 嘴部张开锚定上唇上缘向下展开（不侵占人中）；同步 GPU 与离屏光栅的闭眼/口内渐隐区间（`open<=0.18` 睁眼完全淡出，闭眼睑平滑全不透明）。
+  4. **新增单测**：`core/segment_engine/test_standard_hierarchy.py`（+2：彩色虹膜捕获与饱和度拆分 + 兽尾归类与纯色开衫切袖）。
+- 实测命令、退出码与 5 角色全链路验证（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（35 Rust 文件，0 违例，4/4 门禁）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`65 passed; 0 failed`**）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`264 passed`** in 15.19s）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 5 角色 v6 全链路实测（`.venv-verify/bin/python scratch/run_v6_full_bench.py`，退出码 **`0`**，完整指标 `scratch/audit_25d_v7_eye_3d/v6_metrics.json`，已逐张视觉回读 `v6_live25d_showcase.png`、`v6_seg_head_contact_sheet.png`、`v6_seg_body_audit.png`、`v6_mesh_rig_showcase.png` 并生成 5 角色动图 `v6_5char_live25d.gif`）：
+    - `demo_catgirl`：`46L`，左眼 `(w:915, i:645, lid:1086)`（对比 v5 `lid:501` 翻倍并 100% 实心闭眼），Python `5178v/6845t` (`maxAR=12.28`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3707v/5686t`、`inv_42f=0`、`xpbd_nan=0`、`mae=6.69`、`PSD=5,165 KB` ✅。
+    - `male_jacket`：`39L`，左眼 `(w:274, i:157, lid:399)`，Python `4815v/6652t` (`maxAR=12.50`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3117v/4724t`、`inv_42f=0`、`xpbd_nan=0`、`mae=5.65`、`PSD=4,604 KB` ✅。
+    - `gothic_collar`：`45L`，左眼 `(w:1128, i:773, lid:1411)`（对比 v5 `lid:256` 提升 5.5×，紫虹膜完全闭眼不透色），Python `6602v/9652t` (`maxAR=11.32`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3568v/5392t`、`inv_42f=0`、`xpbd_nan=0`、`mae=7.63`、`PSD=5,355 KB` ✅。
+    - `chibi_q`：`45L`，左眼 `(w:4220, i:2243, lid:4809)`，**`Back Hair` 幽灵绿眼与下巴颈影 100% 清除**，**纯薄荷绿开衫双袖完整切出且双肘分离（`arms=6`）**，Python `7067v/9156t` (`maxAR=12.36`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3796v/5762t`、`inv_42f=0`、`xpbd_nan=0`、`mae=7.57`、`PSD=5,489 KB` ✅。
+    - `fantasy_asym`：`43L`，**`tail=True/True`（独立 `tail` 层 + `Tail` 骨骼 + `TailSwing` 变形器 + `physics3.json` 第 16 组尾物理 + Rust `PartGroup::Tail` XPBD 摇尾全部自动打通）**，左眼 `(w:1354, i:944, lid:1619)`，Python `8268v/11358t` (`maxAR=11.77`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3319v/4914t`、`inv_42f=0`、`xpbd_nan=0`、`mae=10.97`、`PSD=5,231 KB` ✅。
+- 证据等级与诚实残余缺口：
+  - **A**（5 角色 2.5D 立体转头、全量 5/5 实体闭眼、眼白底图补全、颈部下巴后伸补全、兽尾全链路打通、自适应网格/骨骼/变形器/XPBD 稳定零翻转）：210/210 帧零翻转三角、18,000 帧零 XPBD NaN、264 Python + 65 Rust 单测全绿、5/5 PSD 双向回读通过。
+  - **B**（全身与头部分层 v6）：5 类跨画风角色均完成端到端视觉回读，待扩充真实外部画师立绘大批量留出集实测。
+  - **C**（诚实记录的残余缺口）：① `chibi_q` 在极限低头（`turn_dn_c`）时下巴描线下方仍有一条轻微深色领口交界影（来自原画领口深色描线）；② `gothic_collar` 袖口蕾丝碎边落在 `accessories`；③ 导出包（RLE PSD / `physics3.json` / `Exp3` / `Animation` / `.vtube.json`）、Windows 透明穿透桌宠、物理摄像头 30/60fps 实测延迟与本地 TTS 语音出声仍需 Windows 真机宿主验收。
+
 ## 2026-12-27 · v5 全身分层纠偏、自适应网格自动布点与骨骼/变形器/权重修复（分支 `feat/a-grade-core-breakthrough`）
 
 - 触发需求：用户要求重点解决剩余的**全身/头部分层问题**与**网格绑定、自动布点、骨骼枢轴、变形器覆盖与蒙皮权重问题**。本轮改动与前轮商业导出器改动一并保持**未提交、未推送**，零引入参考模型任何像素/贴图/专有资产。

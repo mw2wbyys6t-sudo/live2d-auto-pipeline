@@ -47,14 +47,23 @@ def main():
         if args.mode == "mic":
             microphone()
         elif args.mode == "tts":
-            from llm_bridge.tts.edge_tts import EdgeTTSProvider
-
             if not args.value or not args.value.strip():
                 raise ValueError("请输入要朗读的文本")
             with tempfile.TemporaryDirectory(prefix="pygmalion-voice-") as folder:
-                path = Path(folder) / "speech.mp3"
-                asyncio.run(EdgeTTSProvider().synthesize(args.value, str(path)))
-                play(path)
+                from llm_bridge.tts.local_tts import LocalNeuralTTSProvider
+
+                local_tts = LocalNeuralTTSProvider()
+                if local_tts.is_available():
+                    path = Path(folder) / "speech.wav"
+                    local_tts.synthesize_to_wav(args.value, path)
+                    event(status="已完成本地神经语音合成", backend="local_neural_tts")
+                    play(path)
+                else:
+                    from llm_bridge.tts.edge_tts import EdgeTTSProvider
+
+                    path = Path(folder) / "speech.mp3"
+                    asyncio.run(EdgeTTSProvider().synthesize(args.value, str(path)))
+                    play(path)
         else:
             path = Path(args.value or "").resolve(strict=True)
             if not path.is_file():

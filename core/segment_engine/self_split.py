@@ -226,7 +226,7 @@ class SelfSplitSegmenter:
     STANDARD_PARTS: Sequence[str] = (
         "hair_back", "hair_front", "face", "eyebrows", "eyes_left", "eyes_right",
         "nose", "mouth", "neck", "clothes_top", "clothes_bottom", "arms", "hands",
-        "legs", "legwear", "footwear", "accessories",
+        "legs", "legwear", "footwear", "tail", "accessories",
     )
 
     def __init__(
@@ -304,6 +304,10 @@ class SelfSplitSegmenter:
         # 五官补切：脸是一整块、没有被描线断开时，连通域法拿不到眼/嘴/眉，
         # 这里按锚点区域 + 局部色差把五官从脸里再切出来（见函数说明）。
         parts = _carve_face_features(parts, rgb, geometry, fg_mask)
+        # 纯色无袖笼描线的针织衫/开衫：若外展袖管并入 clothes_top 导致侧臂缺失，沿腋下凹口切出衣袖。
+        parts = _carve_uniform_sleeves(parts, fg_mask, geometry)
+        # 边缘带归属合并后，从 accessories 中把完整的大尺寸远外侧兽尾轮廓提升为独立 tail 层。
+        parts = _promote_protruding_tail(parts, geometry)
         report = self._build_report(
             parts, merged, fg_mask, geometry, fg_source, face_source,
             elapsed=time.time() - t0, fg_note=fg_note, anchor_note=anchor_note,
@@ -980,6 +984,21 @@ class _Geometry:
             return False
         return True
 
+    def in_eye_socket_core(self, comp: _Comp) -> bool:
+        """位于左/右眼窝核心区且未向上延伸至额顶发冠（准确捕获彩色动漫虹膜而不吞长刘海）。"""
+        if not self.near_eye_anchor(comp):
+            return False
+        x0, y0, x1, y1 = comp.bbox
+        cx = 0.5 * (x0 + x1)
+        cy = 0.5 * (y0 + y1)
+        anchor_x = self.eye_x_left if cx < self.mid_x else self.eye_x_right
+        return (
+            abs(cx - anchor_x) <= self.eye_gap * 0.48
+            and abs(cy - self.eye_y) <= max(self.eye_gap * 0.40, self.face_h * 0.19)
+            and y0 >= self.eye_y - max(self.eye_gap * 0.52, self.face_h * 0.25)
+            and y1 <= self.eye_y + max(self.eye_gap * 0.54, self.face_h * 0.26)
+        )
+
     def in_central_mouth_zone(self, comp: _Comp) -> bool:
         """嘴部连通域必须位于嘴部锚点附近中轴带内（防颈部阴影与两侧脸颊误判为嘴）。"""
         if not self.in_mouth_band(comp):
@@ -1088,6 +1107,13 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
             comp.part = "eyes_left" if cx < geo.mid_x else "eyes_right"
             comp.reason = "眼带内墨线（睫毛/瞳孔）"
             return
+        # 动漫彩色虹膜（蓝/绿/紫/琥珀等）既非白眼白也非黑墨线，只要完整落在眼窝核心内
+        # 且未延伸至额顶刘海，必须在 nose / hair 规则之前直接归入 eyes_left/right，
+        # 防止虹膜渗入 hair_back（转头时从脸颊滑出幽灵眼）或误标为 nose。
+        if (not comp.skin and geo.in_eye_band(comp) and geo.in_eye_socket_core(comp)):
+            comp.part = "eyes_left" if cx < geo.mid_x else "eyes_right"
+            comp.reason = "眼窝核心内彩色虹膜/高光"
+            return
         if comp.ink and geo.in_central_mouth_zone(comp) and comp.area < face_area * 0.025:
             comp.part, comp.reason = "mouth", "嘴带内小连通域"
             return
@@ -1163,6 +1189,17 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
         comp.part, comp.reason = "legs", "腰线以下中轴肤色"
         return
 
+    # ---- 非肤色：下巴/上颈中轴阴影绝不归入 hair_back（否则低头/转头时下巴与衣领间出现黑缝）----
+    if (not comp.hair and lat <= geo.face_w * 0.46
+            and comp.bbox[1] >= geo.eye_y + geo.face_h * 0.15
+            and comp.bbox[3] <= geo.chin_y + geo.face_h * 0.35
+            and cy >= geo.mouth_y):
+        if cy <= geo.box[3] + geo.face_h * 0.04:
+            comp.part, comp.reason = "face", "下颌/下巴阴影归脸"
+        else:
+            comp.part, comp.reason = "neck", "下巴下方颈影归颈"
+        return
+
     # ---- 非肤色：头区发饰/兽耳先拦截，绝不能误归进手臂或上衣 ----
     if cy <= geo.chin_y and comp.bbox[3] <= geo.chin_y + geo.face_h * 0.25:
         overlaps_brow = (
@@ -1174,7 +1211,7 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
         comp.reason = "头区非肤色（兽耳/发饰/刘海暗部）"
         return
 
-    # ---- 非肤色：脚部 / 袜 / 衣袖 / 上衣 / 下装 ----
+    # ---- 非肤色：脚部 / 袜 / 衣袖 / 上衣 / 尾巴 / 下装 ----
     band = max(8, int(body_span * 0.08))
     if comp.bbox[1] >= geo.fg_bottom - band and comp.area < body_span ** 2 * 0.025 and lat <= geo.leg_zone_half_w * 1.15:
         comp.part, comp.reason = "footwear", "最底部中轴小连通域（鞋）"
@@ -1199,8 +1236,15 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
             return
         comp.part, comp.reason = "clothes_top", "腰线以上中轴非肤色"
         return
+    outer_reach = max(abs(comp.bbox[0] - geo.mid_x), abs(comp.bbox[2] - geo.mid_x))
+    tail_y_floor = geo.waist_y + (geo.fg_bottom - geo.waist_y) * 0.12
+    if (comp.bbox[1] >= geo.waist_y and cy >= tail_y_floor
+            and comp.area >= body_span ** 2 * 0.010
+            and outer_reach > max(geo.face_w * 1.45, geo.leg_zone_half_w * 1.55)):
+        comp.part, comp.reason = "tail", "腰线以下远外侧大型兽尾轮廓"
+        return
     if lat > max(geo.face_w * 1.15, geo.leg_zone_half_w * 1.35):
-        # 下半身远外侧独立毛绒/大型侧延块（如兽尾/长披风尾）不混入腿或袜。
+        # 下半身远外侧独立毛绒/小型侧延块（如披风角/挂饰）不混入腿或袜。
         comp.part, comp.reason = "accessories", "腰线以下远外侧非肤色"
         return
     comp.part, comp.reason = "clothes_bottom", "腰线以下中轴非肤色"
@@ -1367,6 +1411,43 @@ def _carve_face_features(
         eye_mask = picked if picked is not None else existing
         if picked is not None and existing is not None:
             eye_mask = existing | picked
+        # 回收被发色/非肤色兜底误划进 hair_back 的眼窝孤立虹膜块（仅限完整落在眼窝核心内
+        # 的独立连通域，绝不触碰连向额顶或耳后的真正头发），消除转头时脸颊后的“幽灵眼”。
+        hb = parts.get("hair_back")
+        if hb is not None and hb.any():
+            socket_core = _ellipse(ax, geo.eye_y, gap * 0.42, gap * 0.36, dir_left, dir_right) & socket_band
+            hb_in = hb & socket_core
+            if int(hb_in.sum()) >= 12:
+                n_hb, lbl_hb, st_hb, _ = cv2.connectedComponentsWithStats(hb.astype(np.uint8), connectivity=8)
+                for lbl_i in range(1, n_hb):
+                    bx, by, bbw, bbh, barea = (int(v) for v in st_hb[lbl_i])
+                    if barea < 12 or barea > int(geo.face_w * geo.face_h * 0.08):
+                        continue
+                    if (by >= int(geo.eye_y - gap * 0.45) and by + bbh <= int(geo.eye_y + gap * 0.50)
+                            and bbw <= int(geo.face_w * 0.42) and bbh <= int(geo.face_h * 0.36)):
+                        comp_m = lbl_hb == lbl_i
+                        if int((comp_m & socket_core).sum()) >= int(barea * 0.65):
+                            eye_mask = comp_m if eye_mask is None else (eye_mask | comp_m)
+        # 闭合眼部掩码内部空洞（如被睫毛+眼白包围但未被单阈值全命中的彩色虹膜中心/高光），
+        # 保证整颗眼球完整切出，face 底图下不再残留冻结的彩色虹膜。
+        if eye_mask is not None and int(eye_mask.sum()) >= 20:
+            hair_front_m = parts.get("hair_front")
+            allowed = region & socket_band & fg
+            if hair_front_m is not None:
+                allowed = allowed & ~hair_front_m
+            closed = cv2.morphologyEx(
+                eye_mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)
+            )
+            cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            filled = np.zeros_like(closed)
+            if cnts:
+                cv2.drawContours(filled, cnts, -1, 1, thickness=-1)
+            # 仅填补确实非纯肤色或紧包在眼轮廓内部的像素，防止把眼外大片脸颊皮肤并入眼球
+            interior_add = (filled.astype(bool) & ~eye_mask) & allowed & (
+                evidence | (dist > FACE_FEATURE_DIST * 0.55)
+            )
+            if interior_add.any():
+                eye_mask = eye_mask | interior_add
         if eye_mask is not None:
             carved[name] = eye_mask
             eye_sides[side] = eye_mask
@@ -1512,13 +1593,181 @@ def _carve_face_features(
                 assigned |= kept
             else:
                 out.pop(name)
-    # 切出去的像素必须从宿主部件里扣掉，否则同一像素同时属于脸和眼（重叠率上升）。
-    for name in host_names:
+    # 切出去的像素必须从宿主部件与 hair_back 里扣掉，否则同一像素同时属于脸/后发和眼。
+    for name in (*host_names, "hair_back"):
+        if name not in out:
+            continue
         remaining = out[name] & ~assigned
         if remaining.any():
             out[name] = remaining
         else:
             out.pop(name, None)
+    return out
+
+
+def _carve_uniform_sleeves(
+    parts: Dict[str, np.ndarray],
+    fg: np.ndarray,
+    geo: "_Geometry",
+) -> Dict[str, np.ndarray]:
+    """当纯色开衫/毛衣无袖笼描线时，将外展袖管从过宽的 clothes_top 中沿肩-腋线切入 arms。
+
+    仅在该侧 arms 像素极少（< 上衣面积 8%）且 clothes_top 横向远超躯干自然半宽时触发，
+    对已有袖笼分界的角色零干扰。
+    """
+    ct = parts.get("clothes_top")
+    if ct is None or int(ct.sum()) < 400:
+        return parts
+    ys, xs = np.nonzero(ct)
+    if xs.size == 0:
+        return parts
+    ty0, ty1 = int(ys.min()), int(ys.max())
+    tx0, tx1 = int(xs.min()), int(xs.max())
+    th = max(1, ty1 - ty0 + 1)
+    ct_area = int(ct.sum())
+
+    # 躯干参考半宽：优先由下装/裙腰宽度交叉约束，避免把宽开衫袖管算成躯干
+    torso_hw = min(geo.face_w * 0.56, geo.leg_zone_half_w * 1.02)
+    cb = parts.get("clothes_bottom")
+    if cb is not None and int(cb.sum()) >= 300:
+        _cys, cxs = np.nonzero(cb)
+        if cxs.size:
+            cb_hw = 0.5 * float(np.percentile(cxs, 92) - np.percentile(cxs, 8))
+            if 0.35 * geo.face_w <= cb_hw <= 1.20 * geo.leg_zone_half_w:
+                torso_hw = min(torso_hw, cb_hw * 0.92)
+
+    arms = parts.get("arms")
+    if arms is None:
+        arms = np.zeros_like(ct)
+    else:
+        arms = arms.copy()
+    ct_new = ct.copy()
+    h, w = ct.shape
+    yy, xx = np.ogrid[:h, :w]
+    changed = False
+
+    for side_sign in (-1.0, 1.0):
+        side_mask = (xx < geo.mid_x) if side_sign < 0 else (xx >= geo.mid_x)
+        side_arm_px = int((arms & side_mask).sum())
+        side_reach = (geo.mid_x - tx0) if side_sign < 0 else (tx1 - geo.mid_x)
+        if side_arm_px >= int(ct_area * 0.08):
+            continue
+        if side_reach <= max(torso_hw * 1.38, geo.leg_zone_half_w * 1.10):
+            continue
+        # 在肩点（上缘内缩）→ 腋下凹口（中部外缘）构造平滑解剖袖笼斜线
+        x_shoulder = geo.mid_x + side_sign * (torso_hw * 0.78)
+        x_armpit = geo.mid_x + side_sign * (torso_hw * 1.00)
+        # 在 [0.78, 1.18] * torso_hw 区间扫描 clothes_top 下缘最高点作为真实腋下谷点
+        best_armpit_x = x_armpit
+        best_bot_y = ty1 + 1
+        col_lo = int(round(min(geo.mid_x + side_sign * torso_hw * 0.78, geo.mid_x + side_sign * torso_hw * 1.18)))
+        col_hi = int(round(max(geo.mid_x + side_sign * torso_hw * 0.78, geo.mid_x + side_sign * torso_hw * 1.18)))
+        col_lo = max(0, col_lo)
+        col_hi = min(w - 1, col_hi)
+        for col in range(col_lo, col_hi + 1):
+            col_ys = np.nonzero(ct[ty0:ty1 + 1, col])[0]
+            if col_ys.size >= 8:
+                bot_y = ty0 + int(col_ys.max())
+                if bot_y < best_bot_y:
+                    best_bot_y = bot_y
+                    best_armpit_x = float(col)
+        if best_bot_y < ty1 - int(th * 0.08):
+            x_armpit = best_armpit_x
+        y_armpit = ty0 + 0.55 * th
+        # 逐行计算袖笼分界线（上方略靠内，腋下及以下垂直切出外展袖筒）
+        t_row = np.clip((yy.astype(np.float32) - ty0) / max(1.0, y_armpit - ty0), 0.0, 1.0)
+        seam_x = x_shoulder + (x_armpit - x_shoulder) * t_row
+        outboard = (xx < seam_x) if side_sign < 0 else (xx > seam_x)
+        sleeve = ct_new & outboard & side_mask
+        if int(sleeve.sum()) >= max(300, int(ct_area * 0.04)):
+            ct_new &= ~sleeve
+            arms |= sleeve
+            changed = True
+
+    if not changed:
+        return parts
+    out = dict(parts)
+    if ct_new.any():
+        out["clothes_top"] = ct_new
+    else:
+        out.pop("clothes_top", None)
+    out["arms"] = arms
+    return out
+
+
+def _promote_protruding_tail(
+    parts: Dict[str, np.ndarray],
+    geo: "_Geometry",
+) -> Dict[str, np.ndarray]:
+    """边缘归属合并后的两项几何收尾：
+
+    1. 将 ``accessories`` 中位于腰线以下、远超腿带外侧的大型连通块提升为独立 ``tail`` 层
+       （解决多色阶/描线在连通域阶段将毛绒兽尾拆成多块导致未命中单块面积阈值的问题）；
+    2. 将 ``hair_back`` 中孤立落在下巴正下方颈部中轴（未连向头顶/双马尾）的小块颈影归还 ``neck``，
+       避免低头/转头时后发反相视差把颈影拖出脸颊。
+    """
+    if not HAS_CV2:
+        return parts
+    out = dict(parts)
+    body_span = max(1, geo.fg_bottom - geo.fg_top)
+
+    # 1) 合并后的大型远外侧兽尾 -> tail
+    acc = out.get("accessories")
+    if acc is not None and int(acc.sum()) >= 500:
+        n_c, lbl, stats, _ = cv2.connectedComponentsWithStats(acc.astype(np.uint8), connectivity=8)
+        tail_mask = out.get("tail")
+        tail_mask = tail_mask.copy() if tail_mask is not None else np.zeros_like(acc)
+        acc_new = acc.copy()
+        lower_h = max(1, geo.fg_bottom - geo.waist_y)
+        tail_y_floor = geo.waist_y + lower_h * 0.12
+        min_tail_area = max(3500, int((body_span ** 2) * 0.008))
+        reach_thr = max(geo.face_w * 1.45, geo.leg_zone_half_w * 1.50)
+        promoted = False
+        for idx in range(1, n_c):
+            x, y, bw, bh, area = (int(v) for v in stats[idx])
+            cy = y + 0.5 * bh
+            outer_reach = max(abs(x - geo.mid_x), abs((x + bw - 1) - geo.mid_x))
+            if (area >= min_tail_area and y >= geo.waist_y
+                    and cy >= tail_y_floor and outer_reach > reach_thr):
+                comp = lbl == idx
+                tail_mask |= comp
+                acc_new &= ~comp
+                promoted = True
+        if promoted:
+            out["tail"] = tail_mask
+            if acc_new.any():
+                out["accessories"] = acc_new
+            else:
+                out.pop("accessories", None)
+
+    # 2) 孤立于下巴正下方中轴带的小块后发（实为下颌/颈部暖色阴影）归还 neck
+    hb = out.get("hair_back")
+    if hb is not None and hb.any():
+        n_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(hb.astype(np.uint8), connectivity=8)
+        hb_new = hb.copy()
+        neck_m = out.get("neck")
+        neck_new = neck_m.copy() if neck_m is not None else np.zeros_like(hb)
+        moved_neck = False
+        for idx in range(1, n_h):
+            x, y, bw, bh, area = (int(v) for v in st_h[idx])
+            cx = x + 0.5 * bw
+            cy = y + 0.5 * bh
+            if (area < int(geo.face_w * geo.face_h * 0.08)
+                    and abs(cx - geo.mid_x) <= geo.face_w * 0.44
+                    and y >= int(geo.mouth_y)
+                    and y + bh <= int(geo.chin_y + geo.face_h * 0.35)
+                    and cy >= geo.box[3] - geo.face_h * 0.04):
+                comp = lbl_h == idx
+                hb_new &= ~comp
+                neck_new |= comp
+                moved_neck = True
+        if moved_neck:
+            if hb_new.any():
+                out["hair_back"] = hb_new
+            else:
+                out.pop("hair_back", None)
+            out["neck"] = neck_new
+
     return out
 
 

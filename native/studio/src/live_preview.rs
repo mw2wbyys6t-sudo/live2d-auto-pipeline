@@ -1063,14 +1063,14 @@ impl LivePreview {
             let Some(tex) = &layer.texture else {
                 continue;
             };
-            let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.06;
+            let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.05;
             let show_eyelid = matches!(layer.group, PartGroup::EyelidL | PartGroup::EyelidR) && {
                 let open = if layer.group == PartGroup::EyelidL {
                     self.resolved.eye_l_open
                 } else {
                     self.resolved.eye_r_open
                 };
-                open < 0.48
+                open < 0.54
             };
             let show_cheek = layer.group == PartGroup::Cheek && self.resolved.cheek_blush > 0.05;
             let show_tear = matches!(layer.group, PartGroup::TearL | PartGroup::TearR)
@@ -1080,14 +1080,14 @@ impl LivePreview {
                 continue;
             }
             let alpha = if show_cavity {
-                ((self.resolved.mouth_open * 255.0).clamp(0.0, 255.0)) as u8
+                (((self.resolved.mouth_open - 0.05) / 0.28 * 255.0).clamp(0.0, 255.0)) as u8
             } else if show_eyelid && !layer.visible {
                 let open = if layer.group == PartGroup::EyelidL {
                     self.resolved.eye_l_open
                 } else {
                     self.resolved.eye_r_open
                 };
-                (((0.48 - open) / 0.34 * 255.0).clamp(0.0, 255.0)) as u8
+                (((0.54 - open) / 0.34 * 255.0).clamp(0.0, 255.0)) as u8
             } else if show_cheek && !layer.visible {
                 ((self.resolved.cheek_blush * 220.0).clamp(0.0, 220.0)) as u8
             } else if show_tear && !layer.visible {
@@ -1101,8 +1101,8 @@ impl LivePreview {
                 } else {
                     self.resolved.eye_r_open
                 };
-                // Smoothly fade open eye out as closed eyelid fades in on top
-                let vis_mul = ((open - 0.12) / 0.26).clamp(0.0, 1.0);
+                // Smoothly fade open eye out completely before closed eyelid reaches full opacity
+                let vis_mul = ((open - 0.18) / 0.28).clamp(0.0, 1.0);
                 ((layer.opacity as f32) * vis_mul) as u8
             } else {
                 layer.opacity
@@ -1373,14 +1373,14 @@ impl LivePreview {
         let mut inverted_tris = 0_usize;
 
         for layer in &self.layers {
-            let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.06;
+            let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.05;
             let show_eyelid = matches!(layer.group, PartGroup::EyelidL | PartGroup::EyelidR) && {
                 let open = if layer.group == PartGroup::EyelidL {
                     self.resolved.eye_l_open
                 } else {
                     self.resolved.eye_r_open
                 };
-                open < 0.48
+                open < 0.54
             };
             let show_cheek = layer.group == PartGroup::Cheek && self.resolved.cheek_blush > 0.05;
             let show_tear = matches!(layer.group, PartGroup::TearL | PartGroup::TearR)
@@ -1389,14 +1389,14 @@ impl LivePreview {
                 continue;
             }
             let alpha_mul = if show_cavity {
-                self.resolved.mouth_open.clamp(0.0, 1.0)
+                ((self.resolved.mouth_open - 0.05) / 0.28).clamp(0.0, 1.0)
             } else if show_eyelid && !layer.visible {
                 let open = if layer.group == PartGroup::EyelidL {
                     self.resolved.eye_l_open
                 } else {
                     self.resolved.eye_r_open
                 };
-                ((0.48 - open) / 0.34).clamp(0.0, 1.0)
+                ((0.54 - open) / 0.34).clamp(0.0, 1.0)
             } else if show_cheek && !layer.visible {
                 (self.resolved.cheek_blush * 0.85).clamp(0.0, 1.0)
             } else if show_tear && !layer.visible {
@@ -1410,7 +1410,7 @@ impl LivePreview {
                 } else {
                     self.resolved.eye_r_open
                 };
-                (layer.opacity as f32 / 255.0) * ((open - 0.12) / 0.26).clamp(0.0, 1.0)
+                (layer.opacity as f32 / 255.0) * ((open - 0.18) / 0.28).clamp(0.0, 1.0)
             } else {
                 layer.opacity as f32 / 255.0
             };
@@ -1859,7 +1859,7 @@ pub fn deform_vertex_25d(
             }
             PartGroup::Mouth | PartGroup::MouthCavity => {
                 let mcx = 0.5 * (m.mouth_rect[0] + m.mouth_rect[2]);
-                let mcy = 0.5 * (m.mouth_rect[1] + m.mouth_rect[3]);
+                let m_top = m.mouth_rect[1];
                 let mrx = (0.5 * (m.mouth_rect[2] - m.mouth_rect[0])).max(0.006);
                 let mry = (0.5 * (m.mouth_rect[3] - m.mouth_rect[1])).max(0.004);
                 let mu = ((lx - mcx) / mrx).clamp(-1.4, 1.4);
@@ -1867,21 +1867,34 @@ pub fn deform_vertex_25d(
                 let width_scale = 1.0
                     + p.vowel_i * 0.28
                     + p.vowel_e * 0.16
-                    + p.vowel_a * 0.10
-                    - p.vowel_u * 0.30
-                    - p.vowel_o * 0.22
-                    + p.mouth_form * 0.12;
-                let open_h = p.mouth_open * (1.0 + p.vowel_a * 0.35 + p.vowel_o * 0.40 - p.vowel_i * 0.35);
+                    + p.vowel_a * 0.12
+                    - p.vowel_u * 0.26
+                    - p.vowel_o * 0.18
+                    + p.mouth_form * 0.14;
+                let open_h = p.mouth_open * (1.0 + p.vowel_a * 0.35 + p.vowel_o * 0.42 - p.vowel_i * 0.32);
 
-                lx = mcx + (lx - mcx) * width_scale.clamp(0.62, 1.38);
+                lx = mcx + (lx - mcx) * width_scale.clamp(0.66, 1.38);
                 let corner_curve = -p.mouth_form * mry * 0.85 * (mu * mu).min(1.4);
-                ly = mcy + (ly - mcy) * (1.0 + open_h * 1.15) + open_h * mry * 0.32 + corner_curve;
+                // Anchor vertical opening at upper lip edge so opening expands downward toward chin, never up into nose
+                ly = m_top + (ly - m_top) * (1.0 + open_h * 0.92) + corner_curve;
             }
             PartGroup::HeadBase => {
                 let cheek_zone = (1.0 - (v_face - 0.35).abs() * 1.4).clamp(0.0, 1.0);
                 lx += u_face.signum() * p.cheek_puff * fw.min(0.24) * 0.04 * cheek_zone;
                 let jaw_zone = v_face.clamp(0.0, 1.0);
                 lx += p.jaw_shift * fw.min(0.24) * 0.035 * jaw_zone;
+                // Artist-grade 3/4 cheek contour tuck & jawline turn sculpt (C^inf smooth, Jacobian > 0.85 everywhere)
+                let turn_n = (p.angle_x / 30.0).clamp(-1.0, 1.0);
+                if turn_n.abs() > 1e-4 {
+                    let eff = fw.min(0.24);
+                    // Far-side outer cheek gently contours inward while chin point leads slightly into the turn
+                    let cheek_env = (-((v_face - 0.30) * 1.35).powi(2)).exp();
+                    let rim_pull = (1.0 - (-u_face * u_face * 0.9).exp()) * cheek_env;
+                    let far_weight = 0.5 * (1.0 - (u_face * turn_n * 1.8).tanh());
+                    lx -= u_face.signum() * turn_n.abs() * far_weight * rim_pull * eff * 0.048;
+                    let chin_env = (-(u_face * 1.25).powi(2)).exp() * jaw_zone;
+                    lx += turn_n * chin_env * eff * 0.042;
+                }
             }
             _ => {}
         }
@@ -1896,7 +1909,7 @@ pub fn deform_vertex_25d(
         let v_e = rdy / (eff_h * 0.68);
         // Smooth C^inf Gaussian dome: bounded derivative guarantees zero back-face mesh folding at ±30°!
         let dome = (-0.38 * (u_e * u_e + v_e * v_e)).exp();
-        let rz = eff_w.min(eff_h * 1.15) * 0.40;
+        let rz = eff_w.min(eff_h * 1.15) * 0.54;
 
         // Smoothly taper 3D rigid depth near chin/lower draped hair so head NEVER detaches from neck/collar!
         let chin_y = m.center_y + fh * 0.42;
@@ -1904,31 +1917,31 @@ pub fn deform_vertex_25d(
 
         // Per-part anatomical 3D depth Z (positive = closer to camera, negative = behind skull)
         let z_rest = match group {
-            PartGroup::Nose => rz * 1.25,
+            PartGroup::Nose => rz * 1.32,
             PartGroup::HairFront => {
                 let bang_front = (1.0 - (v_face + 0.30).abs() * 0.45).clamp(0.25, 1.0);
-                rz * (0.18 + 0.62 * dome * bang_front) * (0.25 + 0.75 * crown_weight)
+                rz * (0.24 + 0.68 * dome * bang_front) * (0.25 + 0.75 * crown_weight)
             }
-            PartGroup::HairSideL | PartGroup::HairSideR => rz * (0.10 + 0.36 * dome) * (0.20 + 0.80 * crown_weight),
-            PartGroup::BrowL | PartGroup::BrowR => rz * (0.82 + 0.24 * dome),
+            PartGroup::HairSideL | PartGroup::HairSideR => rz * (0.16 + 0.42 * dome) * (0.20 + 0.80 * crown_weight),
+            PartGroup::BrowL | PartGroup::BrowR => rz * (0.86 + 0.24 * dome),
             PartGroup::EyeWhiteL | PartGroup::EyeWhiteR | PartGroup::EyelidL | PartGroup::EyelidR | PartGroup::TearL | PartGroup::TearR => {
-                rz * (0.76 + 0.24 * dome)
+                rz * (0.80 + 0.24 * dome)
             }
-            PartGroup::IrisL | PartGroup::IrisR => rz * (0.80 + 0.24 * dome),
-            PartGroup::Mouth | PartGroup::MouthCavity => rz * (0.84 + 0.22 * dome),
-            PartGroup::HeadBase | PartGroup::Cheek => rz * (0.12 + 0.56 * dome) * (0.30 + 0.70 * crown_weight),
-            PartGroup::EarL | PartGroup::EarR => -rz * 0.26,
-            PartGroup::Accessory => rz * (0.45 + 0.30 * dome) * crown_weight,
+            PartGroup::IrisL | PartGroup::IrisR => rz * (0.84 + 0.24 * dome),
+            PartGroup::Mouth | PartGroup::MouthCavity => rz * (0.88 + 0.22 * dome),
+            PartGroup::HeadBase | PartGroup::Cheek => rz * (0.14 + 0.60 * dome) * (0.30 + 0.70 * crown_weight),
+            PartGroup::EarL | PartGroup::EarR => -rz * 0.30,
+            PartGroup::Accessory => rz * (0.48 + 0.30 * dome) * crown_weight,
             PartGroup::HairBack => {
                 // Upper skull back hair counter-parallaxes cleanly; lower shoulder hair stays anchored for XPBD sway!
-                -rz * 0.34 * crown_weight
+                -rz * 0.36 * crown_weight
             }
             _ => 0.0,
         };
 
         // True 3D pitch (X-axis) then yaw (Y-axis) rotation around 3D head center
-        let yaw = (p.angle_x * 0.65).to_radians();
-        let pitch = (p.angle_y * 0.55).to_radians();
+        let yaw = (p.angle_x * 0.78).to_radians();
+        let pitch = (p.angle_y * 0.66).to_radians();
         let (sy, cy) = yaw.sin_cos();
         let (sp, cp) = pitch.sin_cos();
 
@@ -1946,7 +1959,7 @@ pub fn deform_vertex_25d(
         // Rest-normalized perspective projection:
         // Neutral pose (yaw=0, pitch=0): z2 == z_rest => persp_rel == 1.0 (exact identity!).
         // During turn: near eye enlarges subtly, far eye foreshortens authentically!
-        let focal = (eff_w * 4.2) / (1.0 + p.perspective_boost * 0.35).clamp(0.55, 1.6);
+        let focal = (eff_w * 3.55) / (1.0 + p.perspective_boost * 0.35).clamp(0.55, 1.6);
         let denom_rest = (focal - z_rest).max(focal * 0.55);
         let denom_now = (focal - z2).max(focal * 0.55);
         let persp_rel = denom_rest / denom_now;
@@ -1958,7 +1971,7 @@ pub fn deform_vertex_25d(
         if matches!(group, PartGroup::EarL | PartGroup::EarR) {
             let is_far_ear = (group == PartGroup::EarL && ax > 0.0) || (group == PartGroup::EarR && ax < 0.0);
             if is_far_ear {
-                ox -= ax * eff_w * 0.04;
+                ox -= ax * eff_w * 0.05;
             }
         }
 

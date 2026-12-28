@@ -111,7 +111,7 @@ impl WorkspaceLayout {
     }
 
     pub fn open(root: PathBuf) -> io::Result<Self> {
-        for sub in ["projects", "models", "pets", "cache"] {
+        for sub in ["projects", "models", "pets", "voices", "cache"] {
             fs::create_dir_all(root.join(sub))?;
         }
         Ok(Self { root })
@@ -132,6 +132,11 @@ impl WorkspaceLayout {
     pub fn pet_dir(&self, id: &str) -> Result<PathBuf, String> {
         let safe = validate_id(id)?;
         Ok(self.root.join("pets").join(safe))
+    }
+
+    #[allow(dead_code)]
+    pub fn voices_dir(&self) -> PathBuf {
+        self.root.join("voices")
     }
 }
 
@@ -176,6 +181,7 @@ mod tests {
         assert!(ws.root.join("projects").is_dir());
         assert!(ws.root.join("models").is_dir());
         assert!(ws.root.join("pets").is_dir());
+        assert!(ws.voices_dir().is_dir());
         assert!(ws.model_dir("m1").unwrap().ends_with("models/m1"));
         assert!(ws.pet_dir("p1").unwrap().ends_with("pets/p1"));
 

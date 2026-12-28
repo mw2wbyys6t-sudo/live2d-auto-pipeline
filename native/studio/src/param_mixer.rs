@@ -235,6 +235,7 @@ pub struct LipSyncInput {
     pub active: bool,
     pub mouth_open: f32,
     pub vowel: Option<char>,
+    pub vowels: Option<[f32; 5]>,
 }
 
 /// Multi-source layered parameter mixer.
@@ -387,16 +388,24 @@ impl ParamMixer {
             }
         }
 
-        // 5. LipSync (takes max with mouth_open and activates vowel shape without overwriting head/eyes)
+        // 5. LipSync (takes max with mouth_open and activates continuous AEIOU or discrete vowel)
         if self.lip_sync.active {
             out.mouth_open = out.mouth_open.max(self.lip_sync.mouth_open.clamp(0.0, 1.0));
-            match self.lip_sync.vowel {
-                Some('A') => out.vowel_a = 1.0,
-                Some('I') => out.vowel_i = 1.0,
-                Some('U') => out.vowel_u = 1.0,
-                Some('E') => out.vowel_e = 1.0,
-                Some('O') => out.vowel_o = 1.0,
-                _ => {}
+            if let Some([a, i, u, e, o]) = self.lip_sync.vowels {
+                out.vowel_a = out.vowel_a.max(a.clamp(0.0, 1.0));
+                out.vowel_i = out.vowel_i.max(i.clamp(0.0, 1.0));
+                out.vowel_u = out.vowel_u.max(u.clamp(0.0, 1.0));
+                out.vowel_e = out.vowel_e.max(e.clamp(0.0, 1.0));
+                out.vowel_o = out.vowel_o.max(o.clamp(0.0, 1.0));
+            } else {
+                match self.lip_sync.vowel {
+                    Some('A') => out.vowel_a = 1.0,
+                    Some('I') => out.vowel_i = 1.0,
+                    Some('U') => out.vowel_u = 1.0,
+                    Some('E') => out.vowel_e = 1.0,
+                    Some('O') => out.vowel_o = 1.0,
+                    _ => {}
+                }
             }
         }
 
@@ -457,6 +466,7 @@ mod tests {
             active: true,
             mouth_open: 0.72,
             vowel: Some('O'),
+            vowels: None,
         });
         let gaze = crate::gaze::GazeValues {
             eye_x: 0.6,
@@ -475,6 +485,23 @@ mod tests {
         assert!(resolved.mouth_open >= 0.70 && resolved.vowel_o > 0.9, "lipsync should drive mouth");
         assert!(resolved.mouth_form > 0.5, "smile expression should stay active");
         assert!(resolved.eye_l_open < 0.25, "natural blink should still fire while gazing/talking");
+    }
+
+    #[test]
+    fn continuous_audio_lip_sync_drives_multi_vowel_weights() {
+        let mut mixer = ParamMixer::default();
+        mixer.idle_breath_blink = false;
+        mixer.set_lip_sync(LipSyncInput {
+            active: true,
+            mouth_open: 0.65,
+            vowel: Some('A'),
+            vowels: Some([0.52, 0.13, 0.0, 0.0, 0.0]),
+        });
+        let out = mixer.resolve(&RigParams::default(), None, 0.2, false);
+        assert!((out.mouth_open - 0.65).abs() < 1e-4);
+        assert!((out.vowel_a - 0.52).abs() < 1e-4);
+        assert!((out.vowel_i - 0.13).abs() < 1e-4);
+        assert_eq!(out.vowel_o, 0.0);
     }
 
     #[test]
