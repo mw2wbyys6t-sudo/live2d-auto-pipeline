@@ -1323,7 +1323,13 @@ def _mouth_cavity_deform(points, rect, mesh_rect, values, options):
         aligned = []
         for x, y in opened:
             side = min(1., abs(x - cx) / half)
-            lift = (.13 + .16 * side ** 2) * (y - top) if rise else 0.
+            # Lift the corners more than the centre as the jaw opens.
+            # Keep small openings wide enough for the teeth and tongue.
+            lift = 0.
+            if rise:
+                curve = .13 + .16 * side ** 2
+                curve += openness * (.11 + .15 * side ** 4)
+                lift = curve * (y - top)
             aligned.append((lip_cx + (x - cx) * width, y - rise - lift))
         return _mouth_deform(aligned, rect, lip,
                              {**values, "open": 0.0}, options)

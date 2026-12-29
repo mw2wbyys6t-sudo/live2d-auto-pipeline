@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 细闭口线的张嘴轮廓
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/rig-only-face.py 复用 fringe02 图层，smile01 微笑偏尖，smile02 采用四次项。production.py smile03 全量运行退出 0。face-study.py 九格与 smile02 一致，见 smile03-face.png 和 smile03-compare.png。smile-sweep.py fringe02 smile03 每版 680×1020，表情和宽度各三档，开度 0 至 1 步长 .05，共 189 帧，九个闭口帧逐像素一致。中性最大开度网格边缘/中央高度 12.07/14.79 → 7.65/12.92。局部 R-G>60 且 alpha>128 计数相邻帧最大回落 3 → 4，不能据此确认连续语音平滑性。见 smile-sweep.log。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，502 项和 4 子测试通过，见 smile03-tests.log。smile-audit.py smile03 校验 43 PNG、PSD 41 像素层，静态合成和原生静止帧一致。audit-playback.py smile03/validation 及 unzip -tq smile03/delivery/Character-candidate.zip 退出 0，30 段 1110 帧和两次静态回读通过自动检查。32 项待复核，真人及桌宠未运行。
+
 ## 下颌描边的像素归属
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/production.py fringe02 和 pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，493 项和 4 子测试通过，见 fringe02.log、fringe02-tests.log。fringe01 因依赖可选 jaw 信息未生效。fringe-check.py neck07 fringe02 核对原颈层 x=288..311 每列首像素与下方三行处 RGB 平均绝对差 19.125 → 1.5。21 像素随脸层移动，脸和颈的 4598、501 个来源像素 RGB 与输入一致，静态合成相同。fringe-audit.py fringe02 校验 43 PNG、PSD 41 像素层，原生静止帧变化 68 像素，最大通道差 89。jaw-sweep.py 和 jaw-small.py 沿用上节扫描范围，680×1020 和 400×600 各 183 帧固定区 alpha<128 累计 2 → 0 和 0 → 0。jaw-grid.py 25 姿势 1 → 0。见 fringe02-sweep.log、fringe02-small.log、fringe-compare.png。audit-playback.py fringe02/validation 与 unzip -tq fringe02/delivery/Character-candidate.zip 退出 0，30 段 1110 帧及两次静态回读通过自动检查。32 项待复核，真人与桌宠未运行。

@@ -55,3 +55,21 @@ def test_thin_lip_cavity_joins_ink_and_rounds_lower_corners():
         assert top[1] < left[1] == right[1] < bottom[1] < 18
         heights.append(bottom[1])
     assert heights[0] < heights[1] < heights[2]
+
+
+@pytest.mark.parametrize("form", [-1, 0, 1])
+@pytest.mark.parametrize("size", [-1, 0, 1])
+def test_thin_lip_opening_keeps_round_floor_and_tapers_near_corners(form, size):
+    box = (0, 3, 20, 18)
+    options = dict(lip_rect=(2, 0, 18, 5), rest_opacity=0, thin_lip=True)
+    points = [(x, y) for y in (3, 18) for x in range(0, 21, 5)]
+    previous = [0.] * 5
+    for value in (.08, .3, .6, 1.):
+        grid = _mouth_cavity_deform(
+            points, box, box, dict(open=value, form=form, size=size), options)
+        heights = [b[1] - a[1] for a, b in zip(grid[:5], grid[5:])]
+        assert all(h > p for h, p in zip(heights, previous))
+        assert heights == pytest.approx(heights[::-1])
+        assert heights[1] > .9 * heights[2]
+        previous = heights
+    assert .5 < heights[0] / heights[2] < .7
