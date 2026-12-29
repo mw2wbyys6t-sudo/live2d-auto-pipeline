@@ -13,6 +13,13 @@ def write(root, relative, data=b"ok"):
     return path
 
 
+def test_checked_in_sam2_resources_match_release_policy():
+    root = Path(__file__).resolve().parents[1] / "models" / "sam2"
+    for name in ("config.json", "preprocessor_config.json", "processor_config.json",
+                 "LICENSE-SAM2.txt", "provenance.json"):
+        assert digest(root / name) == release_policy.SAM2_RESOURCE_HASHES[name]
+
+
 def test_only_explicit_approved_models_are_allowed(tmp_path):
     good = write(tmp_path, "models/parser.onnx")
     expected = {"parser.onnx": digest(good)}

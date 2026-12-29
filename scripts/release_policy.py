@@ -24,7 +24,7 @@ SAM2_RESOURCE_HASHES = {
     "preprocessor_config.json": "240c886b428d36b63bbb51b0c17ad4d2668d83ba851a04f09880a2b93f0b7349",
     "processor_config.json": "17756f63e17f4e6a8af56dc28dabbddfa23401384b5b2e56367dc1c468db57a5",
     "LICENSE-SAM2.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
-    "provenance.json": "c580e8c7f4ac5ca4a9642b361d5fa5387ef3ec24082255d58e92af1a5c9556f7",
+    "provenance.json": "d26f6b4dc56c97ad46b2c7b9fc76f69edef61776ddb787183047db07cd174f48",
 }
 MODEL_HASHES.update({"sam2/" + name: sha for name, sha in SAM2_RESOURCE_HASHES.items()})
 ANIME_HEAD_RESOURCE_HASHES = {
