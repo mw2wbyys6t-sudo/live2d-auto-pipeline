@@ -3232,6 +3232,8 @@ def build_rig_spec(
 def _fade_closed_eyes(meshes, params):
     """Keep the warp invertible but hide its compressed contents over a closed lid."""
     lids = {m.mesh_id for m in meshes if m.opacity > 0}
+    apertures = {m.mesh_id: m for m in meshes
+                 if m.mesh_id.startswith(("eyewhite_", "eye_white_")) and m.vertices}
     result = []
     for mesh in meshes:
         side = {"EyeBlink_L": "left", "EyeBlink_R": "right"}.get(mesh.deformer_id)
@@ -3248,10 +3250,21 @@ def _fade_closed_eyes(meshes, params):
             continue
         base = mesh.keyform_shapes or [KeyformShape(0, mesh.vertices)]
         shapes = []
+        # The sclera clips the iris. Partially cancel the parent blink
+        # compression around one shared pivot for pupil, iris and glints.
+        aperture = apertures.get(mesh.masks[0]) if len(mesh.masks) == 1 else None
+        pivot = None
+        if (aperture and aperture.deformer_id == mesh.deformer_id
+                and tuple(axis for axis, _ in axes) == EYE_TRACK_AXES):
+            ys = [y for _, y in aperture.vertices]
+            pivot = min(ys) + .62 * (max(ys) - min(ys))
         for opening in (0., .12, 1.):
             for shape in base:
                 opacity = mesh.opacity if shape.opacity is None else shape.opacity
-                shapes.append(replace(shape, key_value=float(len(shapes)),
+                vertices = shape.vertices
+                if pivot is not None and opening == .12:
+                    vertices = [(x, pivot + 1.85 * (y - pivot)) for x, y in vertices]
+                shapes.append(replace(shape, key_value=float(len(shapes)), vertices=vertices,
                                       opacity=opacity if opening else 0.))
         result.append(replace(mesh, keyform_axes=axes + ((pid, (0., .12, 1.)),),
                               keyform_shapes=shapes))

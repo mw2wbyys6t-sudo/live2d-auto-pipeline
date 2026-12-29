@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 半眨眼虹膜形状
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/reference-blink.py 离屏观察参考模型 400×700 双眼开度 0 至 1 的五档画面，仅定性对照。rig-only-face.py iris01 和 production.py iris02 的 blink-current.py 六档图像一致，后者全流程退出 0。iris-sweep.py 测 smile03 与 iris02 各 90 帧，680×1020，横转 ±30° 和 0°，六档开度，中心和四个对角视线。开度 0、1 逐像素一致，闭眼视线响应为零。正面开度 .5 视线变化超过 8 的像素 362 → 400，眼部横带 [130,195) 外未检测到响应，不能排除眼角局部瑕疵。见 iris-sweep.log、iris-pair.png 和 iris-yaw.png。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，503 项及 4 子测试通过，见 iris02-tests.log。iris-audit.py iris02 校验 43 PNG、PSD 41 像素层，静态合成与原生静止帧一致。audit-playback.py iris02/validation 和 unzip -tq iris02/delivery/Character-candidate.zip 退出 0，30 段 1110 帧和两次静态回读自动检查通过，32 项待复核，真人和桌宠未运行。
+
 ## 细闭口线的张嘴轮廓
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/rig-only-face.py 复用 fringe02 图层，smile01 微笑偏尖，smile02 采用四次项。production.py smile03 全量运行退出 0。face-study.py 九格与 smile02 一致，见 smile03-face.png 和 smile03-compare.png。smile-sweep.py fringe02 smile03 每版 680×1020，表情和宽度各三档，开度 0 至 1 步长 .05，共 189 帧，九个闭口帧逐像素一致。中性最大开度网格边缘/中央高度 12.07/14.79 → 7.65/12.92。局部 R-G>60 且 alpha>128 计数相邻帧最大回落 3 → 4，不能据此确认连续语音平滑性。见 smile-sweep.log。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，502 项和 4 子测试通过，见 smile03-tests.log。smile-audit.py smile03 校验 43 PNG、PSD 41 像素层，静态合成和原生静止帧一致。audit-playback.py smile03/validation 及 unzip -tq smile03/delivery/Character-candidate.zip 退出 0，30 段 1110 帧和两次静态回读通过自动检查。32 项待复核，真人及桌宠未运行。

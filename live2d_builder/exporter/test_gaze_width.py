@@ -52,3 +52,28 @@ def test_closed_eye_fades_only_with_matching_lid_and_preserves_gaze():
     assert b.keyform_axes == axes + ((pid, (0, .12, 1)),)
     assert [s.opacity for s in b.keyform_shapes] == [0] * 4 + [.8] * 8
     assert [s.vertices for s in b.keyform_shapes] == [s.vertices for s in shapes] * 3
+
+
+def test_clipped_gaze_shares_aperture_pivot_during_blink():
+    from dataclasses import replace
+    from live2d_builder.exporter.moc3_model import KeyformShape, MeshSpec, ParameterSpec
+    from live2d_builder.exporter.moc3_pipeline import _fade_closed_eyes
+
+    pid = "ParamEyeROpen"
+    params = {pid: ParameterSpec(pid, 0, 1, 1)}
+    white = MeshSpec("eyewhite_right", [(0, 10), (8, 20)], [], [], deformer_id="EyeBlink_R")
+    lid = replace(white, mesh_id="eyelid_right", deformer_id="HeadRig")
+    axes = (("ParamEyeBallX", (-1, 1)), ("ParamEyeBallY", (-1, 1)))
+    shapes = [KeyformShape(i, [(i, 14), (i, 16.2)]) for i in range(4)]
+    iris = replace(white, mesh_id="irides_right", masks=(white.mesh_id,),
+                   keyform_axes=axes, keyform_shapes=shapes)
+    glint = replace(iris, mesh_id="eye_highlight_R", vertices=[(1, 14)])
+    other = replace(iris, mesh_id="eye_pupil_R", masks=("hair_front",))
+    _, _, a, b, c = _fade_closed_eyes([white, lid, iris, glint, other], params)
+    assert a.keyform_shapes == b.keyform_shapes
+    for i, shape in enumerate(shapes):
+        mid = a.keyform_shapes[i+4].vertices
+        assert mid[0][0] == i and mid[0][1] < 14
+        assert mid[1] == (i, 16.2)
+        assert a.keyform_shapes[i+8].vertices == shape.vertices
+        assert c.keyform_shapes[i+4].vertices == shape.vertices
