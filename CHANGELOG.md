@@ -17,7 +17,7 @@
 > | 项 | 值 |
 > | --- | --- |
 > | 标签 | `v0.10.13` |
-> | 安装包 | `Pygmalion.Studio_0.10.13_x64-setup.exe`（由 tag 构建产出，大小与 SHA-256 见 Release 附件与 `SHA256SUMS.txt`） |
+> | 安装包 | `Pygmalion-Studio-0.10.13-x64.exe`（由 tag 构建产出，大小与 SHA-256 见 Release 附件与 `SHA256SUMS.txt`） |
 > | 下载 | https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases/tag/v0.10.13 |
 > | 发布说明 | `docs/release-notes/current.md`（由 `.github/workflows/tauri-build.yml` 的 `body_path` 固定读取） |
 >

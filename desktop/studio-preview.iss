@@ -9,8 +9,6 @@
 #endif
 [Setup]
 CloseApplications=no
-DiskSpanning=yes
-DiskSliceSize=2000000000
 AppName=Pygmalion Studio
 AppVersion=0.10.13
 AppId=PygmalionStudioLocalPreview

@@ -41,7 +41,7 @@
 
 ## 快速开始
 
-1. 打开 [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases)，下载 `Pygmalion.Studio_0.10.13_x64-setup.exe`
+1. 打开 [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases)，下载 `Pygmalion-Studio-0.10.13-x64.exe`
 2. 安装后从开始菜单启动
 3. 输入一句角色描述，依次完成 **生成 → 分层 → 预览 → 导出**
 
@@ -316,7 +316,7 @@ Started from scratch in September 2026. The custom moc3 exporter and the desktop
 
 ## Quick Start
 
-1. Open [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases) and download `Pygmalion.Studio_0.10.13_x64-setup.exe`
+1. Open [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases) and download `Pygmalion-Studio-0.10.13-x64.exe`
 2. Install, then launch from the Start menu
 3. Type one character description and go through **Generate → Layer → Preview → Export**
 
@@ -633,7 +633,7 @@ carriers and distribution obligations are documented in
 
 ## クイックスタート
 
-1. [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases) を開き `Pygmalion.Studio_0.10.13_x64-setup.exe` をダウンロード
+1. [Releases](https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases) を開き `Pygmalion-Studio-0.10.13-x64.exe` をダウンロード
 2. インストール後、スタートメニューから起動
 3. キャラクターの説明を入力し、**生成 → レイヤー → プレビュー → 書き出し** の順に進める
 

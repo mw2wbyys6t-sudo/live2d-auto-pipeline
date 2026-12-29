@@ -176,7 +176,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-studio-installer
-          path: dist/installer/*.exe
+          path: dist/installer/*
           if-no-files-found: error
           retention-days: 30
 
@@ -206,12 +206,18 @@ jobs:
         id: checksum
         shell: pwsh
         run: |
-          $installer = '${{ steps.nsis.outputs.path }}'
-          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower()
-          $sums = Join-Path (Split-Path $installer) 'SHA256SUMS.txt'
-          "$hash  $(Split-Path -Leaf $installer)" | Set-Content -LiteralPath $sums -Encoding ascii
-          Write-Host "SHA256: $hash"
-          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          $dir = Split-Path '${{ steps.nsis.outputs.path }}'
+          $sums = Join-Path $dir 'SHA256SUMS.txt'
+          $lines = @()
+          Get-ChildItem -LiteralPath $dir -File |
+            Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
+              $lines += "$hash  $($_.Name)"
+              Write-Host "SHA256 $($_.Name): $hash"
+            }
+          $lines | Set-Content -LiteralPath $sums -Encoding ascii
           "sums=$sums" >> $env:GITHUB_OUTPUT
 
       - name: Attach installer and checksum to GitHub Release (on tag push)
@@ -223,5 +229,4 @@ jobs:
           # What's Changed 覆盖手写内容；校验文件由本次构建实际计算后随包上传。
           body_path: docs/release-notes/current.md
           files: |
-            ${{ steps.nsis.outputs.path }}
-            ${{ steps.checksum.outputs.sums }}
+            dist/installer/*
