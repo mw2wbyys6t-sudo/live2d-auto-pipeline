@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 下颌描边的像素归属
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/production.py fringe02 和 pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，493 项和 4 子测试通过，见 fringe02.log、fringe02-tests.log。fringe01 因依赖可选 jaw 信息未生效。fringe-check.py neck07 fringe02 核对原颈层 x=288..311 每列首像素与下方三行处 RGB 平均绝对差 19.125 → 1.5。21 像素随脸层移动，脸和颈的 4598、501 个来源像素 RGB 与输入一致，静态合成相同。fringe-audit.py fringe02 校验 43 PNG、PSD 41 像素层，原生静止帧变化 68 像素，最大通道差 89。jaw-sweep.py 和 jaw-small.py 沿用上节扫描范围，680×1020 和 400×600 各 183 帧固定区 alpha<128 累计 2 → 0 和 0 → 0。jaw-grid.py 25 姿势 1 → 0。见 fringe02-sweep.log、fringe02-small.log、fringe-compare.png。audit-playback.py fringe02/validation 与 unzip -tq fringe02/delivery/Character-candidate.zip 退出 0，30 段 1110 帧及两次静态回读通过自动检查。32 项待复核，真人与桌宠未运行。
+
 ## 抬头转向时的颈后重叠
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png，私有 studio-check/production.py neck07 与 pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，492 通过另 4 子测试，见 neck07.log、neck07-tests.log。jaw-sweep.py 与 jaw-small.py 比较 neck06 和 neck07，Y=30、25、20，X=-30 至 30 步长 1，680×1020 [198:223,288:383] 和 400×600 [116:131,169:225] 累计 alpha<128 像素分别 65 → 2、12 → 0。见 neck07-sweep.log、jaw-small.log、jaw-detail.png。jaw-grid.py 旧 25 姿势 5 → 1。jaw-next.py neck07 校验 43 PNG，PSD 41 像素层，静态合成与颈部和双侧后发源像素相同，原生静止帧变化 10 像素，最大通道差 5。audit-playback.py neck07/validation 和 unzip -tq neck07/delivery/Character-candidate.zip 退出 0，30 段 1110 帧，两次静态回读一致。32 项待复核，真人和桌宠未运行。

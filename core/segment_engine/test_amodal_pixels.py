@@ -475,3 +475,27 @@ def test_jaw_overlap_tucks_supported_hair_under_neck_on_either_side():
     collar[:, 39] = False
     result = LayerComposer._jaw_collar_overlap(hair, fill, neck, face, collar)
     assert not result[:, 40:].any()
+
+
+def test_jaw_fringe_follows_ink_only_when_alternating_over_flat_skin():
+    neck = np.zeros((20, 16), bool)
+    neck[8:, 2:14] = True
+    face = np.zeros_like(neck)
+    face[:8] = True
+    rgba = np.full((*neck.shape, 4), 180, np.uint8)
+    rgba[..., 3] = 255
+    rgba[7, :, :3] = 30
+    rgba[8, :, :3] = 200
+    rgba[9, :, :3] = 175
+    masks = dict(face=face, neck=neck)
+    LayerComposer._attach_jaw_fringe(masks, rgba)
+    assert np.array_equal(masks["neck"], neck)
+    rgba[8, ::2, :3] = 155
+    rgba[9, ::2, :3] = 185
+    rgba[10, 2, :3] = 120
+    rgba[8, 13, 3] = 100
+    LayerComposer._attach_jaw_fringe(masks, rgba)
+    assert masks["face"][8, 3:13].all()
+    assert masks["neck"][8, [2, 13]].all()
+    assert not (masks["face"] & masks["neck"]).any()
+    assert np.array_equal(masks["face"] | masks["neck"], face | neck)

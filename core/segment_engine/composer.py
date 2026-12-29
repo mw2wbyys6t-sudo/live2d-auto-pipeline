@@ -591,6 +591,9 @@ class LayerComposer:
         portrait = bool(portrait_info) and not spine_postprocess
         if portrait:
             self._restore_edges(part_masks, img_arr, portrait_info)
+            if ({"face", "neck"} <= part_masks.keys()
+                    and not {"face", "neck"}.intersection(soft_masks)):
+                self._attach_jaw_fringe(part_masks, img_arr)
             (out/"masks").mkdir(exist_ok=True)
         occlusion_map = self.generate_occlusion_map(part_masks)
 
@@ -2282,6 +2285,36 @@ class LayerComposer:
         overlap = np.clip(local * .5, 1.5, 4.)
         result[box] &= enclosed[box] | (distance <= overlap) | (smooth >= .58)
         return result
+
+    @staticmethod
+    def _attach_jaw_fringe(masks, rgba):
+        """Keep alternating resampling halos on the moving ink edge."""
+        neck, face = masks["neck"], masks["face"]
+        xs = np.flatnonzero(neck.any(axis=0))
+        if xs.size < 8:
+            return
+        ys = neck[:, xs].argmax(axis=0)
+        valid = (ys > 0) & (ys + 4 < neck.shape[0])
+        xs, ys = xs[valid], ys[valid]
+        offsets = np.arange(-1, 5)
+        rows = ys[:, None] + offsets
+        rgb = rgba[rows, xs[:, None], :3].astype(float)
+        light = rgb.mean(axis=2)
+        interior = light[:, 3:]
+        base = interior.mean(axis=1)
+        supported = (face[ys-1, xs] & neck[rows[:, 1:], xs[:, None]].all(axis=1)
+                     & (rgba[rows, xs[:, None], 3] >= 250).all(axis=1)
+                     & (np.ptp(interior, axis=1) <= 10) & (light[:, 0] < base - 45))
+        delta = light[:, 1] - base
+        ringing = supported & (np.abs(delta) >= 12) & ((light[:, 2] - base) * delta < 0)
+        adjacent = (np.diff(xs) == 1) & (np.abs(np.diff(ys)) <= 1)
+        pairs = adjacent & ringing[1:] & ringing[:-1] & (delta[1:] * delta[:-1] < 0)
+        if pairs.sum() < 3:
+            return
+        move = supported & (np.abs(delta) >= 8)
+        masks["face"], masks["neck"] = face.copy(), neck.copy()
+        masks["face"][ys[move], xs[move]] = True
+        masks["neck"][ys[move], xs[move]] = False
 
     @staticmethod
     def _jaw_collar_overlap(mask, fill, neck, face, collar):
