@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 眨眼与视线联动检查
+
+Linux DISPLAY=:0，400×600 原生运行时。studio-check/eye-gate.py 对参考和 arc01 分别渲染横转三档、双眼开度从最小到默认三档、中央与四个对角视线，共各 45 帧。按五帧任一通道极差 ≥8 统计像素。最小开度正面和两侧参考 362/226/226，样例 0/0/0。仅作复核。volatile-build.py blinkgate 以 docs/assets/demo_input.png 和 ISNet CPU 专业构建，退出 0，blinkgate.json 与 candidate-eye-gate.json 逐字节一致，结果无新增复核项，原补绘与分层问题保留。临时包 unzip -tq 和 audit-playback.py 通过，30 段 1110 帧，两次静态回读相同。未持久化重复模型。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，508 项和 4 子测试通过。见 blinkgate.log、blinkgate-tests.log、reference-eye-gate.json。
+
 ## 闭眼弧线连通性
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/arc-run.sh 在临时内存中构建 arc01，退出 0。43 PNG、PSD 41 像素层回读，静态合成与 iris02 相同。完整包与精简 ZIP 校验通过，持久保留 arc01-model.zip 的运行模型与质量报告，未保留本次分层和动作录像。audit-playback.py 解码 30 段 1110 帧，两次静态回读相同，32 项待复核，真人和桌宠未运行。arc-sweep.py 从 lash02 和 arc01 包加载各 90 帧，680×1020，三个横转角、六档眼睛开度及五种视线，闭眼视线无响应。正面闭眼 [159:167,350:390] RGB 均值<128 的主睫毛由两段接成一段，周边仍有杂点。全睁正面变化 16 像素，横转 -30/+30 变化 129/123 像素。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，507 项及 4 子测试通过。详见 arc01-tests.log、arc01-audit.log、arc-sweep.log 和 arc01-pair.png。

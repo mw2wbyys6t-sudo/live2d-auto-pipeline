@@ -169,6 +169,58 @@ def measure_parameters(worker, metadata, document, rest, *, strips=None):
     return results, summary
 
 
+def measure_blink_gaze(worker, metadata):
+    """Compare gaze extrema at fixed yaw and lid opening, in render pixels."""
+    import numpy as np
+
+    specs = {p["id"]: p for p in metadata["parameters"]}
+    lids = ("ParamEyeLOpen", "ParamEyeROpen")
+    gaze = ("ParamEyeBallX", "ParamEyeBallY")
+    yaw = "ParamAngleX"
+    required = (yaw,) + lids + gaze
+    missing = [key for key in required if key not in specs]
+    report = {"missing": missing, "samples": [], "review": []}
+    if missing:
+        return report
+    for key in required:
+        spec = specs[key]
+        if spec["min"] >= (spec["default"] if key in lids else spec["max"]):
+            report["review"].append({"reason": "no_range", "parameter": key})
+    if report["review"]:
+        return report
+
+    defaults = {key: p["default"] for key, p in specs.items()}
+    for turn in ("default", "min", "max"):
+        for opening in (1., .5, 0.):
+            pose = {**defaults, yaw: specs[yaw][turn]}
+            for key in lids:
+                spec = specs[key]
+                pose[key] = spec["min"] + opening * (spec["default"] - spec["min"])
+            low = high = None
+            empty = False
+            for x, y in (("default", "default"), ("min", "min"), ("max", "max"),
+                         ("min", "max"), ("max", "min")):
+                values = {**pose, gaze[0]: specs[gaze[0]][x], gaze[1]: specs[gaze[1]][y]}
+                frame = worker.frame(values, "rgba_premultiplied_deflate")
+                pixels = _rgba(frame, metadata["width"], metadata["height"])
+                empty |= not np.any(pixels[..., 3] > 16)
+                if low is None:
+                    low, high = pixels.copy(), pixels.copy()
+                else:
+                    np.minimum(low, pixels, out=low)
+                    np.maximum(high, pixels, out=high)
+            changed = int(np.count_nonzero((high - low).max(axis=2) >= 8))
+            sample = {"yaw": turn, "opening": opening, "changed_pixels": changed}
+            report["samples"].append(sample)
+            if empty:
+                report["review"].append({**sample, "reason": "empty_frame"})
+            elif opening == 0 and changed:
+                report["review"].append({**sample, "reason": "closed_gaze_response"})
+            elif opening and not changed:
+                report["review"].append({**sample, "reason": "no_gaze_response"})
+    return report
+
+
 def measure_pose_controls(worker, metadata):
     """Measure each facial control relative to its own head pose."""
     import numpy as np
@@ -386,6 +438,7 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
         if scan_parameters:
             measurements, summary = measure_parameters(worker, metadata, document, baseline)
             summary["pose_controls"] = measure_pose_controls(worker, metadata)
+            summary["blink_gaze"] = measure_blink_gaze(worker, metadata)
             _write(destination / "parameter-scan.json", {"parameters": measurements, "summary": summary})
         for name in ACTION_NAMES:
             action = {"id": name, "status": "not_run", "execution_status": "not_run",

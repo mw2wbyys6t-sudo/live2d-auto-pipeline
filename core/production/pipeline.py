@@ -394,6 +394,12 @@ def _validation(root, output, source, previous, tier):
                 report["issues"].append({"id": "parameter_response", "severity": "blocker",
                                          "scope": "dynamic", "detail": scan})
             if tier == "professional":
+                blink = scan.get("blink_gaze")
+                if not blink or blink["missing"] or blink["review"]:
+                    report["issues"].append({
+                        "id": "blink_gaze_response", "severity": "review", "scope": "dynamic",
+                        "detail": blink or {"reason": "not_measured"},
+                    })
                 poses = scan["pose_controls"]
                 if poses["missing"] or poses["weak_controls"] or poses["unstable"]:
                     report["issues"].append({

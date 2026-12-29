@@ -194,3 +194,31 @@ def test_default_pose_checks_every_return_against_rest():
         assert record["pose_reference"] == "rest"
     assert not seen
     assert failures == [{"reason": "default_pose_mismatch", "frame": 1, "changed_pixels": 4}]
+
+
+def test_blink_gaze_differentiates_closed_response_and_missing_tracking(monkeypatch):
+    import numpy as np
+    from core.production import action_matrix
+
+    metadata = {"width": 2, "height": 1, "parameters": [
+        {"id": name, "min": -1, "default": 0, "max": 1}
+        for name in ("ParamAngleX", "ParamEyeBallX", "ParamEyeBallY")
+    ] + [{"id": name, "min": 0, "default": 1, "max": 1.5}
+         for name in ("ParamEyeLOpen", "ParamEyeROpen")]}
+    monkeypatch.setattr(action_matrix, "_rgba", lambda frame, w, h: frame)
+
+    class Worker:
+        def frame(self, values, pixel_format):
+            pixels = np.full((1, 2, 4), 255, dtype=np.uint8)
+            yaw, opening = values["ParamAngleX"], values["ParamEyeLOpen"]
+            assert opening == values["ParamEyeROpen"] and opening in (0, .5, 1)
+            if yaw == -1 or opening and not (yaw == 1 and opening == .5):
+                pixels[0, 0, 0] = 100 + values["ParamEyeBallY"] * 10
+            return pixels
+
+    report = action_matrix.measure_blink_gaze(Worker(), metadata)
+    assert len(report["samples"]) == 9
+    assert [(r["yaw"], r["opening"], r["reason"]) for r in report["review"]] == [
+        ("min", 0., "closed_gaze_response"), ("max", .5, "no_gaze_response")]
+    metadata["parameters"].pop()
+    assert action_matrix.measure_blink_gaze(None, metadata)["missing"] == ["ParamEyeROpen"]
