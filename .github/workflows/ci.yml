@@ -353,31 +353,6 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # ===== Release =====
-  release:
-    name: Create Release
-    runs-on: ubuntu-latest
-    needs: [python-checks, go-build, native-studio-checks, windows-installer]
-    if: startsWith(github.ref, 'refs/tags/v')
-    # 唯一需要写权限的 job：发布 GitHub Release
-    permissions:
-      contents: write
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download NSIS installer
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: nsis-installer
-          path: dist
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
-        # 全量运行时安装包可能超过 GitHub Release 单附件 2GB 上限。此时不阻断
-        # 发布（Release 仍生成），安装包以 Actions 产物 nsis-installer 交付。
-        continue-on-error: true
-        with:
-          generate_release_notes: true
-          files: |
-            dist/**/*.exe
+  # 发布由 .github/workflows/tauri-build.yml 在 tag push 时统一挂载安装包、
+  # SHA256SUMS.txt 与 docs/release-notes/current.md，避免两个 workflow 重复
+  # 创建 Release、用自动生成说明覆盖手写发版说明，或上传两份不同构建的安装包。

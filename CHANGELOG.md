@@ -5,12 +5,47 @@
 > **历史条目阅读说明（2026-12-15）**：下方旧版本条目里出现的 `sam2_gd.py`、`l2d_sam.py`、
 > `tools/verify_sam2_gd.py`、`tools/tune_sam2_gd.py`、`capabilityPlans["sam2_gd"]`、
 > `LIVE2D_AMODAL_ADAPTER` / `LIVE2D_PIX2GESTALT_CKPT` 等，都是**当时**的实况记录；
-> 这些后端、工具与开关已按产品决定全部移除（见「未发布 · 2026-12-15」一节）。
+> 这些后端、工具与开关已按产品决定全部移除（见「v0.10.13 详情 · 2026-12-15」一节）。
 > 历史条目保留原文不重写，只为让当时的测量数字与决策背景可追溯。
 
 ---
 
-## 未发布 · 2026-12-29 原生面捕输入链路与真实帧录制门禁修复
+## [v0.10.13] — 2026-12-29 — 统一原生工作台、真实帧面捕与分层质量门禁
+
+> **发布信息**
+>
+> | 项 | 值 |
+> | --- | --- |
+> | 标签 | `v0.10.13` |
+> | 安装包 | `Pygmalion.Studio_0.10.13_x64-setup.exe`（由 tag 构建产出，大小与 SHA-256 见 Release 附件与 `SHA256SUMS.txt`） |
+> | 下载 | https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases/tag/v0.10.13 |
+> | 发布说明 | `docs/release-notes/current.md`（由 `.github/workflows/tauri-build.yml` 的 `body_path` 固定读取） |
+>
+> **一句话总览**：桌面默认入口统一为 Rust 原生工作台，补齐摄像头 / 视频真实帧面捕与录制门禁，修复 5 条分层质量缺陷并完成 Windows 0.10.13 预览验收；旧 Web / Tauri 源码保留为兼容入口。
+
+### 主要更新
+
+- **统一原生工作台**：默认入口切到 Rust egui `pygmalion-studio`，集中创作与分层、绑定与网格、动画与曲线、实时面捕、桌宠中心、批量生产；Go 本地核心由原生宿主托管（回环端口、一次性令牌、健康身份校验、退出清理），旧 Web / Tauri 壳保留用于兼容与调试。
+- **真实帧面捕与录制门禁**：Rust 工作台把 `source`、`camera_id`、`video_path`、`video_loop` 传到 Go `/api/tracking/start`；新增本地视频面捕脚本 `scripts/face_video_tracker.py`；删除无真实帧时的正弦模拟流，最新帧 1 秒 TTL，录制只在真实帧存在时可用，帧流中断立即停止并清空缓冲。
+- **分层质量修复**：上下唇聚合为 `mouth` 消除必需部件误报；腮红清理孤立小噪点；浅色衣物不再误并入头发；眼白补底与同侧虹膜不再被判重复 / 重叠；新增鼻区约束避免刘海高光与颈侧发带拼成鼻子碎片。本地完整工作流示例复跑为 46 层、`defect_count=0`、几何质量 `passed`，PSD 正常写出并由 `psd-tools` 回读。
+- **依赖补齐**：Python 环境已安装并验证 `live2d-py 0.8.1`（CubismNativeSDK 5-r.5）、`psd-tools 1.29.0` 与 `pygame-ce 2.5.9`；仓库依赖下限保持不变。
+- **Windows 0.10.13 预览验收**：Cubism Editor FREE 5.3.02 导入 1024×1536 PSD 并保存 / 重开 CMO3 保留图层树；Steam VTube Studio 修正 idle motion 文件名解析后加载 MOC3/model3 显示姿态变化与眨眼；Python 396 项测试 + 4 子测试、Go 包测试通过；离线运行时 20 个必需 import 与 29,947 项资源清单通过；空目录安装后 29,949 个文件与清单逐字节一致（详见 `docs/audit/WINDOWS_013_ACCEPTANCE.md`）。
+- **发布流程修正**：从分支 `trae/agent-b579c0bcecef553a` 找回 `docs/release-notes/current.md` 作为唯一发版说明来源，`tauri-build.yml` 使用 `body_path` 并在本次构建计算 `SHA256SUMS.txt`；移除 `ci.yml` 中会生成自动说明并重复上传安装包的 release 作业。
+
+### 已知限制（与本次发布一致）
+
+- 缺少学习式前景权重时，默认 ISNet 会如实降级到 `semantic_hsv_fallback`（仅供预览，不满足 `rig_ready`）；52 槽位分层在无 GPU / 无权重审计中评级 C/B。
+- 合成方块素材 75° 抬手时腋下仍有 48–54px 可见开口，挥手动作仅对可拆袖子的 AI 素材启用；长后发、领口与极限姿势需人工复核。
+- Windows 验收只覆盖一个角色的 Cubism / VTube Studio 回读；摄像头标定、直播、10 角色批量中的 7 个质量阻断与 3 个待复核项仍未完成。
+- 安装包未做代码签名，首次运行可能触发 SmartScreen。
+
+### 如何回退
+
+- 安装 `v0.10.12` 安装包覆盖即可；用户数据位于 `%APPDATA%\PygmalionStudio` 与 `文档\PygmalionStudio\output`，不随卸载删除。
+
+---
+
+### v0.10.13 详情 · 2026-12-29 原生面捕输入链路与真实帧录制门禁修复
 
 ### 修复
 
@@ -28,7 +63,7 @@
 
 ---
 
-## 未发布 · 2026-12-27 统一 Rust 桌面工作台（M5）
+### v0.10.13 详情 · 2026-12-27 统一 Rust 桌面工作台（M5）
 
 ### 合并与运行时
 
@@ -54,7 +89,7 @@
 - Go 后端 `go build ./...`、`go test ./services`（含面捕帧仓库/生产队列/选区补画）与 `go test ./handlers -run TestTrackingEndpointsWithoutBinary` 通过。
 - 未完成并如实保留：Windows 安装包实机安装/卸载、旧版自动更新升级、真实摄像头/视频硬件解码、Cubism Core/VTube Studio 宿主回读（M6）；浏览器 MediaPipe WASM「视频转动作」保留旧 Web 兼容入口。
 
-## 未发布 · 2026-12-15 分层后端收敛：移除 SAM/SAM2+GroundingDINO 与学习式补全
+### v0.10.13 详情 · 2026-12-15 分层后端收敛：移除 SAM/SAM2+GroundingDINO 与学习式补全
 
 > **产品决定**：分层不再使用 SAM/SAM2+GroundingDINO，也不接 pix2gestalt；
 > 只保留 KMeans + ISNet 前景 + 自有颜色/语义/边缘拆分，遮挡补全只走扩散/Telea/最近邻 + 内容评分。
@@ -112,7 +147,7 @@ ISNet（或 alpha）前景掩码当画布。输出与 `segment()` 相同的「�
 - 默认 ISNet 路径的部件边界依赖颜色规则，遮挡与细碎部件仍会出错。
 - 移除 SAM2 后没有「学习式分层」能力组，应用内也没有对应下载项。
 
-## 未发布 · 2026-12-12 审计首组修复
+### v0.10.13 详情 · 2026-12-12 审计首组修复
 
 - PSD 桥接现在传播创建或回读失败，并要求输出路径对应非空文件。边界故障注入 5/5 通过，隔离 Go 模块缓存下全套测试通过。
 - 训练 DataLoader 保留尾批，避免两样本切分后默认 batch=4 导致零步训练。CPU 回归验证一次优化器更新及参数变化。

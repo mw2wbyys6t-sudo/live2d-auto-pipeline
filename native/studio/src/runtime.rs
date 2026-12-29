@@ -340,12 +340,12 @@ mod tests {
 
     #[test]
     fn identity_requires_exact_version_and_pid() {
-        let response = "HTTP/1.1 200 OK\r\n\r\npygmalion-studio|v0.10.12-go|1|42";
-        assert!(valid_identity(response, 42, "0.10.12"));
-        assert!(!valid_identity(response, 43, "0.10.12"));
-        assert!(!valid_identity(response, 42, "0.10.13"));
-        assert!(!valid_identity("HTTP/1.1 200 OK\r\n\r\n", 42, "0.10.12"));
-        assert!(!valid_identity(&response.replace("|1|", "|2|"), 42, "0.10.12"));
+        let response = "HTTP/1.1 200 OK\r\n\r\npygmalion-studio|v0.10.13-go|1|42";
+        assert!(valid_identity(response, 42, "0.10.13"));
+        assert!(!valid_identity(response, 43, "0.10.13"));
+        assert!(!valid_identity(response, 42, "0.10.12"));
+        assert!(!valid_identity("HTTP/1.1 200 OK\r\n\r\n", 42, "0.10.13"));
+        assert!(!valid_identity(&response.replace("|1|", "|2|"), 42, "0.10.13"));
     }
 
     #[test]

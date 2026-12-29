@@ -18,7 +18,7 @@
   </defs>
   <rect width="1280" height="760" rx="24" fill="url(#bg)"/>
   <text x="52" y="62" font-size="34" font-weight="700" fill="#0f172a">自动分层是怎么完成的</text>
-  <text x="52" y="96" font-size="16.5" fill="#64748b">把一张立绘拆成 46～52 个可独立运动的部件：先找边界，再认部位，最后用质量门禁兜底</text>
+  <text x="52" y="96" font-size="16.5" fill="#64748b">把一张立绘拆成 52 个标准槽位中的可独立运动部件：先找边界，再认部位，最后用质量门禁兜底</text>
   <rect x="52" y="114" width="1176" height="4" rx="2" fill="url(#line)"/>
 
   <!-- Input card -->

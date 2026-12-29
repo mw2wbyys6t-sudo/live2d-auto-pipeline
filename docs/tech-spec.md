@@ -17,7 +17,7 @@ entry:
 
 contract:
 - HTTP：Go 提供 `/api/health`、`/api/info`、`/api/segment`、`/api/upload`、`/api/layers/*`、`/api/rig-editor*`、`/api/export/live2d`、`/api/generate/*`、`/api/production/jobs*`、`/api/layers/segment`、`/api/layers/patch`、`/api/cubism-preview/*`、`/api/import/model`、`/api/tracking/start|stop|status|frame` 等；响应外层为 `{"success": bool, "data": ..., "error": ...}`（部分接口用 `message` 返回错误）。
-- 桌面托管：原生工作台 `runtime.rs` 启动 `live2d-api -desktop-managed -host 127.0.0.1 -port <port>` 并从 stdin 写入 64 位十六进制令牌；stdout 输出 `PYGMALION_READY:<port>`；`api.rs` 为所有本机请求注入 Cookie `pygmalion_<port>=<token>` 与非 GET/HEAD 的匹配 Origin `http://127.0.0.1:<port>`；`/__desktop/health` 返回 `pygmalion-studio|v<version>-go|1|<pid>`，版本须等于 `Cargo.toml` 版本（当前 0.10.12）。
+- 桌面托管：原生工作台 `runtime.rs` 启动 `live2d-api -desktop-managed -host 127.0.0.1 -port <port>` 并从 stdin 写入 64 位十六进制令牌；stdout 输出 `PYGMALION_READY:<port>`；`api.rs` 为所有本机请求注入 Cookie `pygmalion_<port>=<token>` 与非 GET/HEAD 的匹配 Origin `http://127.0.0.1:<port>`；`/__desktop/health` 返回 `pygmalion-studio|v<version>-go|1|<pid>`，版本须等于 `Cargo.toml` 版本（当前 0.10.13）。
 - 模型契约：`model.json` 1.0（ONNX segmentation，输入单张 NCHW 图像，输出遮罩或标签图）；`layers.json` 与 `model3.json`、`layer_ir.json` / `rig_manifest.json`、`layer_manifest.json`。
 - 生产队列：`GET/POST /api/production/jobs`、`GET /api/production/jobs/:id`、`POST .../control`、`POST .../workbench`、`POST .../adopt-layers`、`GET .../artifacts/*path`；阶段 analysis/layers/rig/validation/delivery。
 - AI 选区/补画：`POST /api/layers/segment`（PNG data URL + points/box/crop → candidates）；`POST /api/layers/patch`（同尺寸 PNG 图层+蒙版 → 修复 PNG）；`POST /api/layers/manual`（手工图层版本回流 `work_id`）。

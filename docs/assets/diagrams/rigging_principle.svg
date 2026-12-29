@@ -108,19 +108,20 @@
   <g filter="url(#shadow)"><rect x="848" y="150" width="380" height="256" rx="18" fill="#ffffff" stroke="#e2e8f0"/></g>
   <text x="876" y="188" font-size="19" font-weight="700" fill="#0f172a">绑定结果里有什么</text>
   <text x="876" y="222" font-size="14" fill="#475569">· 每个部件一张三角网格与 UV</text>
-  <text x="876" y="250" font-size="14" fill="#475569">· 54 个可驱动参数（角度、眼、嘴、呼吸等）</text>
-  <text x="876" y="278" font-size="14" fill="#475569">· 29 个变形器 / 骨骼节点</text>
+  <text x="876" y="250" font-size="14" fill="#475569">· 可驱动参数（角度、眼、嘴、呼吸等）</text>
+  <text x="876" y="278" font-size="14" fill="#475569">· 骨骼与变形器控制链</text>
   <text x="876" y="306" font-size="14" fill="#475569">· 每个顶点的骨骼权重</text>
   <text x="876" y="334" font-size="14" fill="#475569">· 物理摆动链（头发、裙摆、饰品）</text>
-  <text x="876" y="362" font-size="14" fill="#475569">· 9 组动作曲线（待机/点头/眨眼/口型等）</text>
+  <text x="876" y="362" font-size="14" fill="#475569">· 动作曲线（待机/点头/眨眼/口型等）</text>
   <rect x="876" y="376" width="324" height="4" rx="2" fill="#e2e8f0"/>
 
   <g filter="url(#shadow)"><rect x="848" y="426" width="380" height="278" rx="18" fill="#fffbeb" stroke="#fde68a"/></g>
-  <text x="876" y="464" font-size="19" font-weight="700" fill="#92400e">真实产出数据（示例角色）</text>
-  <text x="876" y="500" font-size="15" fill="#92400e">46 层  →  10,675 顶点 / 14,695 三角面</text>
-  <text x="876" y="530" font-size="15" fill="#92400e">54 个参数 · 29 个变形器 / 骨骼</text>
-  <text x="876" y="560" font-size="15" fill="#92400e">网格检查：未覆盖 0 · 非流形 0 · 退化 0</text>
-  <text x="876" y="590" font-size="15" fill="#92400e">moc3 已编译，模型包可回读</text>
-  <text x="876" y="632" font-size="13" fill="#b45309">绑定是“可用的起点”，复杂服装与极细部件</text>
-  <text x="876" y="654" font-size="13" fill="#b45309">仍需人工精修；自动结果不会伪装成专业成品。</text>
+  <text x="876" y="464" font-size="19" font-weight="700" fill="#92400e">开发过程实测（分支审计记录）</text>
+  <text x="876" y="498" font-size="13.5" fill="#92400e">· 5 个角色 × 42 帧：翻转三角 0，PSD 回读 5/5</text>
+  <text x="876" y="524" font-size="13.5" fill="#92400e">· 挥手肩缝 max 0.709px · 肘缝 max 0.927px</text>
+  <text x="876" y="550" font-size="13.5" fill="#92400e">· 13/13 项可视化验收 PASS，AI 素材 FPS 57.7</text>
+  <text x="876" y="576" font-size="13.5" fill="#92400e">· 63 项 Rust 单测、247 项 Python 回归通过</text>
+  <text x="876" y="612" font-size="12" fill="#b45309">来源：docs/audit/EXECUTION_LOG.md</text>
+  <text x="876" y="632" font-size="12" fill="#b45309">与 docs/audit/evidence/ 下的实测 JSON / 条带图</text>
+  <text x="876" y="664" font-size="12.5" fill="#b45309">绑定是“可用的起点”，复杂服装与极细部件仍需人工精修。</text>
 </svg>
