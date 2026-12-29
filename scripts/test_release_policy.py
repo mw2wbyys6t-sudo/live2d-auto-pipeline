@@ -86,11 +86,12 @@ def test_allowlisted_scripts_pass_and_unapproved_scripts_fail(tmp_path):
     write(tmp_path, "app/scripts/studio_voice.py", b"# voice bridge\n")
     write(tmp_path, "app/scripts/studio_segment_52.py", b"# segment bridge\n")
     write(tmp_path, "app/scripts/studio_video_retarget.py", b"# video retarget\n")
+    write(tmp_path, "app/scripts/face_video_tracker.py", b"# video face tracker\n")
     write(tmp_path, "app/scripts/download_models.py", b"# model downloader\n")
     write(tmp_path, "app/scripts/windows/hashes.json", b"{}\n")
     report = audit_release(tmp_path, model_hashes={})
     assert report["status"] == "passed"
-    assert report["file_count"] == 5
+    assert report["file_count"] == 6
 
     write(tmp_path, "app/scripts/private_experiment.py", b"# unapproved\n")
     with pytest.raises(ValueError, match="unapproved application resource"):

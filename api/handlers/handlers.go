@@ -1870,10 +1870,24 @@ func (h *Handler) ExportPSD(c *gin.Context) {
 	c.JSON(http.StatusOK, models.Response{Success: true, Message: "PSD导出成功", Data: result})
 }
 
+type trackingStartRequest struct {
+	Source    string `json:"source"`
+	CameraID  *int   `json:"camera_id"`
+	VideoPath string `json:"video_path"`
+	VideoLoop *bool  `json:"video_loop"`
+}
+
+var trackingVideoExtensions = map[string]bool{
+	".mp4": true, ".mov": true, ".webm": true, ".mkv": true, ".avi": true,
+}
+
 // StartTracking 启动原生面捕。
 //
-// 如果 Rust face_tracker 已编译且可用，启动子进程面捕；
-// 否则回退到显式 501（同原 TrackingUnavailable 语义）。
+// 输入源支持：
+//   - camera（默认）：Rust/C++ face_tracker 实时摄像头，可传 camera_id；
+//   - video：本地视频文件，由 Python/OpenCV worker 逐帧检测并输出相同协议。
+//
+// 如果所选输入源不可用，返回显式错误（不伪造成功）。
 func (h *Handler) StartTracking(c *gin.Context) {
 	// 配置级 kill-switch：native_tracker.enabled=false 时禁用面捕
 	if !h.cfg.NativeTracker.Enabled {
@@ -1884,15 +1898,97 @@ func (h *Handler) StartTracking(c *gin.Context) {
 		return
 	}
 
-	if !h.nativeBridge.IsAvailable() {
-		c.JSON(http.StatusNotImplemented, models.Response{
+	var req trackingStartRequest
+	if c.Request.Body != nil {
+		decoder := json.NewDecoder(c.Request.Body)
+		if err := decoder.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, models.Response{
+				Success: false,
+				Error:   "面捕启动参数不是有效 JSON",
+			})
+			return
+		}
+	}
+
+	source := strings.ToLower(strings.TrimSpace(req.Source))
+	if source == "" {
+		source = services.TrackingSourceCamera
+	}
+	opts := services.TrackingOptions{
+		Source:    source,
+		CameraID:  h.cfg.NativeTracker.CameraID,
+		Width:     h.cfg.NativeTracker.Width,
+		Height:    h.cfg.NativeTracker.Height,
+		FPS:       h.cfg.NativeTracker.FPS,
+		VideoPath: strings.TrimSpace(req.VideoPath),
+		VideoLoop: true,
+	}
+	if req.CameraID != nil {
+		opts.CameraID = *req.CameraID
+	}
+	if req.VideoLoop != nil {
+		opts.VideoLoop = *req.VideoLoop
+	}
+
+	switch opts.Source {
+	case services.TrackingSourceCamera:
+		if opts.CameraID < 0 || opts.CameraID > 32 {
+			c.JSON(http.StatusBadRequest, models.Response{
+				Success: false,
+				Error:   fmt.Sprintf("摄像头设备号超出范围：%d（允许 0–32）", opts.CameraID),
+			})
+			return
+		}
+		if !h.nativeBridge.IsAvailable() {
+			c.JSON(http.StatusNotImplemented, models.Response{
+				Success: false,
+				Error:   "原生面捕未编译。请运行：cd native/face_tracker && cargo build --release",
+				Data: map[string]interface{}{
+					"backend":   "go",
+					"available": false,
+					"hint":      "cd native/face_tracker && cargo build --release",
+				},
+			})
+			return
+		}
+	case services.TrackingSourceVideo:
+		if opts.VideoPath == "" {
+			c.JSON(http.StatusBadRequest, models.Response{
+				Success: false,
+				Error:   "视频文件面捕需要提供 video_path",
+			})
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(opts.VideoPath))
+		if !trackingVideoExtensions[ext] {
+			c.JSON(http.StatusBadRequest, models.Response{
+				Success: false,
+				Error:   "视频文件仅支持 mp4 / mov / webm / mkv / avi",
+			})
+			return
+		}
+		info, err := os.Stat(opts.VideoPath)
+		if err != nil || info.IsDir() {
+			c.JSON(http.StatusBadRequest, models.Response{
+				Success: false,
+				Error:   fmt.Sprintf("视频文件不存在或不可读：%s", opts.VideoPath),
+			})
+			return
+		}
+		if abs, err := filepath.Abs(opts.VideoPath); err == nil {
+			opts.VideoPath = abs
+		}
+		if !h.nativeBridge.VideoAvailable() {
+			c.JSON(http.StatusNotImplemented, models.Response{
+				Success: false,
+				Error:   "视频面捕脚本缺失：需要 scripts/face_video_tracker.py 与本地 Python/OpenCV",
+			})
+			return
+		}
+	default:
+		c.JSON(http.StatusBadRequest, models.Response{
 			Success: false,
-			Error:   "原生面捕未编译。请运行：cd native/face_tracker && cargo build --release",
-			Data: map[string]interface{}{
-				"backend":   "go",
-				"available": false,
-				"hint":      "cd native/face_tracker && cargo build --release",
-			},
+			Error:   fmt.Sprintf("不支持的输入源：%s（仅支持 camera / video）", opts.Source),
 		})
 		return
 	}
@@ -1905,7 +2001,7 @@ func (h *Handler) StartTracking(c *gin.Context) {
 		return
 	}
 
-	if err := h.nativeBridge.StartTracking(); err != nil {
+	if err := h.nativeBridge.StartTracking(opts); err != nil {
 		c.JSON(http.StatusInternalServerError, models.Response{
 			Success: false,
 			Error:   err.Error(),
@@ -1913,16 +2009,22 @@ func (h *Handler) StartTracking(c *gin.Context) {
 		return
 	}
 
+	data := map[string]interface{}{
+		"source": opts.Source,
+		"width":  opts.Width,
+		"height": opts.Height,
+		"fps":    opts.FPS,
+	}
+	if opts.Source == services.TrackingSourceVideo {
+		data["video_path"] = opts.VideoPath
+		data["video_loop"] = opts.VideoLoop
+	} else {
+		data["camera_id"] = opts.CameraID
+	}
 	c.JSON(http.StatusOK, models.Response{
 		Success: true,
 		Message: "原生面捕已启动",
-		Data: map[string]interface{}{
-			"source":    "native",
-			"camera_id": h.cfg.NativeTracker.CameraID,
-			"width":     h.cfg.NativeTracker.Width,
-			"height":    h.cfg.NativeTracker.Height,
-			"fps":       h.cfg.NativeTracker.FPS,
-		},
+		Data:    data,
 	})
 }
 
@@ -1955,13 +2057,16 @@ func (h *Handler) TrackingStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, models.Response{
 		Success: true,
 		Data: map[string]interface{}{
-			"running":   h.nativeBridge.IsRunning(),
-			"available": h.nativeBridge.IsAvailable(),
-			"enabled":   h.cfg.NativeTracker.Enabled,
-			"source":    "native",
-			"camera_id": h.cfg.NativeTracker.CameraID,
-			"smoothing": h.cfg.NativeTracker.Smoothing,
-			"deadzone":  h.cfg.NativeTracker.Deadzone,
+			"running":         h.nativeBridge.IsRunning(),
+			"available":       h.nativeBridge.IsAvailable(),
+			"video_available": h.nativeBridge.VideoAvailable(),
+			"enabled":         h.cfg.NativeTracker.Enabled,
+			"source":          "native",
+			"input_source":    h.nativeBridge.ActiveSource(),
+			"last_error":      h.nativeBridge.LastError(),
+			"camera_id":       h.cfg.NativeTracker.CameraID,
+			"smoothing":       h.cfg.NativeTracker.Smoothing,
+			"deadzone":        h.cfg.NativeTracker.Deadzone,
 		},
 	})
 }
@@ -2020,7 +2125,14 @@ func (h *Handler) petTrackingAttach() func(io.Writer) func() {
 		}
 		owned := !h.nativeBridge.IsRunning()
 		if owned {
-			if err := h.nativeBridge.StartTracking(); err != nil {
+			opts := services.TrackingOptions{
+				Source:   services.TrackingSourceCamera,
+				CameraID: h.cfg.NativeTracker.CameraID,
+				Width:    h.cfg.NativeTracker.Width,
+				Height:   h.cfg.NativeTracker.Height,
+				FPS:      h.cfg.NativeTracker.FPS,
+			}
+			if err := h.nativeBridge.StartTracking(opts); err != nil {
 				log.Printf("[deploy] 原生面捕启动失败，桌宠将使用自带待机动画: %v", err)
 				return func() {}
 			}

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // 桌宠跟随依赖「readLoop 解析 tracking_frame → 分发给 frameSink」这一条链路。
@@ -89,5 +90,59 @@ func TestReadLoopSkipsMalformedLines(t *testing.T) {
 
 	if calls != 0 {
 		t.Fatalf("非法帧触发了 %d 次回调", calls)
+	}
+}
+
+func TestTrackingStartCommandPassesCameraSelection(t *testing.T) {
+	opts := normalizeTrackingOptions(TrackingOptions{
+		Source:   TrackingSourceCamera,
+		CameraID: 3,
+		Width:    1280,
+		Height:   720,
+		FPS:      24,
+	})
+	cmd := trackingStartCommand(opts)
+	if cmd["camera_id"] != 3 {
+		t.Fatalf("camera_id 未透传: %v", cmd["camera_id"])
+	}
+	if cmd["width"] != 1280 || cmd["height"] != 720 || cmd["fps"] != 24 {
+		t.Fatalf("帧参数未透传: %v", cmd)
+	}
+}
+
+func TestVideoWorkerArgsIncludeVideoPathAndLoop(t *testing.T) {
+	script := "/tmp/app/scripts/face_video_tracker.py"
+	args := videoWorkerArgs(script, TrackingOptions{
+		VideoPath: "/clips/demo.mp4",
+		Width:     640,
+		Height:    480,
+		FPS:       30,
+		VideoLoop: true,
+	})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{script, "--video /clips/demo.mp4", "--width 640", "--height 480", "--fps 30", "--loop"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("视频面捕参数缺少 %q: %s", want, joined)
+		}
+	}
+	noLoop := strings.Join(videoWorkerArgs(script, TrackingOptions{VideoPath: "a.mp4", VideoLoop: false}), " ")
+	if strings.Contains(noLoop, "--loop") {
+		t.Fatalf("单次播放不应带 --loop: %s", noLoop)
+	}
+}
+
+func TestLatestFrameExpiresAfterTTL(t *testing.T) {
+	nb := NewNativeBridge(nil, nil)
+	nb.setLatestFrame(map[string]interface{}{
+		"live2d_params": map[string]float64{"ParamAngleX": 1.0},
+	})
+	if _, ok := nb.LatestFrame(); !ok {
+		t.Fatal("新帧应可读取")
+	}
+	nb.frameMu.Lock()
+	nb.latestFrameAt = time.Now().Add(-latestFrameMaxAge - time.Millisecond)
+	nb.frameMu.Unlock()
+	if _, ok := nb.LatestFrame(); ok {
+		t.Fatal("超过 TTL 的旧帧必须失效，避免死帧被当作实时帧")
 	}
 }

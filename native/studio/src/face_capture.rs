@@ -93,6 +93,59 @@ pub enum CaptureSource {
     VideoFile,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TrackingStatus {
+    running: bool,
+    last_error: String,
+}
+
+/// 构造发给 Go `/api/tracking/start` 的输入参数；视频模式缺少路径时直接报错。
+pub fn tracking_start_payload(
+    source: CaptureSource,
+    camera_index: i32,
+    video_path: &str,
+    video_loop: bool,
+) -> Result<serde_json::Value, String> {
+    match source {
+        CaptureSource::Camera => {
+            if !(0..=32).contains(&camera_index) {
+                return Err(format!("摄像头设备号超出范围：{camera_index}（允许 0–32）"));
+            }
+            Ok(serde_json::json!({
+                "source": "camera",
+                "camera_id": camera_index,
+            }))
+        }
+        CaptureSource::VideoFile => {
+            let path = video_path.trim();
+            if path.is_empty() {
+                return Err("请选择本地视频文件（mp4 / mov / webm / mkv / avi）".into());
+            }
+            let extension = std::path::Path::new(path)
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(|value| value.to_ascii_lowercase());
+            if !matches!(
+                extension.as_deref(),
+                Some("mp4" | "mov" | "webm" | "mkv" | "avi")
+            ) {
+                return Err("视频文件仅支持 mp4 / mov / webm / mkv / avi".into());
+            }
+            Ok(serde_json::json!({
+                "source": "video",
+                "video_path": path,
+                "video_loop": video_loop,
+            }))
+        }
+    }
+}
+
+/// 只有真实面捕帧到达时才允许录制，禁止把任何模拟数据写入动作文件。
+pub fn recording_gate(tracking_active: bool, has_live_frame: bool) -> bool {
+    tracking_active && has_live_frame
+}
+
 /// Real One-Euro low-pass filter for jitter-free head/eye/mouth tracking (reserved for P4 live tracker runtime).
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -223,7 +276,9 @@ impl Default for FaceCapturePanel {
             recording: false,
             record_started: None,
             recorded_frames: Vec::new(),
-            status: "待机 · 勾选本地隐私授权后可启动原生面捕（无硬件帧时降级为本地模拟/视线驱动，零上传）".into(),
+            status:
+                "待机 · 勾选本地隐私授权后可启动原生面捕（仅使用真实摄像头或本地视频帧，零上传）"
+                    .into(),
         }
     }
 }
@@ -284,7 +339,7 @@ impl FaceCapturePanel {
             "Curves": curves,
         }))
     }
-    fn start_tracking(&mut self, ctx: &egui::Context, port: u16) {
+    fn start_tracking(&mut self, ctx: &egui::Context, port: u16, payload: serde_json::Value) {
         self.stop_tracking();
         self.live_frame = None;
         self.last_frame_at = None;
@@ -299,7 +354,7 @@ impl FaceCapturePanel {
             let started: Result<serde_json::Value, String> = api::post_json(
                 port,
                 "/api/tracking/start",
-                &serde_json::json!({}),
+                &payload,
                 Duration::from_secs(10),
             );
             if let Err(error) = started {
@@ -308,6 +363,8 @@ impl FaceCapturePanel {
                 return;
             }
             let mut last_error: Option<String> = None;
+            let mut last_frame_seen = Instant::now();
+            let mut last_status_check = Instant::now() - Duration::from_secs(2);
             while !stop.load(Ordering::SeqCst) {
                 match api::get_json::<Option<TrackingFrame>>(
                     port,
@@ -316,6 +373,7 @@ impl FaceCapturePanel {
                 ) {
                     Ok(Some(frame)) => {
                         last_error = None;
+                        last_frame_seen = Instant::now();
                         let _ = sender.send(Ok(Some(frame)));
                     }
                     Ok(None) => {
@@ -331,6 +389,27 @@ impl FaceCapturePanel {
                         }
                     }
                 }
+                // 超过 2 秒没有真实帧时查询后端运行状态，避免视频结束/设备断开后
+                // 界面仍误以为正在追踪。
+                if last_frame_seen.elapsed() > Duration::from_secs(2)
+                    && last_status_check.elapsed() > Duration::from_millis(500)
+                {
+                    last_status_check = Instant::now();
+                    if let Ok(status) = api::get_json::<TrackingStatus>(
+                        port,
+                        "/api/tracking/status",
+                        Duration::from_secs(2),
+                    ) && !status.running
+                    {
+                        let message = if status.last_error.trim().is_empty() {
+                            "面捕已停止（视频播放结束或设备断开）".to_owned()
+                        } else {
+                            format!("面捕已停止：{}", status.last_error.trim())
+                        };
+                        let _ = sender.send(Err(message));
+                        break;
+                    }
+                }
                 ctx.request_repaint();
                 std::thread::sleep(Duration::from_millis(33));
             }
@@ -344,6 +423,8 @@ impl FaceCapturePanel {
         self.frame_rx = None;
         self.live_frame = None;
         self.last_frame_at = None;
+        self.recording = false;
+        self.record_started = None;
         if self.bound_port != 0 {
             let _ = api::post_json::<serde_json::Value, _>(
                 self.bound_port,
@@ -396,6 +477,16 @@ impl FaceCapturePanel {
         self.status = format!("已选择本地视频文件：{}", path.display());
     }
 
+    /// 当前是否存在 1 秒内到达的真实面捕帧（用于预览与录制门禁）。
+    pub fn has_live_frame(&self) -> bool {
+        self.last_frame_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            && self
+                .live_frame
+                .as_ref()
+                .is_some_and(|frame| !frame.live2d_params.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_embedded(
         &mut self,
@@ -424,6 +515,8 @@ impl FaceCapturePanel {
             self.stop_tracking();
             self.tracking_active = false;
             self.recording = false;
+            self.record_started = None;
+            self.recorded_frames.clear();
             live_preview.set_face_capture_frame(None);
         }
         if self.tracking_active {
@@ -435,23 +528,52 @@ impl FaceCapturePanel {
             self.filter_z.beta = self.beta;
             let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 120.0, 0.05);
 
-            let live = self
-                .live_frame
-                .clone()
-                .filter(|frame| {
-                    self.last_frame_at
-                        .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-                        && !frame.live2d_params.is_empty()
-                });
-            let sample_6 = if let Some(frame) = live {
+            let live = self.live_frame.clone().filter(|frame| {
+                self.last_frame_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                    && !frame.live2d_params.is_empty()
+            });
+            let has_live = live.is_some();
+            if self.recording && !recording_gate(self.tracking_active, has_live) {
+                self.recording = false;
+                self.record_started = None;
+                self.recorded_frames.clear();
+                self.status = "真实面捕帧中断，录制已停止（未写入任何模拟数据）".into();
+                log.push(
+                    LogLevel::Warn,
+                    "FACE",
+                    "Recording stopped: real tracking frame unavailable",
+                );
+            }
+            if let Some(frame) = live {
                 let mut mapped = Live2DParams::default();
                 apply_tracking_params(&mut mapped, &frame.live2d_params, 0.0, self.mirror);
                 let fx = self.filter_x.update(mapped.angle_x, dt) - self.neutral_angle[0];
                 let fy = self.filter_y.update(mapped.angle_y, dt) - self.neutral_angle[1];
                 let fz = self.filter_z.update(mapped.angle_z, dt) - self.neutral_angle[2];
-                let ax = if fx.abs() < self.deadzone * 30.0 { 0.0 } else { fx.clamp(-30.0, 30.0) };
-                let ay = if fy.abs() < self.deadzone * 30.0 { 0.0 } else { fy.clamp(-30.0, 30.0) };
-                let az = if fz.abs() < self.deadzone * 30.0 { 0.0 } else { fz.clamp(-30.0, 30.0) };
+                let ax = if fx.abs() < self.deadzone * 30.0 {
+                    0.0
+                } else {
+                    fx.clamp(-30.0, 30.0)
+                };
+                let ay = if fy.abs() < self.deadzone * 30.0 {
+                    0.0
+                } else {
+                    fy.clamp(-30.0, 30.0)
+                };
+                let az = if fz.abs() < self.deadzone * 30.0 {
+                    0.0
+                } else {
+                    fz.clamp(-30.0, 30.0)
+                };
+                let sample_6 = [
+                    ax,
+                    ay,
+                    az,
+                    mapped.eyeball_x,
+                    mapped.eyeball_y,
+                    mapped.mouth_open,
+                ];
                 live_preview.set_face_capture_frame(Some(vec![
                     ("ParamAngleX".into(), ax),
                     ("ParamAngleY".into(), ay),
@@ -471,43 +593,30 @@ impl FaceCapturePanel {
                     frame.live2d_params.len(),
                     frame.fps
                 );
-                [ax, ay, az, mapped.eyeball_x, mapped.eyeball_y, mapped.mouth_open]
-            } else {
-                let t = ctx.input(|i| i.time) as f32;
-                let raw_x = (t * 1.05).sin() * 26.0 * if self.mirror { -1.0 } else { 1.0 };
-                let raw_y = (t * 0.72).cos() * 18.0;
-                let raw_z = (t * 0.55).sin() * 9.0;
-                let ax = self.filter_x.update(raw_x, dt) - self.neutral_angle[0];
-                let ay = self.filter_y.update(raw_y, dt) - self.neutral_angle[1];
-                let az = self.filter_z.update(raw_z, dt) - self.neutral_angle[2];
-                let ax_out = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax.clamp(-30.0, 30.0) };
-                let ay_out = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay.clamp(-30.0, 30.0) };
-                let az_out = az.clamp(-30.0, 30.0);
-                let ex = (ax_out / 30.0).clamp(-1.0, 1.0);
-                let ey = (ay_out / 30.0).clamp(-1.0, 1.0);
-                let mouth = ((t * 2.1).sin() * 0.5 + 0.5).powf(2.0) * 0.65;
-                live_preview.set_face_capture_frame(Some(vec![
-                    ("ParamAngleX".into(), ax_out),
-                    ("ParamAngleY".into(), ay_out),
-                    ("ParamAngleZ".into(), az_out),
-                    ("ParamEyeBallX".into(), ex),
-                    ("ParamEyeBallY".into(), ey),
-                    ("ParamMouthOpenY".into(), mouth),
-                ]));
-                live_preview.tick(ctx, true);
-                [ax_out, ay_out, az_out, ex, ey, mouth]
-            };
-            if self.recording
-                && let Some(started) = self.record_started
-            {
-                let elapsed = started.elapsed().as_secs_f64();
-                let should_push = self
-                    .recorded_frames
-                    .last()
-                    .is_none_or(|(prev_t, _)| elapsed - *prev_t >= 1.0 / 30.0);
-                if should_push && self.recorded_frames.len() < 1800 {
-                    self.recorded_frames.push((elapsed, sample_6));
+                if self.recording
+                    && recording_gate(self.tracking_active, true)
+                    && let Some(started) = self.record_started
+                {
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let should_push = self
+                        .recorded_frames
+                        .last()
+                        .is_none_or(|(prev_t, _)| elapsed - *prev_t >= 1.0 / 30.0);
+                    if should_push && self.recorded_frames.len() < 1800 {
+                        self.recorded_frames.push((elapsed, sample_6));
+                    }
                 }
+            } else {
+                // 无真实帧时不再生成任何模拟参数；预览回到中性，录制保持关闭。
+                live_preview.set_face_capture_frame(None);
+                if live_preview.has_layers() {
+                    live_preview.tick(ctx, false);
+                }
+                let source_hint = match self.source {
+                    CaptureSource::Camera => "摄像头",
+                    CaptureSource::VideoFile => "本地视频",
+                };
+                self.status = format!("等待真实面捕帧（{source_hint}，不生成模拟数据）· 零上传");
             }
         } else {
             live_preview.set_face_capture_frame(None);
@@ -532,52 +641,64 @@ impl FaceCapturePanel {
                                 .strong(),
                         );
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            if theme::segmented_tab(
-                                ui,
-                                self.source == CaptureSource::Camera,
-                                lang.pick("摄像头实时", "Camera"),
-                            )
-                            .clicked()
-                            {
-                                self.source = CaptureSource::Camera;
-                            }
-                            if theme::segmented_tab(
-                                ui,
-                                self.source == CaptureSource::VideoFile,
-                                lang.pick("视频文件", "Video File"),
-                            )
-                            .clicked()
-                            {
-                                self.source = CaptureSource::VideoFile;
+                        ui.add_enabled_ui(!self.tracking_active, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if theme::segmented_tab(
+                                    ui,
+                                    self.source == CaptureSource::Camera,
+                                    lang.pick("摄像头实时", "Camera"),
+                                )
+                                .clicked()
+                                {
+                                    self.source = CaptureSource::Camera;
+                                }
+                                if theme::segmented_tab(
+                                    ui,
+                                    self.source == CaptureSource::VideoFile,
+                                    lang.pick("视频文件", "Video File"),
+                                )
+                                .clicked()
+                                {
+                                    self.source = CaptureSource::VideoFile;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            match self.source {
+                                CaptureSource::Camera => {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.camera_index)
+                                            .range(0..=32)
+                                            .prefix(lang.pick("设备号 ", "Device ")),
+                                    );
+                                }
+                                CaptureSource::VideoFile => {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.video_path)
+                                                .hint_text(lang.pick("选择本地 mp4/webm…", "Local mp4/webm path..."))
+                                                .desired_width((ui.available_width() - 56.0).max(100.0)),
+                                        );
+                                        if ui.small_button(lang.pick("浏览…", "Browse…")).clicked() {
+                                            *trigger_action = Some(crate::PathAction::FaceVideo);
+                                        }
+                                    });
+                                    ui.checkbox(
+                                        &mut self.video_loop,
+                                        lang.pick("循环播放视频", "Loop video"),
+                                    );
+                                }
                             }
                         });
-                        ui.add_space(4.0);
-                        match self.source {
-                            CaptureSource::Camera => {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.camera_index)
-                                        .range(0..=8)
-                                        .prefix(lang.pick("设备号 ", "Device ")),
-                                );
-                            }
-                            CaptureSource::VideoFile => {
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.video_path)
-                                            .hint_text(lang.pick("选择本地 mp4/webm…", "Local mp4/webm path..."))
-                                            .desired_width((ui.available_width() - 56.0).max(100.0)),
-                                    );
-                                    if ui.small_button(lang.pick("浏览…", "Browse…")).clicked() {
-                                        *trigger_action = Some(crate::PathAction::FaceVideo);
-                                    }
-                                });
-                                ui.checkbox(
-                                    &mut self.video_loop,
-                                    lang.pick("循环播放视频", "Loop video"),
-                                );
-                            }
+                        if self.tracking_active {
+                            ui.label(
+                                RichText::new(lang.pick(
+                                    "追踪中：停止面捕后才能切换输入源或设备号",
+                                    "Tracking active: stop tracking before changing source or device",
+                                ))
+                                .size(10.0)
+                                .color(theme::text_muted()),
+                            );
                         }
                         ui.checkbox(
                             &mut self.mirror,
@@ -743,22 +864,51 @@ impl FaceCapturePanel {
                         {
                             if self.tracking_active {
                                 self.tracking_active = false;
+                                self.recording = false;
+                                self.record_started = None;
+                                self.recorded_frames.clear();
                                 self.stop_tracking();
                                 self.status = lang.pick("已停止面捕追踪", "Face tracking stopped").into();
                                 log.push(LogLevel::Info, "FACE", "Face tracker stopped");
                             } else {
-                                self.tracking_active = true;
-                                self.filter_x.reset();
-                                self.filter_y.reset();
-                                self.filter_z.reset();
-                                self.start_tracking(ctx, port);
-                                self.status = lang
-                                    .pick(
-                                        "正在启动原生面捕（/api/tracking/start）；无摄像头帧时自动使用本地模拟流 · 零上传",
-                                        "Starting native tracking; falls back to local synthetic frames when no camera frames arrive · zero upload",
-                                    )
-                                    .into();
-                                log.push(LogLevel::Info, "FACE", "Native face tracker session requested");
+                                match tracking_start_payload(
+                                    self.source,
+                                    self.camera_index,
+                                    &self.video_path,
+                                    self.video_loop,
+                                ) {
+                                    Ok(payload) => {
+                                        self.tracking_active = true;
+                                        self.filter_x.reset();
+                                        self.filter_y.reset();
+                                        self.filter_z.reset();
+                                        self.start_tracking(ctx, port, payload);
+                                        self.status = match self.source {
+                                            CaptureSource::Camera => lang
+                                                .pick(
+                                                    "正在启动原生面捕（摄像头）；等待真实面捕帧 · 零上传",
+                                                    "Starting native tracking (camera); waiting for real frames · zero upload",
+                                                )
+                                                .into(),
+                                            CaptureSource::VideoFile => lang
+                                                .pick(
+                                                    "正在启动本地视频面捕；等待真实视频帧 · 零上传",
+                                                    "Starting local video face capture; waiting for real frames · zero upload",
+                                                )
+                                                .into(),
+                                        };
+                                        log.push(
+                                            LogLevel::Info,
+                                            "FACE",
+                                            "Native face tracker session requested",
+                                        );
+                                    }
+                                    Err(error) => {
+                                        self.frame_error = Some(error.clone());
+                                        self.status = error.clone();
+                                        log.push(LogLevel::Warn, "FACE", error);
+                                    }
+                                }
                             }
                         }
                         if let Some(error) = &self.frame_error {
@@ -816,13 +966,18 @@ impl FaceCapturePanel {
                         } else {
                             lang.pick("开始录制为 .motion3.json", "Record .motion3.json").into()
                         };
+                        let can_record =
+                            recording_gate(self.tracking_active, self.has_live_frame());
                         if ui
                             .add_enabled(
-                                self.tracking_active,
+                                can_record,
                                 egui::Button::new(rec_label)
                                     .min_size(egui::vec2(ui.available_width(), 28.0)),
                             )
-                            .on_disabled_hover_text(lang.pick("请先授权并启动面捕追踪", "Start face tracking first"))
+                            .on_disabled_hover_text(lang.pick(
+                                "需要真实面捕帧才能录制（不会写入模拟数据）",
+                                "Real tracking frames are required to record (no synthetic data)",
+                            ))
                             .clicked()
                         {
                             if self.recording {
@@ -933,12 +1088,22 @@ impl FaceCapturePanel {
                             )
                         } else if self.source == CaptureSource::Camera {
                             lang.pick(
-                                "等待原生面捕帧（无硬件帧时使用本地模拟流）\n本地处理 · 零上传",
-                                "Waiting for native frames (synthetic fallback when none)\nLocal-only · Zero upload",
+                                "等待真实面捕帧（不生成模拟数据）\n本地处理 · 零上传",
+                                "Waiting for real tracking frames (no synthetic data)\nLocal-only · Zero upload",
+                            )
+                            .to_owned()
+                        } else if self.video_path.trim().is_empty() {
+                            lang.pick(
+                                "请选择本地视频文件后再启动面捕",
+                                "Choose a local video file before starting face capture",
                             )
                             .to_owned()
                         } else {
-                            lang.pick("视频文件模式（原生帧来源为摄像头）", "Video file mode (native source is camera)").to_owned()
+                            lang.pick(
+                                "本地视频面捕 · 等待真实视频帧（不生成模拟数据）",
+                                "Local video face capture · waiting for real video frames (no synthetic data)",
+                            )
+                            .to_owned()
                         };
                         ui.painter().text(
                             rect.center(),
@@ -1112,7 +1277,12 @@ mod tests {
         assert_eq!(params.mouth_open, 0.7);
         assert_eq!(params.eyeball_x, -0.5);
         assert_eq!(params.breath, 0.6);
-        assert!(!apply_tracking_params(&mut params, &BTreeMap::new(), 0.02, true));
+        assert!(!apply_tracking_params(
+            &mut params,
+            &BTreeMap::new(),
+            0.02,
+            true
+        ));
     }
 
     #[test]
@@ -1125,5 +1295,47 @@ mod tests {
         assert!(y2 > y1 && y2 <= 1.0);
         f.reset();
         assert_eq!(f.update(0.5, 1.0 / 60.0), 0.5);
+    }
+
+    #[test]
+    fn tracking_start_payload_passes_camera_and_video_options() {
+        let camera = tracking_start_payload(CaptureSource::Camera, 2, "", false).unwrap();
+        assert_eq!(camera["source"], "camera");
+        assert_eq!(camera["camera_id"], 2);
+        assert!(tracking_start_payload(CaptureSource::Camera, 33, "", false).is_err());
+
+        let video =
+            tracking_start_payload(CaptureSource::VideoFile, 0, "C:/clips/demo.mp4", true).unwrap();
+        assert_eq!(video["source"], "video");
+        assert_eq!(video["video_path"], "C:/clips/demo.mp4");
+        assert_eq!(video["video_loop"], true);
+        assert!(tracking_start_payload(CaptureSource::VideoFile, 0, "   ", true).is_err());
+        assert!(tracking_start_payload(CaptureSource::VideoFile, 0, "demo.mov", false).is_ok());
+        assert!(tracking_start_payload(CaptureSource::VideoFile, 0, "demo.txt", true).is_err());
+    }
+
+    #[test]
+    fn recording_requires_real_frame_and_never_uses_synthetic_fallback() {
+        assert!(!recording_gate(false, false));
+        assert!(!recording_gate(true, false));
+        assert!(!recording_gate(false, true));
+        assert!(recording_gate(true, true));
+
+        let mut panel = FaceCapturePanel::default();
+        assert!(!panel.has_live_frame());
+        panel.live_frame = Some(TrackingFrame::default());
+        panel.last_frame_at = Some(Instant::now());
+        assert!(!panel.has_live_frame(), "空参数帧不能视为真实帧");
+        let mut params = BTreeMap::new();
+        params.insert("ParamAngleX".to_string(), 10.0);
+        panel.live_frame = Some(TrackingFrame {
+            live2d_params: params,
+            fps: 30.0,
+            timestamp: 1,
+        });
+        panel.last_frame_at = Some(Instant::now());
+        assert!(panel.has_live_frame());
+        panel.last_frame_at = Some(Instant::now() - Duration::from_secs(2));
+        assert!(!panel.has_live_frame(), "超过 1 秒的旧帧不能继续驱动录制");
     }
 }

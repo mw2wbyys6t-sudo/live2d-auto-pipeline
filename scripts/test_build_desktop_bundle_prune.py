@@ -121,6 +121,7 @@ class PruneReleaseTreeTests(unittest.TestCase):
             "scripts/studio_voice.py",
             "scripts/studio_segment_52.py",
             "scripts/studio_video_retarget.py",
+            "scripts/face_video_tracker.py",
             "scripts/download_models.py",
             "scripts/windows/hashes.json",
         ):

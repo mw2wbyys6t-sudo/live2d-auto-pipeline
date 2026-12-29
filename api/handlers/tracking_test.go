@@ -1,9 +1,12 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -92,6 +95,52 @@ func TestTrackingEndpointsWithoutBinary(t *testing.T) {
 		r.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
 			t.Errorf("stop 在未运行时应返回 200，实为 %d", w.Code)
+		}
+	}
+}
+
+func TestTrackingStartRejectsInvalidSourceAndVideoInputs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tmp := t.TempDir()
+	validVideo := filepath.Join(tmp, "demo.mp4")
+	if err := os.WriteFile(validVideo, []byte("not-real-video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	txtVideo := filepath.Join(tmp, "demo.txt")
+	if err := os.WriteFile(txtVideo, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.NativeTracker.Enabled = true
+	cfg.NativeTracker.BinaryPath = "/nonexistent/face_tracker"
+	cfg.Python.ScriptsDir = tmp // 无 scripts/face_video_tracker.py
+	h := &Handler{
+		cfg:          cfg,
+		nativeBridge: services.NewNativeBridge(cfg, nil),
+	}
+	r := gin.New()
+	r.POST("/api/tracking/start", h.StartTracking)
+
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"invalid json", "{", http.StatusBadRequest},
+		{"unknown source", `{"source":"mic"}`, http.StatusBadRequest},
+		{"camera out of range", `{"source":"camera","camera_id":33}`, http.StatusBadRequest},
+		{"video missing path", `{"source":"video"}`, http.StatusBadRequest},
+		{"video wrong extension", `{"source":"video","video_path":"` + txtVideo + `"}`, http.StatusBadRequest},
+		{"video missing file", `{"source":"video","video_path":"` + filepath.Join(tmp, "nope.mp4") + `"}`, http.StatusBadRequest},
+		{"video script missing", `{"source":"video","video_path":"` + validVideo + `"}`, http.StatusNotImplemented},
+	}
+	for _, tc := range cases {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/tracking/start", bytes.NewBufferString(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Errorf("%s: 状态码 = %d, 期望 %d, body=%s", tc.name, w.Code, tc.want, w.Body.String())
 		}
 	}
 }

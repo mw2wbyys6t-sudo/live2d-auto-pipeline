@@ -10,6 +10,24 @@
 
 ---
 
+## 未发布 · 2026-12-29 原生面捕输入链路与真实帧录制门禁修复
+
+### 修复
+
+- **摄像头/视频输入参数真正生效**：Rust 面捕阶段把 `source`、`camera_id`、`video_path`、`video_loop` 传给 `POST /api/tracking/start`；Go 端校验设备号 0–32、视频路径存在且扩展名受支持，并将 `camera_id` 传入 `face_tracker` 协议。此前界面上的设备号与视频文件选项只改 UI 状态、从未到达后端。
+- **本地视频文件面捕**：新增 `scripts/face_video_tracker.py`，严格本机运行 OpenCV 人脸检测（有 YuNet 模型时用 YuNet，否则肤色区域兜底），输出与 `face_tracker` 相同的 JSON Lines 协议（`started`/`frame`/`stopped`/`error`），支持 `video_loop` 与真实 FPS 节奏；无脸帧时不发任何帧，整个视频未检测到人脸时返回明确错误。脚本已加入桌面打包白名单。
+- **禁止模拟流混入录制**：删除无真实帧时的正弦模拟参数生成；`/api/tracking/frame` 增加 1 秒 TTL 并在停止/子进程退出时清空最新帧，防止死帧被前端当成实时帧。录制按钮仅在存在真实帧时可用；录制中真实帧中断会立即停止并清空未烘焙缓冲，绝不把模拟数据写入 `.motion3.json`。
+- 面捕追踪期间锁定输入源/设备号/视频路径切换；停止追踪会清理录制状态与缓冲；后端错误信息通过 `/api/tracking/status` 的 `last_error` 透传到界面。
+
+### 测试
+
+- `python3 -m pytest -q scripts/test_face_video_tracker.py` → 3 passed（真实检测帧输出、无脸不生成模拟帧、缺失文件报错）。
+- `cargo test --locked --manifest-path native/studio/Cargo.toml` → 85 passed / 0 failed（新增输入参数构造、设备号范围、录制门禁与旧帧失效测试）。
+- `go test -count=1 ./services ./handlers` → 通过（新增相机参数命令、视频 worker 参数、最新帧 TTL 与输入校验测试）。
+- `python3 scripts/check_native_redlines.py` → 通过（42 Rust / 60 Go 文件，0 违规）。
+
+---
+
 ## 未发布 · 2026-12-27 统一 Rust 桌面工作台（M5）
 
 ### 合并与运行时
