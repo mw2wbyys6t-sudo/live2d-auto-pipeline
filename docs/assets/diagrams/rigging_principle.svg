@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="760" viewBox="0 0 1280 760" role="img" aria-label="自动布点与网格化绑定原理图">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f8fafc"/><stop offset="1" stop-color="#fefce8"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f59e0b"/><stop offset="1" stop-color="#7c3aed"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.10"/>
+    </filter>
+    <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d97706"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    </style>
+  </defs>
+  <rect width="1280" height="760" rx="24" fill="url(#bg)"/>
+  <text x="52" y="62" font-size="34" font-weight="700" fill="#0f172a">自动布点 · 网格化绑定是怎么做的</text>
+  <text x="52" y="96" font-size="16.5" fill="#64748b">图层本身不会动；给每层铺三角网格、绑上骨骼和权重后，移动顶点就能让角色转头、眨眼、说话和摆动</text>
+  <rect x="52" y="114" width="1176" height="4" rx="2" fill="url(#bar)"/>
+
+  <!-- Step 1 -->
+  <g filter="url(#shadow)"><rect x="52" y="150" width="286" height="104" rx="16" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <circle cx="82" cy="182" r="15" fill="#fffbeb"/><text x="82" y="187" text-anchor="middle" font-size="13" font-weight="700" fill="#b45309">1</text>
+  <text x="106" y="188" font-size="18" font-weight="700" fill="#0f172a">读取分层与部位语义</text>
+  <text x="70" y="216" font-size="13" fill="#475569">每层知道自己是脸、前发、左眼、右眼、</text>
+  <text x="70" y="236" font-size="13" fill="#475569">嘴、脖子、手臂还是裙摆，决定挂到哪根骨骼。</text>
+
+  <path d="M195 258 V282" stroke="#d97706" stroke-width="3" marker-end="url(#a)"/>
+
+  <!-- Step 2 -->
+  <g filter="url(#shadow)"><rect x="52" y="292" width="286" height="104" rx="16" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <circle cx="82" cy="324" r="15" fill="#e0f2fe"/><text x="82" y="329" text-anchor="middle" font-size="13" font-weight="700" fill="#0369a1">2</text>
+  <text x="106" y="330" font-size="18" font-weight="700" fill="#0f172a">轮廓自动布点 + 三角化</text>
+  <text x="70" y="358" font-size="13" fill="#475569">沿图层轮廓和内部采样顶点，生成覆盖整层的</text>
+  <text x="70" y="378" font-size="13" fill="#475569">三角网格；每个顶点记录原始坐标与 UV。</text>
+
+  <path d="M195 400 V424" stroke="#d97706" stroke-width="3" marker-end="url(#a)"/>
+
+  <!-- Step 3 -->
+  <g filter="url(#shadow)"><rect x="52" y="434" width="286" height="104" rx="16" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <circle cx="82" cy="466" r="15" fill="#ede9fe"/><text x="82" y="471" text-anchor="middle" font-size="13" font-weight="700" fill="#6d28d9">3</text>
+  <text x="106" y="472" font-size="18" font-weight="700" fill="#0f172a">生成骨骼 / 变形器 / 权重</text>
+  <text x="70" y="500" font-size="13" fill="#475569">建立头、颈、眼、嘴、肩、手臂、裙摆等控制链；</text>
+  <text x="70" y="520" font-size="13" fill="#475569">为每个顶点分配受哪些骨骼影响及影响比例。</text>
+
+  <path d="M195 542 V566" stroke="#d97706" stroke-width="3" marker-end="url(#a)"/>
+
+  <!-- Step 4 -->
+  <g filter="url(#shadow)"><rect x="52" y="576" width="286" height="128" rx="16" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <circle cx="82" cy="608" r="15" fill="#dcfce7"/><text x="82" y="613" text-anchor="middle" font-size="13" font-weight="700" fill="#15803d">4</text>
+  <text x="106" y="614" font-size="18" font-weight="700" fill="#0f172a">编译 moc3 并回读验证</text>
+  <text x="70" y="642" font-size="13" fill="#475569">输出 .moc3、model3.json、physics3.json、</text>
+  <text x="70" y="662" font-size="13" fill="#475569">motions 与 bindings；校验顶点权重、UV、</text>
+  <text x="70" y="682" font-size="13" fill="#475569">网格翻转与模型包完整性。</text>
+
+  <path d="M346 370 H380" stroke="#d97706" stroke-width="4" marker-end="url(#a)"/>
+
+  <!-- Mesh stage big card -->
+  <g filter="url(#shadow)"><rect x="390" y="150" width="430" height="554" rx="20" fill="#0f172a"/></g>
+  <text x="420" y="188" font-size="19" font-weight="700" fill="#f8fafc">网格形变示意</text>
+  <text x="420" y="212" font-size="13" fill="#94a3b8">网格本身不动画，动的是顶点；贴图跟着三角形一起变形</text>
+
+  <!-- face silhouette -->
+  <g transform="translate(430,245)">
+    <ellipse cx="175" cy="150" rx="140" ry="150" fill="#ffe4d5" stroke="#fda4af" stroke-width="3"/>
+    <path d="M40 95 Q90 30 175 36 Q260 30 310 95 L300 55 Q250 0 175 4 Q100 0 50 55 Z" fill="#c4b5fd" stroke="#8b5cf6" stroke-width="3"/>
+    <!-- mesh lines -->
+    <g stroke="#06b6d4" stroke-width="1.4" opacity="0.75" fill="none">
+      <path d="M40 95 L90 60 L135 75 L175 45 L215 75 L260 60 L310 95"/>
+      <path d="M55 140 L105 120 L150 135 L200 135 L245 120 L295 140"/>
+      <path d="M70 190 L120 175 L175 170 L230 175 L280 190"/>
+      <path d="M85 240 L135 225 L175 235 L215 225 L265 240"/>
+      <path d="M120 285 L175 270 L230 285"/>
+      <path d="M40 95 L55 140 L70 190 L85 240 L120 285"/>
+      <path d="M310 95 L295 140 L280 190 L265 240 L230 285"/>
+      <path d="M90 60 L105 120 L120 175 L135 225 L175 270"/>
+      <path d="M260 60 L245 120 L230 175 L215 225 L175 270"/>
+      <path d="M135 75 L150 135 L175 170 L200 135 L215 75"/>
+      <path d="M175 45 L175 170"/>
+      <path d="M150 135 L175 235 M200 135 L175 235"/>
+    </g>
+    <!-- vertices -->
+    <g fill="#fde047">
+      <circle cx="40" cy="95" r="4"/><circle cx="90" cy="60" r="4"/><circle cx="135" cy="75" r="4"/><circle cx="175" cy="45" r="4"/><circle cx="215" cy="75" r="4"/><circle cx="260" cy="60" r="4"/><circle cx="310" cy="95" r="4"/>
+      <circle cx="55" cy="140" r="4"/><circle cx="105" cy="120" r="4"/><circle cx="150" cy="135" r="4"/><circle cx="200" cy="135" r="4"/><circle cx="245" cy="120" r="4"/><circle cx="295" cy="140" r="4"/>
+      <circle cx="70" cy="190" r="4"/><circle cx="120" cy="175" r="4"/><circle cx="175" cy="170" r="4"/><circle cx="230" cy="175" r="4"/><circle cx="280" cy="190" r="4"/>
+      <circle cx="85" cy="240" r="4"/><circle cx="135" cy="225" r="4"/><circle cx="175" cy="235" r="4"/><circle cx="215" cy="225" r="4"/><circle cx="265" cy="240" r="4"/>
+      <circle cx="120" cy="285" r="4"/><circle cx="175" cy="270" r="4"/><circle cx="230" cy="285" r="4"/>
+    </g>
+    <!-- eyes / mouth -->
+    <ellipse cx="128" cy="155" rx="32" ry="20" fill="#ffffff" stroke="#0f172a" stroke-width="4"/>
+    <circle cx="128" cy="155" r="12" fill="#06b6d4"/>
+    <ellipse cx="222" cy="155" rx="32" ry="20" fill="#ffffff" stroke="#0f172a" stroke-width="4"/>
+    <circle cx="222" cy="155" r="12" fill="#06b6d4"/>
+    <path d="M155 225 Q175 238 195 225" stroke="#f472b6" stroke-width="5" fill="none" stroke-linecap="round"/>
+  </g>
+
+  <!-- arrows inside card -->
+  <path d="M480 650 H500" stroke="#fde047" stroke-width="3"/>
+  <text x="508" y="655" font-size="13" fill="#e2e8f0">原始姿态</text>
+  <path d="M625 650 H660" stroke="#f59e0b" stroke-width="4" marker-end="url(#a)"/>
+  <text x="670" y="655" font-size="13" fill="#fde047">转头 / 眨眼 / 口型 / 物理摆动</text>
+
+  <!-- Right stats and parameter panel -->
+  <g filter="url(#shadow)"><rect x="848" y="150" width="380" height="256" rx="18" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <text x="876" y="188" font-size="19" font-weight="700" fill="#0f172a">绑定结果里有什么</text>
+  <text x="876" y="222" font-size="14" fill="#475569">· 每个部件一张三角网格与 UV</text>
+  <text x="876" y="250" font-size="14" fill="#475569">· 54 个可驱动参数（角度、眼、嘴、呼吸等）</text>
+  <text x="876" y="278" font-size="14" fill="#475569">· 29 个变形器 / 骨骼节点</text>
+  <text x="876" y="306" font-size="14" fill="#475569">· 每个顶点的骨骼权重</text>
+  <text x="876" y="334" font-size="14" fill="#475569">· 物理摆动链（头发、裙摆、饰品）</text>
+  <text x="876" y="362" font-size="14" fill="#475569">· 9 组动作曲线（待机/点头/眨眼/口型等）</text>
+  <rect x="876" y="376" width="324" height="4" rx="2" fill="#e2e8f0"/>
+
+  <g filter="url(#shadow)"><rect x="848" y="426" width="380" height="278" rx="18" fill="#fffbeb" stroke="#fde68a"/></g>
+  <text x="876" y="464" font-size="19" font-weight="700" fill="#92400e">真实产出数据（示例角色）</text>
+  <text x="876" y="500" font-size="15" fill="#92400e">46 层  →  10,675 顶点 / 14,695 三角面</text>
+  <text x="876" y="530" font-size="15" fill="#92400e">54 个参数 · 29 个变形器 / 骨骼</text>
+  <text x="876" y="560" font-size="15" fill="#92400e">网格检查：未覆盖 0 · 非流形 0 · 退化 0</text>
+  <text x="876" y="590" font-size="15" fill="#92400e">moc3 已编译，模型包可回读</text>
+  <text x="876" y="632" font-size="13" fill="#b45309">绑定是“可用的起点”，复杂服装与极细部件</text>
+  <text x="876" y="654" font-size="13" fill="#b45309">仍需人工精修；自动结果不会伪装成专业成品。</text>
+</svg>

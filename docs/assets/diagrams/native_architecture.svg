@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="700" viewBox="0 0 1280 700" role="img" aria-label="原生桌面工作台与自动化架构图">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f8fafc"/><stop offset="1" stop-color="#f5f3ff"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow2" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    </style>
+  </defs>
+  <rect width="1280" height="700" rx="24" fill="url(#bg)"/>
+  <text x="52" y="62" font-size="34" font-weight="700" fill="#0f172a">原生桌面工作台与自动化架构</text>
+  <text x="52" y="96" font-size="16.5" fill="#64748b">界面、核心、Python 运行时都在本机跑；原生宿主负责启动、鉴权、监管与退出清理</text>
+  <rect x="52" y="114" width="1176" height="4" rx="2" fill="#7c3aed"/>
+
+  <!-- Rust Workbench -->
+  <g filter="url(#shadow)"><rect x="52" y="150" width="450" height="248" rx="18" fill="#0f172a"/></g>
+  <text x="80" y="190" font-size="20" font-weight="700" fill="#f8fafc">Rust 原生工作台（egui + OpenGL）</text>
+  <text x="80" y="216" font-size="13" fill="#94a3b8">桌面默认入口 · 不是浏览器壳</text>
+  <g font-size="13.5" fill="#e2e8f0">
+    <rect x="80" y="238" width="122" height="54" rx="10" fill="#1e293b"/><text x="141" y="262" text-anchor="middle">创作与分层</text><text x="141" y="280" text-anchor="middle" fill="#94a3b8" font-size="11">生成/分层/质量</text>
+    <rect x="214" y="238" width="122" height="54" rx="10" fill="#1e293b"/><text x="275" y="262" text-anchor="middle">绑定与网格</text><text x="275" y="280" text-anchor="middle" fill="#94a3b8" font-size="11">预览/网格/参数</text>
+    <rect x="348" y="238" width="122" height="54" rx="10" fill="#1e293b"/><text x="409" y="262" text-anchor="middle">动画与面捕</text><text x="409" y="280" text-anchor="middle" fill="#94a3b8" font-size="11">曲线/视频/录制</text>
+    <rect x="80" y="304" width="122" height="54" rx="10" fill="#1e293b"/><text x="141" y="328" text-anchor="middle">桌宠中心</text><text x="141" y="346" text-anchor="middle" fill="#94a3b8" font-size="11">2.5D 舞台</text>
+    <rect x="214" y="304" width="122" height="54" rx="10" fill="#1e293b"/><text x="275" y="328" text-anchor="middle">批量生产</text><text x="275" y="346" text-anchor="middle" fill="#94a3b8" font-size="11">队列/检查点</text>
+    <rect x="348" y="304" width="122" height="54" rx="10" fill="#1e293b"/><text x="409" y="328" text-anchor="middle">帮助与设置</text><text x="409" y="346" text-anchor="middle" fill="#94a3b8" font-size="11">F1/更新检查</text>
+  </g>
+  <text x="80" y="382" font-size="12.5" fill="#a78bfa">托管能力：启动核心 · 一次性令牌 · 健康身份校验 · 退出清理</text>
+
+  <!-- Go core -->
+  <g filter="url(#shadow)"><rect x="534" y="150" width="330" height="248" rx="18" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <text x="562" y="190" font-size="20" font-weight="700" fill="#0f172a">Go 本地核心 live2d-api</text>
+  <text x="562" y="216" font-size="13" fill="#64748b">只监听 127.0.0.1，不对外暴露</text>
+  <text x="562" y="250" font-size="14" fill="#475569">· 项目 / 图层 / 生产队列接口</text>
+  <text x="562" y="278" font-size="14" fill="#475569">· 任务幂等登记与状态流转</text>
+  <text x="562" y="306" font-size="14" fill="#475569">· 面捕桥接（摄像头 / 视频）</text>
+  <text x="562" y="334" font-size="14" fill="#475569">· PSD 导出与模型包导入校验</text>
+  <text x="562" y="362" font-size="14" fill="#475569">· 以 --json 启动 Python 工作流</text>
+
+  <!-- Python runtime -->
+  <g filter="url(#shadow)"><rect x="896" y="150" width="332" height="248" rx="18" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <text x="924" y="190" font-size="20" font-weight="700" fill="#0f172a">Python 工作流与模型</text>
+  <text x="924" y="216" font-size="13" fill="#64748b">单任务内串起全部阶段</text>
+  <text x="924" y="250" font-size="14" fill="#475569">· core/workflow.py 生命周期</text>
+  <text x="924" y="278" font-size="14" fill="#475569">· 生图：本地/云端可切换</text>
+  <text x="924" y="306" font-size="14" fill="#475569">· 分层：KMeans / ISNet / self_split</text>
+  <text x="924" y="334" font-size="14" fill="#475569">· 绑定：网格/骨骼/物理/动作</text>
+  <text x="924" y="362" font-size="14" fill="#475569">· 导出：PSD / moc3 / 模型包</text>
+
+  <!-- arrows -->
+  <path d="M506 250 H530" stroke="#7c3aed" stroke-width="4" marker-end="url(#arrow2)"/>
+  <path d="M868 250 H892" stroke="#7c3aed" stroke-width="4" marker-end="url(#arrow2)"/>
+  <text x="500" y="238" font-size="11.5" fill="#7c3aed">HTTP/本机</text>
+  <text x="854" y="238" font-size="11.5" fill="#7c3aed">子进程</text>
+
+  <!-- artifact row -->
+  <g filter="url(#shadow)"><rect x="52" y="434" width="1176" height="96" rx="18" fill="#ffffff" stroke="#e2e8f0"/></g>
+  <text x="80" y="470" font-size="17" font-weight="700" fill="#0f172a">统一产物（磁盘可回读）</text>
+  <g font-size="13" fill="#334155">
+    <rect x="80" y="484" width="150" height="30" rx="8" fill="#ede9fe"/><text x="155" y="504" text-anchor="middle">图层 PNG / PSD</text>
+    <rect x="244" y="484" width="150" height="30" rx="8" fill="#cffafe"/><text x="319" y="504" text-anchor="middle">layer_manifest.json</text>
+    <rect x="408" y="484" width="150" height="30" rx="8" fill="#dcfce7"/><text x="483" y="504" text-anchor="middle">bindings / meshes</text>
+    <rect x="572" y="484" width="150" height="30" rx="8" fill="#fef3c7"/><text x="647" y="504" text-anchor="middle">moc3 / motions</text>
+    <rect x="736" y="484" width="150" height="30" rx="8" fill="#fce7f3"/><text x="811" y="504" text-anchor="middle">模型包 ZIP / 预览</text>
+    <rect x="900" y="484" width="300" height="30" rx="8" fill="#f1f5f9"/><text x="1050" y="504" text-anchor="middle">质量报告 / 阻塞原因 / 检查点</text>
+  </g>
+
+  <!-- Bottom automation row -->
+  <g filter="url(#shadow)"><rect x="52" y="560" width="576" height="110" rx="18" fill="#f0fdf4" stroke="#bbf7d0"/></g>
+  <text x="80" y="596" font-size="17" font-weight="700" fill="#166534">一键自动化的真实含义</text>
+  <text x="80" y="624" font-size="13.5" fill="#166534">提交一次任务后，无需手动切换工具：</text>
+  <text x="80" y="648" font-size="13.5" fill="#166534">队列 → 生图 → 优化 → 分层 → 门禁 → 绑定 → 导出，全部自动衔接并落盘证据。</text>
+
+  <g filter="url(#shadow)"><rect x="652" y="560" width="576" height="110" rx="18" fill="#fffbeb" stroke="#fde68a"/></g>
+  <text x="680" y="596" font-size="17" font-weight="700" fill="#92400e">真实帧门禁（面捕与录制）</text>
+  <text x="680" y="624" font-size="13.5" fill="#92400e">摄像头/视频参数直达后端，无真实帧时不生成模拟参数；</text>
+  <text x="680" y="648" font-size="13.5" fill="#92400e">录制只接受最近 1 秒内的真实帧，中断就停止并清空缓冲。</text>
+</svg>

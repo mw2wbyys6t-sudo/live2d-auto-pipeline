@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-label="Pygmalion Studio 全自动工作流总览">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f8fafc"/><stop offset="1" stop-color="#eef2ff"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#06b6d4"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="4" stdDeviation="7" flood-color="#0f172a" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    </style>
+  </defs>
+  <rect width="1280" height="720" rx="24" fill="url(#bg)"/>
+  <text x="56" y="64" font-size="34" font-weight="700" fill="#0f172a">Pygmalion Studio 全自动工作流</text>
+  <text x="56" y="98" font-size="17" fill="#64748b">一句话输入，自动完成：生成立绘 → 自动分层 → 质量门禁 → 自动布点绑定 → 导出可驱动的 Live2D 模型</text>
+  <rect x="56" y="116" width="1168" height="4" rx="2" fill="url(#accent)"/>
+
+  <!-- Stage 1 -->
+  <g filter="url(#shadow)">
+    <rect x="56" y="160" width="165" height="250" rx="18" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <circle cx="88" cy="196" r="18" fill="#ede9fe"/>
+  <text x="88" y="202" text-anchor="middle" font-size="16" font-weight="700" fill="#7c3aed">1</text>
+  <text x="76" y="244" font-size="20" font-weight="700" fill="#0f172a">输入</text>
+  <text x="76" y="278" font-size="13" fill="#475569">一句话角色描述</text>
+  <text x="76" y="302" font-size="13" fill="#475569">或已有立绘图片</text>
+  <rect x="76" y="330" width="125" height="54" rx="10" fill="#f5f3ff"/>
+  <text x="138" y="352" text-anchor="middle" font-size="12.5" fill="#6d28d9">也可以从已有</text>
+  <text x="138" y="371" text-anchor="middle" font-size="12.5" fill="#6d28d9">图片开始</text>
+
+  <!-- arrow -->
+  <path d="M229 285 H255" stroke="#7c3aed" stroke-width="4" marker-end="url(#arrow)"/>
+
+  <!-- Stage 2 -->
+  <g filter="url(#shadow)">
+    <rect x="265" y="160" width="185" height="250" rx="18" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <circle cx="297" cy="196" r="18" fill="#dbeafe"/>
+  <text x="297" y="202" text-anchor="middle" font-size="16" font-weight="700" fill="#2563eb">2</text>
+  <text x="285" y="244" font-size="20" font-weight="700" fill="#0f172a">生图与预处理</text>
+  <text x="285" y="278" font-size="13" fill="#475569">AI 立绘生成</text>
+  <text x="285" y="302" font-size="13" fill="#475569">画质评分与自动优化</text>
+  <text x="285" y="326" font-size="13" fill="#475569">统一画布与透明底</text>
+  <rect x="285" y="350" width="145" height="40" rx="9" fill="#eff6ff"/>
+  <text x="357" y="376" text-anchor="middle" font-size="11" fill="#1d4ed8">core/workflow.py</text>
+
+  <path d="M458 285 H484" stroke="#7c3aed" stroke-width="4" marker-end="url(#arrow)"/>
+
+  <!-- Stage 3 -->
+  <g filter="url(#shadow)">
+    <rect x="494" y="160" width="190" height="250" rx="18" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <circle cx="526" cy="196" r="18" fill="#cffafe"/>
+  <text x="526" y="202" text-anchor="middle" font-size="16" font-weight="700" fill="#0891b2">3</text>
+  <text x="514" y="244" font-size="20" font-weight="700" fill="#0f172a">自动分层</text>
+  <text x="514" y="278" font-size="13" fill="#475569">前景 + 描线边界</text>
+  <text x="514" y="302" font-size="13" fill="#475569">面部 / 身体锚点</text>
+  <text x="514" y="326" font-size="13" fill="#475569">颜色 + 部位规则</text>
+  <text x="514" y="350" font-size="13" fill="#475569">52 槽位与遮挡补全</text>
+  <rect x="514" y="366" width="150" height="30" rx="8" fill="#ecfeff"/>
+  <text x="589" y="386" text-anchor="middle" font-size="11" fill="#0e7490">core/segment_engine</text>
+
+  <path d="M692 285 H718" stroke="#7c3aed" stroke-width="4" marker-end="url(#arrow)"/>
+
+  <!-- Stage 4 -->
+  <g filter="url(#shadow)">
+    <rect x="728" y="160" width="175" height="250" rx="18" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <circle cx="760" cy="196" r="18" fill="#dcfce7"/>
+  <text x="760" y="202" text-anchor="middle" font-size="16" font-weight="700" fill="#16a34a">4</text>
+  <text x="748" y="244" font-size="20" font-weight="700" fill="#0f172a">质量门禁</text>
+  <text x="748" y="278" font-size="13" fill="#475569">必需部件齐全</text>
+  <text x="748" y="302" font-size="12.5" fill="#475569">碎片 / 重复 / 越界</text>
+  <text x="748" y="326" font-size="13" fill="#475569">五官在脸内</text>
+  <text x="748" y="350" font-size="13" fill="#475569">层序与归属率检查</text>
+  <rect x="748" y="366" width="135" height="30" rx="8" fill="#f0fdf4"/>
+  <text x="815" y="386" text-anchor="middle" font-size="12" fill="#15803d">0 缺陷才交付</text>
+
+  <path d="M911 285 H937" stroke="#7c3aed" stroke-width="4" marker-end="url(#arrow)"/>
+
+  <!-- Stage 5 -->
+  <g filter="url(#shadow)">
+    <rect x="947" y="160" width="165" height="250" rx="18" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <circle cx="979" cy="196" r="18" fill="#fef3c7"/>
+  <text x="979" y="202" text-anchor="middle" font-size="16" font-weight="700" fill="#d97706">5</text>
+  <text x="967" y="244" font-size="20" font-weight="700" fill="#0f172a">自动绑定</text>
+  <text x="967" y="278" font-size="13" fill="#475569">轮廓自动布点</text>
+  <text x="967" y="302" font-size="13" fill="#475569">三角网格 + UV</text>
+  <text x="967" y="326" font-size="13" fill="#475569">骨骼 / 变形器 / 权重</text>
+  <text x="967" y="350" font-size="13" fill="#475569">物理链 + 动作曲线</text>
+  <rect x="967" y="366" width="125" height="30" rx="8" fill="#fffbeb"/>
+  <text x="1029" y="386" text-anchor="middle" font-size="11" fill="#b45309">live2d_builder</text>
+
+  <path d="M1120 285 H1144" stroke="#7c3aed" stroke-width="4" marker-end="url(#arrow)"/>
+
+  <!-- Stage 6 -->
+  <g filter="url(#shadow)">
+    <rect x="1154" y="160" width="70" height="250" rx="18" fill="#0f172a"/>
+  </g>
+  <text x="1189" y="222" text-anchor="middle" font-size="15" font-weight="700" fill="#e9d5ff">6</text>
+  <text x="1189" y="256" text-anchor="middle" font-size="16" font-weight="700" fill="#ffffff">交付</text>
+  <text x="1189" y="286" text-anchor="middle" font-size="12" fill="#cbd5f5">PSD</text>
+  <text x="1189" y="308" text-anchor="middle" font-size="12" fill="#cbd5f5">moc3</text>
+  <text x="1189" y="330" text-anchor="middle" font-size="12" fill="#cbd5f5">模型包</text>
+  <text x="1189" y="352" text-anchor="middle" font-size="12" fill="#cbd5f5">预览</text>
+
+  <!-- Automation band -->
+  <g filter="url(#shadow)">
+    <rect x="56" y="460" width="1168" height="104" rx="18" fill="#ffffff" stroke="#e2e8f0"/>
+  </g>
+  <rect x="56" y="460" width="8" height="104" rx="4" fill="#7c3aed"/>
+  <text x="86" y="494" font-size="18" font-weight="700" fill="#0f172a">自动化是怎么串起来的</text>
+  <text x="86" y="524" font-size="13.5" fill="#475569">Rust 工作台下发任务 → Go 本地服务幂等登记与排队 → Python core/workflow.py --json 串联各阶段 → 证据落盘，界面只展示真实结果。</text>
+  <text x="86" y="548" font-size="13.5" fill="#475569">桌面宿主自动拉起并监管本地核心；任何一步失败都会返回明确阻塞原因，而不是“看起来成功”。</text>
+
+  <!-- Gate band -->
+  <g filter="url(#shadow)">
+    <rect x="56" y="588" width="566" height="100" rx="18" fill="#f0fdf4" stroke="#bbf7d0"/>
+  </g>
+  <text x="84" y="622" font-size="17" font-weight="700" fill="#166534">诚实门禁：能交付才放行</text>
+  <text x="84" y="650" font-size="13.5" fill="#166534">分层缺陷、缺失必需部件、绑定/PSD/模型包校验不通过</text>
+  <text x="84" y="671" font-size="13.5" fill="#166534">都会写入 deployment_blockers，并明确指出卡在哪一步。</text>
+
+  <g filter="url(#shadow)">
+    <rect x="648" y="588" width="576" height="100" rx="18" fill="#fffbeb" stroke="#fde68a"/>
+  </g>
+  <text x="676" y="622" font-size="17" font-weight="700" fill="#92400e">诚实降级：条件不足时说明原因</text>
+  <text x="676" y="650" font-size="13.5" fill="#92400e">例如缺少学习式前景权重时，分层来源如实标记为 semantic_hsv_fallback，</text>
+  <text x="676" y="671" font-size="13.5" fill="#92400e">结果仅供预览，不会伪装成 rig_ready 或正式可交付模型。</text>
+</svg>
