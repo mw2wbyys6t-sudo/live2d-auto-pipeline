@@ -58,20 +58,7 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 
 
 
-## 运行架构
 
-```text
-Pygmalion Studio.exe（Rust egui 原生工作台，默认桌面入口）
-├── 原生界面：创作与分层 / 绑定 / 动画 / 面捕 / 桌宠 / 批量生产（egui + OpenGL）
-├── 本机核心：live2d-api（仅监听回环地址，由原生工作台托管）
-│   ├── 业务接口：项目、图层、生产队列、AI 选区/补画、模型导入、导出
-│   └── Python 运行时 + 模型：生成、分层、PSD、moc3
-└── 兼容入口：旧 Next.js Web 工作台与 Tauri 壳保留源码，用于调试与回退
-```
-
-原生工作台在启动时自动拉起随包分发的 `live2d-api`：首次分配回环端口并持久化复用，通过 stdin 传入一次性令牌，校验 `/__desktop/health` 的身份、版本与 PID，退出时按进程树清理核心与子进程；找不到打包核心时回退到 `127.0.0.1:8080` 调试模式。旧 Web 工作台保留为兼容/调试入口，不再作为默认桌面工作台。
-
-![原生桌面工作台与自动化架构](docs/assets/diagrams/native_architecture.svg)
 
 ## 核心功能
 
