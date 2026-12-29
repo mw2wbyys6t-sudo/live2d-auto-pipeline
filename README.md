@@ -45,7 +45,7 @@
 2. 安装后从开始菜单启动
 3. 输入一句角色描述，依次完成 **生成 → 分层 → 预览 → 导出**
 
-> 默认安装目录：`%LOCALAPPDATA%\Pygmalion Studio`。旧版名为 `Live2D Master Agent`，升级前请先卸载旧版。
+> 默认安装目录：`%LOCALAPPDATA%\Programs\Pygmalion Studio`。新版本使用独立的 `profile` 数据目录，不会读取旧版本遗留配置；旧版名为 `Live2D Master Agent`，可先卸载旧版。
 >
 > 安装包未签名，首次运行遇到 SmartScreen 提示时选择「更多信息 → 仍要运行」。
 
@@ -63,7 +63,7 @@ python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐
 ## 核心功能
 
 - **AI 生图**：默认免费 Pollinations，也可配置 Seedream / 商汤 / OpenAI 兼容接口
-- **自动分层**：K-means 快速分层，或 ISNet 前景 + 颜色启发式的语义分层（可选自有 `self_split` 部件拆分），并经过质量门禁后才交付
+- **自动分层**：K-means 快速分层，或 ISNet 前景 + 颜色启发式的语义分层（可选自有 `self_split` 部件拆分），并经过质量门禁后才交付；LaMa / SCHP / SAM2 等可选模型按需下载，基础安装包保持精简
 - **自动布点绑定**：为图层生成三角网格、UV、骨骼 / 变形器、顶点权重、物理链与动作曲线
 - **真实 Live2D 导出**：自研 moc3 编译器，输出 `.moc3` + 贴图 + `model3.json`
 - **Rust 原生工作台**：创作与分层、绑定与网格、动画与曲线、实时面捕、桌宠中心、批量生产集中在一个桌面程序里
@@ -167,8 +167,8 @@ docs/              架构、快速开始、许可、审计记录与验收证据
 
 | 内容 | 位置 |
 |---|---|
-| 配置、日志、角色数据 | `%APPDATA%\PygmalionStudio` |
-| 生成产物 | `文档\PygmalionStudio\output` |
+| 配置、日志、角色数据 | `%APPDATA%\PygmalionStudio\profile` |
+| 生成产物 | `文档\PygmalionStudio\profile\output` |
 | 程序本体（只读） | 安装目录下的 `app`、`python`、`models` |
 
 需要便携或测试时，可用环境变量 `LIVE2D_DATA_DIR`、`LIVE2D_DOCS_DIR` 覆盖上述目录。
@@ -254,7 +254,7 @@ cd desktop && cargo test --lib
 
 ## 参与贡献
 
-- 提问或报缺陷时，请附上系统版本、复现步骤与相关日志（`%APPDATA%\PygmalionStudio\logs`）
+- 提问或报缺陷时，请附上系统版本、复现步骤与相关日志（`%APPDATA%\PygmalionStudio\profile\logs`）
 - 提交代码前请先跑通上面「开发与测试」中的检查
 - 请勿提交模型权重、训练数据、密钥或个人素材；这类内容由应用内按需下载
 - 提交即表示同意以 AGPL-3.0 分发该部分代码
@@ -320,7 +320,7 @@ Started from scratch in September 2026. The custom moc3 exporter and the desktop
 2. Install, then launch from the Start menu
 3. Type one character description and go through **Generate → Layer → Preview → Export**
 
-> Default install location: `%LOCALAPPDATA%\Pygmalion Studio`. The previous product name was `Live2D Master Agent`; uninstall the old version before upgrading.
+> Default install location: `%LOCALAPPDATA%\Programs\Pygmalion Studio`. This release uses an isolated `profile` data directory and does not read leftover settings from older versions; the previous product name was `Live2D Master Agent`.
 >
 > The installer is not code-signed. On the SmartScreen prompt, choose "More info → Run anyway".
 
@@ -499,8 +499,8 @@ The workflow descriptions, diagrams and numbers in this README are compiled from
 
 | Content | Location |
 |---|---|
-| Config, logs, character data | `%APPDATA%\PygmalionStudio` |
-| Generated artifacts | `Documents\PygmalionStudio\output` |
+| Config, logs, character data | `%APPDATA%\PygmalionStudio\profile` |
+| Generated artifacts | `Documents\PygmalionStudio\profile\output` |
 | Read-only program files | `app`, `python`, `models` under the install directory |
 
 For portable or test setups, override these roots with the `LIVE2D_DATA_DIR` and `LIVE2D_DOCS_DIR` environment variables.
@@ -568,7 +568,7 @@ The repository ships both GitHub Actions and CircleCI configurations covering Py
 
 ## Contributing
 
-- When filing an issue, include OS version, reproduction steps and relevant logs (`%APPDATA%\PygmalionStudio\logs`)
+- When filing an issue, include OS version, reproduction steps and relevant logs (`%APPDATA%\PygmalionStudio\profile\logs`)
 - Run the checks in "Development and Testing" before opening a pull request
 - Do not commit model weights, training data, secrets or personal assets; those are downloaded on demand inside the app
 - Contributions are distributed under AGPL-3.0
@@ -637,7 +637,7 @@ carriers and distribution obligations are documented in
 2. インストール後、スタートメニューから起動
 3. キャラクターの説明を入力し、**生成 → レイヤー → プレビュー → 書き出し** の順に進める
 
-> 既定のインストール先：`%LOCALAPPDATA%\Pygmalion Studio`。旧製品名は `Live2D Master Agent` です。アップグレード前に旧版をアンインストールしてください。
+> 既定のインストール先：`%LOCALAPPDATA%\Programs\Pygmalion Studio`。本リリースは独立した `profile` データディレクトリを使用し、旧版の残留設定は読み込みません。旧製品名は `Live2D Master Agent` です。
 >
 > インストーラーはコード署名されていません。初回起動時の SmartScreen では「詳細情報 → 実行」を選択してください。
 
@@ -816,8 +816,8 @@ docs/              アーキテクチャ、クイックスタート、ライセ�
 
 | 内容 | 場所 |
 |---|---|
-| 設定、ログ、キャラクターデータ | `%APPDATA%\PygmalionStudio` |
-| 生成物 | `ドキュメント\PygmalionStudio\output` |
+| 設定、ログ、キャラクターデータ | `%APPDATA%\PygmalionStudio\profile` |
+| 生成物 | `ドキュメント\PygmalionStudio\profile\output` |
 | プログラム本体（読み取り専用） | インストール先の `app`、`python`、`models` |
 
 ポータブル用途やテストでは、環境変数 `LIVE2D_DATA_DIR` と `LIVE2D_DOCS_DIR` で上記の場所を上書きできます。
@@ -887,7 +887,7 @@ cd desktop && cargo test --lib
 
 ## コントリビュート
 
-- issue を立てるときは、OS のバージョン、再現手順、関連ログ（`%APPDATA%\PygmalionStudio\logs`）を添えてください
+- issue を立てるときは、OS のバージョン、再現手順、関連ログ（`%APPDATA%\PygmalionStudio\profile\logs`）を添えてください
 - プルリクエストの前に「開発とテスト」のチェックを通してください
 - モデルの重み、学習データ、秘密情報、個人素材はコミットしないでください。これらはアプリ内で必要時にダウンロードします
 - コントリビュートは AGPL-3.0 で配布されます

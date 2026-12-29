@@ -346,6 +346,12 @@ func (g *ImageGenerator) generateWithWorkflow(req models.GenerateRequest) (*mode
 		"PYTHONPATH="+g.cfg.Python.ScriptsDir,
 		"LIVE2D_PROJECT_ROOT="+g.cfg.Python.ScriptsDir,
 	)
+	if g.cfg.DataDir != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_DATA_DIR="+g.cfg.DataDir, "LIVE2D_OPTIONAL_DATA_DIR="+g.cfg.OptionalDataRoot())
+	}
+	if hf := g.cfg.Python.HfCache; hf != "" {
+		cmd.Env = append(cmd.Env, "HF_HOME="+hf, "HUGGINGFACE_HUB_CACHE="+hf)
+	}
 	// 设置页的非敏感项（本地引擎地址/模型/画幅）由 Python 侧读取 settings.json。
 	if settingsFile := os.Getenv("LIVE2D_SETTINGS_FILE"); settingsFile != "" {
 		cmd.Env = append(cmd.Env, "LIVE2D_SETTINGS_FILE="+settingsFile)
@@ -596,8 +602,15 @@ func (g *ImageGenerator) generateWithLocalGenerator(req models.GenerateImageRequ
 	cmd.Dir = g.cfg.Python.ScriptsDir
 	cmd.Env = append(os.Environ(),
 		"PYTHONIOENCODING=utf-8",
+		"PYTHONPATH="+g.cfg.Python.ScriptsDir,
 		"LIVE2D_PROJECT_ROOT="+g.cfg.Python.ScriptsDir,
 	)
+	if g.cfg.DataDir != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_DATA_DIR="+g.cfg.DataDir, "LIVE2D_OPTIONAL_DATA_DIR="+g.cfg.OptionalDataRoot())
+	}
+	if hf := g.cfg.Python.HfCache; hf != "" {
+		cmd.Env = append(cmd.Env, "HF_HOME="+hf, "HUGGINGFACE_HUB_CACHE="+hf)
+	}
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {

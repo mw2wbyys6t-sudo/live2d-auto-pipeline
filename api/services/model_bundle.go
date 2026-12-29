@@ -37,9 +37,49 @@ func optionalModelCatalog() []OptionalComponent {
 	for _, file := range manifest.Files {
 		total += file.Size
 	}
-	return []OptionalComponent{{Name: manifest.Name, RelPath: manifest.Name, SizeHintMB: int((total + (1 << 20) - 1) / (1 << 20)),
-		Note:        "本机 SD 1.5 生成式局部补画，含安全检查器。先安装扩散运行时，下载约 2.6 GB。需复核生成细节。",
-		RequiresPkg: "diffusion", License: manifest.License, LicenseURL: manifest.LicenseURL, Files: manifest.Files}}
+	const sam2Revision = "b9034919d2d898944252ac8984061e0efa48ed21"
+	const sam2Base = "https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX/resolve/" + sam2Revision + "/onnx/"
+	return []OptionalComponent{
+		{
+			Name: manifest.Name, Label: "SD 1.5 局部补画模型", RelPath: manifest.Name,
+			SizeHintMB:  int((total + (1 << 20) - 1) / (1 << 20)),
+			Note:        "本机 SD 1.5 生成式局部补画，含安全检查器。先安装扩散运行时，下载约 2.6 GB。需复核生成细节。",
+			RequiresPkg: "diffusion", License: manifest.License, LicenseURL: manifest.LicenseURL, Files: manifest.Files,
+		},
+		{
+			Name: "lama", Label: "LaMa 遮挡补画模型", RelPath: "lama", SizeHintMB: 199,
+			Note:    "本地遮挡补画/局部重绘（LaMa ONNX）。未下载时自动回退确定性补全。",
+			License: "Apache-2.0", LicenseURL: "https://huggingface.co/sapienkit/LaMa-ONNX",
+			Files: []OptionalModelFile{{
+				File:   "lama.onnx",
+				URL:    "https://huggingface.co/sapienkit/LaMa-ONNX/resolve/0153b00d76c01058d825296ee162b46ff75ce05d/lama_fp32.onnx",
+				SHA256: "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
+				Size:   208044816,
+			}},
+		},
+		{
+			Name: "schp", Label: "SCHP 人像解析模型", RelPath: "schp", SizeHintMB: 66,
+			Note:    "人像精拆（SCHP-LIP-20 ONNX）。未下载时回退规则拆分。",
+			License: "MIT", LicenseURL: "https://huggingface.co/pirocheto/schp-lip-20",
+			Files: []OptionalModelFile{{
+				File:   "schp.onnx",
+				URL:    "https://huggingface.co/pirocheto/schp-lip-20/resolve/7c0028fe34dcd8bd534ffa291a9086cdc856e4a9/onnx/schp-lip-20-int8-static.onnx",
+				SHA256: "871c9e209dc67d6be61c73dcc79cb49e638fcf5bbc35a19b4c7429eba0bfc046",
+				Size:   68314352,
+			}},
+		},
+		{
+			Name: "sam2", Label: "SAM 2.1 精细选区模型", RelPath: "sam2", SizeHintMB: 71,
+			Note:    "AI 选区 / 提示词局部蒙版（SAM 2.1 ONNX）。未下载时相关选区功能不可用。",
+			License: "Apache-2.0", LicenseURL: "https://github.com/facebookresearch/sam2",
+			Files: []OptionalModelFile{
+				{File: "vision_encoder_quantized.onnx", URL: sam2Base + "vision_encoder_quantized.onnx", SHA256: "8800fdd04b9045cb6060ba8962b83c78ce9bb0976da8f030afa073467a888524", Size: 441167},
+				{File: "vision_encoder_quantized.onnx_data", URL: sam2Base + "vision_encoder_quantized.onnx_data", SHA256: "ea1f677596dc82cef0dc317d78135d892f4b26e20a4439f899aa58d84965b324", Size: 52573088},
+				{File: "prompt_encoder_mask_decoder.onnx", URL: sam2Base + "prompt_encoder_mask_decoder.onnx", SHA256: "874414704c5d686db7d206a35f6e15d26563d50c8c4468fccc6739bd7e491dcf", Size: 213114},
+				{File: "prompt_encoder_mask_decoder.onnx_data", URL: sam2Base + "prompt_encoder_mask_decoder.onnx_data", SHA256: "e9874d900dd4134ed60eab1e97910327c2419e0b2954485d8fd6e7f1a1470f47", Size: 20958208},
+			},
+		},
+	}
 }
 
 func (m *ModelDownloader) modelPath(relative string) (string, error) {

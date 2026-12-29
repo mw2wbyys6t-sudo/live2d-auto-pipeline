@@ -38,8 +38,8 @@
 用户数据**严格不写安装目录**：
 
 ```
-%APPDATA%\PygmalionStudio\              config / logs / hf-cache / characters
-%USERPROFILE%\Documents\PygmalionStudio\output\
+%APPDATA%\PygmalionStudio\profile\              config / logs / hf-cache / characters
+%USERPROFILE%\Documents\PygmalionStudio\profile\output\
 ```
 
 ## 构建
@@ -163,7 +163,7 @@ scripts\build_tauri_release.bat
 
 ## HF_HOME 决策（已采纳方案 B）
 
-打包后的权重缓存位于 `%APPDATA%\PygmalionStudio\hf-cache`，而 `transformers`
+打包后的权重缓存位于 `%APPDATA%\PygmalionStudio\profile\hf-cache`，而 `transformers`
 默认读用户目录。决策：Go 侧 `python_bridge` 在 `exec.CommandContext` 时注入：
 
 ```

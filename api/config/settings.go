@@ -107,7 +107,7 @@ func SettingsPath(c *Config) string {
 	if err != nil || strings.TrimSpace(base) == "" {
 		base = os.TempDir()
 	}
-	return filepath.Join(base, "PygmalionStudio", "settings.json")
+	return filepath.Join(base, "PygmalionStudio", "profile", "settings.json")
 }
 
 // LoadImageSettings 读取设置文件。缺失返回默认值；损坏也回退默认值，

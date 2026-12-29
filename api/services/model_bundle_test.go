@@ -51,17 +51,35 @@ func TestReadOnlyBundledModelsAreVerifiedWithoutCacheWrites(t *testing.T) {
 	_, component := bundleFixture(t, func(w http.ResponseWriter, r *http.Request) { requests.Add(1) })
 	bundled := t.TempDir()
 	path := filepath.Join(bundled, "fixture", "nested", "model.bin")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil { t.Fatal(err) }
-	if err := os.WriteFile(path, []byte("verified model payload"), 0400); err != nil { t.Fatal(err) }
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("verified model payload"), 0400); err != nil {
+		t.Fatal(err)
+	}
 	cache := filepath.Join(t.TempDir(), "not-created")
 	m := NewModelDownloader(cache, bundled)
-	if got := m.List()[0]; got["state"] != "ready" || got["verified"] != true { t.Fatalf("%v", got) }
-	if err := m.StartWithLicense(component.Name, component.License); err != nil { t.Fatal(err) }
-	if _, err := os.Stat(cache); !os.IsNotExist(err) { t.Fatalf("unexpected cache writes: %v", err) }
-	if requests.Load() != 0 { t.Fatal("bundled model must remain offline") }
-	if err := os.Chmod(path, 0600); err != nil { t.Fatal(err) }
-	if err := os.WriteFile(path, []byte("damaged"), 0600); err != nil { t.Fatal(err) }
-	if m.Status(component.Name).State != "error" { t.Fatal("corrupt bundled model reported ready") }
+	if got := m.List()[0]; got["state"] != "ready" || got["verified"] != true {
+		t.Fatalf("%v", got)
+	}
+	if err := m.StartWithLicense(component.Name, component.License); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("unexpected cache writes: %v", err)
+	}
+	if requests.Load() != 0 {
+		t.Fatal("bundled model must remain offline")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("damaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if m.Status(component.Name).State != "error" {
+		t.Fatal("corrupt bundled model reported ready")
+	}
 }
 
 func TestModelBundleLicenseResumeAndCorruption(t *testing.T) {
@@ -237,14 +255,22 @@ func TestSD15ManifestMatchesPythonAndIsPinned(t *testing.T) {
 		t.Fatal("Go and Python manifests differ")
 	}
 	for _, c := range optionalModelCatalog() {
-		if len(c.Files) != 17 || c.LicenseURL == "" {
-			t.Fatal("incomplete model bundle")
+		if c.Label == "" || c.License == "" || c.LicenseURL == "" || len(c.Files) == 0 {
+			t.Fatalf("incomplete optional model: %+v", c)
+		}
+		if c.Name == "sd15-inpaint" && len(c.Files) != 17 {
+			t.Fatal("incomplete sd15 model bundle")
 		}
 		for _, file := range c.Files {
-			if len(file.SHA256) != 64 || file.Size <= 0 || !strings.HasPrefix(file.URL, "https://") {
-				t.Fatalf("unverified file %+v", file)
+			if len(file.SHA256) != 64 || file.Size <= 0 || !strings.HasPrefix(file.URL, "https://") || file.File == "" {
+				t.Fatalf("unverified file %+v in %s", file, c.Name)
 			}
-			if !strings.Contains(file.URL, "8a4288a76071f7280aedbdb3253bdb9e9d5d84bb") && !strings.Contains(file.URL, "14d42d09bffd871b1666a084fc954a50cff72ac0") {
+			if c.Name == "sd15-inpaint" &&
+				!strings.Contains(file.URL, "8a4288a76071f7280aedbdb3253bdb9e9d5d84bb") &&
+				!strings.Contains(file.URL, "14d42d09bffd871b1666a084fc954a50cff72ac0") {
+				t.Fatalf("unpinned %s", file.URL)
+			}
+			if c.Name != "sd15-inpaint" && !strings.Contains(file.URL, "/resolve/") {
 				t.Fatalf("unpinned %s", file.URL)
 			}
 		}

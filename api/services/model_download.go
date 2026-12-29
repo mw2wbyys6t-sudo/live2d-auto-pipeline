@@ -21,6 +21,7 @@ import (
 // sha256 为空表示该条目尚未人工核实哈希，跳过校验但在状态里标注 unverified。
 type OptionalComponent struct {
 	Name        string              `json:"name"`
+	Label       string              `json:"label"`
 	URL         string              `json:"url"`
 	SHA256      string              `json:"sha256,omitempty"`
 	RelPath     string              `json:"rel_path"`
@@ -51,21 +52,21 @@ type downloadJob struct {
 
 // ModelDownloader 管理可选模型的后台下载生命周期。
 type ModelDownloader struct {
-	mu       sync.Mutex
-	baseDir  string
+	mu        sync.Mutex
+	baseDir   string
 	readRoots []string
-	states   map[string]DownloadState
-	jobs     map[string]*downloadJob
-	verified map[string]productionFingerprintFile
+	states    map[string]DownloadState
+	jobs      map[string]*downloadJob
+	verified  map[string]productionFingerprintFile
 }
 
 func NewModelDownloader(hfCacheDir string, bundledRoots ...string) *ModelDownloader {
 	return &ModelDownloader{
-		baseDir:  hfCacheDir,
+		baseDir:   hfCacheDir,
 		readRoots: append([]string(nil), bundledRoots...),
-		states:   map[string]DownloadState{},
-		jobs:     map[string]*downloadJob{},
-		verified: map[string]productionFingerprintFile{},
+		states:    map[string]DownloadState{},
+		jobs:      map[string]*downloadJob{},
+		verified:  map[string]productionFingerprintFile{},
 	}
 }
 
@@ -93,11 +94,14 @@ func (m *ModelDownloader) List() []map[string]interface{} {
 		}
 		out = append(out, map[string]interface{}{
 			"name":          c.Name,
+			"label":         c.Label,
 			"url":           c.URL,
 			"rel_path":      c.RelPath,
 			"size_hint_mb":  c.SizeHintMB,
 			"note":          c.Note,
 			"requires_pkg":  c.RequiresPkg,
+			"installed":     st.State == "ready",
+			"status":        st.State,
 			"state":         st.State,
 			"progress":      st.Progress,
 			"downloaded_mb": st.DownloadedMB,
@@ -136,7 +140,9 @@ func (m *ModelDownloader) isReady(c OptionalComponent) bool {
 
 func (m *ModelDownloader) componentRoot(c OptionalComponent) string {
 	for _, root := range append([]string{m.baseDir}, m.readRoots...) {
-		if root != "" && m.readyAtRoot(c, root) { return root }
+		if root != "" && m.readyAtRoot(c, root) {
+			return root
+		}
 	}
 	return ""
 }
@@ -154,7 +160,9 @@ func (m *ModelDownloader) readyAtRoot(c OptionalComponent, root string) bool {
 		return m.verifiedModelFileAt(root, c.RelPath, c.SHA256, 0)
 	}
 	p, err := modelPathAt(root, c.RelPath)
-	if err != nil { return false }
+	if err != nil {
+		return false
+	}
 	st, err := os.Stat(p)
 	return err == nil && st.Size() > 0
 }

@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """
-Pygmalion Studio - Secure Configuration Manager (P0-5 FIXED: env path resolution)
+Pygmalion Studio - Secure Configuration Manager
 
-P0-5 Fix: .env file is searched in multiple locations to support:
-1. LIVE2D_PROJECT_ROOT (set by root wrappers)
-2. Directory of the live2d package (for Trae Skill runtime)
-3. Current working directory
-4. Script directory (when running from root wrappers)
-5. Home directory .trae config
+.env 只从显式指定的 LIVE2D_ENV_PATH 或当前应用资源根 LIVE2D_PROJECT_ROOT 读取；
+不再扫描工作目录、用户主目录、Trae Skill 或旧产品目录，避免新安装误读本地遗留信息。
 
 Other improvements:
 - Cryptography is required (no XOR fallback per P0-4)
@@ -17,7 +13,6 @@ Other improvements:
 
 import os
 import re
-import sys
 import atexit
 from pathlib import Path
 from typing import Optional, Dict, Set
@@ -67,18 +62,14 @@ class SecureConfig:
         self._loaded = True
         atexit.register(self._cleanup)
 
-    # P0-5 FIX: Search multiple .env locations with Trae Skill compatibility
+    # 只读取显式指定的 .env 与当前应用自己的项目根；不再扫描 cwd、脚本目录、
+    # 用户主目录、Trae Skill 或旧产品目录——避免新安装误读用户本地/旧版本遗留信息。
     def _find_env_file(self) -> Optional[Path]:
-        """Search for .env file across all possible project locations.
+        """Search only explicit/app-owned .env locations.
 
         Order of precedence:
         1. LIVE2D_ENV_PATH environment variable (explicit override)
-        2. LIVE2D_PROJECT_ROOT/.env (set by root wrappers)
-        3. live2d package parent dir (project root) /.env
-        4. Current working directory/.env
-        5. Directory of the main script (sys.argv[0])/.env
-        6. ~/.trae-cn/skills/pygmalion-studio/.env (Trae Skill default)
-        7. ~/.live2d/.env (user home config)
+        2. LIVE2D_PROJECT_ROOT/.env (app resource dir in desktop layout)
         """
         search_paths = []
 
@@ -90,30 +81,6 @@ class SecureConfig:
         project_root = os.environ.get("LIVE2D_PROJECT_ROOT", "")
         if project_root:
             search_paths.append(Path(project_root) / ".env")
-
-        # 3. Package parent (one level up from live2d/ package)
-        pkg_dir = Path(__file__).parent.parent
-        search_paths.append(pkg_dir / ".env")
-
-        # 4. Current working directory
-        search_paths.append(Path.cwd() / ".env")
-
-        # 5. Script directory (where the entry point lives)
-        if sys.argv and sys.argv[0]:
-            try:
-                script_dir = Path(sys.argv[0]).resolve().parent
-                search_paths.append(script_dir / ".env")
-            except (OSError, RuntimeError):
-                pass
-
-        # 6. Skill config directory —— 新旧两个名字都要找：
-        #    目录名当年是**按旧产品名**落的盘，只留新名会让已配置好 .env 的
-        #    用户「Key 凭空失效」；旧路径按 legacy 顺序排在后面，仅作回退。
-        search_paths.append(Path.home() / ".trae-cn" / "skills" / "pygmalion-studio" / ".env")
-        search_paths.append(Path.home() / ".trae-cn" / "skills" / "live2d-master-agent" / ".env")  # legacy
-
-        # 7. User home config
-        search_paths.append(Path.home() / ".live2d" / ".env")
 
         for p in search_paths:
             try:

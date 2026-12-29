@@ -12,6 +12,8 @@ MODEL_HASHES = {
     "face_detection_yunet_2023mar.onnx": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     "face_landmarker.task": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
     "rembg/isnet-anime.onnx": "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
+}
+OPTIONAL_MODEL_HASHES: dict[str, str] = {
     "schp.onnx": "871c9e209dc67d6be61c73dcc79cb49e638fcf5bbc35a19b4c7429eba0bfc046",
     "lama.onnx": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
 }
@@ -26,13 +28,14 @@ SAM2_RESOURCE_HASHES = {
     "LICENSE-SAM2.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "provenance.json": "d26f6b4dc56c97ad46b2c7b9fc76f69edef61776ddb787183047db07cd174f48",
 }
-MODEL_HASHES.update({"sam2/" + name: sha for name, sha in SAM2_RESOURCE_HASHES.items()})
+SAM2_MODEL_HASHES = {"sam2/" + name: sha for name, sha in SAM2_RESOURCE_HASHES.items()}
+OPTIONAL_MODEL_HASHES.update(SAM2_MODEL_HASHES)
 ANIME_HEAD_RESOURCE_HASHES = {
     "anime-head.onnx": "85e7862ce5c241877b59e778c07f2d20685408ef39033f045e44448c28463a61",
     "anime-head.json": "a57c7307d536c21b02f9a46ae30a6da5c3aa18aeb9a0731562eeda7e6a536132",
     "LICENSE-anime-head.txt": "bd0eab5045709c3be3c38251f9076fa3893d19293c6c452d7f20b451fad7473a",
 }
-OPTIONAL_MODEL_HASHES: dict[str, str] = dict(ANIME_HEAD_RESOURCE_HASHES)
+OPTIONAL_MODEL_HASHES.update(ANIME_HEAD_RESOURCE_HASHES)
 FACE_MESH_RESOURCE_HASHES = {
     "face_landmark_478.onnx": "111795f8703cdeb6d0c68a9f3cc966a0f23f8786bb00f4577a11f461fc4276ac",
     "LICENSE-face478.txt": "5be6cf80c710a3ec4fc2c269119b00ba714c58acb3cb1e0225a86e3d0c37084b",
@@ -50,7 +53,6 @@ APP_DIRS = {"core", "drivers", "live2d_builder", "llm_bridge", "prompts", "templ
 APP_FILES = {
     "local_image_generator.py",
     "LICENSE",
-    "requirements.desktop.txt",
     "scripts/studio_voice.py",
     "scripts/studio_segment_52.py",
     "scripts/studio_video_retarget.py",
@@ -147,7 +149,8 @@ def audit_release(root: Path, *, model_hashes: dict[str, str] | None = None,
             inventory.append({"path": name, "size": path.stat().st_size, "sha256": digest(path)})
     if require_models:
         errors.extend(f"missing runtime model: models/{n}" for n in sorted(set(expected) - seen_models))
-    for group in (ANIME_HEAD_RESOURCE_HASHES, FACE_MESH_RESOURCE_HASHES, SD15_RESOURCE_HASHES):
+    for group in (ANIME_HEAD_RESOURCE_HASHES, FACE_MESH_RESOURCE_HASHES,
+                  SD15_RESOURCE_HASHES, SAM2_MODEL_HASHES):
         if set(group) & seen_models:
             errors.extend(f"incomplete optional model bundle: models/{name}"
                           for name in sorted(set(group) - seen_models))

@@ -32,6 +32,20 @@ func validateStrictID(id string) error {
 	return nil
 }
 
+// modelsSearchPath 把内置模型目录与用户数据目录里按需下载的可选模型目录
+// 一起暴露给 Python；可选模型被移出基础安装包后，仍能被 neural / prompted
+// / sd15 等模块按标准目录搜索到，而安装目录保持干净。
+func (pb *PythonBridge) modelsSearchPath() string {
+	var roots []string
+	if models := pb.cfg.Python.ModelsDir; models != "" {
+		roots = append(roots, models, filepath.Join(models, "rembg"))
+	}
+	if hf := pb.cfg.Python.HfCache; hf != "" {
+		roots = append(roots, hf, filepath.Join(hf, "lama"), filepath.Join(hf, "schp"))
+	}
+	return strings.Join(roots, string(os.PathListSeparator))
+}
+
 type PythonBridge struct {
 	cfg *config.Config
 
@@ -178,9 +192,8 @@ func (pb *PythonBridge) executePythonScript(parent context.Context, argv []strin
 	// 读取 ISNet 前景权重。不注入的话 rembg 会尝试联网下载（176MB），
 	// 离线/内网环境下必然失败并静默降级成分层质量崩坏的颜色启发式。
 	// models/rembg 是前景权重的子目录，一并注入，避免两边各自硬编码布局。
-	if models := pb.cfg.Python.ModelsDir; models != "" {
-		cmd.Env = append(cmd.Env, "LIVE2D_MODELS_DIR="+models+
-			string(os.PathListSeparator)+filepath.Join(models, "rembg"))
+	if models := pb.modelsSearchPath(); models != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_MODELS_DIR="+models)
 	}
 
 	configurePythonProcess(cmd)
@@ -1258,9 +1271,8 @@ func (pb *PythonBridge) runInlinePythonTimeout(parent context.Context, code stri
 			"TRANSFORMERS_CACHE="+filepath.Join(hf, "hub"),
 		)
 	}
-	if models := pb.cfg.Python.ModelsDir; models != "" {
-		cmd.Env = append(cmd.Env, "LIVE2D_MODELS_DIR="+models+
-			string(os.PathListSeparator)+filepath.Join(models, "rembg"))
+	if models := pb.modelsSearchPath(); models != "" {
+		cmd.Env = append(cmd.Env, "LIVE2D_MODELS_DIR="+models)
 	}
 
 	configurePythonProcess(cmd)

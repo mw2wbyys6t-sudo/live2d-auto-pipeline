@@ -42,7 +42,9 @@ def default_voices_dir() -> Path:
     data_dir = os.environ.get("LIVE2D_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "workspace" / "voices"
-    return Path.home() / ".pygmalion_studio" / "workspace" / "voices"
+    from core.app_paths import data_root
+
+    return data_root() / "workspace" / "voices"
 
 
 class VoiceStudioService:

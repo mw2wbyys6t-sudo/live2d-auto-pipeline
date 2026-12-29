@@ -139,9 +139,6 @@ def default_search_dirs() -> List[Path]:
         dirs.append(base / "assets" / "models")
         dirs.append(base / "assets" / "models" / "face")
 
-    home = Path.home()
-    dirs.append(home / ".pygmalion-studio" / "models")
-    dirs.append(home / ".cache" / "live2d" / "models")
     return dirs
 
 

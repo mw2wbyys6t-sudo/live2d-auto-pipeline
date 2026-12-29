@@ -11,13 +11,17 @@
 CloseApplications=no
 AppName=Pygmalion Studio
 AppVersion=0.10.13
-AppId=PygmalionStudioLocalPreview
+AppId=PygmalionStudio
 DefaultDirName={localappdata}\Programs\Pygmalion Studio
 DefaultGroupName=Pygmalion Studio
 PrivilegesRequired=lowest
 Uninstallable=not IsolatedCheck
 CreateUninstallRegKey=not IsolatedCheck
 UsePreviousAppDir=no
+UsePreviousGroup=no
+UsePreviousTasks=no
+UsePreviousSetupType=no
+UsePreviousLanguage=no
 OutputBaseFilename=Pygmalion-Studio-{#SetupSetting("AppVersion")}-x64
 OutputDir=..\dist\installer
 SetupIconFile=icons\icon.ico
@@ -32,8 +36,20 @@ MinVersion=10.0
 [Files]
 Source: "{#StudioShell}"; DestDir: "{app}"; DestName: "pygmalion-studio.exe"; Flags: ignoreversion
 Source: "{#StudioBundle}\*"; DestDir: "{app}"; Excludes: ".gitkeep,*.pyc,__pycache__"; Flags: recursesubdirs createallsubdirs ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+[InstallDelete]
+; 覆盖安装时先清掉旧的程序目录内容，避免旧版模型/字节码/测试残留混入新包。
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\python"
+Type: filesandordirs; Name: "{app}\models"
+Type: filesandordirs; Name: "{app}\pycache"
+Type: files; Name: "{app}\*.exe"
+Type: files; Name: "{app}\*.dll"
+Type: files; Name: "{app}\*.json"
+Type: files; Name: "{app}\LICENSE"
+Type: files; Name: "{app}\NOTICE"
+[Registry]
+; 清掉旧预览安装留下的卸载登记；新版本不读取旧版本保存在注册表/本地的信息。
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\PygmalionStudioLocalPreview_is1"; Flags: deletekey
 [Icons]
 Name: "{group}\Pygmalion Studio"; Filename: "{app}\pygmalion-studio.exe"; WorkingDir: "{app}"; Check: not IsolatedCheck
 Name: "{userdesktop}\Pygmalion Studio"; Filename: "{app}\pygmalion-studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon

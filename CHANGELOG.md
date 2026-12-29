@@ -30,6 +30,12 @@
 - **分层质量修复**：上下唇聚合为 `mouth` 消除必需部件误报；腮红清理孤立小噪点；浅色衣物不再误并入头发；眼白补底与同侧虹膜不再被判重复 / 重叠；新增鼻区约束避免刘海高光与颈侧发带拼成鼻子碎片。本地完整工作流示例复跑为 46 层、`defect_count=0`、几何质量 `passed`，PSD 正常写出并由 `psd-tools` 回读。
 - **依赖补齐**：Python 环境已安装并验证 `live2d-py 0.8.1`（CubismNativeSDK 5-r.5）、`psd-tools 1.29.0` 与 `pygame-ce 2.5.9`；仓库依赖下限保持不变。
 - **Windows 0.10.13 预览验收**：Cubism Editor FREE 5.3.02 导入 1024×1536 PSD 并保存 / 重开 CMO3 保留图层树；Steam VTube Studio 修正 idle motion 文件名解析后加载 MOC3/model3 显示姿态变化与眨眼；Python 396 项测试 + 4 子测试、Go 包测试通过；离线运行时 20 个必需 import 与 29,947 项资源清单通过；空目录安装后 29,949 个文件与清单逐字节一致（详见 `docs/audit/WINDOWS_013_ACCEPTANCE.md`）。
+- **安装包清洁与数据隔离（发布复核修复）**：
+  - 清理随包 `site-packages` 的第三方 docs/examples/testing/testdata、`.pyi` 类型存根、`.lib/.a` 静态库、`.h/.c/.pyx/.pxd` 源码与 console-script `.exe` 等非运行残留；保留许可证文本，并从 `app/` 移除仅构建期使用的 `requirements.desktop.txt`。
+  - LaMa（约 199MB）、SCHP（约 66MB）、SAM2（约 71MB）三个可选大模型移出基础安装包，改由应用内 `/api/models/optional` 按需下载（断点续传、SHA-256 校验、许可确认）；未下载时局部补画 / 人像精拆 / 精细选区分别按既有降级或明确提示处理。
+  - 新旧数据彻底隔离：新版本只使用 `%APPDATA%\PygmalionStudio\profile`、`文档\PygmalionStudio\profile\output` 与 `%LOCALAPPDATA%\Pygmalion Studio\profile`；不再读取 `Live2DMasterAgent` / `live2d-master-agent` 旧目录、旧 `vault.key`、旧 `.env`（工作目录 / Trae Skill / 用户主目录）或旧模型缓存。
+  - 安装器改用独立 `AppId=PygmalionStudio`，关闭全部 `UsePrevious*` 继承；安装前清理旧程序目录内容并移除旧预览卸载登记，避免旧模型、旧字节码、旧配置混入新版本。
+  - 修复可选模型设置页前后端契约：读取 `/api/models/optional` 的 `components`，下载/取消使用 `name`/`accepted_license`，进度正确换算。
 - **发布流程修正**：从分支 `trae/agent-b579c0bcecef553a` 找回 `docs/release-notes/current.md` 作为唯一发版说明来源，`tauri-build.yml` 使用 `body_path` 并在本次构建计算 `SHA256SUMS.txt`；移除 `ci.yml` 中会生成自动说明并重复上传安装包的 release 作业。
 
 ### 已知限制（与本次发布一致）

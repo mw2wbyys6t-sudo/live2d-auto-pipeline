@@ -70,6 +70,39 @@ class PruneReleaseTreeTests(unittest.TestCase):
         bundle.prune_release_tree(self.root)
         self.assertFalse((self.root / "pkg/__pycache__").exists(), "未清理字节码缓存")
 
+    def test_site_packages_development_files_are_removed_but_license_kept(self):
+        self.write("python/Lib/site-packages/pygame/docs/generated/c_api.html")
+        self.write("python/Lib/site-packages/pygame/docs/generated/LGPL.txt")
+        self.write("python/Lib/site-packages/pygame/examples/demo.py")
+        self.write("python/Lib/site-packages/numpy/typing.pyi")
+        self.write("python/Lib/site-packages/numpy/core.lib")
+        self.write("python/Lib/site-packages/scipy/_lib/test_internal.h")
+        self.write("python/Lib/site-packages/absl/testing/absltest.py")
+        self.write("app/prompts/qa.md")
+        bundle.prune_release_tree(self.root)
+        for removed in (
+            "python/Lib/site-packages/pygame/docs/generated/c_api.html",
+            "python/Lib/site-packages/pygame/examples/demo.py",
+            "python/Lib/site-packages/numpy/typing.pyi",
+            "python/Lib/site-packages/numpy/core.lib",
+            "python/Lib/site-packages/scipy/_lib/test_internal.h",
+            "python/Lib/site-packages/absl/testing/absltest.py",
+        ):
+            self.assertFalse((self.root / removed).exists(), f"未清理非运行文件 {removed}")
+        self.assertTrue((self.root / "python/Lib/site-packages/pygame/docs/generated/LGPL.txt").is_file(),
+                        "许可证文本必须保留")
+        self.assertTrue((self.root / "app/prompts/qa.md").is_file(),
+                        "应用模板/提示词不能按 site-packages 规则误删")
+
+    def test_default_release_models_exclude_optional_heavy_models(self):
+        from scripts.release_policy import MODEL_HASHES, OPTIONAL_MODEL_HASHES
+        for required in ("face_detection_yunet_2023mar.onnx", "face_landmarker.task",
+                         "rembg/isnet-anime.onnx"):
+            self.assertIn(required, MODEL_HASHES)
+        for optional in ("lama.onnx", "schp.onnx", "sam2/vision_encoder_quantized.onnx"):
+            self.assertIn(optional, OPTIONAL_MODEL_HASHES)
+            self.assertNotIn(optional, MODEL_HASHES)
+
     def test_pinned_resource_copy_verifies_content(self):
         source = self.write("source/weights.onnx")
         target = self.root / "models/sam2/weights.onnx"

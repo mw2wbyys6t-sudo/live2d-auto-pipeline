@@ -26,7 +26,8 @@ pub(crate) fn settings_dir() -> Option<PathBuf> {
                 })
             })
     };
-    Some(base?.join("Pygmalion Studio"))
+    // v0.10.13 起使用全新 profile 子树，忽略旧版本留下的 recent/settings/workspace。
+    Some(base?.join("Pygmalion Studio").join("profile"))
 }
 
 pub fn load() -> Vec<Entry> {

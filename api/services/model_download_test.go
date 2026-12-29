@@ -10,8 +10,20 @@ func TestModelDownloaderListAndGuards(t *testing.T) {
 	if list == nil {
 		t.Fatal("清单为空时必须返回空数组（JSON []），不能是 nil")
 	}
-	if len(list) != 1 || list[0]["name"] != "sd15-inpaint" || list[0]["license"] != "CreativeML-OpenRAIL-M" {
-		t.Fatalf("缺少固定版本和许可的补画模型清单: %v", list)
+	byName := map[string]map[string]interface{}{}
+	for _, item := range list {
+		if name, _ := item["name"].(string); name != "" {
+			byName[name] = item
+		}
+	}
+	if len(list) != 4 || byName["sd15-inpaint"] == nil ||
+		byName["sd15-inpaint"]["license"] != "CreativeML-OpenRAIL-M" {
+		t.Fatalf("缺少可选模型清单（SD1.5/LaMa/SCHP/SAM2）: %v", list)
+	}
+	for _, name := range []string{"lama", "schp", "sam2"} {
+		if byName[name] == nil || byName[name]["license"] == "" || byName[name]["label"] == "" {
+			t.Fatalf("缺少可选模型 %s 的标签或许可: %v", name, byName[name])
+		}
 	}
 
 	if err := m.Start("nonexistent-model"); err == nil {

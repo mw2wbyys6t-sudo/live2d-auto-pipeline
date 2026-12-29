@@ -1,8 +1,8 @@
 """应用级路径解析（产品名 Pygmalion Studio）。
 
-改名前后老用户的数据必须还在原处被读到，所以这里的规则是固定的一条：
-**新目录优先，旧目录只要存在就继续沿用**。绝不「找不到新目录就新建一个」——
-那会让角色库/产物/密钥在用户眼里凭空消失。
+v0.10.13 起使用全新的 ``PygmalionStudio/profile`` 子树，绝不读取旧版本
+遗留在 ``Live2DMasterAgent`` / ``live2d-master-agent`` / 旧根目录里的
+配置、密钥、项目或日志。旧文件保留原处，但新安装不会读取它们。
 """
 
 from __future__ import annotations
@@ -15,8 +15,10 @@ from typing import Mapping, Optional
 #: 产品显示名与各平台的目录名（唯一真源，其余模块从这里取）。
 APP_DISPLAY_NAME = "Pygmalion Studio"
 APP_DIR_NAME = "PygmalionStudio"
+#: 干净配置/数据子树；旧版本直接写在 APP_DIR_NAME 根下的文件不再读取。
+APP_PROFILE_DIR = "profile"
 
-#: 改名前的历史目录名。存在即沿用，不做搬迁。
+#: 历史目录名（仅保留常量记录，不再参与任何路径读取）。
 LEGACY_DIR_NAMES = ("live2d-master-agent", "Live2DMasterAgent")
 
 
@@ -46,18 +48,14 @@ def data_root_for_platform(
     env: Optional[Mapping[str, str]] = None,
     home: Optional[Path] = None,
 ) -> Path:
-    """数据/产物根目录：显式覆盖 > 已存在的新/旧目录 > 新目录（尚未创建）。"""
+    """数据/产物根目录：显式覆盖 > 全新 profile 子树（不读取任何旧目录）。"""
     environment = dict(os.environ) if env is None else dict(env)
     override = environment.get("LIVE2D_DATA_DIR", "").strip()
     if override:
         return Path(override)
     base_home = Path(home) if home else Path(environment.get("HOME") or Path.home())
-    for base in _candidate_bases(platform, environment, base_home):
-        for name in (APP_DIR_NAME, *LEGACY_DIR_NAMES):
-            candidate = base / name
-            if candidate.is_dir():
-                return candidate
-    return _candidate_bases(platform, environment, base_home)[0] / APP_DIR_NAME
+    base = _candidate_bases(platform, environment, base_home)[0]
+    return base / APP_DIR_NAME / APP_PROFILE_DIR
 
 
 def data_root() -> Path:
@@ -86,30 +84,10 @@ VAULT_FILENAME = ".env.encrypted"
 
 
 def vault_file_path() -> Path:
-    """加密配置（API Key 密文）的存放位置，带一次**非破坏式**搬迁。
+    """加密配置（API Key 密文）的存放位置。
 
-    历史位置是 ``LIVE2D_PROJECT_ROOT/.env.encrypted`` —— 桌面版的项目根就是
-    安装目录，于是密钥密文躺在 ``C:\\Program Files\\...`` 里：写不进去、
-    卸载即消失。新位置是 :func:`writable_data_root`。
-
-    规则与整个模块一致 —— 绝不让用户眼里的数据凭空消失：
-    新位置已有文件就用新的；只有旧位置有文件时**复制**一份过去（旧文件保留，
-    所以搬迁失败也不会比现状更糟），然后开始用新位置。
-    随机主密钥本来就在 ``%APPDATA%``，与密文是否搬家无关，所以复制过去仍解得开。
+    v0.10.13 起只使用 :func:`writable_data_root` 下的全新路径；不再从
+    ``LIVE2D_PROJECT_ROOT`` 或旧版本数据目录复制/读取旧密文，保证新安装
+    不会接触旧版本遗留信息。
     """
-    new_path = writable_data_root() / VAULT_FILENAME
-    if new_path.exists():
-        return new_path
-
-    legacy_root = os.environ.get("LIVE2D_PROJECT_ROOT", "").strip()
-    legacy_path = Path(legacy_root) / VAULT_FILENAME if legacy_root else None
-    if legacy_path is None or not legacy_path.is_file():
-        return new_path
-
-    try:
-        new_path.parent.mkdir(parents=True, exist_ok=True)
-        new_path.write_bytes(legacy_path.read_bytes())
-    except OSError:
-        # 搬不动就继续在旧位置读写：宁可留着已知缺陷，也不要让用户丢配置。
-        return legacy_path
-    return new_path
+    return writable_data_root() / VAULT_FILENAME

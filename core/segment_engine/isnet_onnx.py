@@ -62,10 +62,11 @@ def _split_env_dirs(raw: str) -> List[Path]:
 def default_search_dirs() -> List[Path]:
     """返回模型搜索目录（按优先级）。
 
-    1. ``LIVE2D_MODELS_DIR`` 环境变量（Go 桥从桌面安装包注入）
+    1. ``LIVE2D_MODELS_DIR`` 环境变量（Go 桥从桌面安装包注入，含 profile 下可选模型）
     2. 工程根 / 资源根下的 ``models/rembg`` 与 ``models``
-    3. rembg 自己的缓存目录（用户此前用 rembg 下载过）
-    4. 用户数据目录下的 Live2D 模型缓存
+
+    不再扫描用户主目录下的 ``.rembg`` / ``.u2net`` / 旧缓存目录，避免新安装读取
+    本机旧版本遗留的模型文件。
     """
     dirs: List[Path] = []
     dirs.extend(_split_env_dirs(os.environ.get(MODELS_DIR_ENV, "")))
@@ -81,12 +82,6 @@ def default_search_dirs() -> List[Path]:
         dirs.append(base / "models" / "rembg")
         dirs.append(base / "models")
 
-    home = Path.home()
-    dirs.append(home / ".rembg" / "models" / "isnet-anime")
-    dirs.append(home / ".rembg" / "models" / "isnet-general-use")
-    dirs.append(home / ".rembg" / "models")
-    dirs.append(home / ".u2net")
-    dirs.append(home / ".cache" / "live2d" / "models" / "rembg")
     return dirs
 
 

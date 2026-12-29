@@ -372,7 +372,7 @@ impl SettingsCenter {
                                     ctx,
                                     port,
                                     "/api/models/optional/cancel",
-                                    serde_json::json!({ "model": m.id }),
+                                    serde_json::json!({ "name": m.id }),
                                     format!("已取消 {} 下载", m.id),
                                 );
                             }
@@ -386,7 +386,7 @@ impl SettingsCenter {
                                 ctx,
                                 port,
                                 "/api/models/optional/download",
-                                serde_json::json!({ "model": m.id, "accept_license": true }),
+                                serde_json::json!({ "name": m.id, "accepted_license": m.license }),
                                 format!("已启动 {} 下载任务", m.id),
                             );
                         }
@@ -643,16 +643,53 @@ impl SettingsCenter {
             let res = (|| -> Result<(Vec<OptionalModelEntry>, Vec<CapabilityEntry>, String), String> {
                 let mut models = Vec::new();
                 if let Ok(mval) = fetch_json(port, "/api/models/optional")
-                    && let Some(arr) = mval.get("models").and_then(|v| v.as_array()).or_else(|| mval.as_array())
+                    && let Some(arr) = mval
+                        .get("components")
+                        .and_then(|v| v.as_array())
+                        .or_else(|| mval.get("models").and_then(|v| v.as_array()))
+                        .or_else(|| mval.as_array())
                 {
                     for item in arr {
+                        let status = item
+                            .get("status")
+                            .or_else(|| item.get("state"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("idle")
+                            .to_owned();
+                        let raw_progress = item
+                            .get("progress")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0) as f32;
+                        let progress = if raw_progress > 1.0 {
+                            raw_progress / 100.0
+                        } else {
+                            raw_progress
+                        };
                         models.push(OptionalModelEntry {
-                            id: item.get("id").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                            label: item.get("label").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or("model").to_owned(),
-                            license: item.get("license").and_then(|v| v.as_str()).unwrap_or("See NOTICE").to_owned(),
-                            installed: item.get("installed").and_then(|v| v.as_bool()).unwrap_or(false),
-                            status: item.get("status").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
-                            progress: item.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                            id: item
+                                .get("id")
+                                .or_else(|| item.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                            label: item
+                                .get("label")
+                                .or_else(|| item.get("note"))
+                                .or_else(|| item.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("model")
+                                .to_owned(),
+                            license: item
+                                .get("license")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("See NOTICE")
+                                .to_owned(),
+                            installed: item
+                                .get("installed")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(status == "ready"),
+                            status: status.clone(),
+                            progress,
                         });
                     }
                 }

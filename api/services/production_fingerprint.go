@@ -91,15 +91,13 @@ func (q *ProductionQueue) productionModelDirectories() []string {
 		configured = os.Getenv("LIVE2D_MODELS_DIR")
 	}
 	paths = append(paths, filepath.SplitList(configured)...)
+	if hf := q.cfg.Python.HfCache; hf != "" {
+		paths = append(paths, hf, filepath.Join(hf, "lama"), filepath.Join(hf, "schp"))
+	}
 	paths = append(paths, filepath.SplitList(os.Getenv("LIVE2D_CUSTOM_MODELS"))...)
 	if root != "" {
 		for _, base := range []string{root, filepath.Dir(root)} {
 			paths = append(paths, filepath.Join(base, "models"), filepath.Join(base, "assets", "models"))
-		}
-		if home, err := os.UserHomeDir(); err == nil {
-			for _, suffix := range []string{".rembg/models", ".u2net", ".cache/live2d/models", ".pygmalion-studio/models"} {
-				paths = append(paths, filepath.Join(home, filepath.FromSlash(suffix)))
-			}
 		}
 	}
 	seen := map[string]bool{}

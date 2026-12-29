@@ -25,7 +25,7 @@ import atexit
 from pathlib import Path
 from typing import Mapping, Optional, Dict
 
-from core.app_paths import APP_DIR_NAME, LEGACY_DIR_NAMES, vault_file_path
+from core.app_paths import APP_DIR_NAME, APP_PROFILE_DIR, vault_file_path
 
 # P0-4 FIX: Require cryptography at import time with clear error message
 try:
@@ -65,11 +65,9 @@ def master_key_path_for_platform(
     env: Optional[Mapping[str, str]] = None,
     home: Optional[Path] = None,
 ) -> Path:
-    """主密钥路径：显式覆盖 > 旧目录里已有的密钥 > 新目录。
+    """主密钥路径：显式覆盖 > 全新 profile 子树。
 
-    产品改名（Pygmalion Studio → Pygmalion Studio）时，如果只顾换新目录，
-    首次读取就会「密钥不存在 → 随机生成一把新的」，旧密文从此解不开 ——
-    那是用户数据的静默损坏。所以这里必须先看旧目录在不在。
+    v0.10.13 起不再读取旧目录里的密钥，保证新安装不会接触旧版本遗留信息。
     """
     environment = dict(os.environ) if env is None else dict(env)
     override = environment.get("LIVE2D_VAULT_KEY_FILE", "").strip()
@@ -77,21 +75,16 @@ def master_key_path_for_platform(
         return Path(override)
     base_home = Path(home) if home else Path(environment.get("HOME") or Path.home())
     root = _config_root_for_platform(platform, environment, base_home)
-    for name in (APP_DIR_NAME, *LEGACY_DIR_NAMES):
-        candidate = root / name / "vault.key"
-        if candidate.is_file():
-            return candidate
-    return root / APP_DIR_NAME / "vault.key"
+    return root / APP_DIR_NAME / APP_PROFILE_DIR / "vault.key"
 
 
 def _default_master_key_path() -> Path:
     """随机主密钥文件的存放位置（用户配置目录，与项目文件/密文分离）。
 
     - LIVE2D_VAULT_KEY_FILE 显式覆盖（测试/运维/便携部署）；
-    - Windows: %APPDATA%/PygmalionStudio/vault.key
-    - macOS:   ~/Library/Application Support/PygmalionStudio/vault.key
-    - Linux:   $XDG_CONFIG_HOME 或 ~/.config/PygmalionStudio/vault.key
-    旧版目录名（live2d-master-agent / Live2DMasterAgent）若已存在密钥则继续沿用。
+    - Windows: %APPDATA%/PygmalionStudio/profile/vault.key
+    - macOS:   ~/Library/Application Support/PygmalionStudio/profile/vault.key
+    - Linux:   $XDG_CONFIG_HOME 或 ~/.config/PygmalionStudio/profile/vault.key
     """
     return master_key_path_for_platform(sys.platform)
 

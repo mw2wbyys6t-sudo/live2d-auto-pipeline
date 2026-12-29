@@ -28,10 +28,11 @@ func resolveDesktopRoot(exeDir string) string {
 // 开发模式（仓库源码树）不触发，沿用 DefaultConfig 的 cwd/项目根发现。
 //
 // 目录约定（见 ADR-010）：
-//   程序本体只读：<res>/app（源码）、<res>/python（embeddable）、<res>/models、
-//                 <res>/onnxruntime.dll、<res>/face_tracker.exe
-//   用户数据可写：%APPDATA%\PygmalionStudio（config/logs/hf-cache/characters）
-//                 文档\PygmalionStudio\output（产物）
+//
+//	程序本体只读：<res>/app（源码）、<res>/python（embeddable）、<res>/models、
+//	              <res>/onnxruntime.dll、<res>/face_tracker.exe
+//	用户数据可写：%APPDATA%\PygmalionStudio\profile（config/logs/hf-cache/characters）
+//	              文档\PygmalionStudio\profile\output（产物）
 //
 // configProvided=true 表示命令行 -config 指定了文件：用户目录（output/characters）
 // 以文件为准，本函数只补 python/scripts/hf/面捕等程序本体字段。
@@ -120,69 +121,45 @@ func envOr(key, def string) string {
 	return def
 }
 
-// 产品目录名（v0.10.10 起：Pygmalion Studio → Pygmalion Studio）。
+// 产品目录名与干净配置子树。
 //
-// 改名不能把用户已有数据留在老目录里自生自灭，所以解析规则是固定的一条：
-// **新目录优先，旧目录只要存在就继续沿用**。绝不「新目录不存在就凭空切过去」——
-// 那在用户眼里等于角色库/导出产物被清空。
+// v0.10.13 起默认安装使用全新的 profile 子树，绝不读取旧版本留在
+// %APPDATA%\PygmalionStudio、Live2DMasterAgent、live2d-master-agent 或
+// 文档目录里的配置/项目/模型缓存：老文件原样保留，但新版本不读取。
 const (
-	appDirName         = "PygmalionStudio"
-	appDirNameUnix     = ".pygmalion-studio"
-	legacyDirNameDot   = ".live2d-master-agent"
-	legacyDirNameKebab = "live2d-master-agent"
-	legacyDirNameOld   = "Live2DMasterAgent"
+	appDirName     = "PygmalionStudio"
+	appProfileDir  = "profile"
+	appDirNameUnix = ".pygmalion-studio"
 )
-
-var legacyDataDirNames = []string{legacyDirNameOld, legacyDirNameKebab}
-
-// dirFor 在 base 下按「首选名 → 旧名沿用 → 回落首选名」挑一个目录。
-func dirFor(base string, preferred string, legacyNames []string) string {
-	if base == "" {
-		return ""
-	}
-	if fileExists(filepath.Join(base, preferred)) {
-		return filepath.Join(base, preferred)
-	}
-	for _, name := range legacyNames {
-		if fileExists(filepath.Join(base, name)) {
-			return filepath.Join(base, name)
-		}
-	}
-	return filepath.Join(base, preferred)
-}
 
 // resolveDataRoot 纯函数版数据根（goos/appdata/home 全部由参数给定，便于测试）。
 func resolveDataRoot(goos, appdata, home string) string {
 	if goos == "windows" {
 		if appdata != "" {
-			return dirFor(appdata, appDirName, legacyDataDirNames)
+			return filepath.Join(appdata, appDirName, appProfileDir)
 		}
 	}
 	if home == "" {
-		return filepath.Join(os.TempDir(), appDirName)
+		return filepath.Join(os.TempDir(), appDirName, appProfileDir)
 	}
-	legacy := append([]string{legacyDirNameDot}, legacyDataDirNames...)
-	return dirFor(home, appDirNameUnix, legacy)
+	return filepath.Join(home, appDirNameUnix, appProfileDir)
 }
 
 // resolveDocumentsRoot 纯函数版「文档」根（产物目录所在）。
 func resolveDocumentsRoot(goos, userprofile, home string) string {
 	if goos == "windows" {
 		if userprofile != "" {
-			base := filepath.Join(userprofile, "Documents")
-			return dirFor(base, appDirName, legacyDataDirNames)
+			return filepath.Join(userprofile, "Documents", appDirName, appProfileDir)
 		}
 	}
 	if home == "" {
-		return filepath.Join(os.TempDir(), appDirName)
+		return filepath.Join(os.TempDir(), appDirName, appProfileDir)
 	}
-	base := filepath.Join(home, "Documents")
-	return dirFor(base, appDirName, legacyDataDirNames)
+	return filepath.Join(home, "Documents", appDirName, appProfileDir)
 }
 
-// appDataRoot 返回用户可写配置根：Windows %APPDATA%\PygmalionStudio
-// （老用户仍是 PygmalionStudio / pygmalion-studio）；
-// 其他平台 ~/.pygmalion-studio（老的 ~/.pygmalion-studio 沿用）。
+// appDataRoot 返回用户可写配置根：Windows %APPDATA%\PygmalionStudio\profile；
+// 其他平台 ~/.pygmalion-studio/profile。
 func appDataRoot() string {
 	home, err := os.UserHomeDir()
 	if err != nil {

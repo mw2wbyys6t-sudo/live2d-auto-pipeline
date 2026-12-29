@@ -158,7 +158,6 @@ APP_DIRS = ["core", "drivers", "live2d_builder", "llm_bridge", "prompts", "templ
 APP_FILES = [
     "local_image_generator.py",
     "LICENSE",
-    "requirements.desktop.txt",
     "scripts/studio_voice.py",
     "scripts/studio_segment_52.py",
     "scripts/studio_video_retarget.py",
@@ -567,21 +566,37 @@ def install_wheels(requirements: Path, wheels_dir: Path, site_packages: Path) ->
 
 
 RELEASE_EXCLUDED_DIRS = frozenset({
-    "test", "tests", "__pycache__", ".pytest_cache", ".mypy_cache",
-    ".ruff_cache", ".hypothesis", ".tox", ".nox", ".git", ".hg",
-    ".svn", ".idea", ".vscode", "htmlcov",
+    "test", "tests", "testing", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".hypothesis", ".tox", ".nox", ".git", ".github", ".hg",
+    ".svn", ".idea", ".vscode", "htmlcov", "docs", "doc", "examples", "samples",
+    "testdata", "test-examples", "_examples",
 })
 RELEASE_EXCLUDED_FILES = frozenset({
     "conftest.py", "pytest.ini", ".coverage", ".ds_store", "thumbs.db",
+})
+# 只在随包 Python 运行时里剔除的“开发期/编译期”文件：类型存根、Cython/C 源码、
+# 头文件、静态导入库与 console-script 包装 exe 都不是运行时依赖。app/ 源码树
+# 的 prompts/templates 仍保留自己的 .md 等资源。
+SITE_ONLY_EXCLUDED_SUFFIXES = frozenset({
+    ".pyi", ".pyx", ".pxd", ".lib", ".a", ".h", ".c", ".cpp", ".hpp",
+    ".md", ".rst", ".exe",
 })
 
 
 def release_path_protected(path: Path) -> bool:
     return any(
         part.lower().endswith((".dist-info", ".egg-info"))
-        or part.lower().startswith(("license", "licence", "copying", "notice"))
+        or part.lower().startswith(("license", "licence", "copying", "notice", "lgpl", "gpl"))
         for part in path.parts
     )
+
+
+def _has_protected_file(directory: Path) -> bool:
+    try:
+        return any(child.is_file() and release_path_protected(child.relative_to(directory))
+                   for child in directory.rglob("*"))
+    except OSError:
+        return True
 
 
 def release_path_excluded(path: Path, relative: Path) -> bool:
@@ -591,9 +606,17 @@ def release_path_excluded(path: Path, relative: Path) -> bool:
     if release_path_protected(relative):
         return False
     name = path.name.lower()
+    site_package_scope = bool(relative.parts) and relative.parts[0] == "python"
     if path.is_dir():
+        if site_package_scope and name in RELEASE_EXCLUDED_DIRS and _has_protected_file(path):
+            return False
         return name in RELEASE_EXCLUDED_DIRS
+    if site_package_scope and any(part.lower() in RELEASE_EXCLUDED_DIRS
+                                 for part in relative.parts[:-1]):
+        return True
     if name.endswith((".pyc", ".pyo")) and path.with_suffix(".py").is_file():
+        return True
+    if site_package_scope and path.suffix.lower() in SITE_ONLY_EXCLUDED_SUFFIXES:
         return True
     return (
         name in RELEASE_EXCLUDED_FILES
@@ -898,6 +921,8 @@ def main() -> int:
     ap.add_argument("--skip-download", action="store_true",
                     help="完全离线：只用缓存中已有的下载物")
     ap.add_argument("--no-smoke-test", action="store_true", help="不跑随包解释器冒烟")
+    ap.add_argument("--include-optional-models", action="store_true",
+                    help="把 LaMa/SCHP/SAM2 可选大模型也装入基础包（默认不装，由应用内按需下载）")
     args = ap.parse_args()
 
     dest = Path(args.dest)
@@ -1031,8 +1056,8 @@ def main() -> int:
             else:
                 print("    [info] 478-point ONNX is user-configurable and has no approved release digest")
         else:
-            print("    [warn] 缺少 models/face/face_landmark_478.onnx："
-                  "原生面捕将回退 5 点，建议补齐后再打包")
+            print("    [info] 未提供可选 models/face/face_landmark_478.onnx，"
+                  "原生面捕使用 YuNet 5 点模式")
 
         landmarker = download(FACE_LANDMARKER_URL, cache / FACE_LANDMARKER_NAME,
                               offline=offline)
@@ -1056,16 +1081,21 @@ def main() -> int:
         verify_hash(isnet, hashes.get("isnet-anime-onnx", ""),
                     "isnet-anime-onnx", record)
         shutil.copy2(isnet, rembg_dir / ISNET_ANIME_NAME)
-        for filename, url, expected in (
-            ("schp.onnx", "https://huggingface.co/pirocheto/schp-lip-20/resolve/7c0028fe34dcd8bd534ffa291a9086cdc856e4a9/onnx/schp-lip-20-int8-static.onnx",
-             "871c9e209dc67d6be61c73dcc79cb49e638fcf5bbc35a19b4c7429eba0bfc046"),
-            ("lama.onnx", "https://huggingface.co/sapienkit/LaMa-ONNX/resolve/0153b00d76c01058d825296ee162b46ff75ce05d/lama_fp32.onnx",
-             "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"),
-        ):
-            path = download_any((url,), cache / filename, offline=offline)
-            verify_hash(path, expected, filename, record)
-            shutil.copy2(path, models_dir / filename)
-        copy_sam2_resources(models_dir, cache, offline, record)
+        if args.include_optional_models:
+            # 仅离线完整包/开发调试使用：基础安装包不带这些可选大模型，
+            # 由应用内 /api/models/optional 按需下载到用户数据目录。
+            for filename, url, expected in (
+                ("schp.onnx", "https://huggingface.co/pirocheto/schp-lip-20/resolve/7c0028fe34dcd8bd534ffa291a9086cdc856e4a9/onnx/schp-lip-20-int8-static.onnx",
+                 "871c9e209dc67d6be61c73dcc79cb49e638fcf5bbc35a19b4c7429eba0bfc046"),
+                ("lama.onnx", "https://huggingface.co/sapienkit/LaMa-ONNX/resolve/0153b00d76c01058d825296ee162b46ff75ce05d/lama_fp32.onnx",
+                 "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"),
+            ):
+                path = download_any((url,), cache / filename, offline=offline)
+                verify_hash(path, expected, filename, record)
+                shutil.copy2(path, models_dir / filename)
+            copy_sam2_resources(models_dir, cache, offline, record)
+        else:
+            print("    [opt ] 跳过可选大模型（LaMa/SCHP/SAM2），由应用内按需下载")
         copy_anime_head_resources(models_dir, record)
         if args.sd15_inpaint_dir:
             from release_policy import SD15_RESOURCE_HASHES
