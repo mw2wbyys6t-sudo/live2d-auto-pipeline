@@ -1629,7 +1629,8 @@ class LayerComposer:
                            w: int) -> Optional[np.ndarray]:
         """合成「闭眼图」，画在眼球**下面**（见 ``STANDARD_LAYER_ORDER``）。
 
-        眼球收拢至眼高 62% 附近，露出下方的合成眼睑。肤色取自脸颊，
+        眼球收拢至眼高 62% 附近，露出下方的合成眼睑。肤色取自眼周，
+        不可靠的区域回退到脸颊中位色。
         睫毛色取自眼区上半部的深色像素。仅在原眼区完全不透明的位置
         补画，睁眼时由原图覆盖。分离的小块保留肤色，不参与主弧线拟合。
         """
@@ -1659,15 +1660,11 @@ class LayerComposer:
         if not lash.any():
             return None
 
-        # 皮肤：使用眼睛下方脸颊真实肤色铺底，顶部加轻微柔和眼窝阴影
+        # Match the local underpainting without copying iris residue or lash ink.
         skin = self._skin_color_below(face, y1)
         if skin is None:
             return None
-        sh = y1 - y0 + 1
-        sw = x1 - x0 + 1
-        body = np.broadcast_to(skin.astype(np.int16), (sh, sw, 3)).copy()
-        crease_h = max(2, sh // 5)
-        body[:crease_h] = np.clip(body[:crease_h] - 10, 0, 255)
+        body = self._lid_skin(face[y0:y1 + 1, x0:x1 + 1], skin)
 
         lid = np.zeros((h, w, 4), dtype=np.uint8)
         region = lid[y0:y1 + 1, x0:x1 + 1]
@@ -1686,6 +1683,18 @@ class LayerComposer:
         rgb = region[..., :3]
         rgb[:] = np.rint(rgb + (lash_color.astype(float) - rgb) * coverage[..., None])
         return lid
+
+    @staticmethod
+    def _lid_skin(patch, skin):
+        """Blend local skin shading into the cheek tone across the lid."""
+        from PIL import ImageFilter
+
+        rgb = patch[..., :3]
+        delta = np.max(np.abs(rgb.astype(np.int16) - skin), axis=2)
+        trusted = (patch[..., 3] == 255) & (delta <= 24)
+        clean = np.where(trusted[..., None], rgb, skin)
+        radius = max(1., min(patch.shape[:2]) * .10)
+        return np.asarray(Image.fromarray(clean).filter(ImageFilter.GaussianBlur(radius)))
 
     def _skin_color_below(self, face: Optional[np.ndarray], eye_bottom: int
                            ) -> Optional[np.ndarray]:

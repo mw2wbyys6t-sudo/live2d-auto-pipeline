@@ -499,3 +499,17 @@ def test_jaw_fringe_follows_ink_only_when_alternating_over_flat_skin():
     assert masks["neck"][8, [2, 13]].all()
     assert not (masks["face"] & masks["neck"]).any()
     assert np.array_equal(masks["face"] | masks["neck"], face | neck)
+
+
+def test_lid_skin_preserves_gradients_and_rejects_ink_and_iris():
+    skin = np.array([246, 210, 195], np.uint8)
+    patch = np.full((20, 24, 4), 255, np.uint8)
+    patch[..., :3] = skin
+    assert np.all(LayerComposer._lid_skin(patch, skin) == skin)
+    patch[:6, :, :3] = skin - 12
+    patch[11:14, 2:6] = (5, 5, 5, 255)
+    patch[11:14, 8:12] = (173, 203, 230, 255)
+    patch[11:14, 15:20] = (255, 225, 210, 0)
+    result = LayerComposer._lid_skin(patch, skin)
+    assert np.all(result[0] < result[5]) and np.all(result[5] < result[10])
+    assert np.all(result[12:] == skin)

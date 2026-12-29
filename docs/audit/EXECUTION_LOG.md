@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 眼睑肤色衔接
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。临时内存目录无法跨命令回读，私有 studio-check/lid-build.py lidtone02 在同一会话内完成全流程、校验并复制候选 ZIP 与质量报告，退出 0。保留日志 lidtone02.log、lidtone-pair.png。lid-boundary.py 以 iris02 的脸层及眼部素材重新合成，双眼 alpha 不变，3×3 腐蚀边界上脸层不透明且旧眼睑 R>200、脸 R>220 B<230 的位置，RGB 平均绝对差左 119 点 7.43 → 2.57，右 113 点 8.30 → 1.77。lid-audit.py 校验 43 PNG、PSD 41 像素层，静态合成一致，400×600 原生静止帧 50 像素变化，最大通道差 3。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，504 项及 4 子测试通过，见 lidtone01-tests.log。audit-playback.py 与 unzip -tq 通过，30 段 1110 帧及两次静态回读通过自动检查，32 项待复核，真人及桌宠未运行。
+
 ## 半眨眼虹膜形状
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/reference-blink.py 离屏观察参考模型 400×700 双眼开度 0 至 1 的五档画面，仅定性对照。rig-only-face.py iris01 和 production.py iris02 的 blink-current.py 六档图像一致，后者全流程退出 0。iris-sweep.py 测 smile03 与 iris02 各 90 帧，680×1020，横转 ±30° 和 0°，六档开度，中心和四个对角视线。开度 0、1 逐像素一致，闭眼视线响应为零。正面开度 .5 视线变化超过 8 的像素 362 → 400，眼部横带 [130,195) 外未检测到响应，不能排除眼角局部瑕疵。见 iris-sweep.log、iris-pair.png 和 iris-yaw.png。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，503 项及 4 子测试通过，见 iris02-tests.log。iris-audit.py iris02 校验 43 PNG、PSD 41 像素层，静态合成与原生静止帧一致。audit-playback.py iris02/validation 和 unzip -tq iris02/delivery/Character-candidate.zip 退出 0，30 段 1110 帧和两次静态回读自动检查通过，32 项待复核，真人和桌宠未运行。
