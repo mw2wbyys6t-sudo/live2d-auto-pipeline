@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 闭眼弧线连通性
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/arc-run.sh 在临时内存中构建 arc01，退出 0。43 PNG、PSD 41 像素层回读，静态合成与 iris02 相同。完整包与精简 ZIP 校验通过，持久保留 arc01-model.zip 的运行模型与质量报告，未保留本次分层和动作录像。audit-playback.py 解码 30 段 1110 帧，两次静态回读相同，32 项待复核，真人和桌宠未运行。arc-sweep.py 从 lash02 和 arc01 包加载各 90 帧，680×1020，三个横转角、六档眼睛开度及五种视线，闭眼视线无响应。正面闭眼 [159:167,350:390] RGB 均值<128 的主睫毛由两段接成一段，周边仍有杂点。全睁正面变化 16 像素，横转 -30/+30 变化 129/123 像素。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，507 项及 4 子测试通过。详见 arc01-tests.log、arc01-audit.log、arc-sweep.log 和 arc01-pair.png。
+
 ## 上睫毛归属与闭眼残线
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/lash-run.sh 在 /dev/shm 构建 lash02，退出 0。完整 ZIP 校验后仅持久保存 lash02-model.zip，去除 actions 录像及动作目录，保留模型、分层和质量报告。lash-source.py 对比 lidtone02，左 13 右 29 原画像素从脸层转至眼白，颜色相同，静态合成一致。lash02-pair.png 的放大闭眼图上方 y=12:35、x=103:169 和 306:372，RGB 均值小于 112 的像素分别 28 → 10、187 → 13。lash01 与 lash02 六档样例画面相同，短弧过滤的效果只在合成测试中验证。lash-sweep.py 从两个 ZIP 回读各 90 帧，闭眼切换视线无响应。680×1020 正面全睁差异 192 像素，横转 ±30° 时约 3.3 万像素有通道差异，HeadRig 网格坐标随眼部重算。lid-audit.py 相对 iris02 原生静止帧 246 像素变化，43 PNG 和 PSD 41 像素层回读。audit-playback.py 解码 30 段 1110 帧，两次静态回读一致，32 项待复核，真人及桌宠未运行。pytest drivers/live2d_runtime core live2d_builder scripts tests 506 项和 4 子测试通过。详见 lash02-tests.log、lash02-audit.log、lash-sweep.log。

@@ -55,3 +55,15 @@ def test_closed_lash_omits_isolated_tip_without_filling_gap():
     assert not arc[:, :3].any()
     assert arc[:, 3:].max(axis=0).min() > .5
     np.testing.assert_allclose(arc, LayerComposer._closed_lash_coverage(mask[:, ::-1])[:, ::-1])
+
+
+def test_lash_routes_around_tip_gap_without_moving_centre():
+    mask = np.ones((18, 29), bool)
+    baseline = LayerComposer._closed_lash_coverage(mask)
+    mask[8:12, 3] = False
+    assert not (baseline[:, 3][mask[:, 3]] >= .6).any()
+    actual = LayerComposer._closed_lash_coverage(mask)
+    assert (actual.max(axis=0) >= .6).all()
+    assert not actual[~mask].any()
+    np.testing.assert_array_equal(actual[:, 14], baseline[:, 14])
+    np.testing.assert_allclose(actual, LayerComposer._closed_lash_coverage(mask[:, ::-1])[:, ::-1])

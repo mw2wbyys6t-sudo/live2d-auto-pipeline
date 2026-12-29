@@ -1626,7 +1626,22 @@ class LayerComposer:
         t = (x - cx) / max(1., np.ptp(xs) * .5)
         arc = cy - .16 * height * t**2
         thickness = np.clip(height / 6, 1.6, 4.) * (1 - .35 * t**2)
-        coverage = main * np.clip(.5 + thickness * .5 - np.abs(y - arc), 0., 1.)
+        # Keep the centre fixed. A small extra lift near the tips can
+        # route the stroke around holes without inventing opaque pixels.
+        best = -1
+        for lift in (0., .03, .06, .09):
+            curve = arc - lift * height * np.abs(t)
+            candidate = main * np.clip(.5 + thickness * .5 - np.abs(y - curve), 0., 1.)
+            ink = candidate >= .6
+            # Count adjacent columns joined horizontally or diagonally.
+            links = ((ink[:, 1:] & ink[:, :-1]).any(axis=0)
+                     | (ink[1:, 1:] & ink[:-1, :-1]).any(axis=0)
+                     | (ink[:-1, 1:] & ink[1:, :-1]).any(axis=0))
+            score = np.count_nonzero(links)
+            if score > best:
+                coverage, best = candidate, score
+            if best == np.ptp(xs):
+                break
         # Holes in a connected eye mask can isolate a few lash-tip pixels.
         # Drop only short outer runs without painting over the holes.
         span = np.ptp(xs) + 1
