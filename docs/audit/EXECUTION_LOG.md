@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 上睫毛归属与闭眼残线
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check/lash-run.sh 在 /dev/shm 构建 lash02，退出 0。完整 ZIP 校验后仅持久保存 lash02-model.zip，去除 actions 录像及动作目录，保留模型、分层和质量报告。lash-source.py 对比 lidtone02，左 13 右 29 原画像素从脸层转至眼白，颜色相同，静态合成一致。lash02-pair.png 的放大闭眼图上方 y=12:35、x=103:169 和 306:372，RGB 均值小于 112 的像素分别 28 → 10、187 → 13。lash01 与 lash02 六档样例画面相同，短弧过滤的效果只在合成测试中验证。lash-sweep.py 从两个 ZIP 回读各 90 帧，闭眼切换视线无响应。680×1020 正面全睁差异 192 像素，横转 ±30° 时约 3.3 万像素有通道差异，HeadRig 网格坐标随眼部重算。lid-audit.py 相对 iris02 原生静止帧 246 像素变化，43 PNG 和 PSD 41 像素层回读。audit-playback.py 解码 30 段 1110 帧，两次静态回读一致，32 项待复核，真人及桌宠未运行。pytest drivers/live2d_runtime core live2d_builder scripts tests 506 项和 4 子测试通过。详见 lash02-tests.log、lash02-audit.log、lash-sweep.log。
+
 ## 眼睑肤色衔接
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。临时内存目录无法跨命令回读，私有 studio-check/lid-build.py lidtone02 在同一会话内完成全流程、校验并复制候选 ZIP 与质量报告，退出 0。保留日志 lidtone02.log、lidtone-pair.png。lid-boundary.py 以 iris02 的脸层及眼部素材重新合成，双眼 alpha 不变，3×3 腐蚀边界上脸层不透明且旧眼睑 R>200、脸 R>220 B<230 的位置，RGB 平均绝对差左 119 点 7.43 → 2.57，右 113 点 8.30 → 1.77。lid-audit.py 校验 43 PNG、PSD 41 像素层，静态合成一致，400×600 原生静止帧 50 像素变化，最大通道差 3。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，504 项及 4 子测试通过，见 lidtone01-tests.log。audit-playback.py 与 unzip -tq 通过，30 段 1110 帧及两次静态回读通过自动检查，32 项待复核，真人及桌宠未运行。

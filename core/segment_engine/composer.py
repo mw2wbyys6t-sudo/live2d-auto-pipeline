@@ -594,6 +594,10 @@ class LayerComposer:
             if ({"face", "neck"} <= part_masks.keys()
                     and not {"face", "neck"}.intersection(soft_masks)):
                 self._attach_jaw_fringe(part_masks, img_arr)
+            for eye in ("eyewhite_left", "eyewhite_right"):
+                if ({"face", eye} <= part_masks.keys()
+                        and not {"face", eye}.intersection(soft_masks)):
+                    self._attach_upper_lash(part_masks, img_arr, eye)
             (out/"masks").mkdir(exist_ok=True)
         occlusion_map = self.generate_occlusion_map(part_masks)
 
@@ -1622,7 +1626,15 @@ class LayerComposer:
         t = (x - cx) / max(1., np.ptp(xs) * .5)
         arc = cy - .16 * height * t**2
         thickness = np.clip(height / 6, 1.6, 4.) * (1 - .35 * t**2)
-        return main * np.clip(.5 + thickness * .5 - np.abs(y - arc), 0., 1.)
+        coverage = main * np.clip(.5 + thickness * .5 - np.abs(y - arc), 0., 1.)
+        # Holes in a connected eye mask can isolate a few lash-tip pixels.
+        # Drop only short outer runs without painting over the holes.
+        span = np.ptp(xs) + 1
+        runs = np.flatnonzero(np.diff(np.r_[False, coverage.max(axis=0) > .25, False]))
+        for left, right in runs.reshape(-1, 2):
+            if right - left <= .1 * span and abs((left + right - 1) / 2 - cx) > .3 * span:
+                coverage[:, left:right] = 0.
+        return coverage
 
     def _synthesize_eyelid(self, name: str, sources: List[str],
                            layers: Dict[str, Dict], h: int,
@@ -2294,6 +2306,39 @@ class LayerComposer:
         overlap = np.clip(local * .5, 1.5, 4.)
         result[box] &= enclosed[box] | (distance <= overlap) | (smooth >= .58)
         return result
+
+    @staticmethod
+    def _attach_upper_lash(masks, rgba, eye):
+        """Move contiguous upper ink clipped by a flat eye crop with the blink."""
+        white, face = masks[eye], masks["face"]
+        rows, cols = np.nonzero(white)
+        if not rows.size:
+            return
+        top = rows.min()
+        height = rows.max() - top + 1
+        width = cols.max() - cols.min() + 1
+        if height < 6 or width < 10 or top == 0:
+            return
+        xs = np.arange(cols.min(), cols.max() + 1)
+        depth = min(top, max(1, round(height * .12)))
+        ys = top - np.arange(depth + 1)
+        patch = rgba[ys[:, None], xs]
+        rgb = patch[..., :3]
+        ink = ((rgb.mean(axis=2) < 155) & (np.ptp(rgb, axis=2) < 55)
+               & (patch[..., 3] >= 250))
+        active = ink[0] & white[top, xs]
+        for y, dark in zip(ys[1:], ink[1:]):
+            active &= dark & face[y, xs]
+            runs = np.flatnonzero(np.diff(np.r_[False, active, False]))
+            for left, right in runs.reshape(-1, 2):
+                if right - left < max(4, width // 5):
+                    active[left:right] = False
+            if not active.any():
+                break
+            if y == top - 1:
+                masks[eye], masks["face"] = white.copy(), face.copy()
+            masks[eye][y, xs[active]] = True
+            masks["face"][y, xs[active]] = False
 
     @staticmethod
     def _attach_jaw_fringe(masks, rgba):

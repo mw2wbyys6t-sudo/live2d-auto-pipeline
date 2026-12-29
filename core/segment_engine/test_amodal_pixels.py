@@ -513,3 +513,22 @@ def test_lid_skin_preserves_gradients_and_rejects_ink_and_iris():
     result = LayerComposer._lid_skin(patch, skin)
     assert np.all(result[0] < result[5]) and np.all(result[5] < result[10])
     assert np.all(result[12:] == skin)
+
+
+def test_flat_eye_crop_recovers_only_connected_upper_lash():
+    face = np.ones((40, 52), bool)
+    face[10:26, 12:40] = False
+    eye = ~face
+    masks = {"face": face, "eyewhite_left": eye}
+    rgba = np.full((40, 52, 4), 255, np.uint8)
+    rgba[7:11, 17:34, :3] = 32
+    rgba[8:11, 12:14, :3] = 32
+    rgba[8:11, 34:40, :3] = (10, 50, 150)
+    rgba[8, 22, 3] = 50
+    LayerComposer._attach_upper_lash(masks, rgba, "eyewhite_left")
+    moved = masks["eyewhite_left"] & face
+    assert moved[9, 17:34].all() and moved[8, 23:34].all()
+    assert not moved[:8].any() and not moved[8, 22]
+    assert not moved[:, :17].any() and not moved[:, 34:].any()
+    assert np.array_equal(masks["face"], ~masks["eyewhite_left"])
+    assert eye.sum() == 16 * 28

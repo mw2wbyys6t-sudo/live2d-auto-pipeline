@@ -46,3 +46,12 @@ def test_only_small_lower_corner_fragments_move_to_adjacent_face():
     assert face[27:31, 18:22].all()
     assert not (face & eye).any()
     np.testing.assert_array_equal(face | eye, union)
+
+
+def test_closed_lash_omits_isolated_tip_without_filling_gap():
+    mask = np.ones((17, 30), bool)
+    mask[5:14, 2] = False
+    arc = LayerComposer._closed_lash_coverage(mask)
+    assert not arc[:, :3].any()
+    assert arc[:, 3:].max(axis=0).min() > .5
+    np.testing.assert_allclose(arc, LayerComposer._closed_lash_coverage(mask[:, ::-1])[:, ::-1])
