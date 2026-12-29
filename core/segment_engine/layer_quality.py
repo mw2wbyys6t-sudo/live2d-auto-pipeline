@@ -207,6 +207,9 @@ def canonical_index(
     正好把 defect_count 顶到 ``MAX_DEFECTS``，等于一台只会误报的机器。
     """
     index: Dict[Tuple[str, Optional[str]], np.ndarray] = {}
+    mouth_subparts = {"lip_upper", "lip_lower", "teeth", "tongue"}
+    mouth_present: set[str] = set()
+    mouth_union = None
     for name, mask in masks.items():
         key = _canonical(name)
         if key[0] == "unknown":
@@ -214,6 +217,14 @@ def canonical_index(
             # ("unknown", side) 键上被并成一块，反而制造出假部件。
             continue
         index[key] = (index[key] | mask) if key in index else mask
+        if key[0] in mouth_subparts:
+            mouth_present.add(key[0])
+            mouth_union = mask if mouth_union is None else (mouth_union | mask)
+    # 口部细节拆分会把 mouth 换成 lip_upper + lip_lower（见 layer_manifest
+    # _SLOT_ALTS「张开嘴不算缺嘴」）；质量门若不按同一口径聚合，就会把
+    # 已经正确拆出上下唇的模型误报成「必需部件 mouth 没有掩码」。
+    if ("mouth", None) not in index and {"lip_upper", "lip_lower"} <= mouth_present and mouth_union is not None:
+        index[("mouth", None)] = mouth_union
     return index
 
 
@@ -299,6 +310,17 @@ def _is_synthesized_overlay_pair(overlays: Dict[str, set],
             or large in overlays.get(small, ()))
 
 
+def _is_sclera_base_pair(small: str, large: str) -> bool:
+    """眼白是虹膜/瞳孔/高光的底层：``_sclera_base`` 会主动把眼白补到
+    注视圆盘下面（防止转眼出现空洞），因此「虹膜 100% 落在眼白内」是设计
+    行为，不是眼白越界扩张。"""
+    s_base, s_side = _canonical(small)
+    l_base, l_side = _canonical(large)
+    if l_base != "eye_white" or s_base not in ("eye_iris", "eye_pupil", "eye_highlight"):
+        return False
+    return s_side is None or l_side is None or s_side == l_side
+
+
 def check_duplicates(masks: Dict[str, np.ndarray]) -> Tuple[List[str], List[str]]:
     """A layer swallowed whole by another one.
 
@@ -331,7 +353,12 @@ def check_duplicates(masks: Dict[str, np.ndarray]) -> Tuple[List[str], List[str]
                 continue
             if small in hidden or large in hidden:
                 continue
-            if large in amodal:
+            if _is_sclera_base_pair(small, large):
+                notes.append(
+                    f"{small} 落在眼白底层 {large} 内（{dup:.2f}，IoU {iou:.2f}）"
+                    "——眼白在眼球下补底，设计如此"
+                )
+            elif large in amodal:
                 notes.append(
                     f"{small} 落在 amodal 层 {large} 内（{dup:.2f}，IoU {iou:.2f}）"
                     "——补全设计如此"
@@ -454,6 +481,8 @@ def check_overlap(masks: Dict[str, np.ndarray],
         for b in names[i + 1:]:
             if a in hidden or b in hidden:
                 # 静止时不画的层不参与两两重叠判定（见 _rest_invisible_parts）
+                continue
+            if _is_sclera_base_pair(a, b) or _is_sclera_base_pair(b, a):
                 continue
             ma, mb = masks[a], masks[b]
             sa, sb = areas[a], areas[b]

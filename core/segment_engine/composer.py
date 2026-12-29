@@ -1587,9 +1587,29 @@ class LayerComposer:
         if not (alpha > 0).any():
             return None
 
+        # 两颊椭圆被脸层五官/描线镂空后可能掉出 1~3px 的小岛；它们与主腮红
+        # 不连通，却会把质量门的「碎片化」判成 5~6 块。只保留与最大腮红块
+        # 面积可比的有效连通块（>= 最大块 8%），去掉径向衰减尾部噪点。
+        import cv2
+        alpha_u8 = np.clip(alpha, 0, 255).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (alpha_u8 > 0).astype(np.uint8), connectivity=8
+        )
+        if count > 2:
+            areas = stats[1:, cv2.CC_STAT_AREA]
+            largest = int(areas.max()) if areas.size else 0
+            min_area = max(16, int(round(largest * 0.08)))
+            keep = np.zeros(count, dtype=bool)
+            for idx in range(1, count):
+                if int(stats[idx, cv2.CC_STAT_AREA]) >= min_area:
+                    keep[idx] = True
+            alpha_u8 = np.where(keep[labels], alpha_u8, 0).astype(np.uint8)
+            if not (alpha_u8 > 0).any():
+                return None
+
         cheek = np.zeros((h, w, 4), dtype=np.uint8)
         cheek[..., :3] = colour
-        cheek[..., 3] = np.clip(alpha, 0, 255).astype(np.uint8)
+        cheek[..., 3] = alpha_u8
         return cheek
 
     def _synthesize_tear(self, layers: Dict[str, Dict], h: int, w: int,

@@ -894,6 +894,8 @@ class _Geometry:
         self.eye_x_left = float(min(anchors.right_eye[0], anchors.left_eye[0]))
         self.eye_x_right = float(max(anchors.right_eye[0], anchors.left_eye[0]))
         self.mouth_y = float(anchors.mouth_mid[1])
+        self.nose_x = float(anchors.nose[0])
+        self.nose_y = float(anchors.nose[1])
         self.chin_y = fy1 + int(self.face_h * 0.18)
         self.mid_x = (fx0 + fx1) / 2.0
 
@@ -1016,6 +1018,23 @@ class _Geometry:
             and cy >= self.eye_y + self.face_h * 0.18
         )
 
+    def in_nose_zone(self, comp: _Comp) -> bool:
+        """鼻部连通域必须落在面部中轴、鼻锚点附近的小范围内。
+
+        不能把脸上任意小非肤色块都当鼻子：实测立绘里刘海高光条（额头）
+        与颈侧红色发带会被误标成 nose，拼成 4 块碎片；真正的鼻子只在
+        两眼与嘴之间的中轴窄带内。
+        """
+        x0, y0, x1, y1 = comp.bbox
+        cx = 0.5 * (x0 + x1)
+        cy = 0.5 * (y0 + y1)
+        return (
+            abs(cx - self.mid_x) <= self.face_w * 0.16
+            and abs(cy - self.nose_y) <= self.face_h * 0.16
+            and (x1 - x0 + 1) <= self.face_w * 0.22
+            and (y1 - y0 + 1) <= self.face_h * 0.14
+        )
+
     def head_region(self, comp: _Comp) -> bool:
         _, y0, _, y1 = comp.bbox
         return y1 <= self.chin_y + int(self.face_h * 0.05)
@@ -1072,7 +1091,11 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
     comp.light = _is_light(rgb)
     comp.ink = _is_ink(rgb, hsv)
     crown_hair = geo.matches_crown_hair(rgb)
-    comp.hair = _is_hair(rgb) or crown_hair
+    # 浅色中性面料（白衬衫/白袜，允许轻微冷蓝偏色）不是发色：
+    # 只有「蓝通道主导且非浅色」或「与头顶发冠色匹配」才算头发。
+    # 否则白衬衫的平均色 (229,224,246) 会因 B-R=17 被误判成发色，
+    # 整块上衣并入 hair_back，clothes_top 只剩领口/袖口碎片。
+    comp.hair = (_is_hair(rgb) and not comp.light) or crown_hair
     # 若该块颜色显著更贴近头顶发冠色而非脸部核心肤色（例如蜜桃粉/浅金发），
     # 不允许再按肤色并入脸部。
     if crown_hair and comp.skin:
@@ -1123,14 +1146,16 @@ def _assign_part(comp: _Comp, geo: _Geometry, fg: np.ndarray) -> None:
         # 只放宽成"嘴带内的小块"会把 demo 立绘上 783px 的下巴阴影吃进嘴层。
         r, g, b = (float(v) for v in comp.mean_rgb[:3])
         if (geo.in_central_mouth_zone(comp) and comp.area < face_area * 0.025
+                and not comp.skin
                 and r >= g + 18 and r >= b + 18):
             comp.part, comp.reason = "mouth", "嘴带内暖色小块（非墨线）"
             return
         # 发色块不能当鼻子：刘海被描线切成一条横带时，它落在脸框内、面积又小，
         # 原来会一路掉到这里被命名 nose（实测自生成素材：1221px 的额头刘海带
         # 变成 nose，且它在 face 掩码之外，质量门直接报 features_in_face 缺陷）。
-        if comp.area < face_area * 0.02 and not comp.hair and not comp.skin:
-            comp.part, comp.reason = "nose", "脸内细小非肤色块"
+        if (comp.area < face_area * 0.02 and not comp.hair and not comp.skin
+                and geo.in_nose_zone(comp)):
+            comp.part, comp.reason = "nose", "鼻区中轴细小非肤色块"
             return
 
     # ---- 头发：长发会一直垂到腰线以下，若先按 y 分带会被算成衣服 ----
@@ -1509,10 +1534,10 @@ def _carve_face_features(
     # 动漫五官人中偏短，真实人脸检测器给出的 mouth_y 常比实际微笑线略偏下，
     # 因此搜索椭圆中心略上移 0.06*gap，同时上界挡在鼻尖下方、下界挡在下巴描线上方。
     mouth_cy = geo.mouth_y - gap * 0.06
-    mouth_ry = min(gap * 0.24, geo.face_h * 0.13)
+    mouth_ry = min(gap * 0.32, geo.face_h * 0.16)
     mouth_region = _ellipse(geo.mid_x, mouth_cy, mouth_rx, mouth_ry)
     nose_guard = int(round(geo.eye_y + 0.46 * max(4.0, geo.mouth_y - geo.eye_y)))
-    mouth_bot_cap = int(round(geo.mouth_y + max(5.0, min(gap * 0.18, geo.face_h * 0.10))))
+    mouth_bot_cap = int(round(geo.mouth_y + max(5.0, min(gap * 0.28, geo.face_h * 0.14))))
     # 防止嘴部椭圆下缘吃进 V 形下巴描线或颈部投影：要求每个候选嘴像素正下方 k 像素处
     # 仍落在闭合脸掩码内（真正嘴唇下方必然有下巴皮肤，而下巴轮廓线正下方已是颈/衣领）。
     face_rows = np.nonzero(face.any(axis=1))[0]
@@ -1565,13 +1590,20 @@ def _carve_face_features(
         best, best_area = -1, 0
         min_mouth = max(6, MOUTH_MIN_PX // 2)
         for label in range(1, num):
-            area = int(stats[label, cv2.CC_STAT_AREA])
-            bw = int(stats[label, cv2.CC_STAT_WIDTH])
-            bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+            x, y, bw, bh, area = (int(v) for v in stats[label][:5])
             # 排除过高竖条（如垂直阴影）或吃进颈影的超大块
-            if (area >= min_mouth and area <= max_mouth_area
+            if not (area >= min_mouth and area <= max_mouth_area
                     and bh <= max_mouth_h and bw >= bh * 0.8 and area > best_area):
-                best, best_area = label, area
+                continue
+            # 嘴必须在脸中轴附近且位于鼻下/下半脸；否则脸颊腮红/下眼睑阴影
+            # 面积更大时会把它们误当成嘴（实测嘴被换成一个 392px 的左脸颊块）。
+            cx_c = x + bw / 2.0
+            cy_c = y + bh / 2.0
+            if abs(cx_c - geo.mid_x) > geo.face_w * 0.18:
+                continue
+            if cy_c < geo.eye_y + (geo.mouth_y - geo.eye_y) * 0.72:
+                continue
+            best, best_area = label, area
         if best > 0:
             mouth = labels == best
     if mouth is not None:

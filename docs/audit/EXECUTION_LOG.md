@@ -2956,3 +2956,18 @@ fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未
   - 核心 2.5D 立体变形器 / 9 方向转头 / XPBD 独立物理 / 多输入混合 / PSD 导出回读 / 5 阶段工作台联动：**A**（Linux 本地单测、5 角色 210 帧离线光栅审计、PSD 回读与 Xvfb 1280×720 真机实拍闭环通过）。
   - 52 槽位语义分层（无深度学习权重环境下）：**C/B**（5 角色白洞/去晕染/语义图显著提升且通过目视检验，但本机无 GPU/ISNet/SAM2 权重，个别角色在纯规则回退下仍有双目连通或细小配饰并入情况，需部署已批准 ONNX 权重实测）。
   - Windows 安装包实机安装卸载、Windows 透明穿透桌宠宿主、Cubism 5.3 / VTube Studio 实机导入、物理摄像头帧采集与 Piper/VOICEVOX 音频出声：**B/D（受当前无 Windows/无 GPU/无摄像头/无 TTS 二进制沙盒环境阻塞，明确标记待宿主实机验收，不虚报达标）**。
+
+## 2026-12-29 补齐 live2d-py / psd-tools 依赖并修复分层质量缺陷
+
+- **依赖**：`pip install --index-url https://pypi.org/simple` 安装 `live2d-py 0.8.1`（`live2d.v3` 可用，CubismNativeSDK 5-r.5）、`psd-tools 1.29.0`、`pygame-ce 2.5.9`（用于官方内核 motion 播放校验）。
+- **分层修复（`core/segment_engine/`）**：
+  - `layer_quality.py`：`canonical_index` 聚合 `lip_upper + lip_lower` 为规范 `mouth`（消除 mouth 必需部件误报）；新增 `_is_sclera_base_pair`，眼白补底包含同侧虹膜/瞳孔/高光不再判 duplicate/overlap。
+  - `self_split.py`：浅色偏蓝衣物不再按发色并入 `hair_back`；暖色嘴规则排除肤色块；嘴部搜索轴/下界收紧，嘴掩码单连通；新增 `in_nose_zone`，鼻子只允许来自中轴鼻锚点附近，刘海高光/颈侧发带不再被标成 nose 碎片。
+  - `composer.py`：腮红合成仅保留有效连通块（>= 最大块 8%），去掉 1~3px 噪点碎片。
+  - 新增/补充单测：`test_self_split.py`（浅色衣物、鼻区约束）、`test_layer_quality_design.py`（口部聚合、眼白设计关系）。
+- **验证证据**：
+  - 完整工作流命令：`PYTHONPATH=/workspace python3 core/workflow.py --input output/workflow_demo/character_demo.png --output output/workflow_demo/full_v3 --segmentation-backend self_split --json` → `exit 0`，结果 `output/workflow_demo/full_v3_result.json`。
+  - 分层质量：`quality.ok=true`、`defect_count=0`、`part_count=46`、`missing_parts=["nose","legs","accessories"]`、`explained_fraction=0.9903`；`character.psd` 成功写出（`fallback=false`，46 层，12.4MB），psd-tools 1.29.0 回读 `(1024,1536)` / 58 图层节点。
+  - `layer_manifest.json`：`geometry_quality.status=passed`（pixel_input/duplicate_layers/fragmentation/joint_overlap_evidence/silhouette 全通过），`missing_required=[]`，`preview_ready=true`。
+  - 回归测试：`pytest core/segment_engine/test_self_split.py test_layer_quality_design.py test_visible_refinement.py test_standard_hierarchy.py test_segment_custom.py test_amodal_pixels.py test_amodal_evidence.py` → 127 passed；`pytest live2d_builder/test_layering_rigging_fixes.py` → 26 passed。
+- **如实未达成边界**：`source=semantic_hsv_fallback`（未找到前景分割模型，按既有诚实契约不可 `rig_ready`），故 `rig_ready=false`、`quality_ready=false`；官方内核 motion 播放受本机缺 `libEGL` 阻塞（`Could not load EGL library`），`runtime_verified=false`、`deployment_ready=false`，需带 EGL/Xvfb 的宿主环境复验；未为门禁伪造来源或成功状态。

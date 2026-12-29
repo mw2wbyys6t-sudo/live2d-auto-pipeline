@@ -64,6 +64,32 @@ def test_self_split_methods_map_to_honest_sources():
     assert source_for_method("sam2_groundingdino") == SOURCE_SEMANTIC_HSV_FALLBACK
 
 
+def test_light_blue_clothing_is_not_absorbed_into_hair():
+    """浅色偏蓝面料（白衬衫/白袜）B-R 虽大，但不能被当成发色。"""
+    arr = np.array(_character())
+    arr[102:148, 40:120] = (229, 224, 246, 255)  # 白衬衫，B-R=17
+    parts, _report = SelfSplitSegmenter().segment_detailed(Image.fromarray(arr, "RGBA"))
+    shirt = np.zeros((240, 160), dtype=bool)
+    shirt[104:148, 40:120] = True
+    clothing = parts["clothes_top"] | parts.get("arms", np.zeros_like(shirt))
+    assert (clothing & shirt).sum() >= shirt.sum() * 0.8
+    assert not (parts.get("hair_back", np.zeros_like(shirt)) & shirt).any()
+
+
+def test_nose_zone_rejects_bangs_and_side_ribbons():
+    """鼻子只能来自中轴鼻区；刘海高光、颈侧发带不能拼成 nose 碎片。"""
+    from core.segment_engine.self_split import _Comp, _Geometry
+
+    rgb, face, anchors = _anchored_face()
+    geometry = _Geometry(anchors, face, rgb)
+    bangs = _Comp(1, 80, (70, 58, 90, 63), np.array([230, 220, 250]))
+    ribbon = _Comp(2, 60, (60, 100, 68, 118), np.array([200, 60, 90]))
+    nose = _Comp(3, 20, (96, 86, 104, 94), np.array([180, 120, 110]))
+    assert not geometry.in_nose_zone(bangs)
+    assert not geometry.in_nose_zone(ribbon)
+    assert geometry.in_nose_zone(nose)
+
+
 def test_self_split_layer_reports_evidence(tmp_path, monkeypatch):
     # Exercise the no-weight fallback even on a machine with local ISNet.
     monkeypatch.setattr(SemanticSegmenter, "_segment_isnet", lambda self, image: [])
