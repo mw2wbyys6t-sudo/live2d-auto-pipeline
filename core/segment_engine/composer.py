@@ -676,6 +676,10 @@ class LayerComposer:
             occluded_mask &= ~mask
             if part in ("hair_back", "hair_back_left", "hair_back_right"):
                 occluded_mask = self._limit_lock_fill(mask, occluded_mask, enclosed)
+                if portrait and {"neck", "face", "clothes_top"} <= part_masks.keys():
+                    occluded_mask = self._jaw_collar_overlap(
+                        mask, occluded_mask, part_masks["neck"], part_masks["face"],
+                        part_masks["clothes_top"])
             if portrait:
                 occluded_mask &= img_arr[...,3] >= 250
                 if part == 'neck' and 'face' in part_masks and portrait_info.get("jaw"):
@@ -688,6 +692,8 @@ class LayerComposer:
                 if part in self.FACE_PARTS:
                     occluded_mask |= actual_features & (img_arr[...,3]>=250)
                     occluded_by=list(dict.fromkeys([*occluded_by,*(p for p in self.FACE_FEATURE_PARTS if p in part_masks)]))
+            if part == "neck" and portrait and "face" in part_masks:
+                occluded_mask = self._limit_neck_fill(mask, occluded_mask, part_masks["face"])
             if part in self.FACE_PARTS and "neck" in part_masks:
                 occluded_mask = self._limit_chin_fill(mask, occluded_mask, part_masks["neck"])
             if spine_postprocess:
@@ -2275,6 +2281,49 @@ class LayerComposer:
                                   borderType=cv2.BORDER_CONSTANT)
         overlap = np.clip(local * .5, 1.5, 4.)
         result[box] &= enclosed[box] | (distance <= overlap) | (smooth >= .58)
+        return result
+
+    @staticmethod
+    def _jaw_collar_overlap(mask, fill, neck, face, collar):
+        """Extend rear hair above collar edges up behind the jaw to cover pitch-induced gaps."""
+        rows, cols = np.nonzero(neck)
+        jaw = np.flatnonzero(face.any(axis=1))
+        if not rows.size or not jaw.size:
+            return fill
+        height = jaw[-1] - jaw[0] + 1
+        if abs(rows.min() - jaw[-1]) > .15 * height:
+            return fill
+        pad = max(1, round(.09 * height))
+        start = max(0, rows.min() - pad)
+        end = min(len(mask), rows.min() + pad)
+        x = np.arange(mask.shape[1])
+        sides = ((x >= cols.min() - 3*pad) & (x <= cols.max() + 3*pad)
+                 & ((x < cols.min()) | (x > cols.max())))
+        near = mask[start:end].any(axis=0)
+        if not near.any():
+            return fill
+        center = (cols.min() + cols.max()) / 2
+        sides &= (x < center) if np.flatnonzero(near).mean() < center else (x > center)
+        result = fill.copy()
+        for y in range(start, end):
+            support = collar[y:y+pad+1].any(axis=0)
+            result[y] |= support & sides & (face[y] | collar[y]) & ~mask[y]
+        return result
+
+    @staticmethod
+    def _limit_neck_fill(neck, fill, face):
+        """Keep upper neck infill under the jaw without widening it into hair."""
+        rows, cols = np.nonzero(neck)
+        jaw = np.flatnonzero(face.any(axis=1))
+        if not rows.size or not jaw.size:
+            return fill
+        top, bottom = rows.min(), rows.max()
+        if abs(top - jaw[-1]) > .15 * (jaw[-1] - jaw[0] + 1):
+            return fill
+        result = fill.copy()
+        stop = (top + bottom) // 2 + 1
+        result[:stop, :cols.min()] = False
+        result[:stop, cols.max()+1:] = False
         return result
 
     @staticmethod

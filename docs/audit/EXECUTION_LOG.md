@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 下颌与颈侧遮挡
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check 下 production.py neck06 退出 0，日志 neck06.log。neck02 只收窄颈部时露底增多，neck03 后发向上延长仍露底，neck04 延长上衣遮住脸部，neck05 只在脸下延长后发仍有缝。neck06 同时在衣领下保留重叠。jaw-grid.py flowtone neck06 原生 680×1020，XY 各 -30 至 30 步进 15，取 [198:223,288:383] alpha<128，累计 38 → 5，双 +30 时 1 → 3。详见 jaw-grid.log 和 jaw-comparison.png。颈部补绘 1368 → 923，颈部和双侧后发源像素 522、8648、8676 全部相同。jaw-audit.py neck06 校验 43 PNG 和 PSD 41 像素层，静态合成相同，400×600 原生静止帧 163 像素变化，通道最大差 39。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，491 通过另 4 子测试，见 neck06-tests.log。audit-playback.py neck06/validation 和 unzip -tq neck06/delivery/Character-candidate.zip 退出 0，30 段 1110 帧，两次静态回读一致。32 项待复核，真人和桌宠未运行。已按授权清理十个旧实验目录。
+
 ## 后发内缘衔接
 
 Linux Xvfb，ISNet CPU，私有 production.py 依次构建 contourhair、flowhair、flowguard、flowtone。flowhair 过度收缩较粗发束，原有测试失败，恢复按粗细保留重叠区。flowguard 两侧补绘评分较高但中性杂点增多，采用 flowtone。inspect-contour.py 比较 taper05 和 flowtone，在 284 至 323 行双侧单像素宽横截面数从 9/33 降至 1/0，补绘内容分数 0.7680/0.7125 至 0.8069/0.7864。flow-metrics.py 验证后发源像素与静态合成不变。43 PNG 校验，PSD 41 像素层。tone-report.py 对照原生 400×600 静止帧，991 像素变化，平均绝对通道差 0.00517，最大 114。见 studio-check/hair-flow-comparison.png。tone-check.py 和 edgealpha.py 在侧倾 +25 度、纵向 0.20 至 0.30 相对 0 时，680×1020 的肩区有一像素从 alpha>240 到 <15，属于 221 像素的八连通透明区。400×600 和 540×810 未检出。pytest drivers/live2d_runtime core live2d_builder scripts tests 通过 489 项和 4 子测试。 audit-playback.py flowtone/validation 解码 30 段 1110 帧，另两项静态回读一致，ZIP 校验通过。32 项待复核，真人和桌宠未运行。

@@ -422,3 +422,38 @@ def test_lock_attachment_does_not_repeat_neutral_edge_pixel():
     AmodalCompleter._shade_long_lock(source, visible, occ, prediction)
     red, _, blue = prediction[90, 27].astype(int)
     assert blue - red > 40
+
+
+def test_upper_neck_fill_preserves_jaw_overlap_and_collar():
+    neck = np.zeros((100, 80), bool)
+    neck[64:84, 23:45] = True
+    face = np.zeros_like(neck)
+    face[5:68, 8:62] = True
+    fill = ~neck
+    result = LayerComposer._limit_neck_fill(neck, fill, face)
+    assert result[58, 23:45].all()
+    assert not result[:74, :23].any() and not result[:74, 45:].any()
+    assert np.array_equal(result[74:], fill[74:])
+    assert np.array_equal(fill, ~neck)
+    assert np.array_equal(LayerComposer._limit_neck_fill(neck, fill, ~face), fill)
+    assert np.array_equal(LayerComposer._limit_neck_fill(neck & False, fill, face), fill)
+
+
+def test_collar_jaw_overlap_only_extends_supported_columns_under_face():
+    neck = np.zeros((140, 100), bool)
+    neck[100:120, 40:60] = True
+    face = np.zeros_like(neck)
+    face[:101, 12:88] = True
+    collar = np.zeros_like(neck)
+    collar[100:, 5:35] = True
+    collar[100:, 65:95] = True
+    hair = np.zeros_like(neck)
+    hair[90:, :13] = True
+    fill = np.zeros_like(neck)
+    fill[101, 35:48] = True
+    result = LayerComposer._jaw_collar_overlap(hair, fill, neck, face, collar)
+    assert result[92, 13:35].all()
+    assert not result[:91].any() and not result[:, :13].any()
+    assert not result[92, 35:].any() and not (result & hair).any()
+    assert result[fill].all() and fill.sum() == 13
+    assert np.array_equal(LayerComposer._jaw_collar_overlap(hair, fill, neck, ~face, collar), fill)
