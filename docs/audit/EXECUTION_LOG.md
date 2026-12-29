@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 抬头转向时的颈后重叠
+
+Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png，私有 studio-check/production.py neck07 与 pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，492 通过另 4 子测试，见 neck07.log、neck07-tests.log。jaw-sweep.py 与 jaw-small.py 比较 neck06 和 neck07，Y=30、25、20，X=-30 至 30 步长 1，680×1020 [198:223,288:383] 和 400×600 [116:131,169:225] 累计 alpha<128 像素分别 65 → 2、12 → 0。见 neck07-sweep.log、jaw-small.log、jaw-detail.png。jaw-grid.py 旧 25 姿势 5 → 1。jaw-next.py neck07 校验 43 PNG，PSD 41 像素层，静态合成与颈部和双侧后发源像素相同，原生静止帧变化 10 像素，最大通道差 5。audit-playback.py neck07/validation 和 unzip -tq neck07/delivery/Character-candidate.zip 退出 0，30 段 1110 帧，两次静态回读一致。32 项待复核，真人和桌宠未运行。
+
 ## 下颌与颈侧遮挡
 
 Linux DISPLAY=:0，ISNet CPU，docs/assets/demo_input.png。私有 studio-check 下 production.py neck06 退出 0，日志 neck06.log。neck02 只收窄颈部时露底增多，neck03 后发向上延长仍露底，neck04 延长上衣遮住脸部，neck05 只在脸下延长后发仍有缝。neck06 同时在衣领下保留重叠。jaw-grid.py flowtone neck06 原生 680×1020，XY 各 -30 至 30 步进 15，取 [198:223,288:383] alpha<128，累计 38 → 5，双 +30 时 1 → 3。详见 jaw-grid.log 和 jaw-comparison.png。颈部补绘 1368 → 923，颈部和双侧后发源像素 522、8648、8676 全部相同。jaw-audit.py neck06 校验 43 PNG 和 PSD 41 像素层，静态合成相同，400×600 原生静止帧 163 像素变化，通道最大差 39。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，491 通过另 4 子测试，见 neck06-tests.log。audit-playback.py neck06/validation 和 unzip -tq neck06/delivery/Character-candidate.zip 退出 0，30 段 1110 帧，两次静态回读一致。32 项待复核，真人和桌宠未运行。已按授权清理十个旧实验目录。

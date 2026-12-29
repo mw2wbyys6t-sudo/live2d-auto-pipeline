@@ -2303,11 +2303,20 @@ class LayerComposer:
         if not near.any():
             return fill
         center = (cols.min() + cols.max()) / 2
-        sides &= (x < center) if np.flatnonzero(near).mean() < center else (x > center)
+        left = np.flatnonzero(near).mean() < center
+        sides &= (x < center) if left else (x > center)
+        # The hair and neck move independently. Tuck the supported edge
+        # under the neck so subpixel filtering cannot open a vertical seam.
+        inset = min(max(1, pad // 3), (cols.max() - cols.min() + 1) // 4)
+        edge = cols.min() if left else cols.max()
+        distance = (x - edge) if left else (edge - x)
+        strip = (distance >= 0) & (distance < inset)
         result = fill.copy()
         for y in range(start, end):
             support = collar[y:y+pad+1].any(axis=0)
             result[y] |= support & sides & (face[y] | collar[y]) & ~mask[y]
+            if (support & sides & (distance == -1)).any():
+                result[y] |= strip & (face[y] | neck[y] | collar[y]) & ~mask[y]
         return result
 
     @staticmethod

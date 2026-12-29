@@ -457,3 +457,21 @@ def test_collar_jaw_overlap_only_extends_supported_columns_under_face():
     assert not result[92, 35:].any() and not (result & hair).any()
     assert result[fill].all() and fill.sum() == 13
     assert np.array_equal(LayerComposer._jaw_collar_overlap(hair, fill, neck, ~face, collar), fill)
+
+
+def test_jaw_overlap_tucks_supported_hair_under_neck_on_either_side():
+    neck = np.zeros((140, 100), bool)
+    face, collar, hair, fill = (neck.copy() for _ in range(4))
+    neck[100:120, 40:60] = True
+    face[:100, 10:90] = True
+    collar[100:, 20:40] = True
+    hair[90:, :20] = True
+    for step in (1, -1):
+        result = LayerComposer._jaw_collar_overlap(
+            *(m[:, ::step] for m in (hair, fill, neck, face, collar)))[:, ::step]
+        assert result[96:105, 40:43].all()
+        assert not result[:, 43:].any()
+        assert not (result & hair).any()
+    collar[:, 39] = False
+    result = LayerComposer._jaw_collar_overlap(hair, fill, neck, face, collar)
+    assert not result[:, 40:].any()
