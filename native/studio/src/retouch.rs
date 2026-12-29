@@ -312,9 +312,13 @@ impl Panel {
         let mut open = self.open;
         let mut action: Option<Action> = None;
         let busy = self.busy();
+        if open {
+            theme::draw_modal_scrim(ctx);
+        }
         egui::Window::new(format!("AI 精细选区与局部补画 · {}", self.layer_name))
             .open(&mut open)
             .collapsible(false)
+            .frame(theme::modal_window_frame())
             .default_width(900.0)
             .default_height(720.0)
             .vscroll(true)
@@ -405,7 +409,7 @@ impl Panel {
                             self.mask.iter().filter(|v| **v != 0).count()
                         ))
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                     );
                 });
 
@@ -612,10 +616,10 @@ impl Panel {
                         ui.label(
                             RichText::new(&proposal_label)
                                 .size(11.0)
-                                .color(theme::ACCENT_CYAN),
+                                .color(theme::accent_cyan()),
                         );
                         if ui
-                            .add_enabled(!busy, theme::primary_button("应用补画候选"))
+                            .add_enabled(!busy, theme::primary_btn("应用补画候选", !busy))
                             .clicked()
                         {
                             action = Some(Action::Replace {
@@ -636,12 +640,12 @@ impl Panel {
                     ui.label(
                         RichText::new(&self.message)
                             .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 }
                 if !self.candidates.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("AI 蒙版候选").size(11.0).color(theme::TEXT_MUTED));
+                        ui.label(RichText::new("AI 蒙版候选").size(11.0).color(theme::text_muted()));
                         for (index, candidate) in self.candidates.iter().enumerate() {
                             let selected = self.candidate_index == index;
                             if ui
@@ -689,7 +693,7 @@ impl Panel {
                         painter.rect_filled(
                             rect,
                             4.0,
-                            Color32::from_rgb(24, 22, 42),
+                            theme::viewport_bg(),
                         );
                         if let Some(texture) = &preview {
                             painter.image(
@@ -711,9 +715,9 @@ impl Panel {
                         for point in &self.points {
                             let screen = to_screen([point.x, point.y]);
                             let color = if point.label == 1 {
-                                theme::STATUS_OK
+                                theme::status_ok()
                             } else {
-                                theme::STATUS_ERR
+                                theme::status_err()
                             };
                             painter.circle_filled(screen, 5.0, color);
                             painter.circle_stroke(
@@ -728,7 +732,7 @@ impl Panel {
                             painter.rect_stroke(
                                 egui::Rect::from_two_pos(a, b),
                                 0.0,
-                                Stroke::new(1.5_f32, theme::ACCENT_LAVENDER),
+                                Stroke::new(1.5_f32, theme::accent_lavender()),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -832,7 +836,7 @@ impl Panel {
                     ui.label(
                         RichText::new(&proposal.label)
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 }
             });

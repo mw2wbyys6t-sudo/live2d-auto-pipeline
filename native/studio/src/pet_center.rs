@@ -5,7 +5,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -285,7 +285,15 @@ impl LipSyncPlayer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PetRightTab {
+    #[default]
+    Voice,
+    Chat,
+}
+
 pub struct PetCenterPanel {
+    pub right_tab: PetRightTab,
     pub instances: Vec<PetInstance>,
     pub selected: usize,
     pub new_name: String,
@@ -334,6 +342,7 @@ impl Default for PetCenterPanel {
         let voices_dir = ws_root.as_ref().map(|r| r.join("voices"));
         let voice_cache_dir = ws_root.as_ref().map(|r| r.join("cache").join("voice_out"));
         let mut panel = Self {
+            right_tab: PetRightTab::Voice,
             instances: vec![PetInstance::default()],
             selected: 0,
             new_name: String::new(),
@@ -995,6 +1004,7 @@ impl PetCenterPanel {
     pub fn draw_embedded(
         &mut self,
         ctx: &egui::Context,
+        port: u16,
         lang: Lang,
         settings: &mut AppSettings,
         settings_dirty: &mut bool,
@@ -1008,6 +1018,7 @@ impl PetCenterPanel {
         trigger_action: &mut Option<crate::PathAction>,
         segmentation: Option<&Arc<Segmentation>>,
         live_preview: &mut LivePreview,
+        companion_chat: &mut crate::companion_chat::CompanionChat,
     ) {
         let mut roster_dirty = false;
         if !self.voices_bootstrapped {
@@ -1036,8 +1047,8 @@ impl PetCenterPanel {
         }
 
         let panel_frame = egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
             .inner_margin(Margin::same(10));
 
         let active_count = self.instances.iter().filter(|p| p.active).count();
@@ -1057,8 +1068,8 @@ impl PetCenterPanel {
                             theme::badge(
                                 ui,
                                 &format!("{active_count}/{}", settings.max_concurrent_pets),
-                                theme::ACCENT_LAVENDER,
-                                theme::ACCENT_LAVENDER_BG,
+                                theme::accent_lavender(),
+                                theme::accent_lavender_bg(),
                             );
                         });
                         ui.add_space(4.0);
@@ -1106,8 +1117,8 @@ impl PetCenterPanel {
                                     theme::badge(
                                         ui,
                                         &pet.state,
-                                        if pet.active { theme::STATUS_OK } else { theme::TEXT_MUTED },
-                                        theme::BG_ELEVATED,
+                                        if pet.active { theme::status_ok() } else { theme::text_muted() },
+                                        theme::bg_elevated(),
                                     );
                                 });
                             });
@@ -1153,7 +1164,7 @@ impl PetCenterPanel {
                                 "Roster persists to workspace/pets/roster.json; autostart & edge snap require Windows host.",
                             ))
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                         );
                     });
                 });
@@ -1161,13 +1172,49 @@ impl PetCenterPanel {
 
         if show_right {
             egui::SidePanel::right("pet-right")
-                .default_width(316.0)
-                .min_width(280.0)
+                .default_width(322.0)
+                .min_width(284.0)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if theme::segmented_tab(
+                            ui,
+                            self.right_tab == PetRightTab::Voice,
+                            lang.pick("语音 · 50 音色 & 克隆", "Voice · 50 Presets & Clone"),
+                        )
+                        .clicked()
+                        {
+                            self.right_tab = PetRightTab::Voice;
+                        }
+                        if theme::segmented_tab(
+                            ui,
+                            self.right_tab == PetRightTab::Chat,
+                            lang.pick("AI 伴侣对话", "AI Companion Chat"),
+                        )
+                        .clicked()
+                        {
+                            self.right_tab = PetRightTab::Chat;
+                        }
+                    });
+                    ui.add_space(4.0);
                     egui::ScrollArea::vertical()
                         .id_salt("pet-right-voice-scroll")
                         .show(ui, |ui| {
+                            if self.right_tab == PetRightTab::Chat {
+                                theme::card_frame().show(ui, |ui| {
+                                    let sig = companion_chat.draw_inline(ui, ctx, port, lang);
+                                    if let Some(preset) = sig.emotion_preset {
+                                        live_preview.set_expression(preset);
+                                    }
+                                    if let Some(reply_text) = sig.speak_text {
+                                        self.subtitle_preview = reply_text.clone();
+                                        self.right_tab = PetRightTab::Voice;
+                                        self.spawn_synthesize(tools, reply_text);
+                                    }
+                                });
+                                return;
+                            }
                             // ── Card 1: Local Neural TTS + Real Audio Lip-Sync ──
                             theme::card_frame().show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1185,7 +1232,7 @@ impl PetCenterPanel {
                                         }
                                     });
                                 });
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.selectable_value(&mut self.tts_engine, TtsEngine::LocalNeural, lang.pick("本地神经语音", "Kokoro TTS")).changed()
                                         || ui.selectable_value(&mut self.tts_engine, TtsEngine::VoiceClone, lang.pick("零样本克隆", "Voice Clone")).changed()
@@ -1203,7 +1250,7 @@ impl PetCenterPanel {
                                             "Notice: Edge-TTS is LGPL-3.0 and sends text online.",
                                         ))
                                         .size(10.5)
-                                        .color(theme::STATUS_WARN),
+                                        .color(theme::status_warn()),
                                     );
                                     if ui
                                         .checkbox(
@@ -1221,7 +1268,7 @@ impl PetCenterPanel {
                                             "OpenVoice V2 ONNX (MIT) + Kokoro (Apache-2.0) · 100% local.",
                                         ))
                                         .size(10.5)
-                                        .color(theme::ACCENT_CYAN),
+                                        .color(theme::accent_cyan()),
                                     );
                                 } else {
                                     ui.label(
@@ -1230,19 +1277,19 @@ impl PetCenterPanel {
                                             "Kokoro-82M v1.1 FP32 (Apache-2.0) · 50 built-in offline voices.",
                                         ))
                                         .size(10.5)
-                                        .color(theme::STATUS_OK),
+                                        .color(theme::status_ok()),
                                     );
                                 }
 
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 // Active selected voice summary pill
                                 let active_label = self.current_voice_display_label();
                                 ui.horizontal_wrapped(|ui| {
                                     theme::badge(
                                         ui,
                                         "当前音色",
-                                        theme::ACCENT_CYAN,
-                                        theme::ACCENT_LAVENDER_BG,
+                                        theme::accent_cyan(),
+                                        theme::accent_lavender_bg(),
                                     );
                                     ui.label(RichText::new(active_label).size(11.5).strong());
                                 });
@@ -1250,16 +1297,17 @@ impl PetCenterPanel {
                                     ui.label(
                                         RichText::new(preset.desc)
                                             .size(10.0)
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                     );
                                 }
 
-                                ui.add_space(4.0);
+                                ui.add_space(2.0);
                                 // Category filter pills (all 50 + 7 categories + cloned)
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
                                     for (cid, clabel) in VOICE_CATEGORIES {
                                         if ui
-                                            .selectable_label(self.voice_category == cid, clabel)
+                                            .selectable_label(self.voice_category == cid, RichText::new(clabel).size(11.0))
                                             .clicked()
                                         {
                                             self.voice_category = cid.into();
@@ -1269,7 +1317,7 @@ impl PetCenterPanel {
                                         && ui
                                             .selectable_label(
                                                 self.voice_category == "cloned",
-                                                format!("★ 已克隆 {}", self.cloned_voices.len()),
+                                                RichText::new(format!("★ 已克隆 {}", self.cloned_voices.len())).size(11.0),
                                             )
                                             .clicked()
                                     {
@@ -1277,7 +1325,7 @@ impl PetCenterPanel {
                                     }
                                 });
 
-                                ui.add_space(3.0);
+                                ui.add_space(2.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.voice_search)
                                         .hint_text(lang.pick(
@@ -1287,16 +1335,16 @@ impl PetCenterPanel {
                                         .desired_width(f32::INFINITY),
                                 );
 
-                                ui.add_space(3.0);
+                                ui.add_space(2.0);
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(18, 17, 34))
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                    .fill(theme::viewport_bg())
+                                    .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                                     .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(6, 4))
+                                    .inner_margin(Margin::symmetric(6, 3))
                                     .show(ui, |ui| {
                                         egui::ScrollArea::vertical()
                                             .id_salt("pet-50-voice-catalog")
-                                            .max_height(132.0)
+                                            .max_height(98.0)
                                             .show(ui, |ui| {
                                                 let mut shown_count = 0usize;
                                                 if (self.voice_category == "all"
@@ -1332,8 +1380,8 @@ impl PetCenterPanel {
                                                                     theme::badge(
                                                                         ui,
                                                                         "克隆",
-                                                                        theme::ACCENT_CYAN,
-                                                                        theme::BG_ELEVATED,
+                                                                        theme::accent_cyan(),
+                                                                        theme::bg_elevated(),
                                                                     );
                                                                 },
                                                             );
@@ -1371,17 +1419,17 @@ impl PetCenterPanel {
                                                                     ui.monospace(
                                                                         RichText::new(format!("{}Hz", p.approx_f0_hz))
                                                                             .size(9.5)
-                                                                            .color(theme::TEXT_MUTED),
+                                                                            .color(theme::text_muted()),
                                                                     );
                                                                     theme::badge(
                                                                         ui,
                                                                         p.tag,
                                                                         if selected {
-                                                                            theme::ACCENT_CYAN
+                                                                            theme::accent_cyan()
                                                                         } else {
-                                                                            theme::TEXT_SECONDARY
+                                                                            theme::text_secondary()
                                                                         },
-                                                                        theme::BG_ELEVATED,
+                                                                        theme::bg_elevated(),
                                                                     );
                                                                 },
                                                             );
@@ -1392,7 +1440,7 @@ impl PetCenterPanel {
                                                     ui.label(
                                                         RichText::new(lang.pick("无匹配音色，请更换关键词", "No matching voices"))
                                                             .size(10.5)
-                                                            .color(theme::TEXT_MUTED),
+                                                            .color(theme::text_muted()),
                                                     );
                                                 }
                                             });
@@ -1440,28 +1488,54 @@ impl PetCenterPanel {
                                     roster_dirty = true;
                                 }
 
-                                ui.add(
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                                    for (chip, phrase) in [
+                                        ("打招呼", "主人你好呀，今天也要一起加油哦！"),
+                                        ("撒娇", "哼，才不是特意在等你回来呢，快摸摸我的头吧！"),
+                                        ("休息提醒", "已经工作很久啦，起来伸个懒腰喝杯温水吧！"),
+                                        ("展示口型", "啊咿呜诶哦，正在测试实时共振峰口型驱动。"),
+                                    ] {
+                                        if ui
+                                            .small_button(chip)
+                                            .on_hover_text(phrase)
+                                            .clicked()
+                                        {
+                                            self.subtitle_preview = phrase.into();
+                                        }
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                let text_resp = ui.add(
                                     egui::TextEdit::multiline(&mut self.subtitle_preview)
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(2)
-                                        .hint_text(lang.pick("输入要合成的台词（支持中文/英文）…", "Enter speech text (ZH/EN)...")),
+                                        .hint_text(lang.pick("输入台词（Ctrl+Enter 立即合成，支持中/英）…", "Enter speech text (Ctrl+Enter to synthesize)...")),
                                 );
                                 ui.add_space(4.0);
                                 let blocked_online =
                                     self.tts_engine == TtsEngine::EdgeTtsOnline && !consent.allow_network_tts;
+                                let can_synth = !self.voice_job_busy
+                                    && !blocked_online
+                                    && !self.subtitle_preview.trim().is_empty();
+                                let ctrl_enter_synth = can_synth
+                                    && text_resp.has_focus()
+                                    && ctx.input(|i| {
+                                        (i.modifiers.ctrl || i.modifiers.command)
+                                            && i.key_pressed(egui::Key::Enter)
+                                    });
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.voice_job_busy
-                                                && !blocked_online
-                                                && !self.subtitle_preview.trim().is_empty(),
-                                            theme::primary_button(lang.pick("合成语音并驱动口型", "Synthesize & Lip-Sync")),
-                                        )
-                                        .on_disabled_hover_text(lang.pick(
-                                            "等待后台合成完成，或检查文本/联网授权",
-                                            "Wait for active job, or check text / consent",
-                                        ))
-                                        .clicked()
+                                    if ctrl_enter_synth
+                                        || ui
+                                            .add_enabled(
+                                                can_synth,
+                                                theme::primary_btn(lang.pick("合成语音并驱动口型", "Synthesize & Lip-Sync"), can_synth),
+                                            )
+                                            .on_disabled_hover_text(lang.pick(
+                                                "等待后台合成完成，或检查文本/联网授权",
+                                                "Wait for active job, or check text / consent",
+                                            ))
+                                            .clicked()
                                     {
                                         let text = self.subtitle_preview.clone();
                                         match self.tts_engine {
@@ -1498,7 +1572,7 @@ impl PetCenterPanel {
                                         ui.label(
                                             RichText::new(&self.voice_job_label)
                                                 .size(11.0)
-                                                .color(theme::ACCENT_CYAN),
+                                                .color(theme::accent_cyan()),
                                         );
                                     });
                                 }
@@ -1515,18 +1589,18 @@ impl PetCenterPanel {
                                             sum.mode_label, sum.duration_sec, sum.rms_dbfs, sum.median_f0_hz
                                         ))
                                         .size(10.5)
-                                        .color(theme::STATUS_OK),
+                                        .color(theme::status_ok()),
                                     );
                                     ui.monospace(
                                         RichText::new(&sum.wav_path)
                                             .size(9.5)
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                     );
                                     if !sum.playback_note.is_empty() {
                                         ui.label(
                                             RichText::new(&sum.playback_note)
                                                 .size(10.0)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         );
                                     }
                                 }
@@ -1538,16 +1612,16 @@ impl PetCenterPanel {
                                         theme::badge(
                                             ui,
                                             v,
-                                            if hot { theme::ACCENT_CYAN } else { theme::ACCENT_LAVENDER },
-                                            if hot { theme::ACCENT_LAVENDER_BG } else { theme::BG_ELEVATED },
+                                            if hot { theme::accent_cyan() } else { theme::accent_lavender() },
+                                            if hot { theme::accent_lavender_bg() } else { theme::bg_elevated() },
                                         );
                                     }
                                     if self.lip_sync.is_audio_driven() && self.lip_sync.active {
                                         theme::badge(
                                             ui,
                                             "音频共振峰",
-                                            theme::STATUS_OK,
-                                            Color32::from_rgb(24, 52, 46),
+                                            theme::status_ok(),
+                                            theme::status_ok_bg(),
                                         );
                                     }
                                 });
@@ -1556,245 +1630,253 @@ impl PetCenterPanel {
                                     egui::ProgressBar::new(self.lip_sync.mouth_open)
                                         .desired_height(6.0)
                                         .corner_radius(CornerRadius::same(3))
-                                        .fill(theme::ACCENT_CYAN),
+                                        .fill(theme::accent_cyan()),
                                 );
                             });
 
-                            // ── Card 2: Zero-Shot Voice Cloning Workbench (OpenVoice V2 · MIT) ──
+                            // ── Card 2: Collapsible Zero-Shot Voice Cloning Workbench (OpenVoice V2 · MIT) ──
                             ui.add_space(8.0);
                             theme::card_frame().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(lang.pick("零样本声音克隆（OpenVoice V2）", "Zero-Shot Voice Cloning"))
-                                            .size(12.5)
-                                            .strong(),
-                                    );
-                                    theme::badge(
-                                        ui,
-                                        "MIT · 本地",
-                                        theme::STATUS_OK,
-                                        Color32::from_rgb(24, 52, 46),
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                if ui
-                                    .checkbox(
-                                        &mut consent.voice_cloning_ownership_consent,
-                                        lang.pick(
-                                            "我确认参考音频为本人声音或已获合法授权（仅本地提取声纹）",
-                                            "I confirm lawful ownership/authorization of reference audio",
-                                        ),
-                                    )
-                                    .changed()
-                                {
-                                    *settings_dirty = true;
-                                }
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(lang.pick("参考音频路径（建议 3–15 秒清晰人声 .wav）", "Reference WAV path (3-15s clean speech)"))
-                                        .size(10.5)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                                ui.horizontal(|ui| {
-                                    let field_w = if cfg!(any(windows, target_os = "macos")) {
-                                        (ui.available_width() - 56.0).max(120.0)
-                                    } else {
-                                        ui.available_width()
-                                    };
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.clone_ref_audio)
-                                            .hint_text("/path/to/reference.wav")
-                                            .desired_width(field_w),
-                                    );
-                                    #[cfg(any(windows, target_os = "macos"))]
-                                    if ui.button(lang.pick("浏览", "Browse")).clicked()
-                                        && let Some(picked) = rfd::FileDialog::new()
-                                            .add_filter("WAV Audio", &["wav"])
-                                            .pick_file()
-                                    {
-                                        self.clone_ref_audio = picked.to_string_lossy().into_owned();
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.clone_voice_id)
-                                            .hint_text("ASCII ID (my_char)")
-                                            .desired_width(half),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.clone_display_name)
-                                            .hint_text(lang.pick("显示名称", "Display name"))
-                                            .desired_width(half),
-                                    );
-                                });
-                                ui.add_space(4.0);
-                                egui::ComboBox::from_id_salt("clone-base-speaker")
-                                    .width(ui.available_width())
-                                    .selected_text(format!(
-                                        "{}: {}",
-                                        lang.pick("基底音色", "Base"),
-                                        if self.clone_base_voice == "auto" {
-                                            "自动匹配基频 (auto)"
-                                        } else {
-                                            &self.clone_base_voice
-                                        }
+                                egui::CollapsingHeader::new(
+                                    RichText::new(lang.pick(
+                                        "零样本声音克隆（OpenVoice V2 · MIT）",
+                                        "Zero-Shot Voice Cloning (OpenVoice V2)",
                                     ))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.clone_base_voice,
-                                            "auto".into(),
-                                            "自动匹配基频 (auto)",
+                                    .size(12.0)
+                                    .strong(),
+                                )
+                                .id_salt("pet-voice-clone-card")
+                                .default_open(
+                                    settings.expert_mode
+                                        || self.tts_engine == TtsEngine::VoiceClone
+                                        || !self.cloned_voices.is_empty(),
+                                )
+                                .show(ui, |ui| {
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .checkbox(
+                                            &mut consent.voice_cloning_ownership_consent,
+                                            lang.pick(
+                                                "我确认参考音频为本人声音或已获合法授权（仅本地提取声纹）",
+                                                "I confirm lawful ownership/authorization of reference audio",
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        *settings_dirty = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(lang.pick("参考音频路径（建议 3–15 秒清晰人声 .wav）", "Reference WAV path (3-15s clean speech)"))
+                                            .size(10.5)
+                                            .color(theme::text_muted()),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let field_w = if cfg!(any(windows, target_os = "macos")) {
+                                            (ui.available_width() - 56.0).max(120.0)
+                                        } else {
+                                            ui.available_width()
+                                        };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.clone_ref_audio)
+                                                .hint_text("/path/to/reference.wav")
+                                                .desired_width(field_w),
                                         );
-                                        for p in BUILTIN_VOICE_PRESETS {
-                                            ui.selectable_value(
-                                                &mut self.clone_base_voice,
-                                                p.id.into(),
-                                                format!("{} · {} ({}Hz)", p.name, p.category_label, p.approx_f0_hz),
-                                            );
+                                        #[cfg(any(windows, target_os = "macos"))]
+                                        if ui.button(lang.pick("浏览", "Browse")).clicked()
+                                            && let Some(picked) = rfd::FileDialog::new()
+                                                .add_filter("WAV Audio", &["wav"])
+                                                .pick_file()
+                                        {
+                                            self.clone_ref_audio = picked.to_string_lossy().into_owned();
                                         }
                                     });
-                                ui.add_space(4.0);
-                                let can_clone = !self.voice_job_busy
-                                    && consent.voice_cloning_ownership_consent
-                                    && !self.clone_ref_audio.trim().is_empty()
-                                    && !self.clone_voice_id.trim().is_empty();
-                                if ui
-                                    .add_enabled(
-                                        can_clone,
-                                        theme::primary_button(lang.pick("提取声纹并创建克隆音色", "Extract & Clone Voice")),
-                                    )
-                                    .on_disabled_hover_text(lang.pick(
-                                        "需先勾选合法授权声明，并填写参考 .wav 路径与音色 ID",
-                                        "Check ownership consent and provide WAV path + voice ID",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.spawn_clone_voice(tools, consent.voice_cloning_ownership_consent);
-                                }
-
-                                if !self.cloned_voices.is_empty() {
-                                    ui.add_space(6.0);
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} ({})",
-                                            lang.pick("已保存的克隆音色", "Saved Cloned Voices"),
-                                            self.cloned_voices.len()
-                                        ))
-                                        .size(11.0)
-                                        .strong(),
-                                    );
-                                    let mut delete_target: Option<String> = None;
-                                    for prof in self.cloned_voices.clone() {
-                                        ui.horizontal(|ui| {
-                                            let key = format!("clone:{}", prof.voice_id);
-                                            let active = self.voice_name == key;
-                                            if ui
-                                                .selectable_label(
-                                                    active,
-                                                    format!("★ {} ({})", prof.display_name, prof.voice_id),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.voice_name = key;
-                                                self.tts_engine = TtsEngine::VoiceClone;
-                                                roster_dirty = true;
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.clone_voice_id)
+                                                .hint_text("ASCII ID (my_char)")
+                                                .desired_width(half),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.clone_display_name)
+                                                .hint_text(lang.pick("显示名称", "Display name"))
+                                                .desired_width(half),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    egui::ComboBox::from_id_salt("clone-base-speaker")
+                                        .width(ui.available_width())
+                                        .selected_text(format!(
+                                            "{}: {}",
+                                            lang.pick("基底音色", "Base"),
+                                            if self.clone_base_voice == "auto" {
+                                                "自动匹配基频 (auto)"
+                                            } else {
+                                                &self.clone_base_voice
                                             }
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.clone_base_voice,
+                                                "auto".into(),
+                                                "自动匹配基频 (auto)",
+                                            );
+                                            for p in BUILTIN_VOICE_PRESETS {
+                                                ui.selectable_value(
+                                                    &mut self.clone_base_voice,
+                                                    p.id.into(),
+                                                    format!("{} · {} ({}Hz)", p.name, p.category_label, p.approx_f0_hz),
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                    let can_clone = !self.voice_job_busy
+                                        && consent.voice_cloning_ownership_consent
+                                        && !self.clone_ref_audio.trim().is_empty()
+                                        && !self.clone_voice_id.trim().is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            can_clone,
+                                            theme::primary_btn(lang.pick("提取声纹并创建克隆音色", "Extract & Clone Voice"), can_clone),
+                                        )
+                                        .on_disabled_hover_text(lang.pick(
+                                            "需先勾选合法授权声明，并填写参考 .wav 路径与音色 ID",
+                                            "Check ownership consent and provide WAV path + voice ID",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.spawn_clone_voice(tools, consent.voice_cloning_ownership_consent);
+                                    }
+
+                                    if !self.cloned_voices.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} ({})",
+                                                lang.pick("已保存的克隆音色", "Saved Cloned Voices"),
+                                                self.cloned_voices.len()
+                                            ))
+                                            .size(11.0)
+                                            .strong(),
+                                        );
+                                        let mut delete_target: Option<String> = None;
+                                        for prof in self.cloned_voices.clone() {
+                                            ui.horizontal(|ui| {
+                                                let key = format!("clone:{}", prof.voice_id);
+                                                let active = self.voice_name == key;
                                                 if ui
-                                                    .add_enabled(!self.voice_job_busy, egui::Button::new("×").small())
-                                                    .on_hover_text(lang.pick("删除此克隆音色", "Delete voice"))
+                                                    .selectable_label(
+                                                        active,
+                                                        format!("★ {} ({})", prof.display_name, prof.voice_id),
+                                                    )
                                                     .clicked()
                                                 {
-                                                    delete_target = Some(prof.voice_id.clone());
+                                                    self.voice_name = key;
+                                                    self.tts_engine = TtsEngine::VoiceClone;
+                                                    roster_dirty = true;
+                                                }
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if ui
+                                                        .add_enabled(!self.voice_job_busy, egui::Button::new("×").small())
+                                                        .on_hover_text(lang.pick("删除此克隆音色", "Delete voice"))
+                                                        .clicked()
+                                                    {
+                                                        delete_target = Some(prof.voice_id.clone());
+                                                    }
+                                                });
+                                            });
+                                        }
+                                        if let Some(vid) = delete_target {
+                                            self.spawn_delete_voice(tools, vid);
+                                        }
+
+                                        if self.cloned_voices.len() >= 2 {
+                                            ui.add_space(4.0);
+                                            ui.collapsing(lang.pick("音色融合（混合两个克隆音色）", "Blend Two Cloned Voices"), |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.blend_voice_id)
+                                                            .hint_text("blend_id")
+                                                            .desired_width(half),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.blend_display_name)
+                                                            .hint_text(lang.pick("融合名称", "Name"))
+                                                            .desired_width(half),
+                                                    );
+                                                });
+                                                egui::ComboBox::from_id_salt("blend-src-a")
+                                                    .width(ui.available_width())
+                                                    .selected_text(format!("A: {}", self.blend_source_a))
+                                                    .show_ui(ui, |ui| {
+                                                        for prof in &self.cloned_voices {
+                                                            ui.selectable_value(
+                                                                &mut self.blend_source_a,
+                                                                prof.voice_id.clone(),
+                                                                format!("{} ({})", prof.display_name, prof.voice_id),
+                                                            );
+                                                        }
+                                                    });
+                                                egui::ComboBox::from_id_salt("blend-src-b")
+                                                    .width(ui.available_width())
+                                                    .selected_text(format!("B: {}", self.blend_source_b))
+                                                    .show_ui(ui, |ui| {
+                                                        for prof in &self.cloned_voices {
+                                                            ui.selectable_value(
+                                                                &mut self.blend_source_b,
+                                                                prof.voice_id.clone(),
+                                                                format!("{} ({})", prof.display_name, prof.voice_id),
+                                                            );
+                                                        }
+                                                    });
+                                                ui.add(
+                                                    egui::Slider::new(&mut self.blend_alpha, 0.1..=0.9)
+                                                        .fixed_decimals(2)
+                                                        .text(lang.pick("A 占比", "Weight A")),
+                                                );
+                                                let can_blend = !self.voice_job_busy
+                                                    && consent.voice_cloning_ownership_consent
+                                                    && !self.blend_voice_id.trim().is_empty()
+                                                    && !self.blend_source_a.is_empty()
+                                                    && !self.blend_source_b.is_empty()
+                                                    && self.blend_source_a != self.blend_source_b;
+                                                if ui
+                                                    .add_enabled(
+                                                        can_blend,
+                                                        egui::Button::new(lang.pick("生成融合音色", "Create Blended Voice")),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.spawn_blend_voices(
+                                                        tools,
+                                                        consent.voice_cloning_ownership_consent,
+                                                    );
                                                 }
                                             });
-                                        });
+                                        }
                                     }
-                                    if let Some(vid) = delete_target {
-                                        self.spawn_delete_voice(tools, vid);
-                                    }
-
-                                    if self.cloned_voices.len() >= 2 {
-                                        ui.add_space(4.0);
-                                        ui.collapsing(lang.pick("音色融合（混合两个克隆音色）", "Blend Two Cloned Voices"), |ui| {
-                                            ui.horizontal(|ui| {
-                                                let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut self.blend_voice_id)
-                                                        .hint_text("blend_id")
-                                                        .desired_width(half),
-                                                );
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut self.blend_display_name)
-                                                        .hint_text(lang.pick("融合名称", "Name"))
-                                                        .desired_width(half),
-                                                );
-                                            });
-                                            egui::ComboBox::from_id_salt("blend-src-a")
-                                                .width(ui.available_width())
-                                                .selected_text(format!("A: {}", self.blend_source_a))
-                                                .show_ui(ui, |ui| {
-                                                    for prof in &self.cloned_voices {
-                                                        ui.selectable_value(
-                                                            &mut self.blend_source_a,
-                                                            prof.voice_id.clone(),
-                                                            format!("{} ({})", prof.display_name, prof.voice_id),
-                                                        );
-                                                    }
-                                                });
-                                            egui::ComboBox::from_id_salt("blend-src-b")
-                                                .width(ui.available_width())
-                                                .selected_text(format!("B: {}", self.blend_source_b))
-                                                .show_ui(ui, |ui| {
-                                                    for prof in &self.cloned_voices {
-                                                        ui.selectable_value(
-                                                            &mut self.blend_source_b,
-                                                            prof.voice_id.clone(),
-                                                            format!("{} ({})", prof.display_name, prof.voice_id),
-                                                        );
-                                                    }
-                                                });
-                                            ui.add(
-                                                egui::Slider::new(&mut self.blend_alpha, 0.1..=0.9)
-                                                    .fixed_decimals(2)
-                                                    .text(lang.pick("A 占比", "Weight A")),
-                                            );
-                                            let can_blend = !self.voice_job_busy
-                                                && consent.voice_cloning_ownership_consent
-                                                && !self.blend_voice_id.trim().is_empty()
-                                                && !self.blend_source_a.is_empty()
-                                                && !self.blend_source_b.is_empty()
-                                                && self.blend_source_a != self.blend_source_b;
-                                            if ui
-                                                .add_enabled(
-                                                    can_blend,
-                                                    egui::Button::new(lang.pick("生成融合音色", "Create Blended Voice")),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.spawn_blend_voices(
-                                                    tools,
-                                                    consent.voice_cloning_ownership_consent,
-                                                );
-                                            }
-                                        });
-                                    }
-                                }
+                                });
                             });
 
-                            // ── Card 3: Model Pack & Face Link ──
+                            // ── Card 3: Collapsible Model Pack & Face Link ──
                             ui.add_space(8.0);
                             theme::card_frame().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(lang.pick("模型包与面捕联动", "Model Pack & Face Link"))
-                                            .size(12.5)
-                                            .strong(),
-                                    );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                egui::CollapsingHeader::new(
+                                    RichText::new(lang.pick(
+                                        "模型包与面捕联动",
+                                        "Model Pack & Face Link",
+                                    ))
+                                    .size(12.0)
+                                    .strong(),
+                                )
+                                .id_salt("pet-model-link-card")
+                                .default_open(settings.expert_mode || !tools.model.trim().is_empty())
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
                                         theme::status_pill(
                                             ui,
                                             Some(link_face_to_pet),
@@ -1804,37 +1886,35 @@ impl PetCenterPanel {
                                                 lang.pick("未联动", "Unlinked")
                                             },
                                         );
+                                        if ui
+                                            .small_button(lang.pick("去面捕联动 →", "Face Track →"))
+                                            .clicked()
+                                        {
+                                            *jump_stage = Some(crate::Stage::FaceCapture);
+                                        }
                                     });
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
+                                    ui.add_space(4.0);
                                     if ui
-                                        .button(lang.pick("导入外部模型包", "Import Model"))
+                                        .button(lang.pick("导入外部模型包 (.model3/.iki/.zip)", "Import Model Pack"))
                                         .clicked()
                                     {
                                         *trigger_action = Some(crate::PathAction::ImportModelPack);
                                     }
+                                    ui.add_space(4.0);
+                                    tools.setup(ui);
                                     if ui
-                                        .button(lang.pick("去面捕联动 →", "Face Track →"))
-                                        .clicked()
+                                        .add(
+                                            egui::TextEdit::singleline(&mut tools.model)
+                                                .hint_text(".model3.json / .iki")
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                        .changed()
+                                        && let Some(pet) = self.instances.get_mut(self.selected)
                                     {
-                                        *jump_stage = Some(crate::Stage::FaceCapture);
+                                        pet.model_path = tools.model.clone();
+                                        roster_dirty = true;
                                     }
                                 });
-                                ui.add_space(4.0);
-                                tools.setup(ui);
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut tools.model)
-                                            .hint_text(".model3.json / .iki")
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed()
-                                    && let Some(pet) = self.instances.get_mut(self.selected)
-                                {
-                                    pet.model_path = tools.model.clone();
-                                    roster_dirty = true;
-                                }
                             });
                         });
                 });
@@ -1842,22 +1922,22 @@ impl PetCenterPanel {
 
         // Center: Interactive 2.5D Pet Stage + Host Controls
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(12)))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
-                ui.label(RichText::new(&self.status).size(11.5).color(theme::TEXT_SECONDARY));
+                ui.label(RichText::new(&self.status).size(11.5).color(theme::text_secondary()));
                 ui.add_space(8.0);
 
                 let can_activate = self.can_activate(settings.max_concurrent_pets);
                 let host_running = tools.is_pet_running();
                 if let Some(pet) = self.instances.get_mut(self.selected) {
-                    theme::elevated_card_frame(theme::BG_CARD).show(ui, |ui| {
+                    theme::elevated_card_frame(theme::bg_card()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&pet.display_name).size(18.0).strong());
                             theme::badge(
                                 ui,
                                 &pet.state,
-                                theme::ACCENT_CORAL,
-                                Color32::from_rgb(64, 28, 44),
+                                theme::accent_coral(),
+                                theme::status_err_bg(),
                             );
                             if host_running {
                                 theme::status_pill(ui, Some(true), lang.pick("原生宿主运行中", "Host Running"));
@@ -1884,7 +1964,12 @@ impl PetCenterPanel {
                                                 pet.model_path.clone()
                                             };
                                             if !model.trim().is_empty() && cfg!(windows) {
-                                                if let Err(err) = tools.launch_pet_for(&model) {
+                                                if let Err(err) = tools.launch_pet_with_options(
+                                                    &model,
+                                                    pet.topmost,
+                                                    pet.click_through,
+                                                    settings.max_concurrent_pets,
+                                                ) {
                                                     self.status = format!("原生宿主启动失败，已回退内置舞台：{err}");
                                                 }
                                             } else {
@@ -1909,12 +1994,65 @@ impl PetCenterPanel {
                             });
                         });
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.checkbox(&mut pet.topmost, lang.pick("窗口置顶", "Always on top")).changed() {
                                 roster_dirty = true;
                             }
                             if ui.checkbox(&mut pet.click_through, lang.pick("鼠标穿透", "Click-through")).changed() {
                                 roster_dirty = true;
+                            }
+                            let model_for_pkg = if pet.model_path.trim().is_empty() {
+                                tools.model.clone()
+                            } else {
+                                pet.model_path.clone()
+                            };
+                            let has_pkg_model = !model_for_pkg.trim().is_empty();
+                            if !has_pkg_model
+                                && ui
+                                    .add(theme::outline_btn(lang.pick("选模型包…", "Pick Model…"), true).small())
+                                    .on_hover_text("指定 .model3.json 后即可打包独立桌宠包")
+                                    .clicked()
+                            {
+                                *trigger_action = Some(crate::PathAction::ImportModelPack);
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_pkg_model,
+                                    theme::outline_btn(
+                                        lang.pick("打包独立桌宠包 (pet.json)", "Build Pet Package"),
+                                        has_pkg_model,
+                                    )
+                                    .small(),
+                                )
+                                .on_disabled_hover_text("请点击左侧「选模型包…」指定 model3.json 路径")
+                                .clicked()
+                            {
+                                if let Some(out_root) =
+                                    crate::workspace_store::WorkspaceLayout::default_root()
+                                {
+                                    let cfg = serde_json::json!({
+                                        "display_name": pet.display_name,
+                                        "topmost": pet.topmost,
+                                        "click_through": pet.click_through,
+                                        "voice_name": self.voice_name,
+                                    });
+                                    match crate::window_state::build_pet_package(
+                                        std::path::Path::new(model_for_pkg.trim()),
+                                        cfg,
+                                        &out_root,
+                                    ) {
+                                        Ok((dest, files)) => {
+                                            self.status = format!(
+                                                "独立桌宠包已生成（{files} 个文件）：{}",
+                                                dest.display()
+                                            );
+                                            log.push(LogLevel::Info, "PET", format!("Built pet package ({files} files)"));
+                                        }
+                                        Err(err) => {
+                                            self.status = format!("打包独立桌宠失败：{err}");
+                                        }
+                                    }
+                                }
                             }
                         });
                         ui.add_space(6.0);
@@ -1941,7 +2079,7 @@ impl PetCenterPanel {
                     let pet_active = pet.active;
                     let pet_topmost = pet.topmost;
                     let pet_ct = pet.click_through;
-                    theme::elevated_card_frame(theme::BG_CARD).show(ui, |ui| {
+                    theme::elevated_card_frame(theme::bg_card()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(lang.pick("实时 2.5D 桌宠交互舞台", "Live 2.5D Pet Stage"))
@@ -1955,7 +2093,7 @@ impl PetCenterPanel {
                                     if pet_ct { "穿透" } else { "可拖拽" },
                                     if live_preview.has_layers() { "2.5D 角色" } else { "占位化身" }
                                 );
-                                ui.monospace(RichText::new(flags).size(10.5).color(theme::TEXT_MUTED));
+                                ui.monospace(RichText::new(flags).size(10.5).color(theme::text_muted()));
                             });
                         });
                         ui.add_space(6.0);
@@ -1968,15 +2106,15 @@ impl PetCenterPanel {
                         painter.rect(
                             rect,
                             CornerRadius::same(10),
-                            Color32::from_rgb(16, 15, 32),
-                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                            theme::viewport_bg(),
+                            Stroke::new(1.0_f32, theme::border_subtle()),
                             egui::StrokeKind::Inside,
                         );
                         // Window-top perch bar ("可坐前台窗口上沿")
                         let perch_y = rect.bottom() - 28.0;
                         painter.line_segment(
                             [egui::pos2(rect.left() + 16.0, perch_y), egui::pos2(rect.right() - 16.0, perch_y)],
-                            Stroke::new(2.0_f32, theme::BORDER_STRONG),
+                            Stroke::new(2.0_f32, theme::border_strong()),
                         );
 
                         if response.dragged()
@@ -2055,55 +2193,62 @@ impl PetCenterPanel {
                                     live_preview.physics.front_sway_scalar(),
                                 ),
                                 egui::FontId::monospace(10.5),
-                                theme::ACCENT_CYAN,
+                                theme::accent_cyan(),
                             );
                         } else {
                             let cx = rect.left() + rect.width() * self.pet_pos.x;
                             let cy = rect.top() + rect.height() * self.pet_pos.y;
-                            let accent = if pet_active { theme::ACCENT_CYAN } else { theme::ACCENT_LAVENDER };
-                            painter.circle_filled(egui::pos2(cx, cy), 34.0, Color32::from_rgb(44, 38, 82));
+                            let accent = if pet_active { theme::accent_cyan() } else { theme::accent_lavender() };
+                            painter.circle_filled(egui::pos2(cx, cy), 34.0, theme::accent_lavender_bg());
                             painter.circle_stroke(egui::pos2(cx, cy), 34.0, Stroke::new(2.0_f32, accent));
-                            painter.circle_filled(egui::pos2(cx - 11.0, cy - 6.0), 3.5, theme::TEXT_PRIMARY);
-                            painter.circle_filled(egui::pos2(cx + 11.0, cy - 6.0), 3.5, theme::TEXT_PRIMARY);
+                            painter.circle_filled(egui::pos2(cx - 11.0, cy - 6.0), 3.5, theme::text_primary());
+                            painter.circle_filled(egui::pos2(cx + 11.0, cy - 6.0), 3.5, theme::text_primary());
                             let mouth_h = 2.0 + self.lip_sync.mouth_open * 12.0;
                             let mouth_rect = egui::Rect::from_center_size(
                                 egui::pos2(cx, cy + 12.0),
                                 egui::vec2(14.0, mouth_h),
                             );
-                            painter.rect_filled(mouth_rect, CornerRadius::same(4), theme::ACCENT_CORAL);
+                            painter.rect_filled(mouth_rect, CornerRadius::same(4), theme::accent_coral());
                             painter.text(
                                 egui::pos2(cx, cy + 48.0),
                                 egui::Align2::CENTER_CENTER,
                                 format!("[{pet_state}]  MouthOpen {:.0}% · 导入立绘/PSD后自动切换为2.5D真角色", self.lip_sync.mouth_open * 100.0),
                                 egui::FontId::monospace(10.5),
-                                theme::TEXT_SECONDARY,
+                                theme::text_secondary(),
                             );
                         }
 
                         if self.show_subtitle && (self.lip_sync.active || !self.subtitle_preview.trim().is_empty()) {
-                            let bubble = egui::Rect::from_center_size(
-                                egui::pos2(rect.center().x, rect.top() + 26.0),
-                                egui::vec2((rect.width() - 32.0).min(420.0), 28.0),
-                            );
-                            painter.rect(
-                                bubble,
-                                CornerRadius::same(14),
-                                Color32::from_rgba_unmultiplied(31, 28, 57, 235),
-                                Stroke::new(1.0_f32, theme::ACCENT_LAVENDER),
-                                egui::StrokeKind::Inside,
-                            );
                             let shown = if self.lip_sync.active {
                                 self.lip_sync.text.as_str()
                             } else {
                                 self.subtitle_preview.trim()
                             };
-                            painter.text(
-                                bubble.center(),
-                                egui::Align2::CENTER_CENTER,
-                                shown,
+                            let max_text_w = (rect.width() - 56.0).max(120.0).min(460.0);
+                            let galley = painter.layout(
+                                shown.to_owned(),
                                 egui::FontId::proportional(11.5),
-                                theme::TEXT_PRIMARY,
+                                theme::text_primary(),
+                                max_text_w,
                             );
+                            let pad = egui::vec2(26.0, 12.0);
+                            let bubble_size = egui::vec2(
+                                (galley.size().x + pad.x).clamp(92.0, rect.width() - 24.0),
+                                (galley.size().y + pad.y).max(28.0),
+                            );
+                            let bubble = egui::Rect::from_center_size(
+                                egui::pos2(rect.center().x, rect.top() + 12.0 + bubble_size.y * 0.5),
+                                bubble_size,
+                            );
+                            painter.rect(
+                                bubble,
+                                CornerRadius::same(12),
+                                theme::card_tint(238),
+                                Stroke::new(1.0_f32, theme::accent_lavender()),
+                                egui::StrokeKind::Inside,
+                            );
+                            let text_pos = bubble.center() - galley.size() * 0.5;
+                            painter.galley(text_pos, galley, theme::text_primary());
                         }
                     });
                 }

@@ -35,7 +35,12 @@ impl Diagnostics {
             }
             Ok(Err(err)) => {
                 self.selected_label = label.clone();
-                self.output = format!("请求失败：{err}");
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("connection refused") || lower.contains("10061") || lower.contains("os error 111") {
+                    self.output = "本机核心计算引擎未启动（:8080 离线）。纯原生本地分层、2.5D 绑定、50 音色与克隆仍可离线使用；启动核心侧车后可查看实时探针 JSON。".into();
+                } else {
+                    self.output = format!("请求失败：{err}");
+                }
                 self.pending = None;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -151,8 +156,8 @@ impl Diagnostics {
             self.fetch(ctx, port, "服务健康", "/api/health");
         }
         let panel_frame = egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
             .inner_margin(Margin::same(10));
 
         // Left: Live Service & Environment Probes
@@ -224,10 +229,10 @@ impl Diagnostics {
             .frame(panel_frame)
             .show(ctx, |ui| {
                 theme::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("面捕与对话接口").size(13.0).strong());
+                    ui.label(RichText::new("面捕、对话与语音接口").size(13.0).strong());
                     ui.add_space(4.0);
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                        compat.operations(ui, "面捕与对话", |_| true);
+                        compat.operations(ui, "面捕与语音", |_| true);
                     });
                 });
                 ui.add_space(8.0);
@@ -247,7 +252,7 @@ impl Diagnostics {
 
         // Center: Voice/Audio Debug + Formatted Diagnostic JSON Output
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(12)))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     theme::card_frame().show(ui, |ui| {

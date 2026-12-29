@@ -1,11 +1,9 @@
-name: Tauri Desktop Build
+name: Native Desktop Build
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    # 打 tag 同样触发构建：tag 推送走的是 tag 指向的提交里的工作流定义，
-    # 且 **路径过滤对 tag 推送不生效**，所以带 paths 时 tag 仍会触发。
     tags:
       - 'v*'
     paths:
@@ -13,12 +11,13 @@ on:
       - 'native/face_tracker/**'
       - 'native/studio/**'
       - 'scripts/build_desktop_bundle.py'
-      - 'scripts/build_tauri_release.*'
-      - 'scripts/run_tauri_dev.*'
+      - 'scripts/release_policy.py'
+      - 'scripts/check_native_redlines.py'
+      - 'scripts/studio_*.py'
+      - 'scripts/download_models.py'
+      - 'scripts/windows/hashes.json'
+      - 'scripts/build_desktop.*'
       - 'requirements.desktop.txt'
-      # 应用源码变更同样会进入安装包（web 静态站、Go 后端、Python 内核），
-      # 缺少这些路径会导致「改了功能但安装包不重建」。
-      - 'web/**'
       - 'api/**'
       - 'core/**'
       - 'drivers/**'
@@ -27,54 +26,46 @@ on:
       - 'api_server.py'
       - '.github/workflows/tauri-build.yml'
 
-# 仅检出代码与上传构建产物，不需要任何写权限
 permissions:
   contents: read
 
 jobs:
-  build-tauri:
-    name: Build Tauri NSIS Installer (Windows)
+  build-native:
+    name: Build Pure-Native Windows Installer
     runs-on: windows-latest
-    # tag 推送时要把安装包直接挂到 GitHub Release 上，需要写权限；
-    # 普通 main 推送用不到（分支保护仍建议用最小权限，这里按需放开）。
     permissions:
       contents: write
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '20'
-
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
-          # 模块在 api/ 子目录：内置缓存默认只认根目录 go.sum，会刷告警；
-          # 缓存由后面的 Cache Go modules 步骤按 api/go.sum 处理。
           cache: false
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Set up Python (for redline gate & bundled desktop runtime)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Pure-Native Zero-Web Compliance Gate
+        run: python scripts/check_native_redlines.py
 
       - name: Cache Rust dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             native/studio/target
-            desktop/target
+            native/face_tracker/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: native-studio-${{ hashFiles('native/studio/Cargo.lock', 'native/studio/Cargo.toml', 'desktop/Cargo.lock', 'desktop/Cargo.toml') }}
+          key: native-studio-${{ hashFiles('native/studio/Cargo.lock', 'native/studio/Cargo.toml', 'native/face_tracker/Cargo.lock', 'native/face_tracker/Cargo.toml') }}
           restore-keys: native-studio-
-
-      - name: Cache npm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.npm
-          key: npm-${{ hashFiles('web/package-lock.json') }}
 
       - name: Cache Go modules
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -84,27 +75,7 @@ jobs:
             ~/go/pkg/mod
           key: go-${{ hashFiles('api/go.sum') }}
 
-      - name: Install frontend dependencies
-        working-directory: web
-        run: npm ci
-
-      - name: Build frontend static export
-        working-directory: web
-        run: npm run build
-        env:
-          NEXT_STATIC_EXPORT: '1'
-
-      - name: Version asset URLs
-        run: node scripts/version-assets.mjs web/out
-
-      - name: Copy static output to embed dir
-        run: |
-          if (Test-Path api/webui/dist) { Remove-Item -Recurse -Force api/webui/dist }
-          New-Item -ItemType Directory -Force -Path api/webui/dist | Out-Null
-          Copy-Item -Recurse -Force web/out/* api/webui/dist/
-        shell: pwsh
-
-      - name: Build Go binary (with embedded frontend)
+      - name: Build Headless Go Local Compute Engine
         working-directory: api
         run: go build -trimpath -tags nomsgpack -ldflags "-s -w -H windowsgui" -o live2d-api.exe .
 
@@ -112,13 +83,9 @@ jobs:
         working-directory: native/face_tracker
         run: cargo build --release --verbose
 
-      # 统一默认桌面壳：Rust egui 原生工作台（旧 Tauri/Web 壳保留为兼容回退）。
-      - name: Build native studio workbench (Rust/egui)
+      - name: Build Pure-Native Studio Workbench (Rust/egui)
         run: cargo build --release --locked --manifest-path native/studio/Cargo.toml
 
-      # 签名原生二进制。默认 Mode=off 直接跳过；配置 vars.L2D_SIGN_MODE
-      # 与任一签名凭据（SIGN_COMMAND / PFX / THUMBPRINT）后才真正生效。
-      # 必须在装配 bundle 之前签，这样安装包内嵌的 exe 也带签名。
       - name: Sign native binaries (no-op unless configured)
         shell: pwsh
         env:
@@ -139,11 +106,6 @@ jobs:
           ./scripts/windows/sign_artifacts.ps1 @params
           exit $LASTEXITCODE
 
-      - name: Set up Python (for the bundled desktop runtime)
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
       - name: Cache bundled runtime downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -151,14 +113,8 @@ jobs:
           key: desktop-bundle-${{ hashFiles('requirements.desktop.txt') }}
           restore-keys: desktop-bundle-
 
-      # 装配「安装包自带运行时」：嵌入式 CPython + 全量离线 wheel + 源码树
-      # + Go 后端 + 面捕 exe/dll/YuNet。产物 desktop/bundle/ 由
-      # tauri.conf.json 的 resources map {"bundle/": ""} 扁平打进 $RESOURCE，
-      # 与 api/config/desktop.go 的 resolveDesktopRoot 约定对齐。
       - name: Assemble desktop runtime bundle
         run: |
-          # torch / mediapipe 包内路径很深，直接在仓库路径下装配会撞 Windows 260 字符限制。
-          # 先装配到短路径（%RUNNER_TEMP%\l2d），完成后再整目录移回 desktop\bundle。
           python scripts/build_desktop_bundle.py --dest "$env:RUNNER_TEMP\l2d" --go-exe api/live2d-api.exe --face-tracker-exe native/face_tracker/target/release/face_tracker.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path desktop/bundle) { Remove-Item -Recurse -Force desktop/bundle }
@@ -168,25 +124,14 @@ jobs:
           PYTHONUTF8: '1'
           PYTHONIOENCODING: 'utf-8'
 
-      - name: Show Tauri config
-        run: Get-Content desktop/tauri.conf.json
-        shell: pwsh
-
-      # FF-15「License 与署名完整性」发布闸门：对外分发的产出物必须内含与
-      # 仓库根逐字节一致的 AGPL-3.0 许可全文（ADR-001 Rev.5）。
-      # 三个落点：Web 静态站（进 Go 二进制内嵌）、桌面资源根（安装后 $RESOURCE）、
-      # 桌面 exe 同目录（Go 后端按同目录找 onnxruntime.dll 的惯例）。
-      # 任一落点缺失或内容漂移 → 阻断构建，不产出不可合规分发的安装包。
       - name: FF-15 license bundle check (release gate)
-        run: |
-          bash scripts/check-license-bundle.sh web/out desktop/bundle api/webui/dist
+        run: bash scripts/check-license-bundle.sh desktop/bundle
         shell: bash
 
       - name: List assembled bundle (top level)
         run: Get-ChildItem -Force desktop/bundle | Select-Object Name, Length
         shell: pwsh
 
-      # 默认安装包改由 Inno Setup 打包统一原生工作台；旧 Tauri 壳源码与构建配置保留在 desktop/。
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
@@ -199,7 +144,6 @@ jobs:
           & $iscc "/DStudioBundle=$bundle" "/DStudioShell=$shell" "desktop/studio-preview.iss"
           exit $LASTEXITCODE
 
-      # 签名原生工作台壳与最终安装包（用户实际双击的就是 dist/installer 下的 exe）。
       - name: Sign installer and app shell (no-op unless configured)
         shell: pwsh
         env:
@@ -240,14 +184,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-standalone-exe
-          # 原生工作台壳必须配合安装目录里的 live2d-api/python/app/models 才能跑；
-          # 完整可运行包请用上面的原生安装包。
           path: native/studio/target/release/pygmalion-studio.exe
           if-no-files-found: warn
           retention-days: 30
 
-      # tag 推送时，把安装包直接挂到该 tag 对应的 GitHub Release 上。
-      # 只取最新产出的那一个 exe，避免历史缓存产物混入。
       - name: Locate the freshly built installer
         id: nsis
         shell: pwsh
@@ -255,9 +195,6 @@ jobs:
           $f = Get-ChildItem dist/installer/*.exe -ErrorAction SilentlyContinue |
                Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $f) {
-            Write-Host "dist/installer 内容："
-            Get-ChildItem dist/installer -ErrorAction SilentlyContinue |
-              ForEach-Object { Write-Host "  $($_.Name)" }
             Write-Error "Installer not found (expected dist/installer/*.exe)"
             exit 1
           }
@@ -265,8 +202,6 @@ jobs:
           "path=$($f.FullName)" >> $env:GITHUB_OUTPUT
           "name=$($f.Name)" >> $env:GITHUB_OUTPUT
 
-      # 校验文件与安装包同源生成：发布说明里手写哈希会在 CI 重新构建后立刻失效
-      # （实测 0.10.12 出现过说明与附件不一致）。这里统一由构建产物计算。
       - name: Generate installer checksum
         id: checksum
         shell: pwsh
@@ -274,24 +209,15 @@ jobs:
           $installer = '${{ steps.nsis.outputs.path }}'
           $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower()
           $sums = Join-Path (Split-Path $installer) 'SHA256SUMS.txt'
-          "$hash  $([System.IO.Path]::GetFileName($installer))" |
-            Out-File -LiteralPath $sums -Encoding ascii
+          "$hash  $(Split-Path -Leaf $installer)" | Set-Content -LiteralPath $sums -Encoding ascii
           Write-Host "SHA256: $hash"
-          "path=$sums" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "sums=$sums" >> $env:GITHUB_OUTPUT
 
-      # 注：Tauri updater/latest.json 属于旧 Tauri 壳的自动更新能力；统一原生工作台
-      # 的更新通道与旧版升级兼容在 M6（Windows 实机验收）中单独接入，本轮不伪造签名产物。
-
-      # 发版说明固定取仓库里的 docs/release-notes/current.md，不再让 action
-      # 用「自动生成的 What's Changed」覆盖手写内容。安装包与校验文件每次都由
-      # 本构建产出，因此说明里不再手写哈希，避免构建重跑后对不上。
-      - name: Attach installer and checksum to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Attach installer to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          tag_name: ${{ github.ref_name }}
-          body_path: docs/release-notes/current.md
           files: |
             ${{ steps.nsis.outputs.path }}
-            ${{ steps.checksum.outputs.path }}
-          fail_on_unmatched_files: true
+            ${{ steps.checksum.outputs.sums }}

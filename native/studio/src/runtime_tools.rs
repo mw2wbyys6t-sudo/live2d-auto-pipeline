@@ -143,21 +143,42 @@ impl Tools {
         self.parameters = format!("ParamAngleX={angle_x:.1}\nParamAngleY={angle_y:.1}");
     }
 
+    pub fn python_bin(&self) -> &str {
+        &self.python
+    }
+
     pub fn is_pet_running(&self) -> bool {
         self.children
             .iter()
             .any(|p| p.kind == Run::Pet && p.stop_requested.is_none())
     }
 
-    pub fn launch_pet_for(&mut self, model: &str) -> Result<(), String> {
+    pub fn launch_pet_with_options(
+        &mut self,
+        model: &str,
+        topmost: bool,
+        click_through: bool,
+        max_instances: usize,
+    ) -> Result<(), String> {
         if !model.trim().is_empty() {
             self.model = model.trim().to_owned();
         }
-        self.stop_pet();
-        match self.spawn(Run::Pet) {
+        let running = self
+            .children
+            .iter()
+            .filter(|p| p.kind == Run::Pet && p.stop_requested.is_none())
+            .count();
+        let cap = max_instances.clamp(1, 8);
+        if running >= cap {
+            self.stop_pet();
+        }
+        match self.spawn_with_pet_opts(Run::Pet, topmost, click_through) {
             Ok(process) => {
                 self.children.push(process);
-                self.status = "已启动原生桌宠宿主进程".into();
+                self.status = format!(
+                    "已启动原生桌宠宿主进程（当前并发 {} / 上限 {cap}）",
+                    running.min(cap.saturating_sub(1)) + 1
+                );
                 Ok(())
             }
             Err(error) => {
@@ -184,12 +205,21 @@ impl Tools {
     }
 
     fn spawn(&self, kind: Run) -> Result<Process, Box<dyn std::error::Error>> {
+        self.spawn_with_pet_opts(kind, true, false)
+    }
+
+    fn spawn_with_pet_opts(
+        &self,
+        kind: Run,
+        topmost: bool,
+        click_through: bool,
+    ) -> Result<Process, Box<dyn std::error::Error>> {
         let root = Path::new(self.root.trim()).canonicalize()?;
         let mut command = Command::new(self.python.trim());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
+            command.creation_flags(0x08000000);
         }
         command
             .current_dir(root)
@@ -231,7 +261,11 @@ impl Tools {
                         command
                             .arg("drivers.desktop_pet.native_window")
                             .arg(model)
-                            .arg("--behavior");
+                            .arg("--behavior")
+                            .arg(if topmost { "--topmost" } else { "--no-topmost" });
+                        if click_through {
+                            command.arg("--click-through");
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -489,7 +523,7 @@ impl Tools {
             ui.label(
                 egui::RichText::new("需在「设置/合规」开启本地麦克风授权。")
                     .size(10.5)
-                    .color(crate::theme::STATUS_WARN),
+                    .color(crate::theme::status_warn()),
             );
         }
         ui.add_space(4.0);
@@ -498,13 +532,13 @@ impl Tools {
                 ui.label(
                     egui::RichText::new(label)
                         .size(11.5)
-                        .color(crate::theme::TEXT_MUTED),
+                        .color(crate::theme::text_muted()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.monospace(
                         egui::RichText::new(format!("{:.0}%", value * 100.0))
                             .size(11.0)
-                            .color(crate::theme::TEXT_SECONDARY),
+                            .color(crate::theme::text_secondary()),
                     );
                 });
             });
@@ -512,7 +546,7 @@ impl Tools {
                 egui::ProgressBar::new(value)
                     .desired_height(8.0)
                     .corner_radius(egui::CornerRadius::same(4))
-                    .fill(crate::theme::ACCENT_LAVENDER),
+                    .fill(crate::theme::accent_lavender()),
             );
             ui.add_space(2.0);
         }

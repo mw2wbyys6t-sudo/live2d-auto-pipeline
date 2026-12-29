@@ -161,23 +161,17 @@ if ($pythonExe) {
 Add-Line ''
 
 # ---------------------------------------------------------------------
-Add-Line '--- Build toolchain (needed to BUILD) ---'
+Add-Line '--- Build toolchain (needed to BUILD pure-native desktop app) ---'
 # ---------------------------------------------------------------------
-$node = Get-CommandLine 'node' @('--version')
-if ($node) { Write-Check 'Node.js' 'OK' $node } else { Write-Check 'Node.js' 'MISSING' 'needed to build the frontend' }
-
-$npm = Get-CommandLine 'npm' @('--version')
-if ($npm) { Write-Check 'npm' 'OK' $npm } else { Write-Check 'npm' 'MISSING' 'comes with Node.js' }
-
 $go = Get-CommandLine 'go' @('version')
-if ($go) { Write-Check 'Go' 'OK' $go } else { Write-Check 'Go' 'MISSING' 'needed to build the API / desktop exe' }
+if ($go) { Write-Check 'Go' 'OK' $go } else { Write-Check 'Go' 'MISSING' 'needed to build headless live2d-api.exe' }
 
 $git = Get-CommandLine 'git' @('--version')
 if ($git) { Write-Check 'Git' 'OK' $git } else { Write-Check 'Git' 'MISSING' 'needed to clone / update the repo' }
 Add-Line ''
 
 # ---------------------------------------------------------------------
-Add-Line '--- Tauri toolchain (needed for the desktop window shell) ---'
+Add-Line '--- Native Rust Studio & Installer toolchain ---'
 # ---------------------------------------------------------------------
 $rustc = Get-CommandLine 'rustc' @('--version')
 if ($rustc) { Write-Check 'rustc' 'OK' $rustc } else { Write-Check 'rustc' 'MISSING' 'install Rust from rustup.rs' }
@@ -188,24 +182,7 @@ if ($cargo) { Write-Check 'cargo' 'OK' $cargo } else { Write-Check 'cargo' 'MISS
 $rustup = Get-CommandLine 'rustup' @('--version')
 if ($rustup) { Write-Check 'rustup' 'OK' $rustup } else { Write-Check 'rustup' 'MISSING' 'recommended way to manage Rust' }
 
-$tauriOut  = $null
-$tauriCode = 1
-if (Get-Command 'cargo' -ErrorAction SilentlyContinue) {
-    $tauriOut  = & cargo tauri --version 2>&1 | Select-Object -First 1
-    $tauriCode = $LASTEXITCODE
-}
-# Match a version NUMBER, not the word "tauri": when the CLI is missing, cargo
-# prints "error: no such command: `tauri`", which contains the name and would
-# otherwise be mistaken for a successful check.
-if ($tauriCode -eq 0 -and $tauriOut -and ([string]$tauriOut -match '\d+\.\d+')) {
-    Write-Check 'tauri-cli' 'OK' ([string]$tauriOut)
-} else {
-    Write-Check 'tauri-cli' 'MISSING' 'run: cargo install tauri-cli --version "^2"'
-}
-
 if ($onWindows) {
-    # MSVC C++ build tools: Tauri on Windows needs them. vswhere is the
-    # supported way to ask Visual Studio what is actually installed.
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (Test-Path $vswhere) {
         $vsName = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property displayName 2>$null | Select-Object -First 1
@@ -218,21 +195,11 @@ if ($onWindows) {
         Write-Check 'MSVC C++' 'MISSING' 'need VS Build Tools with "Desktop development with C++"'
     }
 
-    # WebView2 runtime: Tauri renders the UI inside it.
-    $webviewKeys = @(
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-        'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
-        'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-    )
-    $webviewVer = $null
-    foreach ($k in $webviewKeys) {
-        $pv = (Get-ItemProperty -Path $k -Name 'pv' -ErrorAction SilentlyContinue).pv
-        if ($pv) { $webviewVer = $pv; break }
-    }
-    if ($webviewVer) {
-        Write-Check 'WebView2' 'OK' $webviewVer
+    $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+    if (Test-Path $iscc) {
+        Write-Check 'Inno Setup 6' 'OK' $iscc
     } else {
-        Write-Check 'WebView2' 'MISSING' 'install the Evergreen WebView2 Runtime'
+        Write-Check 'Inno Setup 6' 'MISSING' 'install Inno Setup 6 (choco install innosetup)'
     }
 }
 Add-Line ''
@@ -259,12 +226,12 @@ Add-Line ''
 
 # ---------------------------------------------------------------------
 Add-Line '====================================================================='
-Add-Line ' SUMMARY - what is missing for the desktop app plan'
+Add-Line ' SUMMARY - pure-native desktop toolchain (zero Node.js / WebView2)'
 Add-Line '====================================================================='
-Add-Line ' Run the app     : Python + Pillow/numpy'
-Add-Line ' Build frontend  : Node.js + npm'
-Add-Line ' Build API/exe   : Go'
-Add-Line ' Build Tauri shell: rustc + cargo + MSVC C++ + WebView2'
+Add-Line ' Run Python workers : Python + Pillow/numpy'
+Add-Line ' Build local engine : Go (live2d-api.exe)'
+Add-Line ' Build native UI    : rustc + cargo + MSVC C++ (pygmalion-studio.exe)'
+Add-Line ' Build installer    : Inno Setup 6 (desktop/studio-preview.iss)'
 Add-Line ''
 Add-Line ' Send this whole output back so the install steps can be tailored.'
 Add-Line '====================================================================='

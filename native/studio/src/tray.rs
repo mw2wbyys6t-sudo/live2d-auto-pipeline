@@ -36,7 +36,7 @@ impl Tray {
         }));
         Ok(Self {
             _icon: icon,
-            keep_pet: true,
+            keep_pet: crate::window_state::load_keep_pet(),
             exiting: false,
             events,
         })
@@ -69,6 +69,11 @@ impl Tray {
     }
 
     pub fn options(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.keep_pet, "关闭主窗口后在托盘保留桌宠");
+        if ui
+            .checkbox(&mut self.keep_pet, "关闭主窗口后在托盘保留桌宠")
+            .changed()
+        {
+            crate::window_state::save_keep_pet(self.keep_pet);
+        }
     }
 }

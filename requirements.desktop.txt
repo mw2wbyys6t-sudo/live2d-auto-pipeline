@@ -70,6 +70,9 @@ pygame-ce>=2.5.8; python_version >= "3.14"
 sounddevice>=0.5.6
 soundfile>=0.14.0
 edge-tts>=7.3.1
+# 本地离线神经网络 TTS（Kokoro v1.1，50 内置音色）：Apache-2.0 许可，仅依赖
+# sherpa-onnx-core，不引入 onnxruntime，与 Windows 的 onnxruntime-directml 零冲突。
+sherpa-onnx>=2.0.0
 
 # mediapipe（Python 版面捕：drivers/face_tracker + 桌宠跟随）：
 #   下限 >=0.10.30 是硬要求 —— 从该版本起 mediapipe 改为 py3-none-win_amd64

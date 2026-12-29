@@ -269,8 +269,7 @@ def test_runtime_min_versions_match_manifests():
     assert install.GO_MIN == expected_go
     assert start.PYTHON_MIN == (3, 11)
     assert install.PYTHON_MIN == (3, 11)
-    assert start.NODE_MIN >= (20, 9)
-    assert install.NODE_MIN >= (20, 9)
+    assert not hasattr(start, "NODE_MIN")
 
 
 def test_manifest_complete_limb_chain_no_partial_warning():

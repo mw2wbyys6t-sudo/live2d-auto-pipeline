@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -30,7 +28,6 @@ import (
 	"live2d-api/handlers"
 	"live2d-api/models"
 	"live2d-api/services"
-	"live2d-api/webui"
 )
 
 func main() {
@@ -39,7 +36,7 @@ func main() {
 		configPath     = flag.String("config", "", "配置文件路径")
 		host           = flag.String("host", "", "服务器地址")
 		port           = flag.Int("port", 0, "服务器端口")
-		desktopManaged = flag.Bool("desktop-managed", false, "由桌面宿主管理生命周期与会话")
+		desktopManaged = flag.Bool("desktop-managed", false, "由原生桌面宿主管理生命周期与会话（纯无头本地 JSON 引擎）")
 	)
 	flag.Parse()
 
@@ -48,13 +45,6 @@ func main() {
 	if *desktopManaged {
 		if *port < 1 || *port > 65535 {
 			log.Fatal("desktop-managed requires -port between 1 and 65535")
-		}
-		dist := webui.Dist()
-		if dist == nil {
-			log.Fatal("desktop-managed requires embedded webui")
-		}
-		if _, err := fs.Stat(dist, "studio.html"); err != nil {
-			log.Fatal("desktop-managed requires embedded studio.html")
 		}
 		desktopInput = bufio.NewReader(os.Stdin)
 		var err error
@@ -389,6 +379,7 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 		h.RegisterRigRoutes(api)
 		h.RegisterProductionRoutes(api)
 		h.RegisterCubismPreviewRoutes(api)
+		h.RegisterVoiceRoutes(api)
 		api.POST("/deploy/desktop", h.DeployDesktop)
 		api.GET("/deploy/desktop/status", h.DesktopStatus)
 
@@ -472,128 +463,20 @@ func setupRoutes(r *gin.Engine, h *handlers.Handler) {
 	// 静态文件服务（带缓存，支持子目录：/output/layers_123/hair.png）
 	r.GET("/output/*filepath", h.ServeOutput)
 
-	// 桌面版：内嵌工作台静态站点（go:embed），UI 与 API 同源。
-	// 未打包 UI 时退回原有行为（根路径返回 API 信息）。
-	if dist := webui.Dist(); dist != nil {
-		fileServer := http.FileServer(http.FS(dist))
-		// 静态导出的路由约定：/preview → preview.html（无 trailingSlash）
-		serveHTML := func(c *gin.Context, name string) bool {
-			f, err := dist.Open(name)
-			if err != nil {
-				return false
-			}
-			data, readErr := fs.ReadFile(dist, name)
-			f.Close()
-			if readErr != nil {
-				return false
-			}
-			// HTML 壳必须 no-cache：SPA 路由的 HTML 会随后端升级被替换，
-			// 让浏览器缓存旧壳会导致「页面内容与路由不符」的幽灵状态
-			c.Header("Cache-Control", "no-cache")
-			c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-			return true
-		}
-		// 首次访问根路径时清空本站 HTTP 缓存： healed 老版本升级后残留的
-		// 「路由→旧壳」缓存条目（旧壳无验证器，浏览器可能长期复用）。
-		// 只在根响应上发一次，不影响 _next 资源的 immutable 缓存策略。
-		rootHeal := func(c *gin.Context) {
-			c.Header("Clear-Site-Data", `"cache"`)
-			serveHTML(c, "index.html")
-		}
-		r.NoRoute(func(c *gin.Context) {
-			p := c.Request.URL.Path
-			// API / 输出 / WS 走 JSON 404，不吞进 SPA
-			if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/output/") || strings.HasPrefix(p, "/ws") {
-				c.JSON(http.StatusNotFound, models.Response{Success: false, Error: "接口不存在"})
-				return
-			}
-			// 桌面版版本化资源前缀：/_next-<buildTs>/... → 内嵌 _next/...。
-			// 每次构建 ts 变化，浏览器端旧资源 URL 全部失效，杜绝缓存错版。
-			p = stripNextPrefix(p)
-			clean := strings.Trim(p, "/")
-			// 1) 命中真实静态文件（含 _next/assets 子路径）；带内容哈希的
-			//    _next 资源可永久缓存，其余静态文件用 no-cache 保证及时更新
-			if clean != "" {
-				if f, err := dist.Open(clean); err == nil {
-					stat, statErr := f.Stat()
-					f.Close()
-					if statErr == nil && !stat.IsDir() {
-						if strings.HasPrefix(clean, "_next/static/") {
-							c.Header("Cache-Control", "public, max-age=31536000, immutable")
-						} else {
-							c.Header("Cache-Control", "no-cache")
-						}
-						// 版本化前缀已在上面重写进 p；fileServer 按原始 URL 查找，
-						// 因此克隆请求并改写路径后再交给它。
-						req := c.Request.Clone(c.Request.Context())
-						req.URL.Path = p
-						fileServer.ServeHTTP(c.Writer, req)
-						return
-					}
-				}
-			}
-			// 2) 静态导出路由约定：<route>.html；3) 目录 index.html；
-			// 4) 动态路由：<dir>/[id].html（如 /characters/<id>）；
-			// 5) 仅当路径像前端路由（无扩展名）时回退根 index.html —— 带扩展名的
-			//    未知文件请求一律 404，避免把任意路径都吞成 200 HTML
-			if clean != "" && serveHTML(c, clean+".html") {
-				return
-			}
-			if serveHTML(c, strings.TrimSuffix(p, "/")+"/index.html") {
-				return
-			}
-			if dir := path.Dir(clean); dir != "." && dir != "/" && serveHTML(c, dir+"/[id].html") {
-				return
-			}
-			if clean == "" {
-				rootHeal(c)
-				return
-			}
-			if path.Ext(clean) == "" && serveHTML(c, "index.html") {
-				return
-			}
-			c.JSON(http.StatusNotFound, models.Response{Success: false, Error: "资源不存在"})
-		})
-	} else {
-		// 根路径
-		r.GET("/", h.GetAPIInfo)
-	}
-}
-
-// stripNextPrefix maps versioned asset URLs back onto the embedded _next/ tree.
-//
-// Accepted forms:
-//
-//	/_next-<ts>/static/...          → /_next/static/...
-//	/_next-<ts>/_next/static/...    → /_next/static/...
-//
-// Stacked prefixes are stripped layer by layer. assetPrefix and the
-// post-build versioning script once both applied, yielding
-// /_next-<ts1>/_next-<ts2>/static/... which mapped to a missing directory and
-// made every CSS/JS request 404 (the v0.10.8 unstyled-page bug).
-func stripNextPrefix(p string) string {
-	for strings.HasPrefix(p, "/_next-") {
-		rest := p[len("/_next-"):]
-		idx := strings.Index(rest, "/")
-		if idx < 0 {
-			break
-		}
-		rest = strings.TrimPrefix(rest[idx:], "/_next")
-		p = "/_next" + rest
-	}
-	return p
+	// 根路径仅返回无头 JSON API 信息；未知路径一律 JSON 404（绝不提供任何 HTML / 本地 Web 页面）
+	r.GET("/", h.GetAPIInfo)
+	r.NoRoute(func(c *gin.Context) {
+		c.JSON(http.StatusNotFound, models.Response{Success: false, Error: "接口不存在"})
+	})
 }
 
 func printServerInfo(cfg *config.Config, addr string) {
 	separator := strings.Repeat("=", 80)
 	fmt.Println("\n" + separator)
-	fmt.Printf("║     🎨 Pygmalion Studio API %s (Go Edition)       ║\n", handlers.Version)
-	fmt.Println("║     高性能优化版本 - 支持连接池、并发处理、请求缓存          ║")
+	fmt.Printf("║     Pygmalion Studio Local Compute Engine %s (Headless Go API)     ║\n", handlers.Version)
+	fmt.Println("║     纯原生桌面端无头计算引擎 - 仅提供本地 JSON/二进制接口（无 Web 前端）   ║")
 	fmt.Println(separator)
 	fmt.Printf("║  服务地址: http://%s\n", addr)
-	if webui.Dist() != nil {
-		fmt.Printf("║  💡 工作台: http://%s/  （桌面版 UI 已内嵌）\n", addr)
-	}
 	fmt.Printf("║  输出目录: %s\n", cfg.Output.BaseDir)
 	fmt.Printf("║  Python:   %s\n", cfg.Python.PythonPath)
 	fmt.Printf("║  最大并发: %d\n", runtime.NumCPU()*2)
@@ -724,40 +607,13 @@ func allowedHostMiddleware(allowed map[string]struct{}) gin.HandlerFunc {
 	}
 }
 
-// securityCSP 是桌面/内嵌 UI 的内容安全策略。
-//
-// 面捕（MediaPipe FaceLandmarker WASM）的资源需求：
-//   - script-src 'unsafe-eval'：WASM 运行时与 vision_wasm_internal.js 的动态求值；
-//   - connect-src 放行 jsdelivr（WASM CDN 回退）与 googleapis（模型 CDN 回退）：
-//     本地 vendor 缺失时浏览器端面捕不会全功能失效；
-//   - img-src/media-src blob:：摄像头帧经 createObjectURL 后是 blob: URL；
-//   - frame-ancestors 'none'：防嵌入（与 _headers 部署侧保持一致）。
-//
-// worker-src 必须单独列，不能靠 script-src 带过去：worker-src 未设时浏览器
-// 回退到 script-src，而 script-src 里没有 blob:（也不该为渲染器把它加进去，
-// 那等于允许任意 blob 脚本当页面脚本跑），于是 Pixi 渲染器创建的 blob worker
-// 被拦，内嵌 UI 的 Live2D 预览彻底不出几何
-// （0 FPS / 三角面 0 / 「网格几何 缺失」，且 model3.json 之后不再有 .moc3 请求）。
-// 该缺陷只在 Go 内嵌 UI 下出现——dev 与 standalone 走 Next，不发这个头。
-// 放宽只给 worker-src，script-src 保持不含 blob:。
-const securityCSP = "default-src 'self'; " +
-	"script-src 'self' 'unsafe-inline' 'unsafe-eval'; " +
-	"worker-src 'self' blob:; " +
-	"style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: blob:; " +
-	"media-src 'self' blob:; " +
-	"connect-src 'self' https://cdn.jsdelivr.net https://storage.googleapis.com; " +
-	"font-src 'self'; " +
-	"frame-ancestors 'none'; " +
-	"base-uri 'self'"
+// securityCSP 锁定无头本地 JSON 引擎的安全边界：不提供任何 HTML 页面或浏览器脚本执行面。
+const securityCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
-// securityPermissionsPolicy 锁定浏览器端能力面。
-//
-// Same-origin camera and microphone still require explicit browser permission.
-// Both are used by opt-in local tracking and lip synchronization.
-const securityPermissionsPolicy = "camera=(self), microphone=(self), geolocation=()"
+// securityPermissionsPolicy 禁用全部浏览器端设备权限（面捕与语音仅在原生层运行）。
+const securityPermissionsPolicy = "camera=(), microphone=(), geolocation=()"
 
-// securityHeadersMiddleware 设置统一安全响应头（桌面版与内嵌 UI 共用）。
+// securityHeadersMiddleware 设置统一安全响应头（无头本地 JSON 计算引擎）。
 func securityHeadersMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("X-Content-Type-Options", "nosniff")
@@ -780,7 +636,7 @@ func requestBodyLimit(cfg *config.Config, urlPath string) int64 {
 		return 129 << 20
 	case strings.HasSuffix(urlPath, "/import/psd"), strings.HasSuffix(urlPath, "/import/pngs"):
 		return 500 << 20
-	case strings.HasSuffix(urlPath, "/upload"):
+	case strings.HasSuffix(urlPath, "/upload"), strings.HasSuffix(urlPath, "/voice/clone"):
 		return 25 << 20
 	default:
 		return cfg.Server.MaxRequestBodySize

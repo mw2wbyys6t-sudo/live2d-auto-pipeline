@@ -458,33 +458,45 @@ def install_ai_models(state=None):
     return pip_ok
 
 
-def install_web(has_node: bool, state=None):
-    """Install web frontend dependencies."""
-    print(f"\n{C.BOLD}━━━ Step 4/5: Web Frontend ━━━{C.RESET}")
+def check_cargo():
+    """检测 Rust Cargo 工具链（用于构建纯原生桌面工作台 native/studio）。"""
+    cargo = shutil.which("cargo")
+    if not cargo:
+        print(f"{C.YELLOW}✗ Cargo 未安装（可选：仅源码编译纯原生桌面工作台时需要）{C.RESET}")
+        return False, None
+    raw = _run_version_cmd([cargo, "--version"])
+    disp = raw.strip() if raw else "cargo"
+    print(f"{C.GREEN}✓ {disp}{C.RESET}")
+    return True, disp
+
+
+def install_native_studio(has_cargo: bool, state=None):
+    """Build pure-native Rust desktop workbench (native/studio)."""
+    print(f"\n{C.BOLD}━━━ Step 4/5: Native Rust Studio Workbench ━━━{C.RESET}")
     if state is None:
         state = InstallState()
-    step_name = "Web Frontend"
+    step_name = "Native Rust Studio"
 
-    if not has_node:
-        print(f"{C.YELLOW}⚠ 跳过 - Node.js 不可用{C.RESET}")
+    if not has_cargo:
+        print(f"{C.YELLOW}⚠ 跳过 - Cargo 不可用{C.RESET}")
         state.mark_skipped(step_name)
         return False
 
-    web_dir = PROJECT_ROOT / "web"
-    if not web_dir.exists():
-        print(f"{C.YELLOW}⚠ Web 目录不存在，跳过{C.RESET}")
+    manifest = PROJECT_ROOT / "native" / "studio" / "Cargo.toml"
+    if not manifest.exists():
+        print(f"{C.YELLOW}⚠ native/studio/Cargo.toml 不存在，跳过{C.RESET}")
         state.mark_skipped(step_name)
         return False
 
+    cmd = ["cargo", "build", "--locked", "--release", "--manifest-path", str(manifest)]
     if state.dry_run:
-        print(f"{C.CYAN}📦 Installing npm packages...{C.RESET}")
-        print(f"{C.CYAN}[dry-run] $ npm install (cwd={web_dir}){C.RESET}")
+        print(f"{C.CYAN}[dry-run] $ {' '.join(cmd)}{C.RESET}")
         state.mark_success(step_name)
         return True
 
-    print(f"{C.CYAN}📦 Installing npm packages...{C.RESET}")
-    if run_step(step_name, ["npm", "install"], cwd=str(web_dir), state=state):
-        print(f"{C.GREEN}✓ Web dependencies installed{C.RESET}")
+    print(f"{C.CYAN}🔨 Building pure-native Rust Studio...{C.RESET}")
+    if run_step(step_name, cmd, cwd=str(PROJECT_ROOT), state=state):
+        print(f"{C.GREEN}✓ Native Rust Studio built{C.RESET}")
         state.mark_success(step_name)
         return True
     state.mark_failed(step_name)
@@ -649,7 +661,7 @@ def verify_installation():
     return len(errors) == 0
 
 
-def print_next_steps(has_node, has_go):
+def print_next_steps(has_cargo, has_go):
     """Print quick start instructions."""
     print(f"""
 {C.CYAN}{C.BOLD}╔══════════════════════════════════════════════════════════╗
@@ -658,31 +670,32 @@ def print_next_steps(has_node, has_go):
 
 {C.BOLD}🚀 Quick Start:{C.RESET}
 
-  1. Generate a character (free, no API key needed):
+  1. Launch pure-native Pygmalion Studio workbench:
+     {C.GREEN}python start.py{C.RESET}
+
+  2. Generate a character (free, no API key needed):
      {C.GREEN}python -m core.workflow "蓝发猫耳少女，白色背景" --deploy-desktop{C.RESET}
 
-  2. Run the desktop pet:
+  3. Run the desktop pet:
      {C.GREEN}python -m drivers.desktop_pet.runner{C.RESET}
+""")
 
-  3. Start the web workbench:
-     {C.GREEN}cd web && npm run dev{C.RESET}
-     Open http://localhost:3000
+    if has_cargo:
+        print(f"""  4. Rebuild pure-native desktop workbench:
+     {C.GREEN}cargo build --locked --release --manifest-path native/studio/Cargo.toml{C.RESET}
 """)
 
     if has_go:
-        print(f"""  4. Start the API server:
-     {C.GREEN}cd api && ./live2d-api{C.RESET}
-     API at http://localhost:8080
+        print(f"""  5. Start the headless local JSON engine only:
+     {C.GREEN}python start.py --api-only{C.RESET}
+     Headless JSON API at http://127.0.0.1:8080 (no Web UI)
 """)
 
-    print(f"""  5. Interactive mode:
+    print(f"""  6. Interactive CLI mode:
      {C.GREEN}python -m core.cli{C.RESET}
 
 {C.BOLD}📚 Documentation:{C.RESET}
   See README.md, docs/QUICKSTART.md, docs/USER_GUIDE.md
-
-{C.YELLOW}Note: Default uses Pollinations free image generation.
-For higher quality, add API keys in .env file.{C.RESET}
 """)
 
 
@@ -733,23 +746,24 @@ def check_python_deps_report():
 
 
 def check_artifacts_report():
-    """打印构件清单（用于 --check）。返回 True=关键构件就绪。"""
+    """打印原生构件清单（用于 --check）。返回 True=关键构件就绪。"""
     ok = True
     api_bin_name = "live2d-api.exe" if platform.system() == "Windows" else "live2d-api"
     api_bin = PROJECT_ROOT / "api" / api_bin_name
     if api_bin.exists():
-        print(f"{C.GREEN}✓ Go 二进制 api/{api_bin_name} [已编译]{C.RESET}")
+        print(f"{C.GREEN}✓ 无头 Go 引擎 api/{api_bin_name} [已编译]{C.RESET}")
     else:
-        print(f"{C.YELLOW}✗ Go 二进制 api/{api_bin_name} [未编译]{C.RESET}")
-        print(f"{C.CYAN}  → 运行: cd api && go build -o {api_bin_name} .{C.RESET}")
+        print(f"{C.YELLOW}✗ 无头 Go 引擎 api/{api_bin_name} [未编译]{C.RESET}")
+        print(f"{C.CYAN}  → 运行: cd api && go build -trimpath -tags nomsgpack -o {api_bin_name} .{C.RESET}")
         ok = False
 
-    nm = PROJECT_ROOT / "web" / "node_modules"
-    if nm.exists():
-        print(f"{C.GREEN}✓ web/node_modules [已安装]{C.RESET}")
+    studio_bin_name = "pygmalion-studio.exe" if platform.system() == "Windows" else "pygmalion-studio"
+    studio_bin = PROJECT_ROOT / "native" / "studio" / "target" / "release" / studio_bin_name
+    if studio_bin.exists():
+        print(f"{C.GREEN}✓ 纯原生桌面工作台 {studio_bin} [已编译]{C.RESET}")
     else:
-        print(f"{C.YELLOW}✗ web/node_modules [未安装]{C.RESET}")
-        print(f"{C.CYAN}  → 运行: cd web && npm install{C.RESET}")
+        print(f"{C.YELLOW}✗ 纯原生桌面工作台 {studio_bin} [未编译]{C.RESET}")
+        print(f"{C.CYAN}  → 运行: cargo build --locked --release --manifest-path native/studio/Cargo.toml{C.RESET}")
         ok = False
 
     env_file = PROJECT_ROOT / ".env"
@@ -772,8 +786,8 @@ def cmd_check():
     print(f"{C.BOLD}━━━ 运行时检测 ━━━{C.RESET}")
     rt_ok = check_python(strict=False)
     check_os()
-    node_ok, _ = check_node()
-    rt_ok = rt_ok and node_ok
+    cargo_ok, _ = check_cargo()
+    rt_ok = rt_ok and cargo_ok
     go_ok, _ = check_go()
     rt_ok = rt_ok and go_ok
     ffmpeg_ok, ffmpeg_ver = check_ffmpeg()
@@ -831,7 +845,7 @@ def print_summary(state):
 def main():
     import argparse
     parser = argparse.ArgumentParser(
-        description="Pygmalion Studio Installer",
+        description="Pygmalion Studio Pure-Native Installer",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例:\n"
@@ -845,8 +859,9 @@ def main():
     parser.add_argument("--minimal", action="store_true", help="Core only")
     parser.add_argument("--ai", action="store_true", help="Include AI models (large)")
     parser.add_argument("--dev", action="store_true", help="Dev tools + test deps")
-    parser.add_argument("--skip-web", action="store_true", help="Skip web frontend")
-    parser.add_argument("--skip-api", action="store_true", help="Skip Go API")
+    parser.add_argument("--skip-studio", "--skip-web", dest="skip_studio", action="store_true",
+                        help="Skip building native Rust Studio workbench")
+    parser.add_argument("--skip-api", action="store_true", help="Skip headless Go API engine")
     parser.add_argument("--yes", "-y", action="store_true", help="Non-interactive")
     parser.add_argument("--check", action="store_true",
                         help="仅检测环境，不安装（退出码 0=满足 / 1=有缺失）")
@@ -866,7 +881,7 @@ def main():
 
     check_python()
     check_os()
-    has_node, _ = check_node()
+    has_cargo, _ = check_cargo()
     has_go, _ = check_go()
 
     print()
@@ -896,13 +911,13 @@ def main():
             print_summary(state)
             sys.exit(2)
 
-    if not args.skip_web:
-        install_web(has_node, state)
+    if not args.skip_studio:
+        install_native_studio(has_cargo, state)
         if state.abort:
             print_summary(state)
             sys.exit(2)
     else:
-        state.mark_skipped("Web Frontend")
+        state.mark_skipped("Native Rust Studio")
 
     if not args.skip_api:
         install_api(has_go, state)
@@ -924,7 +939,7 @@ def main():
 
     success = verify_installation() if not state.dry_run else True
 
-    print_next_steps(has_node and not args.skip_web, has_go and not args.skip_api)
+    print_next_steps(has_cargo and not args.skip_studio, has_go and not args.skip_api)
 
     print_summary(state)
 

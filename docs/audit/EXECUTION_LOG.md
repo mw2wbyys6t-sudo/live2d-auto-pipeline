@@ -1,5 +1,171 @@
 # 审计执行日志
 
+## 2026-12-29 · 软件功能布局、信息架构与交互体验全面优化（命令面板、上下文交互、渐进披露、全快捷键与多分辨率实机验证，分支 `main`）
+
+- **背景与目标**：围绕真实用户的任务效率、入口清晰度、跨模块衔接、新手门槛与专业上限，对纯原生工作台 `native/studio`（首页 + 6 大核心模式 + 顶栏/状态栏 + 设置中心）进行全链路信息架构、操作流与交互体验重构；保留所有已有有效功能，改动保持在 `main` 本地工作区未提交、未推送。
+- **核心改动清单（11 个 Rust 源码文件 + 1 个红线检查脚本）**：
+  1. **全局命令面板（`native/studio/src/command_palette.rs`，新增，纳入 `scripts/check_native_redlines.py` 第 13 个 P0 零 `.unwrap()` 模块）**：
+     - 实现 `Ctrl+K` 召唤的全局命令面板，内置 34 项真实可执行业务命令（`PaletteAction`），支持中/英/拼音多词模糊与子序列匹配（`score_match`）、最近使用优先加权、`↑↓`/`Enter`/`Esc` 全键盘导航与主题化遮罩弹窗，附 3 项单元测试。
+  2. **全局快捷键引擎、输入焦点修复、跨模式撤销重做与 OS 拖放导入（`native/studio/src/main.rs`）**：
+     - 补齐 `Ctrl+K`、`Ctrl+1..6`、`Ctrl+O`、`Ctrl+E`、`Ctrl+,`、`Ctrl+S`、`Ctrl+0`、`Ctrl+[`、`Ctrl+]`、`Ctrl+\`、`Ctrl+Z`、`Ctrl+Shift+Z`/`Ctrl+Y`、`Space`（模式 3 播放/暂停）、`I`（模式 3 录关键帧）。
+     - 修复 `egui` 实机验证中发现的真实焦点缺陷：点击任意按钮/菜单后 `ctx.wants_keyboard_input()` 仍返回 `true` 导致全局快捷键被静默吞掉；改用 `egui::text_edit::TextEditState::load(ctx, id).is_some()` 精准区分文本输入态，确保全部全局快捷键实时生效且不干扰打字。
+     - 新增上下文感知 `can_undo_active`/`can_redo_active`/`perform_undo`/`perform_redo`（自动路由至当前模式的历史栈），实现 `toggle_solo_layer`（独显并自动快照/恢复可见性）、`toggle_focus_mode`、`has_unsaved_edits` 脏状态追踪（保存或重置后清除），以及全局拖放路由 `handle_file_drops`（`.psd`/立绘/`.motion3.json`/`.model3.json`/`.zip`/`.iki`/`project.json`/`layers.json`/视频文件）。
+     - 补充 4 类原生文件选择路由（`PathAction::MotionFile` / `MotionVideo` / `FaceVideo` / `BatchAddImage`）。
+  3. **顶栏、状态栏、模式 1 与首页重构（`ui_workspace.rs`、`ui_home.rs`、`theme.rs`、`settings_center.rs`）**：
+     - 顶栏集成跨模式撤销/重做（悬停显示步数）、`⌘` 命令面板入口、`基础/专家` 渐进披露开关（持久化至 `settings.json`），将旧版 `"打开项目库"` 明确重命名为 `"旧版远程项目快照（兼容）"`，并实现 `< 1160px` 紧凑响应式模式（`960×640` 零裁切）。
+     - 状态栏新增可点击的 `● 未保存` 琥珀色提醒胶囊与 `左栏`/`右栏`/`专注` 常驻切换胶囊（与 `Ctrl+[`/`]`/`\` 同步）。
+     - 模式 1 新增 `全部`/`仅可见`/`隐藏件` 筛选、8 项图层右键上下文菜单（独显 Solo、显隐、上下移、复制、向下合并、AI 局部补画、带 `Ctrl+Z` 提示的删除）、Solo 还原横幅、`Ctrl+滚轮` 缩放；清理右侧冗余重复的撤销/导出按钮，代之以「画布概览」与「下一步与交付」衔接卡。
+     - 首页 6 阶段流程条改为可点击直达对应模式，统一主库入口为 `作品与角色库`，增加 `⌘ 命令面板 (Ctrl+K)` 与拖放提示。
+     - `theme::badge()` 补充 `TextWrapMode::Extend` 彻底修复短徽章在换行流中拆成两行；同步更新帮助中心快捷键表与实际绑定 1:1 对齐。
+  4. **模式 2–6 渐进披露与跨模式衔接（`rig.rs`、`motion.rs`、`face_capture.rs`、`pet_center.rs`、`production.rs`）**：
+     - 模式 2：本地 2.5D 实时绑定就绪卡（含顶点/三角/翻转实时指标与直达动画/桌宠入口）置顶，外部 Cubism 导入与右侧对比预览默认折叠，支持滚轮缩放，修短 720p 视口 HUD 后缀为 `"拖拽/滚轮"` 消除 2 字裁切。
+     - 模式 3：新增动画/视频 `浏览…` 按钮、空态一键示例/导入引导、参数快照点击直达轨道、视频重定向与外部预览默认折叠，打通 `Space`/`I`。
+     - 模式 4：统一 `segmented_tab` 源切换、视频文件 `浏览…`、3 档 One-Euro 平滑预设（`流畅直播`/`均衡默认`/`高响应`）+ 高级参数折叠、绿色 `本地 2.5D 角色已联动` 徽章与 3 步空闲上手引导条。
+     - 模式 5：右栏切换升级为 `segmented_tab`，新增 4 个高频试听短语胶囊与 `Ctrl+Enter` 立即合成，折叠语音克隆与模型包长表单以在 `720p` 首屏完整呈现 50 音色与合成按钮，并在导出旁提供 `选模型包…` 快捷入口。
+     - 模式 6：新增 `+ 加入当前立绘` 跨模式直传按钮、`+ 浏览添加…`、3 档分段质量档位与默认折叠的「高级调度与预算上限」。
+- **实测命令、退出码与真实产物验收**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（42 Rust / 60 Go 文件，0 禁令/非回环 URL/本地 Web/Tauri 残留，5/5 授权门禁，13 个 P0 守卫模块 0 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`83 passed; 0 failed`**，0 warning）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning，产出 `native/studio/target/release/pygmalion-studio`）。
+  - `git diff --check` → 退出码 **`0`**。
+  - Xvfb 多分辨率实机交互回读（`.venv-verify/bin/python scratch/verify_ux_ia.py`，经 XTest `xdotool` 真实键鼠操作捕获 15 张 PNG 并全部经 `view_file` 人工视觉复核，零崩溃、零裁切）：
+    - `1280×720`：`ux_01_home_720p.png`、`ux_02_cmd_palette_720p.png`（`Ctrl+K` 搜索 `"focus"`）、`ux_03_mode1_overview_720p.png`、`ux_04_mode1_context_menu_720p.png`（右键 8 项菜单）、`ux_05_mode1_solo_unsaved_720p.png`（Solo 隔离 + `● 未保存` + 顶栏撤销激活）、`ux_06_mode1_focus_mode_720p.png`（`Ctrl+\` 专注模式）、`ux_07_mode2_rig_720p.png`（`Ctrl+Z` 恢复后 `Ctrl+2` 本地 2.5D 置顶且 HUD 零裁切）、`ux_08_mode3_motion_space_720p.png`（`Ctrl+3` + `Space` 实时播放）、`ux_09_mode4_face_720p.png`、`ux_10_mode5_pet_720p.png`、`ux_11_mode6_batch_720p.png`、`ux_12_settings_shortcut_720p.png`（`Ctrl+,`）。
+    - `1920×1080`：`ux_13_mode1_1080p.png`、`ux_14_mode2_rig_1080p.png`。
+    - `960×640`：`ux_15_mode1_960x640_compact.png`（顶栏自动短名压缩，全部控件完整可点）。
+  - 优化报告交付件：`ux_ia_optimization_report.md`（位于本次会话产物目录）。
+- **证据等级与诚实边界**：
+  - **A**（信息架构重构、34 命令全局面板、焦点修复后的全套快捷键、图层筛选/右键菜单/Solo/专注模式/脏状态、模式 1–6 渐进披露与跨模式衔接、83 项单测、Release 构建、红线守卫与 3 种分辨率 15 张实机交互截图人工回读）：全部通过。
+  - **B**（操作系统桌面拖拽文件进窗口的真实投递与 Windows 原生 `rfd` 文件选择弹窗）：代码路径与扩展名路由已实现并编译通过，但无头 Xvfb 无法模拟宿主机桌面拖放与 Windows 原生对话框，待 Windows/桌面宿主机实机验收。
+  - **C**（关闭主窗口时的未保存二次确认弹窗、定时自动保存恢复与自定义快捷键编辑器）：本轮已具备 `● 未保存` 状态指示与一键快照保存，但关闭拦截弹窗与定时恢复留待下一迭代补齐。
+
+## 2026-12-28 · 全新品牌主视觉启动加载页（纯原生 `splash.rs` 替换旧版 Tauri `desktop/launch/` 与占位 Spinner，分支 `main`）
+
+- **背景与目标**：先从 `HEAD:desktop/dist/index.html` 与 `HEAD:desktop/launch/` 真实还原并向用户展示原版启动加载页（正常态/失败态），随后按用户要求基于项目看板娘风格生成全新 `16:9` 主视觉，用纯原生 Rust/egui 实现惊艳的新版启动页替换旧方案。改动保留在 `main` 本地工作区未提交、未推送。
+- **核心改动**：
+  1. **生成并优化品牌主视觉（`native/studio/assets/splash.jpg`，新增）**：参考 `native/studio/assets/mascot.png` 生成 `1344×756` 高质量 JPEG（`158 KB`，左上角 RGB `(20, 18, 39)` 与深靛蓝画布 `(19, 18, 40)` 无缝衔接，右侧展现同源角色与悬浮 Live2D 三角网格/贝塞尔控制点，左侧留白供原生字标与进度条排版，零文字零水印）。
+  2. **纯原生动画启动页模块（`native/studio/src/splash.rs`，新增，纳入 `check_native_redlines.py` 12 个 P0 零 `.unwrap()` 模块）**：
+     - 双主题适配：深色全屏无缝暗角融合（40 阶三次缓降暗角，无条带），浅色采用珍珠薰衣草背景 + 柔光圆角展卡。
+     - 动效与遥测：呼吸微缩放、旋转 Live2D 轨道弧、22 颗确定性闪烁光粒、青→紫→粉三色渐变扫光进度条与发光头火花、4 项启动里程碑状态点（`界面引擎` / `角色素材` / `2.5D 核心` / `本地侧车或离线模式`）、`0.46s` 三次缓出淡入首页、`0.65s` 后支持点击或 `Esc`/`Enter`/`Space` 跳过。
+     - 失败恢复 UI：玫瑰红警示状态 + 第 4 个状态点转红，直接展示真实错误并支持 `重试启动核心` 与 `离线进入工作台`。
+     - 新增 3 项单测（内嵌图片解码、状态机流转、失败重试/跳过恢复）。
+  3. **接入启动入口（`native/studio/src/runtime.rs`、`native/studio/src/main.rs`）**：新增 `Runtime::is_pending()`；替换 `main.rs` 原先简陋的 `ui.spinner(); "正在加载工作台素材…"` 占位页，并支持 `--preview-splash`、`--preview-splash-error`、`--no-splash` 参数。
+- **实测命令、退出码与真实产物验收**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（41 Rust / 60 Go 文件，0 禁令/非回环 URL/本地 Web/Tauri 残留，5/5 授权门禁，12 P0 模块 0 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`80 passed; 0 failed`**，0 warning）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（`34.24s`，0 warning）。
+  - `git diff --check` → 退出码 **`0`**。
+  - Xvfb `1280×720` 实机回读（`view_file` 人工视觉验收）：`new_splash_loading.png`（深色）、`new_splash_light.png`（浅色）、`new_splash_error.png`（失败态红点与双恢复按钮）、`new_splash_live_transition.gif`（18 帧无参启动过渡动画）、`new_splash_landed_home.png`（无缝落入首页）。
+- **证据等级与诚实边界**：
+  - **A**（生成主视觉、纯原生渲染、双主题切换、错误恢复、0 警告测试/Release 构建与 Xvfb 截图/GIF 回读）：全部通过。
+  - **B**（Windows 宿主机真机 GPU 60fps 帧率及真实 Go 侧车冷启动耗时下的进度衔接）：待 Windows 实机验收。
+
+## 2026-12-28 · 纯原生工作台 UI 精修与双主题重设计（深靛蓝精修 + 珍珠薰衣草浅色主题、全页面布局缺陷修复与 21 张实机截图验收，分支 `main`）
+
+- **用户决策与目标**：保留现行深靛蓝品牌基调并全面提升专业创作工作台质感，同步修复已知布局/渲染缺陷、统一控件与弹窗视觉语言、压缩 Mode 1 左侧栏首屏层级、澄清 Mode 2 纯本地 2.5D 状态文案、完整打通高对比度浅色模式。改动保留在 `main` 工作区未提交、未推送。
+- **核心改动清单（`native/studio/src/`）**：
+  1. **双主题令牌引擎与控件系统（`theme.rs` + 19 个模块 355 处令牌迁移 + 29 处硬编码深色字面量清零）**：
+     - 将 20 项固定深色常量升级为线程安全 `AtomicU8` 驱动的语义函数（`Dark` 深靛蓝 `#131228` / `Light` 珍珠薰衣草 `#EEEBF5`），补齐 `top_bar_bg`/`status_bar_bg`/`viewport_bg`/`status_ok_bg`/`status_warn_bg`/`badge_coral_bg`/`badge_cyan_bg`/`grid_line`/`grid_axis`。
+     - 将基础控件圆角统一为 `CornerRadius::same(4)`，修复 `14×14` 复选框坍缩为圆形的问题。
+     - 新增 `primary_btn(label, enabled)` / `outline_btn(label, enabled)`（禁用态渲染中性灰板，彻底消除粉灰发暗按钮），覆盖 `ui_home.rs`、`ui_workspace.rs`、`rig.rs`、`motion.rs`、`face_capture.rs`、`pet_center.rs`、`companion_chat.rs`、`production.rs`、`library_hub.rs`、`settings_center.rs`、`retouch.rs`、`main.rs`。
+     - 新增 `modal_window_frame()` 与 `draw_modal_scrim(ctx)`（`interactable(false)` 防止点击遮罩反压弹窗层级）及 `segmented_tab`（底部珊瑚红指示线），统一接入全部 8 处 `egui::Window::new(...)`；并修复 `generation.rs`/`retouch.rs` 未打开时误绘全局遮罩的缺陷。
+  2. **功能布局与页面缺陷修复**：
+     - **首页（`ui_home.rs`）**：深色保留无缝渐变遮罩融合吉祥物，浅色将吉祥物立绘收拢为右侧圆角深靛蓝展卡避免黑白拼接生硬；适配状态条/最近记录缺失行底色。
+     - **顶栏与状态栏（`ui_workspace.rs`）**：顶栏当前模式增加珊瑚红底部指示条，「导出」改为弹窗开关并支持 `Esc` 关闭；状态栏修正 `时间轴/日志 ▲/▼` 箭头方向，并将 `Go :8080 离线` 状态胶囊改为可点击直达「设置 → 系统体检」。
+     - **模式 1「创作与分层」（`ui_workspace.rs`）**：压缩素材卡片并默认折叠 `AI 分层引擎选项`，收紧图层树行高与间距，`1280×720` 首屏可见图层由 4 层提升至 **14 层**；浮动工具栏收拢为单行。
+     - **模式 2「绑定与网格」（`rig.rs`）**：当 `live_preview.has_layers()` 时展示绿色「已就绪 · 纯本地 2.5D 实时绑定」状态卡，明确区分本地实时网格与可选外部 `.model3.json`。
+     - **模式 3「动画与曲线」（`motion.rs`）**：收窄左右侧栏至 `232px`/`252px`，播放控制条收拢为单行，移除关键帧表 `min_col_width(100.0)` 并改为紧凑列与 `定位`/`删` 按钮，彻底消除 `1280×720` 右侧裁切。
+     - **模式 4「实时面捕」（`face_capture.rs`）**：隐私授权文案精简为「仅本地处理，不上传不落日志」，消除末字孤行换行。
+     - **模式 5「桌宠中心」（`pet_center.rs`）**：字幕气泡改用 `painter.layout` 自动换行并按实际文字尺寸动态计算胶囊宽高，彻底修复文字溢出边框；「打包独立桌宠包 (pet.json)」改为描边按钮。
+     - **模式 6「批量生产」（`production.rs`）**：修复队列请求非 `pending` 时仍常驻旋转的 spinner；空态升级为 `ui.columns(5)` 居中五阶段流程卡，零溢出。
+- **实测命令、退出码与真实产物验收**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（40 Rust / 60 Go 文件，0 禁令/非回环 URL/本地 Web/Tauri 残留，5/5 授权门禁，11 P0 模块 0 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`77 passed; 0 failed`**，0 warning）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（`33.13s`，0 warning）。
+  - `git diff --check` → 退出码 **`0`**。
+  - Xvfb `1280×720` 双主题实机截图回读（`capture_full_tour.py` 14 张深色 + 补截 7 张无遮挡浅色，全部经 `view_file` 人工复核）：
+    - 深色：`tour_00_home.png`、`tour_01_create_layers.png`（14 层可见）、`tour_02_rig_live25d.png`、`tour_02b_rig_overlays.png`、`tour_03_motion_curves.png`（单行播控 + 关键帧表完整）、`tour_04_face_capture.png`、`tour_05_pet_voices.png`（动态换行气泡 + 3 个克隆音色回读）、`tour_05b_pet_chat.png`、`tour_06_production.png`（5 阶段居中 + 无假转圈）、`tour_07_export_modal.png`、`tour_08a_settings_engine.png`、`tour_08b_settings_models.png`、`tour_08c_settings_diagnostics.png`、`tour_08d_settings_compliance.png`。
+    - 浅色：`tour_light_00_home.png`、`tour_light_01_create_layers.png`、`tour_light_02_rig_live25d.png`、`tour_light_03_motion_curves.png`、`tour_light_05_pet_voices.png`、`tour_light_06_production.png`、`tour_light_08d_settings_compliance.png`。
+- **证据等级与诚实边界**：
+  - **A**（双主题令牌引擎、控件/弹窗视觉一致性、布局缺陷修复、0 警告测试/Release 构建与 `1280×720` 21 张实机截图人工复核）：全部通过。
+  - **B**（Windows 实机 DPI 缩放、真实鼠标拖动/快捷键与高刷屏手感）：待 Windows 宿主机验收。
+
+## 2026-12-28 · 纯原生桌面架构重构（彻底移除 Web 前端与 Tauri WebView、功能 100% 迁移至 Rust 原生工作台、无头 Go 计算侧车与全链路合规门禁，分支 `main`）
+
+- **用户决策与架构目标**：
+  - 用户明确要求：**彻底删除所有 Web 前端与旧 Tauri WebView 壳，将其具备的全部真实功能迁移至 Rust 原生工作台 `native/studio`（`pygmalion-studio`），确保正式使用过程中绝不以本地 Web 页面形式存在、绝不打开浏览器，并实现完整合法合规**。
+  - 改动保持在 `main` 本地工作区未提交/未推送状态，等待用户审阅后再决定提交与推送。
+- **核心代码与架构改动**：
+  1. **Web 前端与旧 Tauri 壳功能 100% 迁移至 Rust 原生工作台（`native/studio/src/` + `scripts/studio_video_retarget.py`）**：
+     - 新增 `native/studio/src/window_state.rs`（主窗口尺寸/位置多屏边界安全持久化 `main-window-state.json`、`keep-pet.json` 持久化、Windows `EnumWindows`/`DwmGetWindowAttribute` 前台窗口顶沿查询、独立桌宠包打包 `build_pet_package` 及防路径穿越守卫，3 项单测，0 `.unwrap()`）；
+     - 新增 `native/studio/src/library_hub.rs`（顶部「项目 → 作品 / 角色 / 回收站中心」弹窗，完整承载 4 大能力：作品与模型库 `GET/PATCH /api/generations`、回收站/恢复/安全清理预览/确认永久删除 `/trash` `/restore` `/purge-plan` `DELETE ?confirm=true`、角色库 CRUD + 三视图参考图 + 特征向量重算 `/api/characters*`、远程项目维护 `/api/projects/:id`，2 项单测，0 `.unwrap()`）；
+     - 新增 `native/studio/src/companion_chat.rs`（模式 5 桌宠中心右侧栏升级为 `语音 · 50 音色 & 克隆` | `AI 伴侣对话` 双标签页，支持 `POST /api/chat/stream` SSE 流式回复 + `/api/chat` 回退 + 中断取消、8 种情绪切换与自动识别联动 `live_preview.set_expression`、人设提示词与 20 条本地持久化记忆 `workspace/chat/<id>.json`、可选 5 分钟主动打招呼、以及一键离线 Kokoro/克隆音色朗读驱动 30fps 口型，2 项单测，0 `.unwrap()`）；
+     - 新增 `native/studio/src/settings_center.rs`（统一 7 标签设置弹窗：`引擎与密钥` 本地加密密钥保险库与 4 引擎连通测试、`模型与组件` 可选重模型许可门禁下载/取消与能力组安装/清理缓存、`系统体检` `/api/diagnostics` 结构化检查清单与剪贴板复制、`合规与隐私` 纯原生零本地 Web 声明、`帮助与快捷键` FAQ 与反馈、`音频驱动`、`本机 API 调试`，1 项单测，0 `.unwrap()`）；
+     - 新增 `scripts/studio_video_retarget.py`（纯离线 Python/OpenCV 本地视频→`.motion3.json` 动作重定向 CLI，取代已删除的浏览器 MediaPipe WASM 方案），并接入 `native/studio/src/motion.rs`（含新增轨道按钮与离线视频生成 `.motion3.json` 卡片）及 `native/studio/src/face_capture.rs`（支持 30fps 实时录制并烘焙为 `.motion3.json` 载入动画工作台）；
+     - 同步修复与增强：`rig.rs` 大小写不敏感拦截 `Connection refused` 原始报错；`pet_center.rs` 优化 720p 音色列表高度使主合成按钮首屏可见，并接入多实例上限（最高 8 实例）、置顶/鼠标穿透参数（同步落地于 `drivers/desktop_pet/native_window.py` `WS_EX_TRANSPARENT` / `PYGMALION_PET_TOPMOST`）与「打包独立桌宠包 (pet.json)」；`diagnostics.rs` 修复 `面捕与对话` → `面捕与语音` 分组名；`ui_workspace.rs` 导出弹窗补齐侧车 `/export/live2d` 与 `/export/psd` 触发。
+  2. **Go 后端彻底转为纯无头本地 JSON 计算侧车（`api/`）**：
+     - 删除 `api/webui/`（`embed.go` + `dist/`）与 `api/next_prefix_test.go`；
+     - 改写 `api/main.go`：移除 `webui` 导入、`-desktop-managed` 内嵌 `studio.html` 强依赖、`http.FileServer`/`serveHTML`/`rootHeal`/`stripNextPrefix` 与 Web 横幅；未知路径统一走 `r.NoRoute` 返回 JSON 404（绝不返回 `text/html`）；将 `Content-Security-Policy` 收紧为 `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`、`Permissions-Policy` 收紧为 `camera=(), microphone=(), geolocation=()`；
+     - 更新 `api/config/config.go`（默认 `AllowedOrigins` 移除 `:3000`）、`api/desktop_managed_test.go`（端到端验证无头启动、`/api/info` 200 JSON、`/studio` 404 JSON 零 HTML）与 `api/p4_csp_permissions_test.go`（无头严格 CSP/Permissions-Policy 回归测试）。
+  3. **彻底清理 Web 前端、旧 Tauri 壳与启动/打包/CI/许可合规链**：
+     - 彻底删除：`web/`、`desktop/{Cargo.toml,Cargo.lock,build.rs,tauri.conf.json,installer-hooks.nsh,src/,capabilities/,dist/,launch/,bin/}`、`scripts/{check_desktop_web.py,test_check_desktop_web.py,version-assets.mjs,build_tauri_release.*,run_tauri_dev.*,test_dance_video.py,render_pose.py}`、`Studio-local.cmd`（保留 `desktop/studio-preview.iss`、`desktop/icons/`、`desktop/bundle/.gitkeep`）；
+     - 重写为纯原生：`start.py`（零浏览器打开、零 Node/Next）、`install.py` / `install.sh`、`run_all_tests.sh`、`scripts/build_desktop.{sh,bat}`、`scripts/generate_icon.py`、`scripts/check_desktop_env.ps1`、`scripts/fossa_license_inventory.py`（指向 `native/studio/Cargo.lock`）、`.github/dependabot.yml`、`.github/workflows/{ci,tauri-build}.yml`；
+     - 发布策略与永久合规门禁：`scripts/build_desktop_bundle.py` 与 `scripts/release_policy.py` 纳入 `scripts/studio_video_retarget.py` 并在 `audit_release` 中 fail-closed 拦截根与 `app/` 下的 `.html`/`.htm`/`web`/`webui`/`_next`/`tauri` 产物（同步更新单测 `scripts/test_release_policy.py`、`scripts/test_build_desktop_bundle_prune.py`、`core/segment_engine/test_segment_custom.py`）；`NOTICE` 移除已删除的 npm/Next/React/Pixi/MediaPipe-WASM 条目并完整登记 Rust（`eframe`/`egui`/`image`/`psd`/`ort`/`ureq`/`serde`/`rfd`/`tray-icon`/`windows-sys`）与 Go（`gin`/`gzip`/标准库）署名；`scripts/check_native_redlines.py` 扩展至 11 个 P0 模块 0 生产 `.unwrap()` 并永久强制校验零本地 Web/Tauri 路径与零 Go `text/html`。
+- **实测命令、退出码与真实产物验收（Linux x86_64，Go 1.26，Rust 1.100，Python 3.12 `.venv-verify`）**：
+  - `python3 scripts/check_native_redlines.py && bash scripts/check-license-bundle.sh .` → 退出码 **`0`**（扫描 `40` 个 Rust 源文件与 `60` 个 Go 源文件，0 禁令二进制/模式/非回环 URL，0 本地 Web/Tauri 残留，`5/5` 显式授权门禁通过，`11` 个受保护原生模块 `0` 处生产 `.unwrap()`，**FF-15 `LICENSE`/`NOTICE` 逐字节一致**）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`77 passed; 0 failed`**，`0` compiler warning）；`cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（`36.80s`，`0` warning）。
+  - `cd api && go vet ./... && go test ./...` → 退出码 **`0`**（`live2d-api` / `config` / `handlers` / `services` 全绿，含真实无头子进程 `TestDesktopManagedProcess`）；`go build -trimpath -tags nomsgpack -o <scratch>/live2d-api-headless .` → 退出码 **`0`**（二进制体积由 `52.3 MB` 降至 **`24.8 MB`**，零内嵌 Web 资源）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py scripts/test_build_desktop_bundle_prune.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`294 passed`** in `47.73s`）。
+  - **离线视频重定向 + 真实编译产物 `live2d-api-headless` 无头端到端验收**（`.venv-verify/bin/python <scratch>/e2e_headless_pure_native.py`，退出码 **`0`**）：
+    - `scripts/studio_video_retarget.py` 处理真实合成 `.mp4`（`18,209 B`）→ 回读 `12,265 B` 合法 `.motion3.json`（`Version=3`，`9` 条参数曲线含 `ParamAngleX/Y/Z`、`ParamMouthOpenY`、`ParamEyeLOpen/ROpen`、`ParamBodyAngleX`、`ParamBreath`、`ParamHairFront`，`Duration=1.9333s`）；
+    - `live2d-api-headless -desktop-managed` 经 stdin 64 位十六进制令牌启动成功，`/__desktop/health` 返回 `200`，`/` 返回 `200 application/json` 与严格 `CSP: default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`，`/studio` `/voice` `/index.html` `/_next/static/app.js` `/characters` 全部返回 **`404 application/json`（0 `text/html`）**，`/api/voice/list` 返回 **`50` 个内置音色**，`/api/settings` `/api/diagnostics` `/api/generations` `/api/characters` `/api/capabilities` 均返回 `200 JSON`，关闭 stdin 后退出码 `0` 且日志零令牌泄露。
+  - **纯原生 `1280×720` Xvfb 实机截图回读**（`.venv-verify/bin/python <scratch>/capture_pure_native_ui.py`，退出码 **`0`**，逐张通过 `view_file` 人工视觉复核）：
+    - `pure_native_1_rig.png`（模式 2 绑定：原始 `Connection refused` 报错已消除，2.5D 实时角色 `3766V/5778T/Inv 0 · 0.5ms`）；
+    - `pure_native_2_motion_retarget.png`（模式 3 动画：新增离线视频动作重定向卡片）；
+    - `pure_native_3_pet_voices_720p.png`（模式 5 桌宠语音：720p 首屏完整展示主合成按钮、`打包独立桌宠包 (pet.json)` 与双标签切换）；
+    - `pure_native_4_pet_chat_tab.png`（模式 5 AI 伴侣对话：SSE 流式对话、情绪切换、人设与本地记忆面板）；
+    - `pure_native_5_settings_7tabs.png` & `pure_native_6_settings_compliance.png`（7 标签统一设置弹窗：加密密钥保险库 + 纯原生零本地 Web FAQ 与快捷键）；
+    - `pure_native_7_library_hub.png`（作品/角色/远程项目/回收站 4 标签管理中心弹窗）。
+  - `git diff --check` → 退出码 **`0`**。
+- **证据等级与诚实边界**：
+  - **A**（纯原生桌面端功能迁移、无头 Go 计算引擎、零本地 Web/Tauri 静态与运行时门禁、离线视频重定向、FF-15 许可/NOTICE 完整性、`1280×720` 纯原生实机 UI 视觉回读）：全部自动化测试与真实产物回读通过。
+  - **B**（Windows 宿主机 `Inno Setup 6` 安装包打包、Windows `EnumWindows`/`DwmGetWindowAttribute` 顶沿吸附与 `WS_EX_TRANSPARENT` 鼠标穿透实机交互）：本环境为 Linux 无头容器，需在 Windows 宿主机或 GitHub Actions `windows-latest` 流水线实测最终确认。
+
+## 2026-12-28 · `main` 主形态统一对齐（Rust 原生主壳 + Go API + Next.js Web 语音台 + 桌面打包与能力白名单，分支 `main`）
+
+- **用户决策与分支收口**：
+  - 用户明确确认：**以 `main` 分支统一形态为主**——保留 `origin/main` 的默认桌面壳架构（`native/studio` `pygmalion-studio.exe` + Inno Setup 6 安装包 + `live2d-api.exe` 内嵌 `web/out`），并将全部 v4–v8 能力（本地离线 Kokoro v1.1 TTS、50 种内置分类音色、OpenVoice V2 零样本声音克隆/融合、30fps AEIOU 口型、52 槽位分层桥接脚本）同步贯穿至 Go API、Next.js Web UI 与桌面打包/发布策略清单。
+  - 已将本地 `main` 干净快进至 `origin/main`（`271673b`）并快进合并 `feat/a-grade-core-breakthrough`（`b5ff876`，领先 `origin/main` 3 个本地提交，**未推送**）；当前主形态统一改动留作 `main` 工作区未提交变更，等待用户审阅后再决定提交/推送。
+- **核心改动清单（`main` 未提交）**：
+  1. **Go 后端语音合成/克隆/融合服务与路由**：
+     - 新增 `api/services/voice_service.go`（`VoiceService`：调用 `scripts/studio_voice.py` 子进程并复用 `configurePythonProcess`/`killPythonProcess`，严格校验音色 ID/文件名/符号链接，缺省授权时 fail-closed 返回 `ErrVoiceConsentMissing`，与 Rust 原生壳共享 `workspace/voices` 声纹目录）。
+     - 新增 `api/handlers/voice.go` 与 `api/handlers/voice_test.go`（注册 `GET /api/voice/status`、`GET /api/voice/list`、`POST /api/voice/synthesize`、`POST /api/voice/clone` [25 MB 限制 + `RIFF..WAVE` 魔数校验 + 即时清理临时 WAV]、`POST /api/voice/blend`、`DELETE /api/voice/profiles/:id`、`GET /api/voice/audio/:file`），并挂载至 `api/main.go` 与 `api/handlers/handlers.go`。
+  2. **Next.js Web 语音合成与克隆工作台**：
+     - 更新 `web/lib/api-client.ts`（新增 7 个强类型语音 API 方法与类型定义）与 `web/pages/voice.tsx`（升级为完整 50 音色 7 分类筛选 + 实时搜索 + 语速/音色迁移强度调节 + 合成试听/下载 + 零样本克隆授权门禁表单 + 双声线融合 + 30fps AEIOU 口型与本地麦克风/音频分析）。
+  3. **桌面打包、能力组、发布策略、Rust 兼容目录与许可署名对齐**：
+     - `requirements.desktop.txt`：新增 `sherpa-onnx>=2.0.0`（Apache-2.0，经 `importlib.metadata` 实测仅依赖 `sherpa-onnx-core`，不引入 `onnxruntime`，与 Windows `onnxruntime-directml` 零冲突）。
+     - `core/capabilities.py`、`api/services/capability_manager.go`、`api/services/capability_install_steps_test.go`：保留原 `tts`（`edge-tts`）兼容，新增 `tts_local`（`sherpa-onnx>=2.0.0`，单步安装不触发 DirectML 冲突）。
+     - `scripts/build_desktop_bundle.py` 与 `scripts/release_policy.py`：在 `APP_FILES` 中统一纳入 `scripts/studio_voice.py`、`scripts/studio_segment_52.py`、`scripts/download_models.py`、`scripts/windows/hashes.json`，修复 `copy_app_tree` 为嵌套脚本路径自动创建父目录，在 `audit_release` 中精确白名单放行且 fail-closed 拦截未授权 `app/scripts/*` 文件，并在 `SMOKE_OPTIONAL` 中登记 `sherpa_onnx`；新增 `scripts/test_build_desktop_bundle_prune.py` 与 `scripts/test_release_policy.py` 回归测试。
+     - `NOTICE`：登记随包组件 `sherpa-onnx`（Apache-2.0）及按需下载权重 `kokoro-multi-lang-v1_1`（Apache-2.0）与 `OpenVoice V2 ONNX`（MIT）。
+     - `native/studio/src/compatibility.rs`：将 6 项新增 `/voice/*` 路由（含 `POST /voice/clone` 字段名 `file`）同步登记至原生兼容操作台。
+     - `.github/workflows/ci.yml` 与 `.github/workflows/tauri-build.yml`：CI `python-checks` 补齐 `llm_bridge/tts/test_voice_clone_and_tts.py` 与 `scripts/test_release_policy.py`；桌面构建路径过滤补齐 `scripts/studio_*.py`、`scripts/download_models.py`、`scripts/release_policy.py`、`scripts/windows/hashes.json`。
+- **实测命令、退出码与跨栈真实产物验收（Linux x86_64，Go 1.26，Node 22 / Next.js 16.5.2，Rust 1.100，Python 3.12 `.venv-verify`）**：
+  - `cd web && npm test && npx tsc --noEmit && NEXT_STATIC_EXPORT=1 npm run build && cd .. && bash scripts/check-license-bundle.sh web/public web/out` → 退出码 **`0`**（4/4 Web 测试通过，TypeScript `0` 错，21/21 静态页面含 `/voice` 导出成功，**FF-15 `LICENSE`/`NOTICE` 逐字节校验通过**）。
+  - `cd api && go vet ./... && go test ./... && go build -trimpath -tags nomsgpack -o <scratch>/live2d-api-test .` → 退出码 **`0`**（`live2d-api` / `config` / `handlers` / `services` 全绿，二进制编译成功）。
+  - `python3 scripts/check_native_redlines.py && cargo test --locked --manifest-path native/studio/Cargo.toml --quiet` → 退出码 **`0`**（36 Rust 文件，5/5 门禁，0 生产 `.unwrap()`；**`69 passed; 0 failed`**）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`301 passed, 4 subtests passed`** in 57.82s）。
+  - **真实编译产物 `live2d-api-test` 实时 HTTP 端到端语音闭环验收**（`.venv-verify/bin/python -B <scratch>/e2e_voice_api.py`，退出码 **`0`**，真实绑定 `127.0.0.1:18879` 并在结束后清理进程）：
+    - `GET /api/voice/status` → HTTP `200`，`builtin_count=50`，`tts_available=true`，`clone_available=true`；
+    - `GET /api/voice/list` & `?category=loli` → HTTP `200`，`50` 内置音色 / `7` 分组 / `8` 萝莉音色；
+    - `GET /api/capabilities` → HTTP `200`，`tts_local`（`sherpa_onnx=true`, `installed=true`）正常回报；
+    - `POST /api/voice/synthesize`（`loli_soft`）+ `GET /api/voice/audio/...` → HTTP `200`，回读 PCM-16 WAV `297,536 B` / `6.198 s`，中位基频 **`363.64 Hz`**，削波 **`0`**，`186` 帧 30fps 口型；
+    - `POST /api/voice/clone`（未授权）→ HTTP **`403`**（fail-closed 拦阻）；
+    - `POST /api/voice/clone`（已授权 + 跨性别 `zh_female_gentle`→男声参考样本）+ `POST /api/voice/synthesize`（`clone:e2e_cloned_male`）→ HTTP `200`，声纹余弦相似度 **`0.4976 → 0.8426`**（**`+0.3450`**），中位基频 **`141.35 Hz`**，削波 **`0`**，`194` 帧 30fps 口型；
+    - `POST /api/voice/blend`（50/50 融合）→ HTTP `200`；`DELETE /api/voice/profiles/:id` → HTTP `200`（`3/3 deleted`）。
+  - `git diff --check` → 退出码 **`0`**。
+- **证据等级与诚实边界**：
+  - **A**（跨栈 Go API / Next.js Web 语音台 / Rust 原生壳兼容目录 / 桌面打包脚本与发布策略单测 / 实时 HTTP WAV 合成与 OpenVoice V2 克隆融合闭环）：全部自动化测试与真实 HTTP 回读通过。
+  - **B**（Windows Inno Setup 6 安装包真实构建与宿主机安装验收）：本环境为 Linux 无头容器，无法直接运行 `ISCC.exe` / Windows 嵌入式 Python `win_amd64` 轮子装配；已通过隔离单测、发布策略校验与 `tauri-build.yml` 路径同步，待在 Windows CI（`windows-latest`）或本机 Windows 宿主机实测确认。
+
 ## 2026-12-28 · v8 内置 50 种常见离线神经音色库（萝莉/少女/御姐/正太/大叔/播音/英文）与工作台分类检索升级（分支 `feat/a-grade-core-breakthrough`）
 
 - 触发需求：用户要求先内置 50 种常见音色（“目前需要先内置50种常见的音色出来，比如说萝莉音等”）。严格遵循真实声学实测原则，**先对本地 `kokoro-multi-lang-v1_1` 全部 103 个真实神经音色（`sid 0..102`）逐一跑出基频 F0（`99.8–313.7 Hz`）与频谱质心（`766–2607 Hz`）建档**（`scratch/kokoro_103_profile.json`），再精准编排 50 种常见音色，保证 **46/46 个中文音色全部采用互不重复的真实独立神经 `speaker_id`**，并保留全部 10 个旧音色 ID 兼容。本轮改动与 v6/v7 一并保持**未提交、未推送**。

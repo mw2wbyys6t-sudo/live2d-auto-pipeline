@@ -131,8 +131,13 @@ impl Panel {
         }
         let mut open = self.tasks_open;
         let mut recovered = false;
+        if open {
+            crate::theme::draw_modal_scrim(ctx);
+        }
         egui::Window::new("生图任务中心")
             .open(&mut open)
+            .collapsible(false)
+            .frame(crate::theme::modal_window_frame())
             .default_width(500.0)
             .vscroll(true)
             .show(ctx, |ui| {
@@ -218,7 +223,7 @@ impl Panel {
         ui.label(
             egui::RichText::new("正向提示词")
                 .size(11.5)
-                .color(crate::theme::TEXT_MUTED),
+                .color(crate::theme::text_muted()),
         );
         ui.add(
             egui::TextEdit::multiline(&mut self.request.prompt)
@@ -230,7 +235,7 @@ impl Panel {
         ui.label(
             egui::RichText::new("负向提示词（可选）")
                 .size(11.5)
-                .color(crate::theme::TEXT_MUTED),
+                .color(crate::theme::text_muted()),
         );
         ui.add(
             egui::TextEdit::multiline(&mut self.request.negative_prompt)
@@ -243,13 +248,13 @@ impl Panel {
             ui.label(
                 egui::RichText::new("画幅预设")
                     .size(11.5)
-                    .color(crate::theme::TEXT_MUTED),
+                    .color(crate::theme::text_muted()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.monospace(
                     egui::RichText::new(format!("{}×{}", self.request.width, self.request.height))
                         .size(11.0)
-                        .color(crate::theme::TEXT_SECONDARY),
+                        .color(crate::theme::text_secondary()),
                 );
             });
         });
@@ -264,20 +269,20 @@ impl Panel {
                     egui::RichText::new(label).size(11.5).color(if selected {
                         egui::Color32::WHITE
                     } else {
-                        crate::theme::TEXT_SECONDARY
+                        crate::theme::text_secondary()
                     }),
                 )
                 .fill(if selected {
-                    crate::theme::ACCENT_LAVENDER_BG
+                    crate::theme::accent_lavender_bg()
                 } else {
-                    crate::theme::BG_ELEVATED
+                    crate::theme::bg_elevated()
                 })
                 .stroke(egui::Stroke::new(
                     1.0_f32,
                     if selected {
-                        crate::theme::ACCENT_LAVENDER
+                        crate::theme::accent_lavender()
                     } else {
-                        crate::theme::BORDER_SUBTLE
+                        crate::theme::border_subtle()
                     },
                 ))
                 .corner_radius(egui::CornerRadius::same(6))
@@ -303,7 +308,7 @@ impl Panel {
                 ui.label(
                     egui::RichText::new(text)
                         .size(11.5)
-                        .color(crate::theme::TEXT_MUTED),
+                        .color(crate::theme::text_muted()),
                 );
                 ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
             }
@@ -374,17 +379,17 @@ impl Panel {
         if self.pending.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(egui::RichText::new("正在生成…").size(11.5).color(crate::theme::TEXT_SECONDARY));
+                ui.label(egui::RichText::new("正在生成…").size(11.5).color(crate::theme::text_secondary()));
             });
         }
         if let Some(task) = self.tasks.iter().find(|task| task.id == self.active_id) {
             ui.add(
                 egui::ProgressBar::new(f32::from(task.progress.min(100)) / 100.0).show_percentage(),
             );
-            ui.label(egui::RichText::new(&task.message).size(11.5).color(crate::theme::TEXT_SECONDARY));
+            ui.label(egui::RichText::new(&task.message).size(11.5).color(crate::theme::text_secondary()));
         }
         if !self.status.is_empty() {
-            ui.label(egui::RichText::new(&self.status).size(11.5).color(crate::theme::TEXT_MUTED));
+            ui.label(egui::RichText::new(&self.status).size(11.5).color(crate::theme::text_muted()));
         }
         if self.product.is_some()
             && ui

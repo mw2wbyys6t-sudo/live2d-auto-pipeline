@@ -42,6 +42,7 @@ type Handler struct {
 	projectSvc      *services.ProjectService
 	production      *services.ProductionQueue
 	cubismPreview   *services.CubismPreviewManager
+	voiceSvc        *services.VoiceService
 	// generateCharacter 是生成器调用的最小注入点；生产环境固定走
 	// imageGenerator.GenerateWithCharacter，测试可用确定性结果覆盖失败分支。
 	generateCharacter func(models.GenerateRequest) (*models.GenerateImageResponse, error)
@@ -69,6 +70,7 @@ func NewHandler(cfg *config.Config, imageGenerator *services.ImageGenerator, cac
 		wsHub:          services.NewWSHubWithOrigins(cfg.Server.AllowedOrigins, cfg.Server.Port),
 		modelDL:        services.NewModelDownloader(cfg.Python.HfCache, cfg.Python.ModelsDir),
 		capMgr:         services.NewCapabilityManager(cfg),
+		voiceSvc:       services.NewVoiceService(cfg),
 		startTime:      time.Now(),
 	}
 	projectSvc, projectErr := services.NewProjectService(cfg)

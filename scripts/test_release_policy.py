@@ -78,3 +78,32 @@ def test_own_source_is_scanned_for_workstation_paths_and_credentials(tmp_path, t
     write(tmp_path, "app/core/settings.py", text)
     with pytest.raises(ValueError):
         audit_release(tmp_path, model_hashes={})
+
+
+def test_allowlisted_scripts_pass_and_unapproved_scripts_fail(tmp_path):
+    write(tmp_path, "app/scripts/studio_voice.py", b"# voice bridge\n")
+    write(tmp_path, "app/scripts/studio_segment_52.py", b"# segment bridge\n")
+    write(tmp_path, "app/scripts/studio_video_retarget.py", b"# video retarget\n")
+    write(tmp_path, "app/scripts/download_models.py", b"# model downloader\n")
+    write(tmp_path, "app/scripts/windows/hashes.json", b"{}\n")
+    report = audit_release(tmp_path, model_hashes={})
+    assert report["status"] == "passed"
+    assert report["file_count"] == 5
+
+    write(tmp_path, "app/scripts/private_experiment.py", b"# unapproved\n")
+    with pytest.raises(ValueError, match="unapproved application resource"):
+        audit_release(tmp_path, model_hashes={})
+
+
+@pytest.mark.parametrize("bad_rel", [
+    "studio.html",
+    "index.html",
+    "_next/static/app.js",
+    "webui/dist/index.html",
+    "tauri.conf.json",
+    "app/core/preview.html",
+])
+def test_web_and_tauri_artifacts_fail_closed(tmp_path, bad_rel):
+    write(tmp_path, bad_rel, b"<html></html>")
+    with pytest.raises(ValueError, match="forbidden local web/tauri resource"):
+        audit_release(tmp_path, model_hashes={})

@@ -281,12 +281,9 @@ func DefaultConfig() *Config {
 			WriteTimeout:      900 * time.Second,
 			ReadHeaderTimeout: 5 * time.Second,
 			IdleTimeout:       120 * time.Second,
-			// CORS 白名单：登记**非回环**来源（自定义域名、反向代理后的前端）。
-			// 本机回环来源（localhost / 127.0.0.1 / [::1]）由 originAllowed 按
-			// 「任意端口」放行 —— 开发时前端常因 3000 被占用换到 3001/3200，
-			// 而 Chrome 对同源 POST 也会带 Origin，只登记固定端口会直接 403。
-			// 绝不可默认 "*"：它会与 Allow-Credentials:true 形成任意站点携带凭据的漏洞。
-			AllowedOrigins: []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+			// CORS 白名单：纯原生桌面端不启用本地 Web 前端，默认仅登记本机回环 API 自身来源；
+			// 如在自定义网关/远程场景显式配置，绝不可默认 "*"。
+			AllowedOrigins: []string{"http://127.0.0.1:8080", "http://localhost:8080"},
 		},
 		SDWebUI: SDWebUIConfig{
 			BaseURL: "http://127.0.0.1:7860",

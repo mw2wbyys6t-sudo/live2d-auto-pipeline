@@ -88,13 +88,19 @@ const GROUPS: &[(&str, &[Operation])] = &[
         ],
     ),
     (
-        "面捕与对话",
+        "面捕与语音",
         &[
             op!("开始面捕", "POST", "/tracking/start"),
             op!("停止面捕", "POST", "/tracking/stop"),
             op!("面捕状态", "GET", "/tracking/status"),
             op!("角色对话", "POST", "/chat"),
             op!("请求流式回复", "POST", "/chat/stream"),
+            op!("语音引擎状态", "GET", "/voice/status"),
+            op!("内置50音色与克隆库", "GET", "/voice/list"),
+            op!("合成语音与口型", "POST", "/voice/synthesize"),
+            op!("零样本克隆音色", "POST", "/voice/clone", "file"),
+            op!("融合音色", "POST", "/voice/blend"),
+            op!("删除克隆音色", "DELETE", "/voice/profiles/:id"),
         ],
     ),
     (
@@ -218,16 +224,18 @@ impl Workbench {
         egui::Window::new(op.label)
             .id(egui::Id::new("legacy-operation"))
             .open(&mut open)
+            .collapsible(false)
+            .frame(crate::theme::modal_window_frame())
             .default_width(560.0)
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (fg, bg) = match op.method {
-                        "GET" => (crate::theme::STATUS_OK, egui::Color32::from_rgb(24, 52, 46)),
-                        "DELETE" => (crate::theme::STATUS_ERR, crate::theme::STATUS_ERR_BG),
+                        "GET" => (crate::theme::status_ok(), crate::theme::status_ok_bg()),
+                        "DELETE" => (crate::theme::status_err(), crate::theme::status_err_bg()),
                         _ => (
-                            crate::theme::ACCENT_LAVENDER,
-                            crate::theme::ACCENT_LAVENDER_BG,
+                            crate::theme::accent_lavender(),
+                            crate::theme::accent_lavender_bg(),
                         ),
                     };
                     crate::theme::badge(ui, op.method, fg, bg);
@@ -237,7 +245,7 @@ impl Workbench {
                         ui.label(
                             egui::RichText::new("端口")
                                 .size(11.5)
-                                .color(crate::theme::TEXT_MUTED),
+                                .color(crate::theme::text_muted()),
                         );
                     });
                 });
@@ -246,7 +254,7 @@ impl Workbench {
                     ui.label(
                         egui::RichText::new(reason)
                             .size(11.5)
-                            .color(crate::theme::STATUS_WARN),
+                            .color(crate::theme::status_warn()),
                     );
                     ui.add_space(4.0);
                 }
@@ -254,21 +262,21 @@ impl Workbench {
                     ui.label(
                         egui::RichText::new("资源 ID")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(egui::TextEdit::singleline(&mut self.id).desired_width(f32::INFINITY));
                 }
                 ui.label(
                     egui::RichText::new("查询参数（例如 project_id=123）")
                         .size(11.5)
-                        .color(crate::theme::TEXT_MUTED),
+                        .color(crate::theme::text_muted()),
                 );
                 ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(f32::INFINITY));
                 if !matches!(op.method, "GET" | "DELETE") {
                     ui.label(
                         egui::RichText::new("请求参数（JSON）")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(
                         egui::TextEdit::multiline(&mut self.payload)
@@ -281,7 +289,7 @@ impl Workbench {
                     ui.label(
                         egui::RichText::new("要上传的文件路径（每行一个）")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(
                         egui::TextEdit::multiline(&mut self.files)
@@ -294,7 +302,7 @@ impl Workbench {
                     ui.label(
                         egui::RichText::new("ZIP 下载保存路径")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.download_path)

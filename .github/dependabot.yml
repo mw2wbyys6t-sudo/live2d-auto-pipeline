@@ -1,5 +1,4 @@
-# Dependabot 负责让「pin 到 SHA 的 action」与各生态依赖保持更新。
-# Action 升级 PR 会同时更新 SHA 与行尾版本注释；每周一批，避免日常噪音。
+# Dependabot 负责让「pin 到 SHA 的 action」与原生生态依赖保持更新。
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -7,17 +6,16 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-  - package-ecosystem: "npm"
-    directory: "/web"
+  - package-ecosystem: "cargo"
+    directory: "/native/studio"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-    # pixi.js v8 是大版本重写（移除 PlaneGeometry、重构 Geometry Buffer/Texture API），
-    # web/lib/live2d-player.ts 变形网格渲染器需要专门迁移；忽略 major 升级，
-    # 避免 dependabot 反复提出无法直接合并的破坏性 PR。
-    ignore:
-      - dependency-name: "pixi.js"
-        update-types: ["version-update:semver-major"]
+  - package-ecosystem: "gomod"
+    directory: "/api"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
   - package-ecosystem: "pip"
     directory: "/"
     schedule:

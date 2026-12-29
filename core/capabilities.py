@@ -42,6 +42,12 @@ GROUPS: Dict[str, Dict[str, object]] = {
         "pip": ["edge-tts"],
         "optional": True,
     },
+    "tts_local": {
+        "label": "本地离线神经网络 TTS（sherpa-onnx / Kokoro v1.1，Apache-2.0，不冲突 DirectML）",
+        "probe": ["sherpa_onnx"],
+        "pip": ["sherpa-onnx>=2.0.0"],
+        "optional": True,
+    },
     "diffusion": {
         "label": "本机 SD 1.5 生成式局部补画运行时",
         "probe": ["torch", "torchvision", "diffusers", "transformers", "accelerate", "safetensors"],

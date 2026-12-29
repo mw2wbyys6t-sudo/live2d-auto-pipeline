@@ -73,8 +73,9 @@ jobs:
             core/custom_model/test_custom_model_contract.py \
             core/segment_engine/test_segment_custom.py \
             core/segment_engine/test_api_segment_gate.py \
-            scripts/test_build_desktop_bundle_prune.py \
-            scripts/test_check_desktop_web.py
+            llm_bridge/tts/test_voice_clone_and_tts.py \
+            scripts/test_release_policy.py \
+            scripts/test_build_desktop_bundle_prune.py
 
       # FOSSA 许可证 ID 的载体复核门禁（见 docs/license-policy.md §3.2.2）。
       # 这 4 条 ID 在依赖里**找不到许可证全文载体**，是扫描器误判 —— 后台按
@@ -167,59 +168,6 @@ jobs:
           # 打开「用真机解释器验证健康检查」用例；未设置时该用例自动跳过，不制造假失败。
           LIVE2D_TEST_PYTHON: python3
 
-  # ===== Frontend Build =====
-  frontend-build:
-    name: Next.js Build
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "20"
-
-      - name: Cache npm
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.npm
-          key: npm-${{ hashFiles('web/package-lock.json') }}
-
-      - name: Install dependencies
-        working-directory: web
-        run: npm ci
-
-      # FOSSA 的两条 CVE-2026-112366（picomatch ReDoS）全部来自 tailwindcss
-      # 的构建期依赖链，上游暂无修复版本。门禁不阻断 dev-only 命中，但要求
-      # 生产依赖树里绝不能出现该包，且生产 audit 不得有 high/critical ——
-      # 否则一旦它被某个运行时依赖拉进来，这里会直接失败。
-      - name: 生产依赖漏洞门禁（dev-only 命中只告警）
-        working-directory: web
-        run: npm run security:audit
-
-      - name: Run Web tests
-        working-directory: web
-        run: npm test
-
-      - name: TypeScript check
-        working-directory: web
-        run: npx tsc --noEmit
-
-      - name: Build
-        working-directory: web
-        run: npm run build
-
-      # FF-15：Web 构建包必须内含与仓库根逐字节一致的许可全文。
-      # prebuild 把根目录 LICENSE 复制进 web/public/；桌面静态导出（NEXT_STATIC_EXPORT=1）
-      # 会把它带进 web/out/ → api/webui/dist/ → 内嵌进 Go 二进制。
-      # 这里校验复制源本身正确且逐字节一致 —— 许可缺席/漂移都是合规问题，
-      # 不能只靠约定。真实产物（web/out、desktop/bundle）的检查在发布 job 里做。
-      - name: FF-15 license bundle check (Web build)
-        run: |
-          ls -l web/public/LICENSE
-          scripts/check-license-bundle.sh web/public
-
   # ===== Native Rust Studio Checks =====
   native-studio-checks:
     name: Native Studio (Rust) Checks & Tests
@@ -228,7 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Red-line & Consent Gate Static Check
+      - name: Red-line & Zero-Local-Web Compliance Gate
         run: python3 scripts/check_native_redlines.py
 
       - name: Install Linux GUI build dependencies
@@ -286,24 +234,14 @@ jobs:
           name: desktop-pet-package
           path: ./dist/pet/
 
-  # ===== Windows NSIS installer (tag 发布产物) =====
-  # v0.10.6 的发布回归根因：release job 只上传 `dist/*`，而整个 workflow 从不
-  # 生成 dist/*，导致「有 tag、有 Release、资产为空」。此 job 在 tag 推送时于
-  # windows-latest 构建 NSIS 安装包（Go 后端 + 内嵌 Web UI + Rust 面捕），
-  # 作为 release 资产上传。步骤与 tauri-build.yml 对齐：后者负责 main 分支的
-  # 持续构建，本 job 只负责 tag 发布产物。
+  # ===== Windows Pure-Native Installer (tag 发布产物) =====
   windows-installer:
-    name: Build Windows NSIS Installer
+    name: Build Windows Pure-Native Installer
     runs-on: windows-latest
     if: startsWith(github.ref, 'refs/tags/v')
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '20'
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -314,27 +252,15 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
-      - name: Install frontend dependencies
-        working-directory: web
-        run: npm ci
+      - name: Set up Python (for redline gate & bundled desktop runtime)
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
 
-      - name: Build frontend static export
-        working-directory: web
-        run: npm run build
-        env:
-          NEXT_STATIC_EXPORT: '1'
+      - name: Pure-Native Zero-Web Compliance Gate
+        run: python scripts/check_native_redlines.py
 
-      - name: Version asset URLs
-        run: node scripts/version-assets.mjs web/out
-
-      - name: Copy static output to embed dir
-        run: |
-          if (Test-Path api/webui/dist) { Remove-Item -Recurse -Force api/webui/dist }
-          New-Item -ItemType Directory -Force -Path api/webui/dist | Out-Null
-          Copy-Item -Recurse -Force web/out/* api/webui/dist/
-        shell: pwsh
-
-      - name: Build Go binary (with embedded frontend)
+      - name: Build Headless Go Local Compute Engine
         working-directory: api
         run: go build -trimpath -tags nomsgpack -ldflags "-s -w -H windowsgui" -o live2d-api.exe .
 
@@ -342,12 +268,9 @@ jobs:
         working-directory: native/face_tracker
         run: cargo build --release
 
-      # 统一默认桌面壳：Rust egui 原生工作台（旧 Tauri/Web 壳保留为兼容回退）。
-      - name: Build native studio workbench (Rust/egui)
+      - name: Build Pure-Native Studio Workbench (Rust/egui)
         run: cargo build --release --locked --manifest-path native/studio/Cargo.toml
 
-      # 签名原生二进制（默认 Mode=off 跳过）。必须在装配 bundle 之前签，
-      # 这样发布出去安装包内嵌的 exe 也带签名。
       - name: Sign native binaries (no-op unless configured)
         shell: pwsh
         env:
@@ -368,11 +291,6 @@ jobs:
           ./scripts/windows/sign_artifacts.ps1 @params
           exit $LASTEXITCODE
 
-      - name: Set up Python (for the bundled desktop runtime)
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
       - name: Cache bundled runtime downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -380,12 +298,8 @@ jobs:
           key: desktop-bundle-${{ hashFiles('requirements.desktop.txt') }}
           restore-keys: desktop-bundle-
 
-      # 装配安装包自带运行时（嵌入式 Python + 全量依赖 + 源码树 + exe/dll/模型）。
-      # 产物 desktop/bundle/ 由 tauri.conf.json 的 resources map 打进 $RESOURCE。
       - name: Assemble desktop runtime bundle
         run: |
-          # torch / mediapipe 包内路径很深，直接在仓库路径下装配会撞 Windows 260 字符限制。
-          # 先装配到短路径（%RUNNER_TEMP%\l2d），完成后再整目录移回 desktop\bundle。
           python scripts/build_desktop_bundle.py --dest "$env:RUNNER_TEMP\l2d" --go-exe api/live2d-api.exe --face-tracker-exe native/face_tracker/target/release/face_tracker.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path desktop/bundle) { Remove-Item -Recurse -Force desktop/bundle }
@@ -395,7 +309,10 @@ jobs:
           PYTHONUTF8: '1'
           PYTHONIOENCODING: 'utf-8'
 
-      # 默认安装包改由 Inno Setup 打包统一原生工作台；旧 Tauri 壳源码保留在 desktop/。
+      - name: FF-15 license bundle check (release gate)
+        run: bash scripts/check-license-bundle.sh desktop/bundle
+        shell: bash
+
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
@@ -408,7 +325,6 @@ jobs:
           & $iscc "/DStudioBundle=$bundle" "/DStudioShell=$shell" "desktop/studio-preview.iss"
           exit $LASTEXITCODE
 
-      # 签名最终原生安装包与工作台壳（发布资产就是这里的 dist/installer exe）。
       - name: Sign installer and app shell (no-op unless configured)
         shell: pwsh
         env:
@@ -441,7 +357,7 @@ jobs:
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [python-checks, go-build, frontend-build, windows-installer]
+    needs: [python-checks, go-build, native-studio-checks, windows-installer]
     if: startsWith(github.ref, 'refs/tags/v')
     # 唯一需要写权限的 job：发布 GitHub Release
     permissions:

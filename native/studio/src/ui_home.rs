@@ -4,56 +4,77 @@ use crate::{PathAction, Stage, Studio, desktop_probe::EnvProbe, theme};
 
 pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
     let mascot = studio.mascot.clone();
-    let frame = egui::Frame::new().fill(theme::BG_CANVAS);
+    let frame = egui::Frame::new().fill(theme::bg_canvas());
 
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
         let canvas = ui.max_rect();
 
-        // Seamless right-anchored mascot backdrop matched to BG_CANVAS ([19, 18, 40]).
+        // Right-anchored mascot: seamless full-bleed blend in Dark Mode, crisp rounded showcase card in Light Mode.
         if let Some(mascot) = &mascot {
             let size = mascot.size_vec2();
-            let scale = (canvas.height() / size.y).min(canvas.width() / size.x);
-            let draw_size = size * scale;
-            let right_x = canvas.right() - draw_size.x * 0.96;
-            let top_y = canvas.center().y - draw_size.y * 0.5;
-            let artwork = egui::Rect::from_min_size(egui::pos2(right_x, top_y), draw_size);
-            ui.painter().image(
-                mascot.id(),
-                artwork,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            // Soft left-side scrim so hero copy stays ultra-legible even on narrow windows.
-            let scrim_w = (canvas.width() * 0.52).clamp(380.0, 560.0);
-            let scrim_rect = egui::Rect::from_min_size(
-                canvas.min,
-                egui::vec2(scrim_w, canvas.height()),
-            );
-            let steps = 16;
-            for i in 0..steps {
-                let t0 = i as f32 / steps as f32;
-                let t1 = (i + 1) as f32 / steps as f32;
-                let alpha = if t0 < 0.72 {
-                    238
-                } else {
-                    let u = (t0 - 0.72) / 0.28;
-                    ((1.0 - u) * 238.0).clamp(0.0, 238.0) as u8
-                };
-                let strip = egui::Rect::from_min_max(
-                    egui::pos2(scrim_rect.left() + scrim_rect.width() * t0, scrim_rect.top()),
-                    egui::pos2(scrim_rect.left() + scrim_rect.width() * t1, scrim_rect.bottom()),
+            if theme::is_dark() {
+                let scale = (canvas.height() / size.y).min(canvas.width() / size.x);
+                let draw_size = size * scale;
+                let right_x = canvas.right() - draw_size.x * 0.96;
+                let top_y = canvas.center().y - draw_size.y * 0.5;
+                let artwork = egui::Rect::from_min_size(egui::pos2(right_x, top_y), draw_size);
+                ui.painter().image(
+                    mascot.id(),
+                    artwork,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
                 );
-                ui.painter().rect_filled(
-                    strip,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(19, 18, 40, alpha),
+                let scrim_w = (canvas.width() * 0.52).clamp(380.0, 560.0);
+                let scrim_rect = egui::Rect::from_min_size(
+                    canvas.min,
+                    egui::vec2(scrim_w, canvas.height()),
+                );
+                let steps = 16;
+                for i in 0..steps {
+                    let t0 = i as f32 / steps as f32;
+                    let t1 = (i + 1) as f32 / steps as f32;
+                    let alpha = if t0 < 0.72 {
+                        238
+                    } else {
+                        let u = (t0 - 0.72) / 0.28;
+                        ((1.0 - u) * 238.0).clamp(0.0, 238.0) as u8
+                    };
+                    let strip = egui::Rect::from_min_max(
+                        egui::pos2(scrim_rect.left() + scrim_rect.width() * t0, scrim_rect.top()),
+                        egui::pos2(scrim_rect.left() + scrim_rect.width() * t1, scrim_rect.bottom()),
+                    );
+                    ui.painter().rect_filled(strip, 0.0, theme::scrim_color(alpha));
+                }
+            } else {
+                let avail_w = (canvas.width() - 520.0).max(240.0);
+                let pad_y = 28.0;
+                let card_h = (canvas.height() - pad_y * 2.0).max(260.0);
+                let scale = (card_h / size.y).min((avail_w - 36.0) / size.x);
+                let draw_size = size * scale;
+                let card_rect = egui::Rect::from_min_size(
+                    egui::pos2(canvas.right() - draw_size.x - 36.0, canvas.center().y - draw_size.y * 0.5),
+                    draw_size,
+                );
+                ui.painter().rect(
+                    card_rect.expand(4.0),
+                    CornerRadius::same(18),
+                    Color32::from_rgb(19, 18, 40),
+                    Stroke::new(1.5_f32, theme::border_strong()),
+                    egui::StrokeKind::Outside,
+                );
+                ui.painter().rect_filled(card_rect, CornerRadius::same(14), Color32::from_rgb(19, 18, 40));
+                ui.painter().image(
+                    mascot.id(),
+                    card_rect.shrink(6.0),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
                 );
             }
         }
 
         let left_margin = if canvas.width() >= 1040.0 { 52.0 } else { 28.0 };
-        let panel_w = (canvas.width() - left_margin * 2.0).clamp(340.0, 440.0);
-        let top_pad = ((canvas.height() - 560.0) * 0.42).max(24.0);
+        let panel_w = (canvas.width() - left_margin * 2.0).clamp(340.0, 448.0);
+        let top_pad = ((canvas.height() - 560.0) * 0.42).max(20.0);
 
         let hero_rect = egui::Rect::from_min_size(
             egui::pos2(canvas.left() + left_margin, canvas.top() + top_pad),
@@ -68,14 +89,14 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                         theme::badge(
                             ui,
                             "NATIVE WORKBENCH",
-                            theme::ACCENT_CORAL,
-                            Color32::from_rgb(58, 30, 52),
+                            theme::accent_coral(),
+                            theme::badge_coral_bg(),
                         );
                         theme::badge(
                             ui,
                             "LIVE2D",
-                            theme::ACCENT_LAVENDER,
-                            theme::ACCENT_LAVENDER_BG,
+                            theme::accent_lavender(),
+                            theme::accent_lavender_bg(),
                         );
                     });
                     ui.add_space(10.0);
@@ -83,31 +104,42 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                         RichText::new("Pygmalion Studio")
                             .size(34.0)
                             .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("立绘编辑、本地 ONNX 分层、绑定、动画与无损 RLE PSD 交付")
                             .size(13.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                     ui.add_space(12.0);
 
-                    // Mini workflow preview strip
+                    // Interactive 6-stage quick-jump workflow strip
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        for (i, (_, zh, en)) in Stage::ALL.iter().enumerate() {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (i, (stage, zh, en)) in Stage::ALL.iter().enumerate() {
                             if i > 0 {
-                                ui.label(RichText::new("›").size(11.0).color(theme::TEXT_MUTED));
+                                ui.label(RichText::new("›").size(11.0).color(theme::text_muted()));
                             }
-                            ui.label(
-                                RichText::new(format!("{} {}", i + 1, studio.settings.lang.pick(zh, en)))
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
+                            let label = format!("{} {}", i + 1, studio.settings.lang.pick(zh, en));
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .size(11.5)
+                                            .color(theme::text_secondary()),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(format!("Ctrl+{} · 直接进入该工作区", i + 1))
+                                .clicked()
+                            {
+                                studio.home = false;
+                                studio.stage = *stage;
+                            }
                         }
                     });
-                    ui.add_space(20.0);
+                    ui.add_space(16.0);
 
                     // Primary actions
                     let btn_w = (panel_w - 10.0) * 0.5;
@@ -116,8 +148,9 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                         if ui
                             .add_enabled(
                                 !busy,
-                                theme::primary_button("打开立绘").min_size(egui::vec2(btn_w, 42.0)),
+                                theme::primary_btn("打开立绘", !busy).min_size(egui::vec2(btn_w, 42.0)),
                             )
+                            .on_hover_text("Ctrl+O · 支持 PNG / JPEG / WebP，也可直接拖入窗口")
                             .clicked()
                         {
                             studio.home = false;
@@ -126,25 +159,45 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                         if ui
                             .add_enabled(
                                 !busy,
-                                theme::accent_outline_button("打开项目库")
+                                theme::outline_btn("作品与角色库", !busy)
                                     .min_size(egui::vec2(btn_w, 42.0)),
                             )
+                            .on_hover_text("统一浏览作品、角色资产与回收站")
                             .clicked()
                         {
-                            studio.project_library.open = true;
+                            let port = studio.compatibility.port();
+                            studio.library_hub.open_tab(
+                                crate::library_hub::LibraryTab::Works,
+                                ctx,
+                                port,
+                            );
                         }
                     });
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
 
                     // Secondary import & resume card
-                    theme::elevated_card_frame(Color32::from_rgba_unmultiplied(30, 27, 54, 228))
+                    theme::elevated_card_frame(theme::card_tint(234))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("导入与恢复")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::TEXT_SECONDARY),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("导入与恢复")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::text_secondary()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("⌘ 命令面板 (Ctrl+K)")
+                                            .on_hover_text("快速搜索并执行所有模式、文件与视图操作")
+                                            .clicked()
+                                        {
+                                            studio.command_palette.open();
+                                        }
+                                    },
+                                );
+                            });
                             ui.add_space(6.0);
                             let inner_w = (ui.available_width() - 8.0) * 0.5;
                             let items = [
@@ -171,19 +224,27 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                                     }
                                 });
                             }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "提示：可将立绘 PNG、PSD、.motion3.json 或模型 ZIP 直接拖放至窗口任意位置导入",
+                                )
+                                .size(10.5)
+                                .color(theme::text_muted()),
+                            );
                         });
 
                     ui.add_space(12.0);
 
                     // Recent projects or onboarding guide
-                    theme::elevated_card_frame(Color32::from_rgba_unmultiplied(30, 27, 54, 220))
+                    theme::elevated_card_frame(theme::card_tint(228))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("最近打开")
                                         .size(12.5)
                                         .strong()
-                                        .color(theme::TEXT_SECONDARY),
+                                        .color(theme::text_secondary()),
                                 );
                                 if !studio.recent.is_empty() {
                                     ui.with_layout(
@@ -192,7 +253,7 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                                             ui.label(
                                                 RichText::new(format!("{} 项", studio.recent.len()))
                                                     .size(11.0)
-                                                    .color(theme::TEXT_MUTED),
+                                                    .color(theme::text_muted()),
                                             );
                                         },
                                     );
@@ -205,7 +266,7 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                                         "暂无最近记录。你可以直接打开一张立绘开始创作，或导入已有的分层 PSD / PNG 目录。",
                                     )
                                     .size(12.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                                 );
                             } else {
                                 egui::ScrollArea::vertical()
@@ -222,9 +283,9 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                                             let hover_path = entry.path.display().to_string();
                                             let tag = entry.action.short_tag();
                                             let row_bg = if exists {
-                                                theme::BG_ELEVATED
+                                                theme::bg_elevated()
                                             } else {
-                                                Color32::from_rgb(42, 30, 44)
+                                                theme::status_warn_bg()
                                             };
                                             egui::Frame::new()
                                                 .fill(row_bg)
@@ -235,13 +296,13 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                                                         theme::badge(
                                                             ui,
                                                             tag,
-                                                            theme::ACCENT_LAVENDER,
-                                                            theme::ACCENT_LAVENDER_BG,
+                                                            theme::accent_lavender(),
+                                                            theme::accent_lavender_bg(),
                                                         );
                                                         let text_color = if exists {
-                                                            theme::TEXT_PRIMARY
+                                                            theme::text_primary()
                                                         } else {
-                                                            theme::STATUS_WARN
+                                                            theme::status_warn()
                                                         };
                                                         let resp = ui
                                                             .add_enabled(
@@ -278,8 +339,8 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                     let port = studio.compatibility.port();
                     let api_ok = studio.env_probe.api_online;
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(24, 22, 44, 215))
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .fill(theme::card_tint(224))
+                        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -301,7 +362,7 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                                 theme::status_pill(ui, api_ok, &api_label);
                                 if ui
                                     .add(egui::Button::new(
-                                        RichText::new("刷新").size(11.0).color(theme::TEXT_MUTED),
+                                        RichText::new("刷新").size(11.0).color(theme::text_muted()),
                                     ))
                                     .clicked()
                                 {
