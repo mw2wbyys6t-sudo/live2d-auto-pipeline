@@ -30,7 +30,7 @@ Copyright (C) 2026 Pygmalion Studio Team
 二、随包分发的主要第三方组件
 ======================================================================
 完整许可文本随对应 Python 包保存在 site-packages/*.dist-info/licenses/；
-Web 产物另见各 npm 包自带的 LICENSE 文件。
+Rust 原生工作台与 Go 无头计算引擎的主要依赖署名一并汇总于下表。
 
 | 组件 | 许可 | 上游 |
 |---|---|---|
@@ -44,6 +44,7 @@ Web 产物另见各 npm 包自带的 LICENSE 文件。
 | live2d-py | MIT（包装层）+ Live2D 专有 Core | https://github.com/Arkueid/live2d-py |
 | pygame / pygame-ce | LGPL-2.1-or-later | https://www.pygame.org/ |
 | edge-tts | LGPL-3.0 | https://github.com/rany2/edge-tts |
+| sherpa-onnx | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
 | mediapipe | Apache-2.0 | https://github.com/google-ai-edge/mediapipe |
 | onnxruntime / onnxruntime-directml | MIT | https://github.com/microsoft/onnxruntime |
 | opencv-python(-headless) | Apache-2.0（捆绑 FFmpeg 为 LGPL-2.1-or-later） | https://github.com/opencv/opencv-python |
@@ -55,8 +56,12 @@ Web 产物另见各 npm 包自带的 LICENSE 文件。
 | rich / sounddevice | MIT | https://github.com/Textualize/rich https://github.com/spatialaudio/python-sounddevice |
 | soundfile | BSD-3-Clause（捆绑 libsndfile 为 LGPL-2.1-or-later） | https://github.com/bastibe/python-soundfile |
 | PyOpenGL | BSD-3-Clause | https://github.com/mcfletch/pyopengl |
-| Next.js / React / React DOM / PixiJS | MIT | https://nextjs.org/ https://react.dev/ https://pixijs.com/ |
-| lucide-react | ISC | https://lucide.dev/ |
+| eframe / egui (Rust) | MIT OR Apache-2.0 | https://github.com/emilk/egui |
+| image / psd / ort (Rust) | MIT OR Apache-2.0 | https://crates.io/ |
+| ureq / serde / serde_json / url / uuid / base64 / tempfile (Rust) | MIT OR Apache-2.0 | https://crates.io/ |
+| rfd / tray-icon / windows-sys (Rust) | MIT OR Apache-2.0 | https://crates.io/ |
+| gin-gonic/gin / gin-contrib/gzip (Go) | MIT | https://github.com/gin-gonic/gin |
+| Go Standard Library & golang.org/x/* | BSD-3-Clause | https://go.dev/ |
 
 弱 copyleft 组件（LGPL）的对应源码获取地址：
 - pygame：https://github.com/pygame/pygame
@@ -67,8 +72,10 @@ Web 产物另见各 npm 包自带的 LICENSE 文件。
 - FFmpeg：https://ffmpeg.org/download.html
 
 本 NOTICE 由 scripts/check-license-bundle.sh 与 LICENSE 一起校验，并随
-桌面安装包、Web 构建包与导出模型包分发。
-Offline pose engine: @mediapipe/tasks-vision 0.10.22-rc.20250304 (Apache-2.0) https://github.com/google-ai-edge/mediapipe ; Pose Landmarker Lite float16/1 https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task SHA256 59929E1D1EE95287735DDD833B19CF4AC46D29BC7AFDDBBF6753C459690D574A
+纯原生桌面安装包与导出模型包分发（本软件不含任何本地 Web 前端、浏览器壳或 WebView 运行时）。
+Optional user-downloaded offline voice synthesis & cloning models (fetched on demand via scripts/download_models.py, not bundled in installer):
+- Kokoro Multi-Lang v1.1 (kokoro-multi-lang-v1_1, Apache-2.0): https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models
+- OpenVoice V2 Tone Color Converter ONNX (MIT): https://github.com/myshell-ai/OpenVoice (ONNX export: https://huggingface.co/onnx-community/OpenVoice-v2-ONNX)
 
 SAM 2.1 · Meta Platforms, Inc. and affiliates, Apache-2.0.
 https://github.com/facebookresearch/sam2

@@ -137,6 +137,10 @@ impl Runtime {
         self.managed
     }
 
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// 每帧轮询启动结果与子进程存活状态；返回需要展示给用户的错误（如有）。
     pub fn poll(&mut self) -> Option<String> {
         if let Some(rx) = &self.pending {

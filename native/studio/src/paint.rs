@@ -281,7 +281,7 @@ impl Editor {
                 ui.label(
                     egui::RichText::new(hint)
                         .size(11.0)
-                        .color(crate::theme::TEXT_MUTED),
+                        .color(crate::theme::text_muted()),
                 );
             });
         });
@@ -342,7 +342,7 @@ impl Editor {
             outline.push(outline[0]);
             ui.painter().with_clip_rect(rect).add(egui::Shape::line(
                 outline,
-                Stroke::new(1.5_f32, crate::theme::ACCENT_CORAL),
+                Stroke::new(1.5_f32, crate::theme::accent_coral()),
             ));
         }
         outcome

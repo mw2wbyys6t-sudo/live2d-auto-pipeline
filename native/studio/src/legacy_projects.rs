@@ -137,9 +137,11 @@ impl Library {
             self.start(ctx, move || list(port).map(Update::List));
         }
         let mut open = self.open;
+        crate::theme::draw_modal_scrim(ctx);
         egui::Window::new("项目库")
             .open(&mut open)
             .collapsible(false)
+            .frame(crate::theme::modal_window_frame())
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 10.0])
             .default_width(560.0)
             .default_height(430.0)
@@ -153,7 +155,7 @@ impl Library {
                     ui.label(
                         egui::RichText::new(&self.status)
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -209,7 +211,7 @@ impl Library {
                             "没有匹配的项目。"
                         })
                         .size(12.0)
-                        .color(crate::theme::TEXT_MUTED),
+                        .color(crate::theme::text_muted()),
                     );
                 }
                 for item in filtered {
@@ -224,31 +226,31 @@ impl Library {
                                     crate::theme::badge(
                                         ui,
                                         &item.stage,
-                                        crate::theme::ACCENT_LAVENDER,
-                                        crate::theme::ACCENT_LAVENDER_BG,
+                                        crate::theme::accent_lavender(),
+                                        crate::theme::accent_lavender_bg(),
                                     );
                                     if has_art {
                                         crate::theme::badge(
                                             ui,
                                             "立绘",
-                                            crate::theme::STATUS_OK,
-                                            egui::Color32::from_rgb(24, 52, 46),
+                                            crate::theme::status_ok(),
+                                            crate::theme::status_ok_bg(),
                                         );
                                     }
                                     if layer_cnt > 0 {
                                         crate::theme::badge(
                                             ui,
                                             &format!("图层×{layer_cnt}"),
-                                            crate::theme::TEXT_SECONDARY,
-                                            crate::theme::BG_ELEVATED,
+                                            crate::theme::text_secondary(),
+                                            crate::theme::bg_elevated(),
                                         );
                                     }
                                     if model_cnt > 0 {
                                         crate::theme::badge(
                                             ui,
                                             &format!("模型×{model_cnt}"),
-                                            crate::theme::ACCENT_CORAL,
-                                            egui::Color32::from_rgb(58, 30, 52),
+                                            crate::theme::accent_coral(),
+                                            crate::theme::badge_coral_bg(),
                                         );
                                     }
                                 });

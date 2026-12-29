@@ -130,7 +130,7 @@ class BoneHierarchy:
         "Skirt":         {"parent": "Waist",         "group": "clothes", "order": 29},
         # 尾巴挂在腰下：TailSwing 变形器的 parent 必须是真实存在的骨骼，
         # 否则整条尾巴摆链在 moc3 里找不到归属。
-        "Tail":          {"parent": "Waist",         "group": "body",    "order": 36},
+        "Tail":          {"parent": "Waist",         "group": "tail",    "order": 36},
         "Leg_L":         {"parent": "Waist",         "group": "legs",    "order": 30},
         "Calf_L":        {"parent": "Leg_L",         "group": "legs",    "order": 31},
         "Foot_L":        {"parent": "Calf_L",        "group": "legs",    "order": 32},
@@ -154,9 +154,16 @@ class BoneHierarchy:
         "hair_back_left": "Hair_Side_L",
         "hair_back_right": "Hair_Side_R",
         "hair_front": "Hair_Front",
+        "hair_front_left": "Hair_Front",
+        "hair_front_right": "Hair_Front",
         "hair_bangs": "Hair_Front",
+        "hair_bangs_left": "Hair_Front",
+        "hair_bangs_right": "Hair_Front",
         "hair_mid": "Hair_Front",
-        "hair_side": "Hair_Side_L",
+        "hair_side_l": "Hair_Side_L",
+        "hair_side_r": "Hair_Side_R",
+        "hair_side_left": "Hair_Side_L",
+        "hair_side_right": "Hair_Side_R",
         "hair_top": "Hair_Top",
         "ahoge": "Hair_Top",
         "hair_ornament": "Hair_Top",
@@ -166,6 +173,7 @@ class BoneHierarchy:
         # ---- 脸与五官 ----
         "face": "Face",
         "face_base": "Face",
+        "face_shadow": "Face",
         "face_blush": "Face",
         "cheek": "Face",
         "tear_left": "Eye_L",
@@ -338,6 +346,7 @@ class BoneHierarchy:
         "eyelid": ("Eyelash_L", "Eyelash_R"),
         "eyebrow": ("Brow_L", "Brow_R"),
         "ear": ("Ear_L", "Ear_R"),
+        "hair_side": ("Hair_Side_L", "Hair_Side_R"),
     }
 
     #: 解析不出语义时的兜底骨骼。**不能用 ``Face``/``Head``**：脸的骨骼跟着头
@@ -645,10 +654,13 @@ class BoneHierarchy:
         再被 ``arm_lower_*`` / ``hand_*`` 的质心或结构补全覆盖。
         """
         positions = dict(self._proportion_positions())
+        prop_ref = dict(positions)
         span = self._centroid_span(centroids)
         measured: set = set()
         _secondary_bone_layers = (
             "sock_", "stocking_", "boot_", "shoes_", "foot_", "cuff_", "hand_", "palm_",
+            "skirt_hem", "skirt_inner", "face_shadow", "neck_shadow", "hair_shadow",
+            "tear_", "cheek", "eyelid_",
         )
         primary_measured: set = set()
         for layer_name, (cx, cy) in (centroids or {}).items():
@@ -663,24 +675,13 @@ class BoneHierarchy:
                 if not is_secondary:
                     primary_measured.add(bone)
 
-        # 结构骨骼没有自己的图层：从已测量到的子骨骼推，保证枢轴落在角色身上
-        if "Head" not in measured:
-            if "Face" in measured:
-                head_y = positions["Neck"][1] if "Neck" in measured else positions["Face"][1]
-                positions["Head"] = (positions["Face"][0], head_y)
-            elif "Neck" in measured:
-                positions["Head"] = positions["Neck"]
-        for bone, source in (("Body", "Waist"), ("Chest", "Torso"), ("Root", "Waist")):
-            if bone not in measured and source in measured:
-                positions[bone] = positions[source]
-
-        # 显式关节证据最后覆盖。只接受有限的二元实数；损坏的 manifest 不能让
-        # NaN/Inf 进 moc3，也不能因一个坏点中止整个骨骼构建。
+        # 显式关节证据优先写入 measured，让结构推导直接消费真实颈/腰/肩/肘/膝枢轴。
         try:
-            joint_items = (joint_positions or {}).items()
+            joint_items = list((joint_positions or {}).items())
         except AttributeError:
             log.warning("joint_positions 不是 bone -> point 映射，已忽略")
-            joint_items = ()
+            joint_items = []
+        valid_joints: Dict[str, Tuple[float, float]] = {}
         for bone, point in joint_items:
             if bone not in positions:
                 log.warning(f"忽略未知骨骼的关节点 {bone!r}")
@@ -689,7 +690,102 @@ class BoneHierarchy:
             if resolved is None:
                 log.warning(f"忽略无效关节点 {bone!r}={point!r}")
                 continue
+            valid_joints[str(bone)] = resolved
             positions[str(bone)] = resolved
+            measured.add(str(bone))
+
+        # 只要存在任一实测质心/关节，就处于「图像坐标空间」：绝不能让未实测骨骼停留在
+        # 以 (0,0) 为原点的比例模型坐标（如 Neck=(0,60)、Tail=(0,200) 飞到左上角边界）。
+        if span is not None or measured:
+            if span is not None:
+                sx0, sy0, sx1, sy1 = span
+                span_cx = 0.5 * (sx0 + sx1)
+                span_h = max(1.0, sy1 - sy0)
+            else:
+                xs_m = [positions[b][0] for b in measured]
+                ys_m = [positions[b][1] for b in measured]
+                span_cx = 0.5 * (min(xs_m) + max(xs_m))
+                sy0, sy1 = min(ys_m), max(ys_m)
+                span_h = max(1.0, sy1 - sy0)
+
+            anchor_x = (
+                positions["Face"][0] if "Face" in measured
+                else positions["Torso"][0] if "Torso" in measured
+                else span_cx
+            )
+            if "Neck" not in measured:
+                if "Face" in measured and "Torso" in measured:
+                    positions["Neck"] = (
+                        positions["Face"][0],
+                        positions["Face"][1] + 0.42 * (positions["Torso"][1] - positions["Face"][1]),
+                    )
+                elif "Face" in measured:
+                    positions["Neck"] = (positions["Face"][0], positions["Face"][1] + 0.09 * span_h)
+                else:
+                    positions["Neck"] = (anchor_x, sy0 + 0.22 * span_h)
+                measured.add("Neck")
+            if "Head" not in measured:
+                if "Face" in measured:
+                    positions["Head"] = (positions["Face"][0], positions["Neck"][1])
+                else:
+                    positions["Head"] = positions["Neck"]
+                measured.add("Head")
+            if "Torso" not in measured:
+                positions["Torso"] = (anchor_x, positions["Neck"][1] + 0.16 * span_h)
+                measured.add("Torso")
+            if "Waist" not in measured:
+                if "Skirt" in measured:
+                    positions["Waist"] = (positions["Torso"][0], positions["Skirt"][1])
+                elif "Leg_L" in measured and "Leg_R" in measured:
+                    positions["Waist"] = (
+                        0.5 * (positions["Leg_L"][0] + positions["Leg_R"][0]),
+                        min(positions["Leg_L"][1], positions["Leg_R"][1]),
+                    )
+                else:
+                    positions["Waist"] = (positions["Torso"][0], positions["Torso"][1] + 0.15 * span_h)
+                measured.add("Waist")
+            for bone, source in (("Body", "Waist"), ("Chest", "Torso"), ("Root", "Waist")):
+                if bone not in measured and source in measured:
+                    positions[bone] = positions[source]
+                    measured.add(bone)
+
+            # 同侧下肢链插值：长裤立绘常只有 Foot_L/R（鞋）而无独立大腿/小腿层，
+            # 此时沿 Waist → Foot_side 同侧连线插值出 Leg/Calf，避免左右腿骨骼交叉。
+            for side in ("L", "R"):
+                foot_k = f"Foot_{side}"
+                calf_k = f"Calf_{side}"
+                leg_k = f"Leg_{side}"
+                if foot_k in measured:
+                    fx, fy = positions[foot_k]
+                    wy = positions["Waist"][1]
+                    if leg_k not in measured:
+                        positions[leg_k] = (fx, wy + 0.14 * max(1.0, fy - wy))
+                        measured.add(leg_k)
+                    if calf_k not in measured:
+                        lx, ly = positions[leg_k]
+                        positions[calf_k] = (0.5 * (lx + fx), 0.5 * (ly + fy))
+                        measured.add(calf_k)
+
+            # 对仍未实测到的辅助/叶骨骼，按父骨骼位置 + 缩放后的局部比例偏移落到图像坐标内
+            scale = span_h / 560.0
+            for bone_name, info in self.STANDARD_BONES.items():
+                if bone_name in measured:
+                    continue
+                parent = info.get("parent")
+                if parent and parent in positions and bone_name in prop_ref and parent in prop_ref:
+                    dx = (prop_ref[bone_name][0] - prop_ref[parent][0]) * scale
+                    dy = (prop_ref[bone_name][1] - prop_ref[parent][1]) * scale
+                    positions[bone_name] = (positions[parent][0] + dx, positions[parent][1] + dy)
+                else:
+                    positions[bone_name] = (
+                        anchor_x + prop_ref[bone_name][0] * scale,
+                        positions["Body"][1] + (prop_ref[bone_name][1] - prop_ref["Body"][1]) * scale,
+                    )
+                measured.add(bone_name)
+
+        # 再次确保显式关节点最终生效（不被任何推导覆盖）
+        for bone, resolved in valid_joints.items():
+            positions[bone] = resolved
 
         return positions
 
@@ -1218,7 +1314,7 @@ class DeformerHierarchy:
          # 不点名的话人类耳朵不随头转（ear_left/right 是旧管线写法）。
          # accessories 已交给 AccessorySwing（它 under 本变形器，照样跟随头部），
          # 一块网格只能挂一个变形器，这里不能再点名，否则两条互相覆盖。
-         "targets": ["face", "nose", "ear_left", "ear_right",
+         "targets": ["face", "face_shadow", "nose", "ear_left", "ear_right",
                     "ear_L", "ear_R",
                     "cheek", "tear_left", "tear_right",
                     "eyelid_left", "eyelid_right"]},
@@ -1234,8 +1330,11 @@ class DeformerHierarchy:
          # 通用命名：HairFront / 前发 / hair1 都要能命中；后发从头发大类里剔除，
          # 否则同一块后发会被前发与后发两条摆链同时声明。
          "target_keywords": HAIR_KEYWORDS,
-         # 左右前发各自一条摆链（见下面两条），这里必须让出去。
-         "exclude_keywords": HAIR_BACK_KEYWORDS + ("hair_front_left", "hair_front_right")},
+         # 左右前发与左右侧发各自有独立摆链（见下面），这里必须让出去。
+         "exclude_keywords": HAIR_BACK_KEYWORDS + (
+             "hair_front_left", "hair_front_right",
+             "hair_side_l", "hair_side_r", "hair_side_left", "hair_side_right",
+         )},
         # 前发左右两缕：分层阶段按连通块分出（``split_hair_front_sides``），
         # 各走一条短摆链，摆起来才有左右相位差。
         {"name": "HairFrontSwing_L", "parent": "Head", "under": "HeadRig",
@@ -1265,18 +1364,18 @@ class DeformerHierarchy:
          # 侧束有自己的物理参数：与中束共用 ParamHairSwingBack 时内核只保留一条
          # 输出，侧束与中束的相位差被抹平，四束拆分就白拆了。
          "parameters": ["ParamHairSwingSideL"],
-         "targets": ["hair_back_left"],
+         "targets": ["hair_back_left", "hair_side_L", "hair_side_left"],
          # 分层器会把侧后发再拆出 hair_back_left_outer 这类外层束；上面通用的后发
          # 摆动已用 exclude_keywords 让出它们，这里必须按关键词接住，否则外层束
          # 没有任何变形器、不随侧发一起摆。
-         "target_keywords": ("hair_back_left",)},
+         "target_keywords": ("hair_back_left", "hair_side_l", "hair_side_left")},
         {"name": "HairSideSwing_R", "parent": "Head", "under": "HeadRig",
          "rows": 2, "cols": 2,
          "type": "warp", "profile": "hair_sway",
          "parameters": ["ParamHairSwingSideR"],
-         "targets": ["hair_back_right"],
-         # 同上：接住 hair_back_right_outer 这类外层束（实测该层未挂任何变形器）。
-         "target_keywords": ("hair_back_right",)},
+         "targets": ["hair_back_right", "hair_side_R", "hair_side_right"],
+         # 同上：接住 hair_back_right_outer 与 hair_side_R。
+         "target_keywords": ("hair_back_right", "hair_side_r", "hair_side_right")},
         # ---- 兽耳摆动：由 ParamEarSwing 驱动（AnimalEars 物理组的输出）----
         #
         # 只点名**兽耳专属**层名：人类的 ear_left / ear_right 归 HeadRig，
@@ -1316,7 +1415,7 @@ class DeformerHierarchy:
          "rows": 10, "cols": 21, "type": "warp", "profile": "neck_band",
          "axis_layer": "neck",
          "parameters": ["ParamAngleX", "ParamAngleY", "ParamAngleZ"],
-         "targets": ["neck", "collar"]},
+         "targets": ["neck", "neck_shadow", "collar"]},
         # 裙摆：腰线钉住、下摆按 ParamSkirtSwing 横摆；under=BodySway 让整条裙子
         # 先跟着躯干倾摆，再叠加自己的惯性摆动。
         #

@@ -172,6 +172,9 @@ pub struct FaceCapturePanel {
     last_frame_at: Option<Instant>,
     frame_error: Option<String>,
     bound_port: u16,
+    recording: bool,
+    record_started: Option<Instant>,
+    recorded_frames: Vec<(f64, [f32; 6])>,
     pub status: String,
 }
 
@@ -217,12 +220,70 @@ impl Default for FaceCapturePanel {
             last_frame_at: None,
             frame_error: None,
             bound_port: 0,
+            recording: false,
+            record_started: None,
+            recorded_frames: Vec::new(),
             status: "待机 · 勾选本地隐私授权后可启动原生面捕（无硬件帧时降级为本地模拟/视线驱动，零上传）".into(),
         }
     }
 }
 
 impl FaceCapturePanel {
+    pub fn bake_recorded_motion3(&self) -> Option<serde_json::Value> {
+        if self.recorded_frames.len() < 2 {
+            return None;
+        }
+        let param_ids = [
+            "ParamAngleX",
+            "ParamAngleY",
+            "ParamAngleZ",
+            "ParamEyeBallX",
+            "ParamEyeBallY",
+            "ParamMouthOpenY",
+        ];
+        let duration = self
+            .recorded_frames
+            .last()
+            .map_or(0.0, |(t, _)| *t)
+            .max(0.1);
+        let mut curves = Vec::new();
+        let mut total_segments = 0_usize;
+        let mut total_points = 0_usize;
+        for (idx, pid) in param_ids.iter().enumerate() {
+            let mut segs: Vec<serde_json::Value> = Vec::new();
+            for (fi, (t, vals)) in self.recorded_frames.iter().enumerate() {
+                let tv = (*t * 1000.0).round() / 1000.0;
+                let vv = (vals[idx] as f64 * 1000.0).round() / 1000.0;
+                if fi > 0 {
+                    segs.push(serde_json::json!(0));
+                    total_segments += 1;
+                }
+                segs.push(serde_json::json!(tv));
+                segs.push(serde_json::json!(vv));
+                total_points += 1;
+            }
+            curves.push(serde_json::json!({
+                "Target": "Parameter",
+                "Id": pid,
+                "Segments": segs,
+            }));
+        }
+        Some(serde_json::json!({
+            "Version": 3,
+            "Meta": {
+                "Duration": (duration * 1000.0).round() / 1000.0,
+                "Fps": 30.0,
+                "Loop": true,
+                "AreBeziersRestricted": true,
+                "CurveCount": curves.len(),
+                "TotalSegmentCount": total_segments,
+                "TotalPointCount": total_points,
+                "UserDataCount": 0,
+                "TotalUserDataSize": 0
+            },
+            "Curves": curves,
+        }))
+    }
     fn start_tracking(&mut self, ctx: &egui::Context, port: u16) {
         self.stop_tracking();
         self.live_frame = None;
@@ -329,6 +390,12 @@ impl FaceCapturePanel {
         }
     }
 
+    pub fn set_video_path(&mut self, path: &std::path::Path) {
+        self.video_path = path.to_string_lossy().into_owned();
+        self.source = CaptureSource::VideoFile;
+        self.status = format!("已选择本地视频文件：{}", path.display());
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_embedded(
         &mut self,
@@ -340,12 +407,15 @@ impl FaceCapturePanel {
         log: &mut EventLog,
         show_left: bool,
         show_right: bool,
+        expert_mode: bool,
         link_face_to_pet: &mut bool,
         active_model: &str,
         jump_stage: &mut Option<crate::Stage>,
+        trigger_action: &mut Option<crate::PathAction>,
         segmentation: Option<&Arc<Segmentation>>,
         live_preview: &mut LivePreview,
-    ) {
+    ) -> Option<serde_json::Value> {
+        let mut baked_motion: Option<serde_json::Value> = None;
         if let Some(seg) = segmentation {
             live_preview.sync_segmentation(ctx, seg);
         }
@@ -353,8 +423,18 @@ impl FaceCapturePanel {
         if !consent.camera_local_consent && (self.tracking_active || self.frame_stop.is_some()) {
             self.stop_tracking();
             self.tracking_active = false;
+            self.recording = false;
+            live_preview.set_face_capture_frame(None);
         }
         if self.tracking_active {
+            self.filter_x.min_cutoff = self.min_cutoff;
+            self.filter_x.beta = self.beta;
+            self.filter_y.min_cutoff = self.min_cutoff;
+            self.filter_y.beta = self.beta;
+            self.filter_z.min_cutoff = self.min_cutoff;
+            self.filter_z.beta = self.beta;
+            let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 120.0, 0.05);
+
             let live = self
                 .live_frame
                 .clone()
@@ -363,50 +443,81 @@ impl FaceCapturePanel {
                         .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
                         && !frame.live2d_params.is_empty()
                 });
-            if let Some(frame) = live {
-                apply_tracking_params(
-                    &mut live_preview.params,
-                    &frame.live2d_params,
-                    self.deadzone,
-                    self.mirror,
-                );
-                live_preview.params.angle_x -= self.neutral_angle[0];
-                live_preview.params.angle_y -= self.neutral_angle[1];
-                live_preview.params.angle_z -= self.neutral_angle[2];
+            let sample_6 = if let Some(frame) = live {
+                let mut mapped = Live2DParams::default();
+                apply_tracking_params(&mut mapped, &frame.live2d_params, 0.0, self.mirror);
+                let fx = self.filter_x.update(mapped.angle_x, dt) - self.neutral_angle[0];
+                let fy = self.filter_y.update(mapped.angle_y, dt) - self.neutral_angle[1];
+                let fz = self.filter_z.update(mapped.angle_z, dt) - self.neutral_angle[2];
+                let ax = if fx.abs() < self.deadzone * 30.0 { 0.0 } else { fx.clamp(-30.0, 30.0) };
+                let ay = if fy.abs() < self.deadzone * 30.0 { 0.0 } else { fy.clamp(-30.0, 30.0) };
+                let az = if fz.abs() < self.deadzone * 30.0 { 0.0 } else { fz.clamp(-30.0, 30.0) };
+                live_preview.set_face_capture_frame(Some(vec![
+                    ("ParamAngleX".into(), ax),
+                    ("ParamAngleY".into(), ay),
+                    ("ParamAngleZ".into(), az),
+                    ("ParamBodyAngleX".into(), mapped.body_angle_x),
+                    ("ParamBodyAngleZ".into(), mapped.body_angle_z),
+                    ("ParamEyeLOpen".into(), mapped.eye_l_open),
+                    ("ParamEyeROpen".into(), mapped.eye_r_open),
+                    ("ParamEyeBallX".into(), mapped.eyeball_x),
+                    ("ParamEyeBallY".into(), mapped.eyeball_y),
+                    ("ParamMouthOpenY".into(), mapped.mouth_open),
+                    ("ParamBreath".into(), mapped.breath),
+                ]));
                 live_preview.tick(ctx, true);
                 self.status = format!(
-                    "原生面捕帧 · {} 个参数 · {:.1} FPS · 零上传",
+                    "原生面捕帧 · {} 个参数 · {:.1} FPS · One-Euro 已平滑 · 零上传",
                     frame.live2d_params.len(),
                     frame.fps
                 );
+                [ax, ay, az, mapped.eyeball_x, mapped.eyeball_y, mapped.mouth_open]
             } else {
                 let t = ctx.input(|i| i.time) as f32;
                 let raw_x = (t * 1.05).sin() * 26.0 * if self.mirror { -1.0 } else { 1.0 };
                 let raw_y = (t * 0.72).cos() * 18.0;
                 let raw_z = (t * 0.55).sin() * 9.0;
-                self.filter_x.min_cutoff = self.min_cutoff;
-                self.filter_x.beta = self.beta;
-                self.filter_y.min_cutoff = self.min_cutoff;
-                self.filter_y.beta = self.beta;
-                self.filter_z.min_cutoff = self.min_cutoff;
-                self.filter_z.beta = self.beta;
-                let ax = self.filter_x.update(raw_x, 1.0 / 60.0) - self.neutral_angle[0];
-                let ay = self.filter_y.update(raw_y, 1.0 / 60.0) - self.neutral_angle[1];
-                let az = self.filter_z.update(raw_z, 1.0 / 60.0) - self.neutral_angle[2];
-                live_preview.params.angle_x = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax };
-                live_preview.params.angle_y = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay };
-                live_preview.params.angle_z = az;
-                live_preview.params.eyeball_x = (ax / 30.0).clamp(-1.0, 1.0);
-                live_preview.params.eyeball_y = (ay / 30.0).clamp(-1.0, 1.0);
-                live_preview.params.mouth_open = ((t * 2.1).sin() * 0.5 + 0.5).powf(2.0) * 0.65;
+                let ax = self.filter_x.update(raw_x, dt) - self.neutral_angle[0];
+                let ay = self.filter_y.update(raw_y, dt) - self.neutral_angle[1];
+                let az = self.filter_z.update(raw_z, dt) - self.neutral_angle[2];
+                let ax_out = if ax.abs() < self.deadzone * 30.0 { 0.0 } else { ax.clamp(-30.0, 30.0) };
+                let ay_out = if ay.abs() < self.deadzone * 30.0 { 0.0 } else { ay.clamp(-30.0, 30.0) };
+                let az_out = az.clamp(-30.0, 30.0);
+                let ex = (ax_out / 30.0).clamp(-1.0, 1.0);
+                let ey = (ay_out / 30.0).clamp(-1.0, 1.0);
+                let mouth = ((t * 2.1).sin() * 0.5 + 0.5).powf(2.0) * 0.65;
+                live_preview.set_face_capture_frame(Some(vec![
+                    ("ParamAngleX".into(), ax_out),
+                    ("ParamAngleY".into(), ay_out),
+                    ("ParamAngleZ".into(), az_out),
+                    ("ParamEyeBallX".into(), ex),
+                    ("ParamEyeBallY".into(), ey),
+                    ("ParamMouthOpenY".into(), mouth),
+                ]));
                 live_preview.tick(ctx, true);
+                [ax_out, ay_out, az_out, ex, ey, mouth]
+            };
+            if self.recording
+                && let Some(started) = self.record_started
+            {
+                let elapsed = started.elapsed().as_secs_f64();
+                let should_push = self
+                    .recorded_frames
+                    .last()
+                    .is_none_or(|(prev_t, _)| elapsed - *prev_t >= 1.0 / 30.0);
+                if should_push && self.recorded_frames.len() < 1800 {
+                    self.recorded_frames.push((elapsed, sample_6));
+                }
             }
-        } else if live_preview.has_layers() {
-            live_preview.tick(ctx, false);
+        } else {
+            live_preview.set_face_capture_frame(None);
+            if live_preview.has_layers() {
+                live_preview.tick(ctx, false);
+            }
         }
         let panel_frame = egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
             .inner_margin(Margin::same(10));
 
         if show_left {
@@ -422,16 +533,25 @@ impl FaceCapturePanel {
                         );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut self.source,
-                                CaptureSource::Camera,
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if theme::segmented_tab(
+                                ui,
+                                self.source == CaptureSource::Camera,
                                 lang.pick("摄像头实时", "Camera"),
-                            );
-                            ui.selectable_value(
-                                &mut self.source,
-                                CaptureSource::VideoFile,
+                            )
+                            .clicked()
+                            {
+                                self.source = CaptureSource::Camera;
+                            }
+                            if theme::segmented_tab(
+                                ui,
+                                self.source == CaptureSource::VideoFile,
                                 lang.pick("视频文件", "Video File"),
-                            );
+                            )
+                            .clicked()
+                            {
+                                self.source = CaptureSource::VideoFile;
+                            }
                         });
                         ui.add_space(4.0);
                         match self.source {
@@ -443,11 +563,16 @@ impl FaceCapturePanel {
                                 );
                             }
                             CaptureSource::VideoFile => {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.video_path)
-                                        .hint_text(lang.pick("选择本地 mp4/webm…", "Local mp4/webm path..."))
-                                        .desired_width(f32::INFINITY),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.video_path)
+                                            .hint_text(lang.pick("选择本地 mp4/webm…", "Local mp4/webm path..."))
+                                            .desired_width((ui.available_width() - 56.0).max(100.0)),
+                                    );
+                                    if ui.small_button(lang.pick("浏览…", "Browse…")).clicked() {
+                                        *trigger_action = Some(crate::PathAction::FaceVideo);
+                                    }
+                                });
                                 ui.checkbox(
                                     &mut self.video_loop,
                                     lang.pick("循环播放视频", "Loop video"),
@@ -467,23 +592,64 @@ impl FaceCapturePanel {
                     ui.add_space(8.0);
                     theme::card_frame().show(ui, |ui| {
                         ui.label(
-                            RichText::new(lang.pick("平滑与校准（One-Euro）", "Smoothing & Calibration"))
+                            RichText::new(lang.pick("平滑预设与校准", "Smoothing Presets & Calibration"))
                                 .size(13.0)
                                 .strong(),
                         );
                         ui.add_space(4.0);
-                        ui.add(
-                            egui::Slider::new(&mut self.min_cutoff, 0.2..=5.0)
-                                .text(lang.pick("截止频率", "MinCutoff")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.beta, 0.0..=0.5)
-                                .text("Beta"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.deadzone, 0.0..=0.15)
-                                .text(lang.pick("死区", "Deadzone")),
-                        );
+                        let is_smooth = (self.min_cutoff - 0.8).abs() < 0.05 && (self.beta - 0.02).abs() < 0.01;
+                        let is_balanced = (self.min_cutoff - 1.2).abs() < 0.05 && (self.beta - 0.04).abs() < 0.01;
+                        let is_snappy = (self.min_cutoff - 2.4).abs() < 0.05 && (self.beta - 0.08).abs() < 0.01;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if theme::segmented_tab(ui, is_smooth, lang.pick("流畅直播", "Smooth"))
+                                .on_hover_text("强滤抖 · 适合直播/录屏 (MinCutoff 0.8 · Beta 0.02 · 死区 0.03)")
+                                .clicked()
+                            {
+                                self.min_cutoff = 0.8;
+                                self.beta = 0.02;
+                                self.deadzone = 0.03;
+                            }
+                            if theme::segmented_tab(ui, is_balanced, lang.pick("均衡默认", "Balanced"))
+                                .on_hover_text("响应与稳定均衡 (MinCutoff 1.2 · Beta 0.04 · 死区 0.02)")
+                                .clicked()
+                            {
+                                self.min_cutoff = 1.2;
+                                self.beta = 0.04;
+                                self.deadzone = 0.02;
+                            }
+                            if theme::segmented_tab(ui, is_snappy, lang.pick("高响应", "Snappy"))
+                                .on_hover_text("低延迟 · 适合快速表情测试 (MinCutoff 2.4 · Beta 0.08 · 死区 0.01)")
+                                .clicked()
+                            {
+                                self.min_cutoff = 2.4;
+                                self.beta = 0.08;
+                                self.deadzone = 0.01;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(
+                            RichText::new(lang.pick("高级 One-Euro 滤波参数", "Advanced One-Euro Parameters"))
+                                .size(11.0)
+                                .color(theme::text_secondary()),
+                        )
+                        .id_salt("face-one-euro-adv")
+                        .default_open(expert_mode)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.min_cutoff, 0.2..=5.0)
+                                    .text(lang.pick("截止频率", "MinCutoff")),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.beta, 0.0..=0.5)
+                                    .text("Beta"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.deadzone, 0.0..=0.15)
+                                    .text(lang.pick("死区", "Deadzone")),
+                            );
+                        });
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
@@ -549,7 +715,7 @@ impl FaceCapturePanel {
                         if ui
                             .checkbox(
                                 &mut consent.camera_local_consent,
-                                lang.pick("仅在本地处理画面，不上传不落日志", "Local-only, no upload, no frame logs"),
+                                lang.pick("仅本地处理，不上传不落日志", "Local-only, no upload or logs"),
                             )
                             .changed()
                         {
@@ -569,7 +735,7 @@ impl FaceCapturePanel {
                         if ui
                             .add_enabled(
                                 consent.camera_local_consent,
-                                theme::primary_button(btn_label)
+                                theme::primary_btn(btn_label, consent.camera_local_consent)
                                     .min_size(egui::vec2(ui.available_width(), 30.0)),
                             )
                             .on_disabled_hover_text(lang.pick("请先勾选本地隐私授权", "Grant local consent first"))
@@ -599,7 +765,7 @@ impl FaceCapturePanel {
                             ui.label(
                                 RichText::new(error)
                                     .size(10.5)
-                                    .color(theme::STATUS_WARN),
+                                    .color(theme::status_warn()),
                             );
                         }
                     });
@@ -615,16 +781,25 @@ impl FaceCapturePanel {
                             link_face_to_pet,
                             lang.pick("允许面捕参数实时联动桌宠", "Stream face params to Pet Center"),
                         );
-                        let model_label = if active_model.trim().is_empty() {
-                            lang.pick("未选择外部模型", "No model loaded")
+                        if !active_model.trim().is_empty() {
+                            ui.label(
+                                RichText::new(format!("{}：{active_model}", lang.pick("外部模型", "External Model")))
+                                    .size(10.5)
+                                    .color(theme::text_secondary()),
+                            );
+                        } else if live_preview.has_layers() {
+                            theme::status_pill(
+                                ui,
+                                Some(true),
+                                lang.pick("本地 2.5D 角色已联动", "Local 2.5D character linked"),
+                            );
                         } else {
-                            active_model
-                        };
-                        ui.label(
-                            RichText::new(format!("{}：{model_label}", lang.pick("当前模型", "Model")))
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                        );
+                            ui.label(
+                                RichText::new(lang.pick("未加载角色（请先在「创作与分层」导入立绘/PSD）", "No character loaded yet"))
+                                    .size(10.5)
+                                    .color(theme::text_muted()),
+                            );
+                        }
                         ui.add_space(4.0);
                         if ui
                             .add(
@@ -636,24 +811,78 @@ impl FaceCapturePanel {
                             *jump_stage = Some(crate::Stage::Pet);
                         }
                         ui.add_space(4.0);
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new(lang.pick("开始录制为 .motion3.json", "Record .motion3.json"))
-                                .min_size(egui::vec2(ui.available_width(), 28.0)),
-                        )
-                        .on_disabled_hover_text(lang.pick("需先接入 P4 实时追踪流", "Requires P4 live tracker stream"));
+                        let rec_label = if self.recording {
+                            format!("停止并导入动画（{} 帧）", self.recorded_frames.len())
+                        } else {
+                            lang.pick("开始录制为 .motion3.json", "Record .motion3.json").into()
+                        };
+                        if ui
+                            .add_enabled(
+                                self.tracking_active,
+                                egui::Button::new(rec_label)
+                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
+                            )
+                            .on_disabled_hover_text(lang.pick("请先授权并启动面捕追踪", "Start face tracking first"))
+                            .clicked()
+                        {
+                            if self.recording {
+                                self.recording = false;
+                                if let Some(doc) = self.bake_recorded_motion3() {
+                                    let frames = self.recorded_frames.len();
+                                    self.status = format!("已烘焙 {frames} 帧面捕曲线至动画模式");
+                                    log.push(LogLevel::Info, "FACE", format!("Baked {frames} frames to motion3"));
+                                    baked_motion = Some(doc);
+                                } else {
+                                    self.status = "录制帧数不足（请保持追踪至少 0.2 秒）".into();
+                                }
+                            } else {
+                                self.recorded_frames.clear();
+                                self.record_started = Some(Instant::now());
+                                self.recording = true;
+                                self.status = "正在 30fps 录制面捕关键帧…".into();
+                            }
+                        }
                     });
                 });
         }
 
         // Center split-pane: Source Feed (left) | Mapped Parameters (right)
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(12)))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
-                ui.label(RichText::new(&self.status).size(11.5).color(theme::TEXT_SECONDARY));
+                ui.label(RichText::new(&self.status).size(11.5).color(theme::text_secondary()));
+                if !self.tracking_active {
+                    ui.add_space(6.0);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let step1_ok = consent.camera_local_consent;
+                            theme::badge(
+                                ui,
+                                if step1_ok { "✓ ① 本地隐私授权" } else { "① 勾选右侧本地隐私授权" },
+                                if step1_ok { theme::status_ok() } else { theme::accent_coral() },
+                                if step1_ok { theme::status_ok_bg() } else { theme::badge_coral_bg() },
+                            );
+                            ui.label(RichText::new("→").color(theme::text_muted()));
+                            theme::badge(
+                                ui,
+                                "② 启动面捕追踪",
+                                if step1_ok { theme::accent_lavender() } else { theme::text_muted() },
+                                theme::accent_lavender_bg(),
+                            );
+                            ui.label(RichText::new("→").color(theme::text_muted()));
+                            theme::badge(
+                                ui,
+                                "③ 联动桌宠或录制 .motion3.json",
+                                theme::text_secondary(),
+                                theme::bg_elevated(),
+                            );
+                        });
+                    });
+                }
                 ui.add_space(8.0);
                 ui.columns(2, |cols| {
-                    theme::elevated_card_frame(theme::BG_CARD).show(&mut cols[0], |ui| {
+                    theme::elevated_card_frame(theme::bg_card()).show(&mut cols[0], |ui| {
                         ui.set_min_height(360.0);
                         ui.horizontal(|ui| {
                             ui.label(
@@ -664,7 +893,7 @@ impl FaceCapturePanel {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 egui::Frame::new()
                                     .fill(Color32::from_rgba_unmultiplied(52, 211, 153, 28))
-                                    .stroke(Stroke::new(1.0_f32, theme::STATUS_OK))
+                                    .stroke(Stroke::new(1.0_f32, theme::status_ok()))
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
@@ -672,7 +901,7 @@ impl FaceCapturePanel {
                                             RichText::new("LOCAL ONLY · ZERO UPLOAD")
                                                 .size(10.0)
                                                 .strong()
-                                                .color(theme::STATUS_OK),
+                                                .color(theme::status_ok()),
                                         );
                                     });
                             });
@@ -685,8 +914,8 @@ impl FaceCapturePanel {
                         ui.painter().rect(
                             rect,
                             CornerRadius::same(8),
-                            Color32::from_rgb(16, 15, 32),
-                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                            theme::viewport_bg(),
+                            Stroke::new(1.0_f32, theme::border_subtle()),
                             egui::StrokeKind::Inside,
                         );
                         let msg = if !consent.camera_local_consent {
@@ -716,7 +945,7 @@ impl FaceCapturePanel {
                             egui::Align2::CENTER_CENTER,
                             msg,
                             egui::FontId::proportional(13.0),
-                            theme::TEXT_MUTED,
+                            theme::text_muted(),
                         );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -727,12 +956,12 @@ impl FaceCapturePanel {
                                     "目标 30/60 FPS · <50ms"
                                 })
                                 .size(10.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                             );
                         });
                     });
 
-                    theme::elevated_card_frame(theme::BG_CARD).show(&mut cols[1], |ui| {
+                    theme::elevated_card_frame(theme::bg_card()).show(&mut cols[1], |ui| {
                         ui.set_min_height(360.0);
                         ui.label(
                             RichText::new(lang.pick("实时模型预览与参数映射", "Live Preview & Parameters"))
@@ -746,11 +975,11 @@ impl FaceCapturePanel {
                                 egui::Sense::hover(),
                             );
                             let painter = ui.painter_at(prev_rect);
-                            painter.rect_filled(prev_rect, 8.0, Color32::from_rgb(16, 15, 32));
+                            painter.rect_filled(prev_rect, 8.0, theme::viewport_bg());
                             live_preview.paint(&painter, prev_rect, 1.0, false, false);
                             ui.add_space(6.0);
                         }
-                        let p = &live_preview.params;
+                        let p = &live_preview.resolved;
                         for (param, val_lbl, norm) in [
                             ("ParamAngleX (Yaw)", format!("{:+.1}°", p.angle_x), (p.angle_x + 30.0) / 60.0),
                             ("ParamAngleY (Pitch)", format!("{:+.1}°", p.angle_y), (p.angle_y + 30.0) / 60.0),
@@ -761,16 +990,16 @@ impl FaceCapturePanel {
                             ("ParamBreath", format!("{:.2}", p.breath), p.breath),
                         ] {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(param).size(11.0).color(theme::TEXT_SECONDARY));
+                                ui.label(RichText::new(param).size(11.0).color(theme::text_secondary()));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.monospace(RichText::new(val_lbl).size(10.5).color(theme::ACCENT_CYAN));
+                                    ui.monospace(RichText::new(val_lbl).size(10.5).color(theme::accent_cyan()));
                                 });
                             });
                             ui.add(
                                 egui::ProgressBar::new(norm.clamp(0.0, 1.0))
                                     .desired_height(5.0)
                                     .corner_radius(CornerRadius::same(3))
-                                    .fill(theme::ACCENT_LAVENDER),
+                                    .fill(theme::accent_lavender()),
                             );
                             ui.add_space(2.0);
                         }
@@ -779,12 +1008,12 @@ impl FaceCapturePanel {
                             ui.label(
                                 RichText::new(lang.pick("口型音素：", "Visemes:"))
                                     .size(11.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                             for v in ["A", "I", "U", "E", "O"] {
                                 egui::Frame::new()
-                                    .fill(theme::BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                    .fill(theme::bg_surface())
+                                    .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
                                     .corner_radius(CornerRadius::same(5))
                                     .inner_margin(Margin::symmetric(7, 2))
                                     .show(ui, |ui| {
@@ -792,7 +1021,7 @@ impl FaceCapturePanel {
                                             RichText::new(v)
                                                 .size(11.0)
                                                 .strong()
-                                                .color(theme::ACCENT_CYAN),
+                                                .color(theme::accent_cyan()),
                                         );
                                     });
                             }
@@ -808,7 +1037,7 @@ impl FaceCapturePanel {
                                 RichText::new(lang.pick("桌宠状态机联动：", "Linked Pet State:"))
                                     .size(12.0)
                                     .strong()
-                                    .color(theme::ACCENT_CYAN),
+                                    .color(theme::accent_cyan()),
                             );
                             for (idx, st) in [
                                 "idle", "sit", "pick", "drag", "fall", "stroke", "jump", "hide",
@@ -822,14 +1051,14 @@ impl FaceCapturePanel {
                                     .fill(if active {
                                         Color32::from_rgba_unmultiplied(124, 92, 252, 40)
                                     } else {
-                                        theme::BG_SURFACE
+                                        theme::bg_surface()
                                     })
                                     .stroke(Stroke::new(
                                         1.0_f32,
                                         if active {
-                                            theme::ACCENT_LAVENDER
+                                            theme::accent_lavender()
                                         } else {
-                                            theme::BORDER_SUBTLE
+                                            theme::border_subtle()
                                         },
                                     ))
                                     .corner_radius(CornerRadius::same(10))
@@ -837,9 +1066,9 @@ impl FaceCapturePanel {
                                     .show(ui, |ui| {
                                         ui.monospace(RichText::new(*st).size(10.5).color(
                                             if active {
-                                                theme::TEXT_PRIMARY
+                                                theme::text_primary()
                                             } else {
-                                                theme::TEXT_MUTED
+                                                theme::text_muted()
                                             },
                                         ));
                                     });
@@ -848,6 +1077,13 @@ impl FaceCapturePanel {
                     });
                 }
             });
+        baked_motion
+    }
+}
+
+impl Drop for FaceCapturePanel {
+    fn drop(&mut self) {
+        self.stop_tracking();
     }
 }
 

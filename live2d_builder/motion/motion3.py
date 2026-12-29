@@ -51,6 +51,8 @@ _IDLE_AMPLITUDE_PREFIXES = (
     ("ParamShoulder", 0.035),
     ("ParamAngleZ", 0.12),    # 头部轻微歪头 ±3.6°
     ("ParamAngle", 0.14),     # 头部轻微环顾 ±4.2°
+    ("AngleZ", 0.12),         # 控制器头部 Z（双级物理驱动）
+    ("Angle", 0.14),          # 控制器头部 X/Y（双级物理驱动）
     ("ParamBodyAngleZ", 0.04),# 躯干微晃 ±0.8°
     ("ParamBodyAngle", 0.12),
     ("ParamMouthOpenY", 0.0), # 待机嘴唇自然轻闭
@@ -277,6 +279,36 @@ _ACTION_SPECS: Dict[str, Dict[str, Any]] = {
             "ParamMouthOpenY": [(0.0, 0.0), (0.25, 0.52), (0.50, 0.12), (0.75, 0.58), (1.0, 0.0)],
         },
     },
+    # 脱捕循环（TrackingLost）：摄像头脱捕时自动平滑切换的自然待机呼吸 + 缓慢张望 + 双次眨眼，
+    # 兼容 Controller（AngleX/Y/Z）与直驱（ParamAngleX/Y/Z）两套参数。
+    "tracking_lost": {
+        "duration": 10.0,
+        "loop": True,
+        "tracks": {
+            "AngleX": [(0.0, 0.50), (0.22, 0.62), (0.48, 0.48), (0.74, 0.38), (1.0, 0.50)],
+            "AngleY": [(0.0, 0.50), (0.28, 0.42), (0.55, 0.52), (0.82, 0.45), (1.0, 0.50)],
+            "AngleZ": [(0.0, 0.50), (0.25, 0.56), (0.55, 0.46), (0.80, 0.44), (1.0, 0.50)],
+            "ParamAngleX": [(0.0, 0.50), (0.22, 0.62), (0.48, 0.48), (0.74, 0.38), (1.0, 0.50)],
+            "ParamAngleY": [(0.0, 0.50), (0.28, 0.42), (0.55, 0.52), (0.82, 0.45), (1.0, 0.50)],
+            "ParamAngleZ": [(0.0, 0.50), (0.25, 0.56), (0.55, 0.46), (0.80, 0.44), (1.0, 0.50)],
+            "ParamBodyAngleX": [(0.0, 0.50), (0.26, 0.55), (0.76, 0.45), (1.0, 0.50)],
+            "ParamBodyAngleZ": [(0.0, 0.50), (0.30, 0.53), (0.78, 0.47), (1.0, 0.50)],
+            "ParamBreath": [(0.0, 0.25), (0.25, 0.78), (0.50, 0.25), (0.75, 0.78), (1.0, 0.25)],
+            "ParamEyeBallX": [(0.0, 0.50), (0.18, 0.64), (0.46, 0.48), (0.70, 0.36), (1.0, 0.50)],
+            "ParamEyeBallY": [(0.0, 0.50), (0.30, 0.40), (0.60, 0.52), (0.85, 0.44), (1.0, 0.50)],
+            "ParamEyeLOpen": [
+                (0.0, 1.0), (0.26, 1.0), (0.28, 0.0), (0.32, 1.0),
+                (0.72, 1.0), (0.74, 0.0), (0.78, 1.0), (1.0, 1.0),
+            ],
+            "ParamEyeROpen": [
+                (0.0, 1.0), (0.26, 1.0), (0.28, 0.0), (0.32, 1.0),
+                (0.72, 1.0), (0.74, 0.0), (0.78, 1.0), (1.0, 1.0),
+            ],
+            "ParamBrowLY": [(0.0, 0.50), (0.30, 0.46), (0.65, 0.53), (1.0, 0.50)],
+            "ParamBrowRY": [(0.0, 0.50), (0.30, 0.46), (0.65, 0.53), (1.0, 0.50)],
+            "ParamMouthForm": [(0.0, 0.54), (0.50, 0.58), (1.0, 0.54)],
+        },
+    },
 }
 
 
@@ -449,13 +481,17 @@ class Motion3Builder:
                 if dt < 0.0:
                     break
                 if dt < close:
-                    return open_value + (low - open_value) * (dt / close)
+                    u = dt / close
+                    eased = u * u * (3.0 - 2.0 * u)
+                    return open_value + (low - open_value) * eased
                 dt -= close
                 if dt < hold:
                     return low
                 dt -= hold
                 if dt < reopen:
-                    return low + (open_value - low) * (dt / reopen)
+                    u = dt / reopen
+                    eased = u * u * (3.0 - 2.0 * u)
+                    return low + (open_value - low) * eased
             return open_value
 
         segments: List[float] = []
@@ -718,3 +754,83 @@ class Motion3Builder:
                 "FadeOutTime": 0.5,
             })
         return manifest
+
+    def export_commercial_animation_pack(
+        self,
+        output_dir: str,
+        drivable: Dict[str, Sequence[float]],
+        defaults: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        """Write commercial 60fps ``Animation/`` clips (``IDLE.motion3.json``,
+        ``TrackingLost.motion3.json``, plus action clips) and ``Animation/manifest.json``.
+        """
+        out = Path(output_dir) / "Animation"
+        out.mkdir(parents=True, exist_ok=True)
+        saved_fps = self.fps
+        try:
+            self.fps = 60.0
+            docs = self.build_action_set(drivable, defaults=defaults)
+        finally:
+            self.fps = saved_fps
+
+        file_map = {
+            "idle": "IDLE.motion3.json",
+            "tracking_lost": "TrackingLost.motion3.json",
+        }
+        clips: Dict[str, Dict[str, Any]] = {}
+        for group, document in docs.items():
+            fname = file_map.get(group, f"{group}.motion3.json")
+            raw_text = dumps_motion(document)
+            (out / fname).write_text(raw_text, encoding="utf-8")
+            meta = document["Meta"]
+            clips[group] = {
+                "file": f"Animation/{fname}",
+                "fps": float(meta["Fps"]),
+                "duration": float(meta["Duration"]),
+                "loop": bool(meta["Loop"]),
+                "curve_count": int(meta["CurveCount"]),
+                "segment_count": int(meta["TotalSegmentCount"]),
+                "point_count": int(meta["TotalPointCount"]),
+            }
+
+        manifest = {
+            "schema_version": 1,
+            "standard_profile": "vts_60fps_animation_pack_v1",
+            "fps": 60.0,
+            "idle_file": clips["idle"]["file"] if "idle" in clips else "",
+            "tracking_lost_file": clips["tracking_lost"]["file"] if "tracking_lost" in clips else "",
+            "clip_count": len(clips),
+            "clips": clips,
+        }
+        (out / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return manifest
+
+
+def validate_motion3_document(document: Dict[str, Any], raw_text: Optional[str] = None) -> tuple:
+    """Validate motion3.json Meta counts, loop endpoint continuity, and decimal formatting."""
+    errors: List[str] = []
+    if document.get("Version") != 3:
+        errors.append(f"Version must be 3, got {document.get('Version')!r}")
+    meta = document.get("Meta") or {}
+    curves = document.get("Curves") or []
+    if meta.get("CurveCount") != len(curves):
+        errors.append("Meta.CurveCount mismatch")
+    seg_total = sum((len(c.get("Segments") or []) - 2) // 3 for c in curves)
+    pt_total = sum((len(c.get("Segments") or []) - 2) // 3 + 1 for c in curves)
+    if meta.get("TotalSegmentCount") != seg_total:
+        errors.append("Meta.TotalSegmentCount mismatch")
+    if meta.get("TotalPointCount") != pt_total:
+        errors.append("Meta.TotalPointCount mismatch")
+    if meta.get("Loop"):
+        for c in curves:
+            segs = c.get("Segments") or []
+            if len(segs) >= 5:
+                v0, v1 = float(segs[1]), float(segs[-1])
+                if abs(v0 - v1) > 1e-4:
+                    errors.append(f"Loop curve {c.get('Id')} discontinuity: {v0} vs {v1}")
+    if raw_text is not None and _EXPONENT_NUMBER.search(raw_text):
+        errors.append("Scientific notation found in motion3.json")
+    return len(errors) == 0, errors

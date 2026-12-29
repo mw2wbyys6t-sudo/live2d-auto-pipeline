@@ -1,5 +1,5 @@
-; Pygmalion Studio 统一原生桌面工作台安装脚本（Inno Setup 6）
-; 默认壳为 native/studio 构建的 pygmalion-studio.exe；旧 Tauri/Web 壳保留为兼容回退。
+; Pygmalion Studio 纯原生桌面工作台安装脚本（Inno Setup 6）
+; 唯一桌面壳为 native/studio 构建的 pygmalion-studio.exe（零本地 Web 前端 / 零 WebView）。
 ; 可用 /DStudioBundle=... /DStudioShell=... 覆盖默认路径（CI 传绝对路径）。
 #ifndef StudioBundle
 #define StudioBundle "..\desktop\bundle"

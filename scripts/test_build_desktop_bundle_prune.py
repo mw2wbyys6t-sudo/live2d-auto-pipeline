@@ -99,6 +99,35 @@ class PruneReleaseTreeTests(unittest.TestCase):
         self.assertEqual({p.name for p in (target / "sam2").iterdir()}, set(hashes))
         self.assertTrue(private.is_file())
 
+    def test_copy_app_tree_copies_nested_scripts_and_passes_audit(self):
+        from scripts.release_policy import audit_release
+        src_root = self.root / "repo"
+        for d in bundle.APP_DIRS:
+            (src_root / d).mkdir(parents=True, exist_ok=True)
+            if d == "prompts":
+                (src_root / d / "qa.md").write_text("# ok\n", encoding="utf-8")
+            elif d == "templates":
+                (src_root / d / "export_rules.md").write_text("# ok\n", encoding="utf-8")
+            else:
+                (src_root / d / "mod.py").write_text("# ok\n", encoding="utf-8")
+        for f in bundle.APP_FILES:
+            p = src_root / f
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# ok\n", encoding="utf-8")
+        release_root = self.root / "bundle"
+        with patch.object(bundle, "ROOT", src_root):
+            bundle.copy_app_tree(release_root / "app")
+        for required in (
+            "scripts/studio_voice.py",
+            "scripts/studio_segment_52.py",
+            "scripts/studio_video_retarget.py",
+            "scripts/download_models.py",
+            "scripts/windows/hashes.json",
+        ):
+            self.assertTrue((release_root / "app" / required).is_file(), f"missing {required}")
+        report = audit_release(release_root, model_hashes={})
+        self.assertEqual(report["status"], "passed")
+
 
 if __name__ == "__main__":
     unittest.main()

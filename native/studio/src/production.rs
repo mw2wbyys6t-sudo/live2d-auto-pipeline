@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use eframe::egui::{self, Color32, Margin, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -285,11 +285,36 @@ impl Default for Panel {
 }
 
 impl Panel {
+    pub fn append_source_path(&mut self, path: &std::path::Path) {
+        let entry = path.to_string_lossy().into_owned();
+        if entry.trim().is_empty() {
+            return;
+        }
+        let exists = self
+            .sources
+            .lines()
+            .any(|line| line.trim() == entry.trim());
+        if !exists {
+            if !self.sources.is_empty() && !self.sources.ends_with('\n') {
+                self.sources.push('\n');
+            }
+            self.sources.push_str(&entry);
+            self.notice = format!("已加入批量队列源：{entry}");
+        } else {
+            self.notice = format!("该图片已在输入列表中：{entry}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_embedded(
         &mut self,
         ctx: &egui::Context,
         port: u16,
         busy: bool,
+        show_left: bool,
+        expert_mode: bool,
+        current_image: Option<&std::path::Path>,
+        trigger_action: &mut Option<crate::PathAction>,
     ) -> Option<Request> {
         self.poll(ctx);
         let now = ctx.input(|input| input.time);
@@ -311,104 +336,142 @@ impl Panel {
         let mut request: Option<Request> = self.pending_open.take();
         let pending = self.pending.is_some();
         let panel_frame = egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
             .inner_margin(Margin::same(10));
 
-        egui::SidePanel::left("production-left")
-            .default_width(320.0)
-            .frame(panel_frame)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("批量生产工作台").size(14.0).strong());
-                        if let Some(list) = &self.list {
-                            theme::badge(
-                                ui,
-                                &format!("并发 {}", list.concurrency.max(1)),
-                                theme::ACCENT_LAVENDER,
-                                theme::ACCENT_LAVENDER_BG,
-                            );
-                        }
-                    });
-                    ui.label(
-                        RichText::new("本地分层 · 遮挡补画 · 自动绑定 · 产物回读")
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-
-                    theme::card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("输入与生产配置").size(12.5).strong());
-                        ui.label(
-                            RichText::new("本地图片路径（每行一个 PNG/JPEG/WebP，自动上传到本机核心）")
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.sources)
-                                .desired_rows(3)
-                                .hint_text("/path/to/character.png")
-                                .desired_width(f32::INFINITY),
-                        );
-                        egui::ComboBox::from_label("质量等级")
-                            .selected_text(match self.options.tier.as_str() {
-                                "fast" => "快速",
-                                "professional" => "专业",
-                                _ => "标准",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.options.tier, "fast".into(), "快速");
-                                ui.selectable_value(
-                                    &mut self.options.tier,
-                                    "standard".into(),
-                                    "标准",
+        if show_left {
+            egui::SidePanel::left("production-left")
+                .default_width(324.0)
+                .frame(panel_frame)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("批量生产工作台").size(14.0).strong());
+                            if let Some(list) = &self.list {
+                                theme::badge(
+                                    ui,
+                                    &format!("并发 {}", list.concurrency.max(1)),
+                                    theme::accent_lavender(),
+                                    theme::accent_lavender_bg(),
                                 );
-                                ui.selectable_value(
-                                    &mut self.options.tier,
-                                    "professional".into(),
-                                    "专业",
+                            }
+                        });
+                        ui.label(
+                            RichText::new("本地分层 · 遮挡补画 · 自动绑定 · 产物回读")
+                                .size(11.0)
+                                .color(theme::text_muted()),
+                        );
+                        ui.add_space(8.0);
+
+                        theme::card_frame().show(ui, |ui| {
+                            ui.label(RichText::new("输入与生产配置").size(12.5).strong());
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let has_current = current_image.is_some();
+                                if ui
+                                    .add_enabled(
+                                        has_current,
+                                        theme::outline_btn("+ 加入当前立绘", has_current).small(),
+                                    )
+                                    .on_disabled_hover_text("请先在「1 创作与分层」中打开立绘图片")
+                                    .on_hover_text("一键将当前画布立绘加入下方批量队列")
+                                    .clicked()
+                                    && let Some(img_path) = current_image
+                                {
+                                    self.append_source_path(img_path);
+                                }
+                                if ui
+                                    .add(egui::Button::new("+ 浏览添加…").small())
+                                    .on_hover_text("选择本地 PNG/JPEG/WebP 加入队列（也支持直接拖入窗口）")
+                                    .clicked()
+                                {
+                                    *trigger_action = Some(crate::PathAction::BatchAddImage);
+                                }
+                                if !self.sources.trim().is_empty()
+                                    && ui.small_button("清空").clicked()
+                                {
+                                    self.sources.clear();
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.sources)
+                                    .desired_rows(3)
+                                    .hint_text("每行一个本地 PNG/JPEG/WebP 路径，或直接将图片拖入窗口…")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new("质量档位").size(11.0).color(theme::text_secondary()),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (id, label, tip) in [
+                                    ("fast", "快速预览", "速度优先 · 适合大批量初筛"),
+                                    ("standard", "标准交付", "平衡质量与耗时 · 默认推荐"),
+                                    ("professional", "专业精修", "高精边缘与遮挡补全 · 耗时较长"),
+                                ] {
+                                    if theme::segmented_tab(ui, self.options.tier == id, label)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        self.options.tier = id.into();
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new(
+                                RichText::new("高级调度与预算上限")
+                                    .size(11.0)
+                                    .color(theme::text_secondary()),
+                            )
+                            .id_salt("production-adv-budget")
+                            .default_open(expert_mode)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.options.priority)
+                                            .range(-100..=100)
+                                            .prefix("优先级 "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.options.max_retries)
+                                            .range(0..=3)
+                                            .prefix("重试 "),
+                                    );
+                                });
+                                ui.add(
+                                    egui::DragValue::new(&mut self.options.time_budget_seconds)
+                                        .range(0.0..=86400.0)
+                                        .prefix("时间预算(秒) "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.options.compute_rate_per_hour)
+                                        .range(0.0..=1_000_000.0)
+                                        .prefix("算力单价/小时 "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.options.compute_budget)
+                                        .range(0.0..=1_000_000.0)
+                                        .prefix("算力预算 "),
                                 );
                             });
-                        ui.add(
-                            egui::DragValue::new(&mut self.options.priority)
-                                .range(-100..=100)
-                                .prefix("优先级 "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.options.max_retries)
-                                .range(0..=3)
-                                .prefix("重试次数 "),
-                        );
-                        ui.collapsing("预算与成本上限", |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut self.options.time_budget_seconds)
-                                    .range(0.0..=86400.0)
-                                    .prefix("时间预算(秒) "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut self.options.compute_rate_per_hour)
-                                    .range(0.0..=1_000_000.0)
-                                    .prefix("算力单价/小时 "),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut self.options.compute_budget)
-                                    .range(0.0..=1_000_000.0)
-                                    .prefix("算力预算 "),
-                            );
+                            ui.add_space(4.0);
+                            let can_submit = !pending && !busy && !self.sources.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_submit,
+                                    theme::primary_btn("提交生产任务", can_submit)
+                                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                                )
+                                .on_disabled_hover_text("请先加入至少 1 张立绘图片路径")
+                                .clicked()
+                            {
+                                command = Some(Command::Create);
+                            }
                         });
-                        let can_submit = !pending && !busy && !self.sources.trim().is_empty();
-                        if ui
-                            .add_enabled(
-                                can_submit,
-                                theme::primary_button("提交生产任务")
-                                    .min_size(egui::vec2(ui.available_width(), 30.0)),
-                            )
-                            .clicked()
-                        {
-                            command = Some(Command::Create);
-                        }
-                    });
 
                     if let Some(list) = &self.list
                         && let Some(summary) = &list.summary
@@ -422,7 +485,7 @@ impl Panel {
                                     list.total, summary.qualified, summary.unmeasured_attempts
                                 ))
                                 .size(11.0)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(theme::text_secondary()),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -435,7 +498,7 @@ impl Panel {
                                         .unwrap_or_else(|| "—".into())
                                 ))
                                 .size(11.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                             );
                         });
                     }
@@ -447,7 +510,7 @@ impl Panel {
                             ui.label(
                                 RichText::new(format!("{} 条", list.total))
                                     .size(11.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -496,7 +559,7 @@ impl Panel {
                             ui.label(
                                 RichText::new("当前筛选下没有任务。")
                                     .size(11.5)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         }
                         egui::ScrollArea::vertical()
@@ -540,7 +603,7 @@ impl Panel {
                                         list.total.div_ceil(100)
                                     ))
                                     .size(11.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                                 );
                                 if ui
                                     .add_enabled(
@@ -554,11 +617,17 @@ impl Panel {
                                 }
                             });
                         }
-                    } else {
+                    } else if pending {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(RichText::new("正在读取生产队列…").size(11.5));
                         });
+                    } else if self.error.is_empty() {
+                        ui.label(
+                            RichText::new("队列尚未加载，点击「刷新」同步本机核心引擎任务。")
+                                .size(11.0)
+                                .color(theme::text_muted()),
+                        );
                     }
 
                     if !self.notice.is_empty() {
@@ -566,7 +635,7 @@ impl Panel {
                         ui.label(
                             RichText::new(&self.notice)
                                 .size(11.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     }
                     if !self.error.is_empty() {
@@ -574,14 +643,15 @@ impl Panel {
                         ui.label(
                             RichText::new(&self.error)
                                 .size(11.0)
-                                .color(theme::STATUS_ERR),
+                                .color(theme::status_err()),
                         );
                     }
+                    });
                 });
-            });
+        }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(12)))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
                 if let Some(job) = self.job.clone() {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -591,21 +661,21 @@ impl Panel {
                                 ui,
                                 status_label(&job.status),
                                 if job.qualified {
-                                    theme::STATUS_OK
+                                    theme::status_ok()
                                 } else {
-                                    theme::ACCENT_LAVENDER
+                                    theme::accent_lavender()
                                 },
                                 if job.qualified {
-                                    Color32::from_rgb(24, 52, 46)
+                                    theme::status_ok_bg()
                                 } else {
-                                    theme::ACCENT_LAVENDER_BG
+                                    theme::accent_lavender_bg()
                                 },
                             );
                             ui.label(
                                 RichText::new(&job.id)
                                     .monospace()
                                     .size(11.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         });
                         ui.label(
@@ -616,11 +686,11 @@ impl Panel {
                                 job.measured_seconds
                             ))
                             .size(11.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                         );
                         ui.add(egui::ProgressBar::new(job.progress.clamp(0, 100) as f32 / 100.0).show_percentage());
                         if !job.error.is_empty() {
-                            ui.label(RichText::new(&job.error).size(11.5).color(theme::STATUS_ERR));
+                            ui.label(RichText::new(&job.error).size(11.5).color(theme::status_err()));
                         }
 
                         ui.add_space(6.0);
@@ -687,10 +757,11 @@ impl Panel {
                                 ));
                             }
                             ui.separator();
+                            let can_adopt = !pending && job.checkpoint("layers").is_some();
                             if ui
                                 .add_enabled(
-                                    !pending && job.checkpoint("layers").is_some(),
-                                    theme::accent_outline_button("在图层阶段打开副本"),
+                                    can_adopt,
+                                    theme::outline_btn("在图层阶段打开副本", can_adopt),
                                 )
                                 .on_hover_text("把生产检查点复制到工作台进行手工精修")
                                 .clicked()
@@ -730,9 +801,9 @@ impl Panel {
                                     ui.label(
                                         RichText::new(if done { "✓" } else { "○" })
                                             .color(if done {
-                                                theme::STATUS_OK
+                                                theme::status_ok()
                                             } else {
-                                                theme::TEXT_MUTED
+                                                theme::text_muted()
                                             }),
                                     );
                                     ui.label(
@@ -790,7 +861,7 @@ impl Panel {
                                 ui.label(
                                     RichText::new("尚无已提交产物。")
                                         .size(11.5)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                             }
                             for artifact in artifacts {
@@ -802,7 +873,7 @@ impl Panel {
                                             artifact.size.max(0) / 1024
                                         ))
                                         .size(11.0)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .color(theme::text_secondary()),
                                     );
                                     if ui
                                         .add_enabled(!pending, egui::Button::new("下载").small())
@@ -837,33 +908,98 @@ impl Panel {
                                                 attempt.error.clone().unwrap_or_default()
                                             ))
                                             .size(11.0)
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                         );
                                     }
                                 });
                         }
                     });
                 } else {
-                    ui.add_space((ui.available_height() * 0.25).max(20.0));
+                    let avail_h = ui.available_height();
+                    ui.add_space((avail_h * 0.14).max(20.0));
+                    let card_max_w = (ui.available_width() - 32.0).clamp(360.0, 680.0);
                     ui.vertical_centered(|ui| {
-                        theme::elevated_card_frame(theme::BG_CARD).show(ui, |ui| {
-                            ui.set_max_width(460.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("批量生产工作台").size(18.0).strong());
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(
-                                        "在左侧填写本地立绘路径并提交任务。任务由本机 Go/Python 核心排队执行：输入检查 → 精细分层与遮挡补画 → 网格与绑定 → 质量检查 → 交付打包。",
-                                    )
-                                    .size(12.0)
-                                    .color(theme::TEXT_MUTED),
-                                );
-                                ui.add_space(8.0);
-                                if ui.button("查看当前分层画布").clicked() {
-                                    request = Some(Request::SwitchStage(Stage::Create));
-                                }
-                            });
-                        });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(card_max_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                theme::elevated_card_frame(theme::bg_card()).show(ui, |ui| {
+                                    ui.set_width((card_max_w - 28.0).max(320.0));
+                                    ui.vertical_centered(|ui| {
+                                        theme::badge(
+                                            ui,
+                                            "LOCAL BATCH PIPELINE",
+                                            theme::accent_lavender(),
+                                            theme::accent_lavender_bg(),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new("批量生产工作台").size(19.0).strong());
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "在左侧填写本地立绘路径并提交任务，由本机 Go/Python 核心侧车按预算与质量门禁排队执行。",
+                                            )
+                                            .size(12.0)
+                                            .color(theme::text_secondary()),
+                                        );
+                                        ui.add_space(14.0);
+                                        let steps = [
+                                            ("1", "输入检查", "尺寸/透明/格式"),
+                                            ("2", "分层补画", "52槽位+隐藏件"),
+                                            ("3", "网格绑定", "Warp/权重/骨架"),
+                                            ("4", "质量门禁", "翻转/穿帮检查"),
+                                            ("5", "交付打包", "PSD+IR+清单"),
+                                        ];
+                                        ui.columns(5, |cols| {
+                                            for (col, (num, title, desc)) in cols.iter_mut().zip(steps) {
+                                                egui::Frame::new()
+                                                    .fill(theme::bg_elevated())
+                                                    .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::symmetric(6, 10))
+                                                    .show(col, |ui| {
+                                                        ui.set_min_width(ui.available_width());
+                                                        ui.vertical_centered(|ui| {
+                                                            theme::badge(
+                                                                ui,
+                                                                num,
+                                                                theme::accent_coral(),
+                                                                theme::badge_coral_bg(),
+                                                            );
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                RichText::new(title)
+                                                                    .size(11.5)
+                                                                    .strong()
+                                                                    .color(theme::text_primary()),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(desc)
+                                                                    .size(9.5)
+                                                                    .color(theme::text_muted()),
+                                                            );
+                                                        });
+                                                    });
+                                            }
+                                        });
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            RichText::new(if self.error.is_empty() {
+                                                "提交任务后，此处将实时显示阶段进度、产物列表与执行耗时。"
+                                            } else {
+                                                "当前核心计算侧车离线。单张角色仍可在「1 创作」「2 绑定」「3 动画」「5 桌宠」纯离线模式完整运行。"
+                                            })
+                                            .size(11.0)
+                                            .color(theme::text_muted()),
+                                        );
+                                        ui.add_space(8.0);
+                                        if ui.button("查看当前分层画布").clicked() {
+                                            request = Some(Request::SwitchStage(Stage::Create));
+                                        }
+                                    });
+                                });
+                            },
+                        );
                     });
                 }
             });
@@ -956,7 +1092,15 @@ impl Panel {
             }
             Ok(Err(error)) => {
                 self.pending = None;
-                self.error = error;
+                let lower = error.to_ascii_lowercase();
+                if lower.contains("connection refused")
+                    || lower.contains("10061")
+                    || lower.contains("os error 111")
+                {
+                    self.error = "本机核心计算引擎未启动（:8080 离线）。请先启动核心侧车，或切换至「1 创作与分层」「2 绑定与网格」「5 桌宠中心」离线使用。".into();
+                } else {
+                    self.error = error;
+                }
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
@@ -1044,21 +1188,21 @@ fn draw_report(
             && !checks.is_empty()
         {
             ui.add_space(3.0);
-            ui.label(RichText::new("产物检查").size(11.5).color(theme::TEXT_MUTED));
+            ui.label(RichText::new("产物检查").size(11.5).color(theme::text_muted()));
             for check in checks {
                 let id = check.get("id").and_then(Value::as_str).unwrap_or("check");
                 let status = check.get("status").and_then(Value::as_str).unwrap_or("");
                 let passed = status == "passed";
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(id).size(11.0).color(theme::TEXT_SECONDARY));
+                    ui.label(RichText::new(id).size(11.0).color(theme::text_secondary()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(if passed { "通过" } else { "未通过" })
                                 .size(11.0)
                                 .color(if passed {
-                                    theme::STATUS_OK
+                                    theme::status_ok()
                                 } else {
-                                    theme::STATUS_ERR
+                                    theme::status_err()
                                 }),
                         );
                     });
@@ -1073,7 +1217,7 @@ fn draw_report(
             ui.label(
                 RichText::new(format!("需要处理的区域 · {}", issues.len()))
                     .size(11.5)
-                    .color(theme::STATUS_WARN),
+                    .color(theme::status_warn()),
             );
             for issue in issues {
                 let title = format!(
@@ -1095,7 +1239,7 @@ fn draw_report(
                             )
                             .monospace()
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                         )
                         .wrap(),
                     );
@@ -1110,7 +1254,7 @@ fn draw_report(
             ui.label(
                 RichText::new(format!("动态验收动作集 · {} 项", actions.len()))
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
             let available = job.artifact_paths();
             let report_dir = job
@@ -1136,14 +1280,14 @@ fn draw_report(
                         ui.label(
                             RichText::new(format!("模型缺少参数：{:?}", missing))
                                 .size(10.5)
-                                .color(theme::STATUS_WARN),
+                                .color(theme::status_warn()),
                         );
                     }
                     if let Some(remaining) = action.get("remaining").and_then(Value::as_array) {
                         for item in remaining {
                             if let Some(text) = item.as_str() {
                                 ui.label(
-                                    RichText::new(text).size(10.5).color(theme::TEXT_MUTED),
+                                    RichText::new(text).size(10.5).color(theme::text_muted()),
                                 );
                             }
                         }

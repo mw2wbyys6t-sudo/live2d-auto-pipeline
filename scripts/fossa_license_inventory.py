@@ -368,7 +368,7 @@ def enumerate_npm() -> List[Tuple[str, str, str]]:
 
 def enumerate_crates() -> List[Tuple[str, str, str]]:
     out = []
-    for rel in ("desktop/Cargo.lock", "native/face_tracker/Cargo.lock"):
+    for rel in ("native/studio/Cargo.lock", "native/face_tracker/Cargo.lock"):
         path = ROOT / rel
         if not path.is_file():
             continue

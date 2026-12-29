@@ -585,11 +585,17 @@ def refine_landmarks(parts, image, fg, anchors, report):
         v = (v+roi[0].start-ay)/d
         u = (u+roi[1].start-ax)/d
         valid = fg[roi] & (np.abs(u)<.52) & (np.abs(v)<.25)
-        # A coloured iris is bounded by a darker contour. Look for a compact
-        # cold/chromatic island, rather than interpreting every dark lash as iris.
-        r,g,b = patch.transpose(2,0,1)
-        colour = np.maximum(b-r, g-r) + .24*(np.maximum(b,g)-np.minimum(b,g))
-        seeds = (colour>4) & valid & (lum>25) & (np.abs(u)<.39)
+        # Hue-agnostic iris seeding: detect any chromatic (blue, green, violet,
+        # amber, brown, red, gold) or dark-iris island bounded by lighter sclera,
+        # instead of cold-only (B/G > R) channels.
+        r, g, b = patch.transpose(2, 0, 1)
+        max_c = np.maximum(np.maximum(r, g), b)
+        min_c = np.minimum(np.minimum(r, g), b)
+        chroma = max_c - min_c
+        # Compare against local skin/sclera brightness so warm amber/brown eyes stand out
+        seeds = valid & (lum > 22) & (lum < 218) & (np.abs(u) < 0.39) & (
+            (chroma > 16) | (lum < 120)
+        )
         k = max(1,round(d*.036))
         joined = cv2.morphologyEx(seeds.astype('uint8'), cv2.MORPH_CLOSE,
                                   cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k*2+1,)*2))

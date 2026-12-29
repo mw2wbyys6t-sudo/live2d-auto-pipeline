@@ -7,7 +7,13 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{inference::Segmentation, live_preview::LivePreview, runtime_tools::Tools, theme};
+use crate::{
+    inference::Segmentation,
+    live_preview::{LivePreview, OverlayOptions},
+    param_mixer::ExpressionPreset,
+    runtime_tools::Tools,
+    theme,
+};
 
 #[derive(Deserialize)]
 struct State {
@@ -69,6 +75,9 @@ pub struct Editor {
     angle_y: f32,
     show_mesh: bool,
     show_deformer: bool,
+    show_skeleton: bool,
+    show_physics: bool,
+    show_depth: bool,
     status: String,
     status_is_error: bool,
     pending: Option<mpsc::Receiver<Result<Response, String>>>,
@@ -98,6 +107,9 @@ impl Default for Editor {
             angle_y: 0.0,
             show_mesh: false,
             show_deformer: false,
+            show_skeleton: false,
+            show_physics: false,
+            show_depth: false,
             status: "从左侧选择模型或输入 /output/.../model3.json 读取绑定".into(),
             status_is_error: false,
             pending: None,
@@ -210,6 +222,31 @@ impl Editor {
         self.state.is_some()
     }
 
+    pub fn undo_count(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_count(&self) -> usize {
+        self.redo.len()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+    }
+
+    pub fn reset_live_pose(&mut self, live_preview: &mut LivePreview) {
+        live_preview.auto_showcase = false;
+        self.angle_x = 0.0;
+        self.angle_y = 0.0;
+        live_preview.params = Default::default();
+        live_preview.set_expression(ExpressionPreset::Neutral);
+        live_preview.physics.reset();
+    }
+
     fn set_ok(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_is_error = false;
@@ -227,19 +264,18 @@ impl Editor {
         }
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("9 方向参数面板").size(12.5).strong());
+                ui.label(RichText::new("9 方向 & 9 自由度控制").size(12.5).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("归零").clicked() {
                         live_preview.auto_showcase = false;
                         self.angle_x = 0.0;
                         self.angle_y = 0.0;
-                        live_preview.params.angle_x = 0.0;
-                        live_preview.params.angle_y = 0.0;
-                        live_preview.params.angle_z = 0.0;
+                        live_preview.params = Default::default();
+                        live_preview.set_expression(ExpressionPreset::Neutral);
                     }
                     if ui
                         .selectable_label(live_preview.auto_showcase, "演示")
-                        .on_hover_text("自动循环 9 方向转头 + 呼吸 + 眨眼 + 发丝物理")
+                        .on_hover_text("自动循环 9 方向转头 + 呼吸 + 眨眼 + XPBD 发丝物理")
                         .clicked()
                     {
                         live_preview.auto_showcase = !live_preview.auto_showcase;
@@ -247,14 +283,14 @@ impl Editor {
                 });
             });
             ui.add_space(4.0);
-            let pad_size = egui::vec2(ui.available_width().min(196.0), 116.0);
+            let pad_size = egui::vec2(ui.available_width().min(196.0), 112.0);
             let (rect, response) = ui.allocate_exact_size(pad_size, egui::Sense::click_and_drag());
             let painter = ui.painter_at(rect);
             painter.rect(
                 rect,
                 CornerRadius::same(8),
-                Color32::from_rgb(16, 15, 32),
-                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                theme::viewport_bg(),
+                Stroke::new(1.0_f32, theme::border_subtle()),
                 egui::StrokeKind::Inside,
             );
 
@@ -265,11 +301,11 @@ impl Editor {
                 let y = egui::lerp(inner.top()..=inner.bottom(), frac);
                 painter.line_segment(
                     [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
-                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, theme::border_subtle()),
                 );
                 painter.line_segment(
                     [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
-                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, theme::border_subtle()),
                 );
             }
             for gx in [-30.0_f32, 0.0, 30.0] {
@@ -281,9 +317,9 @@ impl Editor {
                         egui::pos2(px, py),
                         if active { 5.0 } else { 3.0 },
                         if active {
-                            theme::ACCENT_CYAN
+                            theme::accent_cyan()
                         } else {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         },
                     );
                 }
@@ -307,20 +343,20 @@ impl Editor {
             painter.circle_stroke(
                 egui::pos2(cur_x, cur_y),
                 7.5,
-                Stroke::new(1.8_f32, theme::ACCENT_LAVENDER),
+                Stroke::new(1.8_f32, theme::accent_lavender()),
             );
-            painter.circle_filled(egui::pos2(cur_x, cur_y), 3.5, theme::ACCENT_CYAN);
+            painter.circle_filled(egui::pos2(cur_x, cur_y), 3.5, theme::accent_cyan());
 
             ui.add_space(4.0);
             ui.monospace(
                 RichText::new(format!(
                     "X {:+.0}° · Y {:+.0}° · Z {:+.0}°",
-                    live_preview.params.angle_x,
-                    live_preview.params.angle_y,
-                    live_preview.params.angle_z
+                    live_preview.resolved.angle_x,
+                    live_preview.resolved.angle_y,
+                    live_preview.resolved.angle_z
                 ))
                 .size(10.5)
-                .color(theme::TEXT_SECONDARY),
+                .color(theme::text_secondary()),
             );
             if ui
                 .add(
@@ -331,10 +367,90 @@ impl Editor {
             {
                 live_preview.auto_showcase = false;
             }
-            ui.add(
-                egui::Slider::new(&mut live_preview.params.mouth_open, 0.0..=1.0)
-                    .text("MouthOpen"),
-            );
+            if ui
+                .add(
+                    egui::Slider::new(&mut live_preview.params.mouth_open, 0.0..=1.0)
+                        .text("MouthOpen"),
+                )
+                .changed()
+            {
+                live_preview.auto_showcase = false;
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("表情预设（多源混合）").size(11.5).strong());
+            ui.horizontal_wrapped(|ui| {
+                for preset in ExpressionPreset::ALL {
+                    let active = live_preview.mixer.expression == preset;
+                    if ui.selectable_label(active, preset.label()).clicked() {
+                        live_preview.set_expression(preset);
+                    }
+                }
+            });
+            egui::CollapsingHeader::new("高级 9-DOF & 肢体 & 3×3 变形器")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if ui.add(egui::Slider::new(&mut live_preview.params.head_pos_x, -1.0..=1.0).text("头位移 X")).changed()
+                        || ui.add(egui::Slider::new(&mut live_preview.params.head_pos_y, -1.0..=1.0).text("头位移 Y")).changed()
+                        || ui.add(egui::Slider::new(&mut live_preview.params.head_pos_z, -1.0..=1.0).text("前后深 Z")).changed()
+                        || ui.add(egui::Slider::new(&mut live_preview.params.perspective_boost, -1.0..=1.0).text("立体透视")).changed()
+                        || ui.add(egui::Slider::new(&mut live_preview.params.cheek_puff, 0.0..=1.0).text("脸颊鼓起")).changed()
+                        || ui.add(egui::Slider::new(&mut live_preview.params.mouth_form, -1.0..=1.0).text("嘴角微笑")).changed()
+                        || ui.add(egui::Slider::new(&mut live_preview.params.arm_l_angle, -45.0..=45.0).text("左臂 FK")).changed()
+                        || ui.add(egui::Slider::new(&mut live_preview.params.arm_r_angle, -45.0..=45.0).text("右臂 FK")).changed()
+                    {
+                        live_preview.auto_showcase = false;
+                    }
+                    if ui.small_button("重置 3×3 Warp 变形器关键帧").clicked() {
+                        live_preview.warp_lattice = Default::default();
+                    }
+                });
+            egui::CollapsingHeader::new("XPBD 物理引擎设置")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut live_preview.physics.config.enabled, "启用物理");
+                        ui.checkbox(&mut live_preview.physics.config.head_collision, "头部防穿透");
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut live_preview.physics.config.global_scale, 0.0..=2.0)
+                            .text("物理强度"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut live_preview.physics.config.gravity, 0.0..=3.5)
+                            .text("重力"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut live_preview.physics.config.wind_strength, 0.0..=1.0)
+                            .text("微风"),
+                    );
+                    ui.monospace(
+                        RichText::new(format!(
+                            "链数 {} · 前发 {:+.2} · 后发 {:+.2}",
+                            live_preview.last_stats.active_physics_chains,
+                            live_preview.physics.front_sway_scalar(),
+                            live_preview.physics.back_sway_scalar(),
+                        ))
+                        .size(10.0)
+                        .color(theme::text_muted()),
+                    );
+                    for chain in &mut live_preview.physics.chains {
+                        ui.add(
+                            egui::Slider::new(&mut chain.bend_stiffness, 0.05..=0.95)
+                                .text(&chain.label),
+                        );
+                    }
+                    let channels = live_preview.mixer.active_channels(live_preview.gaze_active());
+                    if !channels.is_empty() {
+                        ui.label(
+                            RichText::new(format!("活跃通道：{}", channels.join(" + ")))
+                                .size(10.0)
+                                .color(theme::accent_cyan()),
+                        );
+                    }
+                    if ui.small_button("重置所有物理链").clicked() {
+                        live_preview.physics.reset();
+                    }
+                });
         });
     }
 
@@ -346,6 +462,10 @@ impl Editor {
         tools: &mut Tools,
         allow_experimental_moc3: bool,
         show_timeline: &mut bool,
+        show_left: bool,
+        show_right: bool,
+        expert_mode: bool,
+        jump_stage: &mut Option<crate::Stage>,
         segmentation: Option<&Arc<Segmentation>>,
         live_preview: &mut LivePreview,
     ) {
@@ -358,337 +478,499 @@ impl Editor {
         }
         let idle = self.pending.is_none();
         let panel_frame = egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
             .inner_margin(Margin::same(10));
 
-        // Left Panel: Service model browser + Mesh list
-        egui::SidePanel::left("rig-left")
-            .default_width(276.0)
-            .frame(panel_frame)
-            .show(ctx, |ui| {
-                theme::card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("模型源").size(13.0).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(idle, egui::Button::new("刷新列表").small())
-                                .clicked()
-                            {
-                                self.start_models(ctx, port);
+        // Left Panel: Active Local 2.5D Rig Status FIRST (when active), External Cubism Source collapsible
+        if show_left {
+            egui::SidePanel::left("rig-left")
+                .default_width(276.0)
+                .frame(panel_frame)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("rig-left-scroll")
+                        .show(ui, |ui| {
+                            if self.state.is_none() {
+                                if live_preview.has_layers() {
+                                    let st = live_preview.last_stats;
+                                    theme::elevated_card_frame(theme::status_ok_bg()).show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            theme::badge(
+                                                ui,
+                                                "已就绪",
+                                                theme::status_ok(),
+                                                theme::card_tint(200),
+                                            );
+                                            ui.label(
+                                                RichText::new("纯本地 2.5D 实时绑定")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(theme::text_primary()),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "实时三角网格 {} 顶点 / {} 面 · 翻转 {} · 拖拽视口可 9 方向转头",
+                                                st.vertex_count, st.triangle_count, st.inverted_triangles
+                                            ))
+                                            .size(11.0)
+                                            .color(theme::text_secondary()),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            let half = (ui.available_width() - 6.0) * 0.5;
+                                            if ui
+                                                .add(
+                                                    theme::primary_btn("动画与曲线 →", true)
+                                                        .min_size(egui::vec2(half, 28.0)),
+                                                )
+                                                .on_hover_text("带着当前 2.5D 角色直接进入动画编辑")
+                                                .clicked()
+                                            {
+                                                *jump_stage = Some(crate::Stage::Motion);
+                                            }
+                                            if ui
+                                                .add(
+                                                    theme::outline_btn("桌宠舞台 →", true)
+                                                        .min_size(egui::vec2(half, 28.0)),
+                                                )
+                                                .on_hover_text("直接送入桌宠中心体验眼神跟随与 50 种语音")
+                                                .clicked()
+                                            {
+                                                *jump_stage = Some(crate::Stage::Pet);
+                                            }
+                                        });
+                                    });
+                                } else {
+                                    theme::card_frame().show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("尚未加载本地图层或外部绑定")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(theme::text_primary()),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("推荐先在「1 创作与分层」导入立绘/PSD 启用纯本地 2.5D 实时绑定，或展开下方读取外部 .model3.json。")
+                                                .size(11.0)
+                                                .color(theme::text_muted()),
+                                        );
+                                        ui.add_space(6.0);
+                                        if ui
+                                            .add(
+                                                theme::primary_btn("前往创作与分层 →", true)
+                                                    .min_size(egui::vec2(ui.available_width(), 28.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            *jump_stage = Some(crate::Stage::Create);
+                                        }
+                                    });
+                                }
+                                ui.add_space(8.0);
+                            }
+
+                            let ext_open = expert_mode
+                                || self.state.is_some()
+                                || !live_preview.has_layers();
+                            theme::card_frame().show(ui, |ui| {
+                                egui::CollapsingHeader::new(
+                                    RichText::new("外部 Cubism 模型源（可选）")
+                                        .size(12.5)
+                                        .strong(),
+                                )
+                                .id_salt("rig-external-source")
+                                .default_open(ext_open)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("读取本机计算服务中的 .model3.json")
+                                                .size(10.5)
+                                                .color(theme::text_muted()),
+                                        );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui
+                                                .add_enabled(idle, egui::Button::new("刷新").small())
+                                                .clicked()
+                                            {
+                                                self.start_models(ctx, port);
+                                            }
+                                        });
+                                    });
+                                    if !self.models.is_empty() {
+                                        let mut picked: Option<ModelEntry> = None;
+                                        egui::ComboBox::from_id_salt("rig-model-browser")
+                                            .width(ui.available_width())
+                                            .selected_text(
+                                                self.models
+                                                    .iter()
+                                                    .find(|m| m.model3_url == self.source)
+                                                    .map_or("选择已导出模型…", |m| m.name.as_str()),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for m in &self.models {
+                                                    let date_prefix: String = m.mod_time.chars().take(10).collect();
+                                                    let label = if date_prefix.len() == 10 && m.mod_time.chars().count() >= 10 {
+                                                        format!("{} ({date_prefix})", m.name)
+                                                    } else {
+                                                        m.name.clone()
+                                                    };
+                                                    if ui
+                                                        .selectable_label(self.source == m.model3_url, label)
+                                                        .clicked()
+                                                    {
+                                                        picked = Some(m.clone());
+                                                    }
+                                                }
+                                            });
+                                        if let Some(m) = picked {
+                                            self.source = m.model3_url.clone();
+                                            if !m.model3_json.is_empty() {
+                                                tools.model = m.model3_json;
+                                            }
+                                            if !self.dirty && idle {
+                                                self.start(ctx, port, m.model3_url, None, false);
+                                            }
+                                        }
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.source)
+                                            .hint_text("/output/.../model3.json")
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let can_load = idle && !self.dirty && self.source.starts_with("/output/");
+                                        if ui
+                                            .add_enabled(can_load, theme::primary_btn("读取绑定", can_load))
+                                            .on_disabled_hover_text(if self.dirty {
+                                                "请先保存或放弃当前修改"
+                                            } else {
+                                                "请输入以 /output/ 开头的模型路径"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.start(ctx, port, self.source.trim().into(), None, false);
+                                        }
+                                        let mut pending_start: Option<(String, Option<Value>, bool)> = None;
+                                        if let Some(state) = &self.state {
+                                            if self.dirty {
+                                                if ui
+                                                    .add_enabled(idle, theme::outline_btn("保存版本", idle))
+                                                    .clicked()
+                                                {
+                                                    pending_start = Some((
+                                                        state.source_url.clone(),
+                                                        Some(state.document.clone()),
+                                                        false,
+                                                    ));
+                                                }
+                                                if ui
+                                                    .add_enabled(idle, egui::Button::new("放弃"))
+                                                    .clicked()
+                                                {
+                                                    pending_start = Some((state.source_url.clone(), None, false));
+                                                }
+                                            } else if allow_experimental_moc3
+                                                && ui
+                                                    .add_enabled(idle && state.preview_only, egui::Button::new("实验性重编译 .moc3"))
+                                                    .on_disabled_hover_text("保存手工修改版本后可重编译 .moc3")
+                                                    .clicked()
+                                            {
+                                                pending_start = Some((state.source_url.clone(), None, true));
+                                            }
+                                        }
+                                        if let Some((url, doc, recompile)) = pending_start {
+                                            self.start(ctx, port, url, doc, recompile);
+                                        }
+                                    });
+                                    if !allow_experimental_moc3 {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new("默认走半自动 PSD + rig_manifest.json 导出至 Cubism 5.3；实验性 .moc3 已在「设置/合规」中默认隔离。")
+                                                .size(10.5)
+                                                .color(theme::text_muted()),
+                                        );
+                                    }
+                                });
+                            });
+
+                            if let Some(state) = &self.state {
+                                ui.add_space(8.0);
+                                let meshes = state.document["meshes"].as_array().cloned().unwrap_or_default();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("网格列表").size(13.0).strong());
+                                    theme::badge(
+                                        ui,
+                                        &format!("{}", meshes.len()),
+                                        theme::accent_lavender(),
+                                        theme::accent_lavender_bg(),
+                                    );
+                                    if self.dirty {
+                                        theme::badge(
+                                            ui,
+                                            "未保存",
+                                            theme::status_warn(),
+                                            theme::status_warn_bg(),
+                                        );
+                                    }
+                                });
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.mesh_search)
+                                        .hint_text("搜索网格 ID…")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                let query = self.mesh_search.trim().to_lowercase();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("rig-mesh-list")
+                                    .max_height(280.0)
+                                    .show(ui, |ui| {
+                                        for (i, mesh) in meshes.iter().enumerate() {
+                                            let name = id(mesh);
+                                            if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                                                continue;
+                                            }
+                                            let v_cnt = mesh["vertices"].as_array().map_or(0, |v| v.len() / 2);
+                                            let k_cnt = mesh["keyforms"]["vertices"]
+                                                .as_array()
+                                                .map_or(0, Vec::len);
+                                            let selected = self.mesh == i;
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .selectable_label(selected, &name)
+                                                    .clicked()
+                                                {
+                                                    self.mesh = i;
+                                                    self.shape = 0;
+                                                    self.vertex = 0;
+                                                    self.drag = None;
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let meta = if k_cnt > 0 {
+                                                            format!("{v_cnt}点·{k_cnt}形")
+                                                        } else {
+                                                            format!("{v_cnt}点")
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(meta)
+                                                                .size(10.5)
+                                                                .color(theme::text_muted()),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    });
                             }
                         });
-                    });
-                    if !self.models.is_empty() {
-                        let mut picked: Option<ModelEntry> = None;
-                        egui::ComboBox::from_id_salt("rig-model-browser")
-                            .width(ui.available_width())
-                            .selected_text(
-                                self.models
-                                    .iter()
-                                    .find(|m| m.model3_url == self.source)
-                                    .map_or("选择已导出模型…", |m| m.name.as_str()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for m in &self.models {
-                                    let label = if m.mod_time.len() >= 10 {
-                                        format!("{} ({})", m.name, &m.mod_time[..10])
-                                    } else {
-                                        m.name.clone()
-                                    };
-                                    if ui
-                                        .selectable_label(self.source == m.model3_url, label)
-                                        .clicked()
-                                    {
-                                        picked = Some(m.clone());
-                                    }
+                });
+        }
+
+        // Right Panel: 9-Dir Pad + Vertex / Keyform / Deformer Inspector + Collapsible Cubism Preview
+        if show_right {
+            egui::SidePanel::right("rig-right")
+                .default_width(276.0)
+                .frame(panel_frame)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("绑定检查器").size(13.5).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if self.dirty {
+                                    theme::badge(
+                                        ui,
+                                        "未保存修改",
+                                        theme::status_warn(),
+                                        theme::status_warn_bg(),
+                                    );
+                                } else if live_preview.has_layers() && self.state.is_none() {
+                                    theme::badge(
+                                        ui,
+                                        "2.5D 实时",
+                                        theme::status_ok(),
+                                        theme::status_ok_bg(),
+                                    );
                                 }
                             });
-                        if let Some(m) = picked {
-                            self.source = m.model3_url.clone();
-                            if !m.model3_json.is_empty() {
-                                tools.model = m.model3_json;
-                            }
-                            if !self.dirty && idle {
-                                self.start(ctx, port, m.model3_url, None, false);
-                            }
-                        }
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.source)
-                            .hint_text("/output/.../model3.json")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let can_load = idle && !self.dirty && self.source.starts_with("/output/");
-                        if ui
-                            .add_enabled(can_load, theme::primary_button("读取绑定"))
-                            .on_disabled_hover_text(if self.dirty {
-                                "请先保存或放弃当前修改"
+                        });
+                        ui.add_space(4.0);
+                        if self.state.is_some() {
+                            if idle {
+                                if let Some(change) = self.edit_inspector(ui) {
+                                    self.apply_change(change);
+                                }
                             } else {
-                                "请输入以 /output/ 开头的模型路径"
-                            })
-                            .clicked()
-                        {
-                            self.start(ctx, port, self.source.trim().into(), None, false);
-                        }
-                        let mut pending_start: Option<(String, Option<Value>, bool)> = None;
-                        if let Some(state) = &self.state {
-                            if self.dirty {
-                                if ui
-                                    .add_enabled(idle, theme::accent_outline_button("保存版本"))
-                                    .clicked()
-                                {
-                                    pending_start = Some((
-                                        state.source_url.clone(),
-                                        Some(state.document.clone()),
-                                        false,
-                                    ));
-                                }
-                                if ui
-                                    .add_enabled(idle, egui::Button::new("放弃"))
-                                    .clicked()
-                                {
-                                    pending_start = Some((state.source_url.clone(), None, false));
-                                }
-                            } else if allow_experimental_moc3
-                                && ui
-                                    .add_enabled(idle && state.preview_only, egui::Button::new("实验性重编译 .moc3"))
-                                    .on_disabled_hover_text("保存手工修改版本后可重编译 .moc3")
-                                    .clicked()
-                            {
-                                pending_start = Some((state.source_url.clone(), None, true));
-                            }
-                        }
-                        if let Some((url, doc, recompile)) = pending_start {
-                            self.start(ctx, port, url, doc, recompile);
-                        }
-                    });
-                    if !allow_experimental_moc3 {
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new("默认走半自动 PSD + rig_manifest.json 导出至 Cubism 5.3；实验性 .moc3 已在「设置/合规」中默认隔离。")
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
-                });
-
-                ui.add_space(8.0);
-                if let Some(state) = &self.state {
-                    let meshes = state.document["meshes"].as_array().cloned().unwrap_or_default();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("网格列表").size(13.0).strong());
-                        theme::badge(
-                            ui,
-                            &format!("{}", meshes.len()),
-                            theme::ACCENT_LAVENDER,
-                            theme::ACCENT_LAVENDER_BG,
-                        );
-                        if self.dirty {
-                            theme::badge(
-                                ui,
-                                "未保存",
-                                theme::STATUS_WARN,
-                                Color32::from_rgb(56, 42, 24),
-                            );
-                        }
-                    });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.mesh_search)
-                            .hint_text("搜索网格 ID…")
-                            .desired_width(f32::INFINITY),
-                    );
-                    let query = self.mesh_search.trim().to_lowercase();
-                    egui::ScrollArea::vertical()
-                        .id_salt("rig-mesh-list")
-                        .show(ui, |ui| {
-                            for (i, mesh) in meshes.iter().enumerate() {
-                                let name = id(mesh);
-                                if !query.is_empty() && !name.to_lowercase().contains(&query) {
-                                    continue;
-                                }
-                                let v_cnt = mesh["vertices"].as_array().map_or(0, |v| v.len() / 2);
-                                let k_cnt = mesh["keyforms"]["vertices"]
-                                    .as_array()
-                                    .map_or(0, Vec::len);
-                                let selected = self.mesh == i;
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .selectable_label(selected, &name)
-                                        .clicked()
-                                    {
-                                        self.mesh = i;
-                                        self.shape = 0;
-                                        self.vertex = 0;
-                                        self.drag = None;
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let meta = if k_cnt > 0 {
-                                                format!("{v_cnt}点·{k_cnt}形")
-                                            } else {
-                                                format!("{v_cnt}点")
-                                            };
-                                            ui.label(
-                                                RichText::new(meta)
-                                                    .size(10.5)
-                                                    .color(theme::TEXT_MUTED),
-                                            );
-                                        },
-                                    );
+                                    ui.spinner();
+                                    ui.label("正在与本机绑定服务通信…");
                                 });
                             }
-                        });
-                } else {
-                    ui.label(
-                        RichText::new("尚未加载绑定文件。\n点击上方下拉选择模型后将自动读取网格与变形器。")
-                            .size(12.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                }
-            });
-
-        // Right Panel: Vertex / Keyform / Deformer Inspector + Cubism Preview
-        egui::SidePanel::right("rig-right")
-            .default_width(276.0)
-            .frame(panel_frame)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("绑定检查器").size(13.5).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    idle && !self.redo.is_empty(),
-                                    egui::Button::new(format!("重做({})", self.redo.len())).small(),
-                                )
-                                .clicked()
-                            {
-                                self.redo();
-                            }
-                            if ui
-                                .add_enabled(
-                                    idle && !self.undo.is_empty(),
-                                    egui::Button::new(format!("撤销({})", self.undo.len())).small(),
-                                )
-                                .clicked()
-                            {
-                                self.undo();
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    if idle {
-                        if let Some(change) = self.edit_inspector(ui) {
-                            self.apply_change(change);
+                            ui.add_space(8.0);
                         }
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("正在与本机绑定服务通信…");
+                        self.draw_9dir_pad(ui, tools, live_preview);
+                        ui.add_space(8.0);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("网格质量检测").size(12.5).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            idle && self.state.is_some(),
+                                            egui::Button::new("扫描").small(),
+                                        )
+                                        .on_hover_text("检查外部模型空网格、缺失顶点与翻转/退化三角形")
+                                        .clicked()
+                                        && let Some(state) = &self.state
+                                    {
+                                        self.check_report =
+                                            Some(crate::checks::inspect_rig(&state.document).summary());
+                                    }
+                                });
+                            });
+                            if let Some(report) = &self.check_report {
+                                let color = if report.contains("异常") || report.contains("缺少") {
+                                    theme::status_warn()
+                                } else {
+                                    theme::text_muted()
+                                };
+                                ui.label(RichText::new(report).size(10.5).color(color));
+                            } else if live_preview.has_layers() && self.state.is_none() {
+                                let st = live_preview.last_stats;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "本地 2.5D 实时审计：{} 顶点 · {} 三角 · 翻转 {} · {:.1}ms/帧",
+                                        st.vertex_count,
+                                        st.triangle_count,
+                                        st.inverted_triangles,
+                                        st.frame_ms
+                                    ))
+                                    .size(10.5)
+                                    .color(if st.inverted_triangles == 0 {
+                                        theme::status_ok()
+                                    } else {
+                                        theme::status_warn()
+                                    }),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("读取外部绑定后可扫描网格与关键形状")
+                                        .size(10.5)
+                                        .color(theme::text_muted()),
+                                );
+                            }
                         });
-                    }
-                    ui.add_space(8.0);
-                    self.draw_9dir_pad(ui, tools, live_preview);
-                    ui.add_space(8.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("绑定检查").size(12.5).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(
-                                        idle && self.state.is_some(),
-                                        egui::Button::new("扫描网格与关键形状").small(),
-                                    )
-                                    .on_hover_text("检查空网格、缺失顶点与翻转/退化三角形")
-                                    .clicked()
-                                    && let Some(state) = &self.state
-                                {
-                                    self.check_report =
-                                        Some(crate::checks::inspect_rig(&state.document).summary());
+                        ui.add_space(8.0);
+                        theme::card_frame().show(ui, |ui| {
+                            egui::CollapsingHeader::new(
+                                RichText::new("原生 Cubism 预览（外部模型）")
+                                    .size(12.0)
+                                    .strong(),
+                            )
+                            .id_salt("rig-cubism-preview")
+                            .default_open(expert_mode || !tools.model.trim().is_empty())
+                            .show(ui, |ui| {
+                                if let Some(state) = &self.state {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "版本：{} · {}",
+                                            state.version, state.model_url
+                                        ))
+                                        .size(10.5)
+                                        .color(theme::text_muted()),
+                                    );
                                 }
+                                ui.add_space(4.0);
+                                tools.model_controls(ui);
                             });
                         });
-                        if let Some(report) = &self.check_report {
-                            let color = if report.contains("异常") || report.contains("缺少") {
-                                theme::STATUS_WARN
-                            } else {
-                                theme::TEXT_MUTED
-                            };
-                            ui.label(RichText::new(report).size(10.5).color(color));
-                        } else if self.state.is_none() {
-                            ui.label(
-                                RichText::new("读取绑定后可扫描网格与关键形状")
-                                    .size(10.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        }
-                    });
-                    ui.add_space(8.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("原生 Cubism 预览").size(12.5).strong());
-                        if let Some(state) = &self.state {
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!("版本：{} · {}", state.version, state.model_url))
-                                    .size(10.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        }
-                        ui.add_space(4.0);
-                        tools.model_controls(ui);
                     });
                 });
-            });
+        }
 
         // Center Panel: Large Interactive Wireframe Mesh Canvas
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(Margin::same(10)))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(Margin::same(10)))
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if !idle {
-                        ui.spinner();
-                    }
-                    let color = if self.status_is_error {
-                        theme::STATUS_ERR
-                    } else {
-                        theme::TEXT_SECONDARY
-                    };
-                    ui.label(RichText::new(&self.status).size(11.5).color(color));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .selectable_label(*show_timeline, "时间轴")
-                            .on_hover_text("展开/收起底部动画时间轴抽屉进行绑定联动调试")
-                            .clicked()
+                if !idle || !self.status.is_empty() {
+                    ui.horizontal(|ui| {
+                        if !idle {
+                            ui.spinner();
+                        }
+                        let color = if self.status_is_error {
+                            theme::status_warn()
+                        } else {
+                            theme::text_secondary()
+                        };
+                        let label_text = if self.status_is_error
+                            && self.status.to_ascii_lowercase().contains("connection refused")
                         {
-                            *show_timeline = !*show_timeline;
-                        }
-                        if ui
-                            .selectable_label(self.show_deformer, "变形器")
-                            .on_hover_text("显示/隐藏变形器控制点")
-                            .clicked()
-                        {
-                            self.show_deformer = !self.show_deformer;
-                        }
-                        if ui
-                            .selectable_label(self.show_mesh, "网格线框")
-                            .on_hover_text("显示/隐藏三角网格线框")
-                            .clicked()
-                        {
-                            self.show_mesh = !self.show_mesh;
-                        }
-                        if ui.button("适应").clicked() {
-                            self.zoom = 1.0;
-                        }
+                            "本机核心计算服务未启动（已自动启用纯本地 2.5D 实时绑定与 9 方向引擎）".to_owned()
+                        } else {
+                            self.status.clone()
+                        };
                         ui.add(
-                            egui::Slider::new(&mut self.zoom, 0.5..=4.0)
-                                .logarithmic(true)
-                                .custom_formatter(|z, _| format!("{:.0}%", z * 100.0)),
+                            egui::Label::new(RichText::new(label_text).size(11.0).color(color))
+                                .truncate(),
                         );
                     });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.zoom, 0.5..=4.0)
+                            .logarithmic(true)
+                            .custom_formatter(|z, _| format!("{:.0}%", z * 100.0)),
+                    );
+                    if ui.button("适应").on_hover_text("Ctrl+0").clicked() {
+                        self.zoom = 1.0;
+                    }
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.show_mesh, "网格线框")
+                        .on_hover_text("显示自适应三角网格线框与翻转三角红色告警")
+                        .clicked()
+                    {
+                        self.show_mesh = !self.show_mesh;
+                    }
+                    if ui
+                        .selectable_label(self.show_deformer, "变形器")
+                        .on_hover_text("显示可拖拽 3×3 Warp 变形器控制网（9 方向独立精修）")
+                        .clicked()
+                    {
+                        self.show_deformer = !self.show_deformer;
+                    }
+                    if ui
+                        .selectable_label(self.show_skeleton, "骨骼权重")
+                        .on_hover_text("显示解剖骨骼层级、关节支点与顶点权重热力图")
+                        .clicked()
+                    {
+                        self.show_skeleton = !self.show_skeleton;
+                    }
+                    if ui
+                        .selectable_label(self.show_physics, "物理链")
+                        .on_hover_text("显示 XPBD 发丝/裙摆物理链与头部防穿透碰撞体")
+                        .clicked()
+                    {
+                        self.show_physics = !self.show_physics;
+                    }
+                    if ui
+                        .selectable_label(self.show_depth, "深度图")
+                        .on_hover_text("伪彩色显示 2.5D Z 深度分层")
+                        .clicked()
+                    {
+                        self.show_depth = !self.show_depth;
+                    }
+                    if ui
+                        .selectable_label(*show_timeline, "时间轴")
+                        .on_hover_text("展开/收起底部动画时间轴抽屉进行绑定联动调试")
+                        .clicked()
+                    {
+                        *show_timeline = !*show_timeline;
+                    }
                 });
                 ui.separator();
 
@@ -723,16 +1005,41 @@ impl Editor {
                     live_preview.tick(ctx, false);
                     let avail = ui.available_size();
                     let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+                    if response.hovered() {
+                        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                        if scroll_y.abs() > 0.1 {
+                            self.zoom = (self.zoom * (1.0 + scroll_y * 0.002)).clamp(0.5, 4.0);
+                        }
+                    }
+                    let dragging_deformer = live_preview.is_dragging_deformer();
                     if response.hovered()
+                        && !response.dragged()
+                        && !dragging_deformer
                         && let Some(pointer) = response.hover_pos()
                     {
                         let x = ((pointer.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
                         let y = 1.0 - ((pointer.y - rect.top()) / rect.height().max(1.0)) * 2.0;
                         live_preview.set_gaze_target(x, y);
-                    } else if !response.dragged() {
+                    } else if !response.hovered() || response.dragged() {
                         live_preview.clear_gaze_target();
                     }
-                    if response.dragged() {
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 8.0, theme::viewport_bg());
+                    let overlay_opts = OverlayOptions {
+                        show_mesh: self.show_mesh,
+                        show_deformer: self.show_deformer,
+                        show_skeleton_weights: self.show_skeleton,
+                        show_physics: self.show_physics,
+                        show_depth: self.show_depth,
+                    };
+                    live_preview.paint_with_overlays(
+                        &painter,
+                        rect,
+                        self.zoom,
+                        overlay_opts,
+                        Some(&response),
+                    );
+                    if response.dragged() && !live_preview.is_dragging_deformer() {
                         let delta = response.drag_delta();
                         live_preview.auto_showcase = false;
                         live_preview.params.angle_x = (live_preview.params.angle_x + delta.x * 0.25).clamp(-30.0, 30.0);
@@ -740,34 +1047,33 @@ impl Editor {
                         self.angle_x = live_preview.params.angle_x;
                         self.angle_y = live_preview.params.angle_y;
                     }
-                    let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, 8.0, Color32::from_rgb(16, 15, 30));
-                    live_preview.paint(
-                        &painter,
-                        rect,
-                        self.zoom,
-                        self.show_mesh,
-                        self.show_deformer,
-                    );
+                    let st = live_preview.last_stats;
                     let hud = format!(
-                        "2.5D 实时预览 · Angle({:+.0}°, {:+.0}°, {:+.0}°) · Breath {:.2} · HairPhys {:+.2} · 拖拽画布转头",
-                        live_preview.params.angle_x,
-                        live_preview.params.angle_y,
-                        live_preview.params.angle_z,
-                        live_preview.params.breath,
-                        live_preview.physics.front_pos,
+                        "2.5D 实时引擎 · Angle({:+.0}°, {:+.0}°, {:+.0}°) · {}V/{}T/Inv {} · XPBD {:+.2} · {:.1}ms · 拖拽/滚轮",
+                        live_preview.resolved.angle_x,
+                        live_preview.resolved.angle_y,
+                        live_preview.resolved.angle_z,
+                        st.vertex_count,
+                        st.triangle_count,
+                        st.inverted_triangles,
+                        live_preview.physics.front_sway_scalar(),
+                        st.frame_ms,
                     );
                     painter.text(
                         egui::pos2(rect.left() + 12.0, rect.bottom() - 14.0),
                         egui::Align2::LEFT_BOTTOM,
                         hud,
                         egui::FontId::monospace(11.0),
-                        theme::ACCENT_CYAN,
+                        if st.inverted_triangles > 0 {
+                            theme::status_err()
+                        } else {
+                            theme::accent_cyan()
+                        },
                     );
                 } else {
                     ui.add_space((ui.available_height() * 0.30).max(20.0));
                     ui.vertical_centered(|ui| {
-                        theme::elevated_card_frame(theme::BG_CARD).show(ui, |ui| {
+                        theme::elevated_card_frame(theme::bg_card()).show(ui, |ui| {
                             ui.set_max_width(420.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(RichText::new("网格绑定工作室").size(18.0).strong());
@@ -777,7 +1083,7 @@ impl Editor {
                                         "从左侧下拉选择一个已导出模型（自动读取 Go 服务 /api/generations/models），即可在此拖拽网格顶点、创建单轴关键形状、调整变形器父链并重编译 .moc3。",
                                     )
                                     .size(12.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                                 );
                                 if let Some(first) = self.models.first().cloned() {
                                     ui.add_space(12.0);
@@ -1110,16 +1416,16 @@ fn mesh_canvas(
             let painter = ui.painter_at(rect);
 
             // Subtle dark viewport & alignment cross grid
-            painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(16, 14, 32));
+            painter.rect_filled(rect, CornerRadius::same(6), theme::viewport_bg());
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(6),
-                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                Stroke::new(1.0_f32, theme::border_subtle()),
                 egui::StrokeKind::Inside,
             );
             let mid_x = rect.center().x;
             let mid_y = rect.center().y;
-            let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgb(31, 27, 56));
+            let grid_stroke = Stroke::new(1.0_f32, theme::grid_line());
             painter.line_segment([egui::pos2(mid_x, rect.top()), egui::pos2(mid_x, rect.bottom())], grid_stroke);
             painter.line_segment([egui::pos2(rect.left(), mid_y), egui::pos2(rect.right(), mid_y)], grid_stroke);
 
@@ -1185,9 +1491,9 @@ fn mesh_canvas(
                     point,
                     if is_sel { 4.2 } else { 2.4 },
                     if is_sel {
-                        theme::ACCENT_CORAL
+                        theme::accent_coral()
                     } else {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     },
                 );
             }

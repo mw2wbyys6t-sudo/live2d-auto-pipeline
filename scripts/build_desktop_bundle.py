@@ -155,7 +155,16 @@ FACE_LANDMARKER_URL = (
 
 # Python 工程源码树：只收运行时真正用到的部分（不含 tests/ tools/ docs/ api/）。
 APP_DIRS = ["core", "drivers", "live2d_builder", "llm_bridge", "prompts", "templates"]
-APP_FILES = ["local_image_generator.py", "LICENSE", "requirements.desktop.txt"]
+APP_FILES = [
+    "local_image_generator.py",
+    "LICENSE",
+    "requirements.desktop.txt",
+    "scripts/studio_voice.py",
+    "scripts/studio_segment_52.py",
+    "scripts/studio_video_retarget.py",
+    "scripts/download_models.py",
+    "scripts/windows/hashes.json",
+]
 
 HASHES_FILE = ROOT / "scripts" / "windows" / "hashes.json"
 DEFAULT_REQUIREMENTS = ROOT / "requirements.desktop.txt"
@@ -208,7 +217,7 @@ SMOKE_REQUIRED = ["PIL", "numpy", "scipy", "sklearn", "cv2", "psd_tools",
 # rembg 同理（v0.10.10 起移出基础包：它钉着 CPU 版 onnxruntime，会静默顶掉
 # Windows 的 DirectML；分层主链路走 isnet 权重直连，不经过 rembg）。
 SMOKE_OPTIONAL = ["mediapipe", "mediapipe.tasks.python.vision",
-                  "edge_tts", "sounddevice", "soundfile", "pygame", "live2d"]
+                  "sherpa_onnx", "edge_tts", "sounddevice", "soundfile", "pygame", "live2d"]
 
 
 def human(n: float) -> str:
@@ -685,7 +694,9 @@ def copy_app_tree(app_dir: Path) -> None:
         if src.is_symlink():
             raise ValueError("Linked application file")
         if src.exists():
-            shutil.copy2(src, app_dir / name)
+            dest = app_dir / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
     print(f"    [app ] {', '.join(APP_DIRS)} + {', '.join(APP_FILES)}")
 
 
@@ -904,20 +915,18 @@ def main() -> int:
             "   宿主只能跳过 —— 而 DmlExecutionProvider 这道 GPU 闸门正是冒烟的一部分。\n"
             "   正式出包仍须在 Windows 上装配并跑完整冒烟。")
 
-    # CI calls this assembler directly, so the production UI gate is mandatory
-    # even when native binaries or the Python runtime are being reused.
-    from check_desktop_web import validate_release_web
-
-    try:
-        web_info = validate_release_web(ROOT, Path(args.go_exe))
-    except (OSError, ValueError) as exc:
-        sys.exit(f"Production web gate FAILED: {exc}")
-    web_record = {
-        "build_id": web_info["build_id"],
-        "file_count": len(web_info["files"]),
-        "manifest_sha256": hashlib.sha256(json.dumps(
-            web_info["files"], sort_keys=True).encode("utf-8")).hexdigest(),
-        "go_sha256": web_info["go_sha256"],
+    # Pure-native release gate: zero local Web UI or Tauri WebView assets may
+    # exist in the repo or assembled bundle; verify the headless Go engine binary.
+    for forbidden_dir in (ROOT / "web", ROOT / "api" / "webui", ROOT / "desktop" / "src"):
+        if forbidden_dir.exists():
+            sys.exit(f"Pure-native gate FAILED: legacy web/tauri directory still present: {forbidden_dir}")
+    go_exe_path = Path(args.go_exe)
+    if not go_exe_path.is_file():
+        sys.exit(f"Pure-native gate FAILED: headless Go engine binary missing: {go_exe_path}")
+    go_sha256 = sha256_file(go_exe_path)
+    native_engine_record = {
+        "embedded_web_ui": False,
+        "go_sha256": go_sha256,
     }
 
     hashes = load_hashes()
@@ -1082,14 +1091,13 @@ def main() -> int:
         print(f"  [prune] 清掉随包运行时内 {pruned} 项构建期字节码")
 
     try:
-        final_web = validate_release_web(ROOT, Path(args.go_exe))
-        if final_web != web_info:
-            raise ValueError("装配期间生产静态文件或 Go 二进制发生变化")
+        if sha256_file(go_exe_path) != go_sha256:
+            raise ValueError("装配期间无头 Go 引擎二进制发生变化")
         bundled_go = dest / "live2d-api.exe"
-        if not bundled_go.is_file() or sha256_file(bundled_go) != web_record["go_sha256"]:
-            raise ValueError("随包 Go 二进制与已校验的生产构建不一致")
+        if not bundled_go.is_file() or sha256_file(bundled_go) != go_sha256:
+            raise ValueError("随包 Go 二进制与已校验的无头引擎构建不一致")
     except (OSError, ValueError) as exc:
-        sys.exit(f"Production web gate FAILED: {exc}")
+        sys.exit(f"Pure-native engine gate FAILED: {exc}")
 
     sizes = {
         "python": dir_size(dest / "python"),
@@ -1099,7 +1107,7 @@ def main() -> int:
     }
     info = {
         "product": "Pygmalion Studio",
-        "production_web": web_record,
+        "native_headless_engine": native_engine_record,
         "python_embed": PYTHON_VERSION,
         "onnxruntime": ONNXRUNTIME_VERSION,
         # 随包 Python 的分层运行时 provider（装配期实测，不是声明值）。
@@ -1142,7 +1150,7 @@ def main() -> int:
             print(f'         "{k}": "{record.get(k, "")}"')
     print("=" * 68)
     print(" ✅ 装配完成。下一步：cargo build --release --locked --manifest-path native/studio/Cargo.toml，"
-          "再用 Inno Setup 6 编译 desktop/studio-preview.iss（旧 Tauri 壳保留兼容）")
+          "再用 Inno Setup 6 编译 desktop/studio-preview.iss")
     return 0
 
 

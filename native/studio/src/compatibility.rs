@@ -88,13 +88,19 @@ const GROUPS: &[(&str, &[Operation])] = &[
         ],
     ),
     (
-        "面捕与对话",
+        "面捕与语音",
         &[
             op!("开始面捕", "POST", "/tracking/start"),
             op!("停止面捕", "POST", "/tracking/stop"),
             op!("面捕状态", "GET", "/tracking/status"),
             op!("角色对话", "POST", "/chat"),
             op!("请求流式回复", "POST", "/chat/stream"),
+            op!("语音引擎状态", "GET", "/voice/status"),
+            op!("内置50音色与克隆库", "GET", "/voice/list"),
+            op!("合成语音与口型", "POST", "/voice/synthesize"),
+            op!("零样本克隆音色", "POST", "/voice/clone", "file"),
+            op!("融合音色", "POST", "/voice/blend"),
+            op!("删除克隆音色", "DELETE", "/voice/profiles/:id"),
         ],
     ),
     (
@@ -192,7 +198,7 @@ impl Workbench {
         }
     }
 
-    pub fn update(&mut self, ctx: &egui::Context) {
+    pub fn update(&mut self, ctx: &egui::Context, consent: &crate::compliance::ConsentState) {
         if let Some(pending) = &self.pending {
             match pending.try_recv() {
                 Ok(response) => {
@@ -207,20 +213,29 @@ impl Workbench {
             }
         }
         let Some(op) = self.operation else { return };
+        let consent_block = if op.path == "/rig-editor/recompile" && !consent.allow_experimental_moc3 {
+            Some("已拦截：实验性 .moc3 重编译默认隔离，需在「设置 / 合规与许可」勾选授权。")
+        } else if op.path == "/tracking/start" && !consent.camera_local_consent {
+            Some("已拦截：启动本地摄像头面捕需先勾选「仅本地处理画面，零上传」隐私授权。")
+        } else {
+            None
+        };
         let mut open = self.open;
         egui::Window::new(op.label)
             .id(egui::Id::new("legacy-operation"))
             .open(&mut open)
+            .collapsible(false)
+            .frame(crate::theme::modal_window_frame())
             .default_width(560.0)
             .vscroll(true)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (fg, bg) = match op.method {
-                        "GET" => (crate::theme::STATUS_OK, egui::Color32::from_rgb(24, 52, 46)),
-                        "DELETE" => (crate::theme::STATUS_ERR, crate::theme::STATUS_ERR_BG),
+                        "GET" => (crate::theme::status_ok(), crate::theme::status_ok_bg()),
+                        "DELETE" => (crate::theme::status_err(), crate::theme::status_err_bg()),
                         _ => (
-                            crate::theme::ACCENT_LAVENDER,
-                            crate::theme::ACCENT_LAVENDER_BG,
+                            crate::theme::accent_lavender(),
+                            crate::theme::accent_lavender_bg(),
                         ),
                     };
                     crate::theme::badge(ui, op.method, fg, bg);
@@ -230,30 +245,38 @@ impl Workbench {
                         ui.label(
                             egui::RichText::new("端口")
                                 .size(11.5)
-                                .color(crate::theme::TEXT_MUTED),
+                                .color(crate::theme::text_muted()),
                         );
                     });
                 });
                 ui.separator();
+                if let Some(reason) = consent_block {
+                    ui.label(
+                        egui::RichText::new(reason)
+                            .size(11.5)
+                            .color(crate::theme::status_warn()),
+                    );
+                    ui.add_space(4.0);
+                }
                 if op.path.contains(":id") {
                     ui.label(
                         egui::RichText::new("资源 ID")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(egui::TextEdit::singleline(&mut self.id).desired_width(f32::INFINITY));
                 }
                 ui.label(
                     egui::RichText::new("查询参数（例如 project_id=123）")
                         .size(11.5)
-                        .color(crate::theme::TEXT_MUTED),
+                        .color(crate::theme::text_muted()),
                 );
                 ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(f32::INFINITY));
                 if !matches!(op.method, "GET" | "DELETE") {
                     ui.label(
                         egui::RichText::new("请求参数（JSON）")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(
                         egui::TextEdit::multiline(&mut self.payload)
@@ -266,7 +289,7 @@ impl Workbench {
                     ui.label(
                         egui::RichText::new("要上传的文件路径（每行一个）")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(
                         egui::TextEdit::multiline(&mut self.files)
@@ -279,7 +302,7 @@ impl Workbench {
                     ui.label(
                         egui::RichText::new("ZIP 下载保存路径")
                             .size(11.5)
-                            .color(crate::theme::TEXT_MUTED),
+                            .color(crate::theme::text_muted()),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.download_path)
@@ -289,7 +312,10 @@ impl Workbench {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(self.pending.is_none(), crate::theme::primary_button("执行请求"))
+                        .add_enabled(
+                            self.pending.is_none() && consent_block.is_none(),
+                            crate::theme::primary_button("执行请求"),
+                        )
                         .clicked()
                     {
                         let (send, receive) = mpsc::channel();
@@ -407,7 +433,15 @@ fn request(
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
         let mut output = tempfile::NamedTempFile::new_in(folder)?;
-        let size = std::io::copy(&mut response.body_mut().as_reader(), &mut output)?;
+        const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+        let mut limited = response
+            .body_mut()
+            .as_reader()
+            .take(MAX_DOWNLOAD_BYTES + 1);
+        let size = std::io::copy(&mut limited, &mut output)?;
+        if size > MAX_DOWNLOAD_BYTES {
+            return Err("下载文件超过 128 MiB 安全上限".into());
+        }
         output
             .persist_noclobber(destination)
             .map_err(|error| error.error)?;

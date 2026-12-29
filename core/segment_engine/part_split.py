@@ -514,7 +514,7 @@ def split_eye_parts(
             iris = mask & (luminance <= threshold)
         sclera = mask & ~iris
         iris_ratio = float(iris.sum()) / max(1, int(mask.sum()))
-        if not iris.any() or not sclera.any() or not 0.08 <= iris_ratio <= 0.8:
+        if not iris.any() or not sclera.any() or not 0.08 <= iris_ratio <= 0.85:
             result[name] = mask
             warnings.append(SplitNote(
                 f"{name} 眼白/瞳孔比例异常（{iris_ratio:.0%}），保留整块",

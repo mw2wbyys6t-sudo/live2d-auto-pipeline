@@ -193,7 +193,10 @@ class NativePetWindow(DesktopPetWindow):
         get_style.argtypes = [w.HWND, ctypes.c_int]; get_style.restype = ctypes.c_ssize_t
         set_style = user32.SetWindowLongPtrW
         set_style.argtypes = [w.HWND, ctypes.c_int, ctypes.c_ssize_t]; set_style.restype = ctypes.c_ssize_t
-        set_style(self.hwnd, -20, get_style(self.hwnd, -20) | 0x80000)
+        ex_style = get_style(self.hwnd, -20) | 0x80000
+        if os.environ.get('PYGMALION_PET_CLICK_THROUGH') == '1':
+            ex_style |= 0x20  # WS_EX_TRANSPARENT
+        set_style(self.hwnd, -20, ex_style)
         # 后加 WS_EX_LAYERED 必须触发一次帧变更，否则 DWM 只把窗口变透明、
         # 不会开始合成 UpdateLayeredWindow 送去的 DIB。
         set_pos = user32.SetWindowPos
@@ -206,7 +209,8 @@ class NativePetWindow(DesktopPetWindow):
         self._gl.glBlendFunc(self._gl.GL_ONE, self._gl.GL_ONE_MINUS_SRC_ALPHA)
         self._setup_layered_presentation(user32, w)
         self._running = self._visible = True
-        self._set_always_on_top()
+        if os.environ.get('PYGMALION_PET_TOPMOST', '1') != '0':
+            self._set_always_on_top()
 
     def _setup_layered_presentation(self, user32, wintypes):
         """校验 GL 像素格式带 8 位 alpha，并建好每帧 ULW 供帧所需的 DIB 资源。
@@ -485,8 +489,16 @@ if __name__ == '__main__':
     parser.add_argument('--behavior', action='store_true',
                         help='启用桌宠交互（拖拽/坐靠窗口/下落）；默认关闭')
     parser.add_argument('--studio-control')
+    parser.add_argument('--topmost', dest='topmost', action='store_true', default=True)
+    parser.add_argument('--no-topmost', dest='topmost', action='store_false')
+    parser.add_argument('--click-through', action='store_true', default=False,
+                        help='启用窗口鼠标穿透（Windows WS_EX_TRANSPARENT）')
     args = parser.parse_args()
     if args.frames < 0: parser.error('--frames must be non-negative')
+    if args.click_through:
+        os.environ['PYGMALION_PET_CLICK_THROUGH'] = '1'
+    if not args.topmost:
+        os.environ['PYGMALION_PET_TOPMOST'] = '0'
     def ready(report):
         print('LIVE2D_PET=' + json.dumps(report), flush=True)
     print(json.dumps(run(args.manifest, args.frames, args.expected_sha256, ready,

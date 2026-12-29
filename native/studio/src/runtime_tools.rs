@@ -47,8 +47,17 @@ struct Process {
 
 impl Default for Tools {
     fn default() -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned));
         let root = std::env::var_os("PYGMALION_ROOT")
             .map(PathBuf::from)
+            .or_else(|| {
+                exe_dir
+                    .as_ref()
+                    .map(|dir| dir.join("app"))
+                    .filter(|path| path.join("drivers/live2d_runtime").is_dir())
+            })
             .or_else(|| {
                 std::env::current_dir()
                     .ok()
@@ -63,17 +72,21 @@ impl Default for Tools {
             })
             .unwrap_or_default();
         let python = std::env::var("PYGMALION_PYTHON").unwrap_or_else(|_| {
-            let candidates = if cfg!(windows) {
-                [
-                    root.join(".venv-verify/Scripts/python.exe"),
-                    root.join(".venv/Scripts/python.exe"),
-                ]
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(dir) = &exe_dir {
+                if cfg!(windows) {
+                    candidates.push(dir.join("python/python.exe"));
+                } else {
+                    candidates.push(dir.join("python/bin/python3"));
+                }
+            }
+            if cfg!(windows) {
+                candidates.push(root.join(".venv-verify/Scripts/python.exe"));
+                candidates.push(root.join(".venv/Scripts/python.exe"));
             } else {
-                [
-                    root.join(".venv-verify/bin/python"),
-                    root.join(".venv/bin/python"),
-                ]
-            };
+                candidates.push(root.join(".venv-verify/bin/python"));
+                candidates.push(root.join(".venv/bin/python"));
+            }
             candidates
                 .into_iter()
                 .find(|p| p.is_file())
@@ -127,22 +140,45 @@ impl Tools {
     }
 
     pub fn set_angle_xy(&mut self, angle_x: f32, angle_y: f32) {
-        self.parameters = format!("ParamAngleX={angle_x:.0},ParamAngleY={angle_y:.0}");
+        self.parameters = format!("ParamAngleX={angle_x:.1}\nParamAngleY={angle_y:.1}");
+    }
+
+    pub fn python_bin(&self) -> &str {
+        &self.python
     }
 
     pub fn is_pet_running(&self) -> bool {
-        self.children.iter().any(|p| p.kind == Run::Pet)
+        self.children
+            .iter()
+            .any(|p| p.kind == Run::Pet && p.stop_requested.is_none())
     }
 
-    pub fn launch_pet_for(&mut self, model: &str) -> Result<(), String> {
+    pub fn launch_pet_with_options(
+        &mut self,
+        model: &str,
+        topmost: bool,
+        click_through: bool,
+        max_instances: usize,
+    ) -> Result<(), String> {
         if !model.trim().is_empty() {
             self.model = model.trim().to_owned();
         }
-        self.stop_pet();
-        match self.spawn(Run::Pet) {
+        let running = self
+            .children
+            .iter()
+            .filter(|p| p.kind == Run::Pet && p.stop_requested.is_none())
+            .count();
+        let cap = max_instances.clamp(1, 8);
+        if running >= cap {
+            self.stop_pet();
+        }
+        match self.spawn_with_pet_opts(Run::Pet, topmost, click_through) {
             Ok(process) => {
                 self.children.push(process);
-                self.status = "已启动原生桌宠宿主进程".into();
+                self.status = format!(
+                    "已启动原生桌宠宿主进程（当前并发 {} / 上限 {cap}）",
+                    running.min(cap.saturating_sub(1)) + 1
+                );
                 Ok(())
             }
             Err(error) => {
@@ -155,18 +191,36 @@ impl Tools {
 
     pub fn stop_pet(&mut self) {
         for process in &mut self.children {
-            if process.kind == Run::Pet {
+            if process.kind == Run::Pet && process.stop_requested.is_none() {
                 if let Some(control) = &process.control {
-                    let _ = std::fs::File::create(control.path().join("stop"));
+                    match std::fs::File::create(control.path().join("stop")) {
+                        Ok(_) => process.stop_requested = Some(Instant::now()),
+                        Err(error) => self.status = format!("发送停止指令失败：{error}"),
+                    }
+                } else {
+                    process.stop_requested = Some(Instant::now());
                 }
-                process.stop_requested = Some(Instant::now());
             }
         }
     }
 
     fn spawn(&self, kind: Run) -> Result<Process, Box<dyn std::error::Error>> {
+        self.spawn_with_pet_opts(kind, true, false)
+    }
+
+    fn spawn_with_pet_opts(
+        &self,
+        kind: Run,
+        topmost: bool,
+        click_through: bool,
+    ) -> Result<Process, Box<dyn std::error::Error>> {
         let root = Path::new(self.root.trim()).canonicalize()?;
         let mut command = Command::new(self.python.trim());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
         command
             .current_dir(root)
             .arg("-u")
@@ -207,7 +261,11 @@ impl Tools {
                         command
                             .arg("drivers.desktop_pet.native_window")
                             .arg(model)
-                            .arg("--behavior");
+                            .arg("--behavior")
+                            .arg(if topmost { "--topmost" } else { "--no-topmost" });
+                        if click_through {
+                            command.arg("--click-through");
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -423,22 +481,6 @@ impl Tools {
         })
     }
 
-    #[cfg(windows)]
-    pub fn stop_pet(&mut self) {
-        if let Some(process) = self
-            .children
-            .iter_mut()
-            .find(|process| process.kind == Run::Pet)
-            && let Some(control) = &process.control
-            && process.stop_requested.is_none()
-        {
-            match std::fs::File::create(control.path().join("stop")) {
-                Ok(_) => process.stop_requested = Some(Instant::now()),
-                Err(error) => self.status = format!("发送停止指令失败：{error}"),
-            }
-        }
-    }
-
     #[allow(dead_code)]
     pub fn pet_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("桌宠", |ui| {
@@ -481,7 +523,7 @@ impl Tools {
             ui.label(
                 egui::RichText::new("需在「设置/合规」开启本地麦克风授权。")
                     .size(10.5)
-                    .color(crate::theme::STATUS_WARN),
+                    .color(crate::theme::status_warn()),
             );
         }
         ui.add_space(4.0);
@@ -490,13 +532,13 @@ impl Tools {
                 ui.label(
                     egui::RichText::new(label)
                         .size(11.5)
-                        .color(crate::theme::TEXT_MUTED),
+                        .color(crate::theme::text_muted()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.monospace(
                         egui::RichText::new(format!("{:.0}%", value * 100.0))
                             .size(11.0)
-                            .color(crate::theme::TEXT_SECONDARY),
+                            .color(crate::theme::text_secondary()),
                     );
                 });
             });
@@ -504,7 +546,7 @@ impl Tools {
                 egui::ProgressBar::new(value)
                     .desired_height(8.0)
                     .corner_radius(egui::CornerRadius::same(4))
-                    .fill(crate::theme::ACCENT_LAVENDER),
+                    .fill(crate::theme::accent_lavender()),
             );
             ui.add_space(2.0);
         }

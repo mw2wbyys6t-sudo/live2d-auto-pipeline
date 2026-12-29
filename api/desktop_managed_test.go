@@ -18,21 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"io/fs"
-
 	"live2d-api/handlers"
-	"live2d-api/webui"
 )
-
-// embeddedStudioAvailable 报告当前二进制是否内嵌了工作台页面。
-func embeddedStudioAvailable() bool {
-	dist := webui.Dist()
-	if dist == nil {
-		return false
-	}
-	_, err := fs.Stat(dist, "studio.html")
-	return err == nil
-}
 
 const desktopTestToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -48,16 +35,16 @@ func TestDesktopManagedAuthentication(t *testing.T) {
 		{name: "health cookie insufficient", method: "GET", path: "/__desktop/health", cookie: desktopTestToken, want: 401},
 		{name: "health wrong method", method: "POST", path: "/__desktop/health", auth: "Bearer " + desktopTestToken, want: 405},
 		{name: "wrong host port", method: "GET", path: "/__desktop/health", host: "127.0.0.1:18438", auth: "Bearer " + desktopTestToken, want: 403},
-		{name: "localhost rejected", method: "GET", path: "/studio", host: "localhost:18437", cookie: desktopTestToken, want: 403},
+		{name: "localhost rejected", method: "GET", path: "/api/info", host: "localhost:18437", cookie: desktopTestToken, want: 403},
 		{name: "health foreign origin", method: "GET", path: "/__desktop/health", origin: "http://evil.test", auth: "Bearer " + desktopTestToken, want: 403},
-		{name: "studio cookie", method: "GET", path: "/studio", cookie: desktopTestToken, want: 204},
-		{name: "static anonymous", method: "GET", path: "/_next/static/main.js", want: 401},
+		{name: "api cookie", method: "GET", path: "/api/info", cookie: desktopTestToken, want: 204},
+		{name: "unauthenticated api", method: "GET", path: "/api/info", want: 401},
 		{name: "api bearer insufficient", method: "GET", path: "/api/info", auth: "Bearer " + desktopTestToken, want: 401},
 		{name: "same origin post", method: "POST", path: "/api/test", origin: "http://127.0.0.1:18437", cookie: desktopTestToken, want: 204},
 		{name: "post without origin", method: "POST", path: "/api/test", cookie: desktopTestToken, want: 403},
-		{name: "tauri forbidden", method: "GET", path: "/studio", origin: "tauri://localhost", cookie: desktopTestToken, want: 403},
-		{name: "different local port", method: "GET", path: "/studio", origin: "http://127.0.0.1:3000", cookie: desktopTestToken, want: 403},
-		{name: "cross site without origin", method: "GET", path: "/studio", site: "cross-site", cookie: desktopTestToken, want: 403},
+		{name: "tauri forbidden", method: "GET", path: "/api/info", origin: "tauri://localhost", cookie: desktopTestToken, want: 403},
+		{name: "different local port", method: "GET", path: "/api/info", origin: "http://127.0.0.1:3000", cookie: desktopTestToken, want: 403},
+		{name: "cross site without origin", method: "GET", path: "/api/info", site: "cross-site", cookie: desktopTestToken, want: 403},
 		{name: "start removed", method: "POST", path: "/__desktop/start", origin: "http://127.0.0.1:18437", cookie: desktopTestToken, want: 404},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,22 +115,7 @@ func TestDesktopManagedProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cmd.Process.Kill()
-	// CI 的 Go 任务不构建内嵌工作台（webui/dist 仅开发机与打包流程填充）。
-	// 此时必须验证「缺少内嵌资源就拒绝启动」的守卫，而不是等待永远不会到达的就绪信号。
-	if !embeddedStudioAvailable() {
-		_ = stdin.Close()
-		if err := cmd.Wait(); err == nil {
-			t.Fatal("desktop-managed started without embedded studio")
-		}
-		stderrText := stderr.String()
-		if !strings.Contains(stderrText, "embedded webui") && !strings.Contains(stderrText, "embedded studio.html") {
-			t.Fatalf("missing embedded-resource guard: %s", stderrText)
-		}
-		if strings.Contains(stderrText, desktopTestToken) {
-			t.Fatal("token logged")
-		}
-		return
-	}
+
 	io.WriteString(stdin, desktopTestToken+"\n")
 	ready := make(chan bool, 1)
 	go func() {
@@ -162,7 +134,7 @@ func TestDesktopManagedProcess(t *testing.T) {
 	select {
 	case ok := <-ready:
 		if !ok {
-			t.Fatal("no readiness signal")
+			t.Fatalf("no readiness signal; stderr=%s", stderr.String())
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("readiness timeout")
@@ -178,9 +150,11 @@ func TestDesktopManagedProcess(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if string(body) != fmt.Sprintf("pygmalion-studio|%s|1|%d", handlers.Version, cmd.Process.Pid) {
-		t.Fatalf("health status %d", resp.StatusCode)
+		t.Fatalf("health status %d body %q", resp.StatusCode, string(body))
 	}
-	req, _ = http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/studio", port), nil)
+
+	// Headless JSON API check: /api/info returns 200 application/json
+	req, _ = http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/api/info", port), nil)
 	req.Header.Set("User-Agent", "desktop-test")
 	req.AddCookie(&http.Cookie{Name: fmt.Sprintf("pygmalion_%d", port), Value: desktopTestToken})
 	resp, err = client.Do(req)
@@ -189,9 +163,24 @@ func TestDesktopManagedProcess(t *testing.T) {
 	}
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") || len(body) == 0 {
-		t.Fatal("embedded studio unavailable")
+	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") || len(body) == 0 {
+		t.Fatalf("expected 200 JSON on /api/info, got status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
+
+	// Zero-local-web check: /studio MUST NOT serve text/html (returns 404 JSON)
+	req, _ = http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/studio", port), nil)
+	req.Header.Set("User-Agent", "desktop-test")
+	req.AddCookie(&http.Cookie{Name: fmt.Sprintf("pygmalion_%d", port), Value: desktopTestToken})
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("headless API must return 404 JSON for /studio (never HTML), got status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
 	stdin.Close()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()

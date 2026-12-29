@@ -1,5 +1,28 @@
 # 审计执行日志
 
+## 2026-12-29 · 全分支全面盘点、冲突消解与合并至 `main`（`origin/main@be93773` + `feat/native-studio-ux-ia@b189da4`）
+
+- **全部分支审查结论（本地 5 个 + 远端 19 个分支逐一核对）**：
+  - **核心双主线合并**：将远端 `origin/main`（`be93773`，`271673b` 之后新增 42 项高精度分层/绑定/远眼透视/物理/图集修复）与 `feat/native-studio-ux-ia`（`b189da4`，严格包含 `feat/a-grade-core-breakthrough` 与旧本地 `main` 的 3 个提交 + 纯原生架构/双主题/动画启动页/命令面板/UX-IA 全面优化）以 `--no-ff` 合并至本地 `main`。
+  - **已包含/已合并无需重复合并（16 个远端/本地分支）**：`origin/codex/native-studio-migration`、`origin/codex/studio-production-013`、`feat/native-studio-polish`（本地与远端）、`origin/dev/20261219`、`origin/feat/generation-task-recovery`、`origin/trae/agent-{8b7501c4c028872a,TPnisX,b579c0bcecef553a,gSzzrG,xL2pzO}`、`origin/dependabot/{actions/setup-node-7.2.0,actions/setup-python-7.1.0}` 均为 `origin/main` 祖先；`origin/trae/agent-GUChYm`（`5bb3b81`）的 51 行 `README.md` 增量与 `origin/dependabot/{softprops/action-gh-release-3.1.0,web/next-16.5.2,pip/opencv-python-gte-5.1.0.95}` 内容均已在 `origin/main` 中落地。
+  - **已过时实验分支刻意不合入（1 个本地分支）**：本地 `dev/20261219`（`52123c3`，落后 `origin/main` 427 个提交）曾将 `ParamAngleX/Z` 改为非标准 `[-90, 90]` 并修改已移除的 `web/lib/live2d-params.ts`，与 `origin/main` 校准的 Cubism 标准 `[-30, 30]` 与远眼透视基线冲突，保留为历史参考未合入。
+- **冲突消解与耦合修复明细（8 个内容冲突 + 6 个 `web/` 纯原生清理 + 3 处跨分支耦合修复）**：
+  1. `live2d_builder/exporter/moc3_pipeline.py`：保留 `origin/main` 经 `test_head_projection.py` 与九姿态基准验证的 Cubism 轴向符号及透视缩放公式（`HEAD_SHIFT_X/Y/HEAD_DEPTH_SPANS` 与 `z = -(dx*sin_x - dy*sin_y)`）。
+  2. `core/segment_engine/composer.py`：保留 `feat/native-studio-ux-ia` 的全身模式颈部/下巴/衣领运动补全与 `origin/main` 的人像颈部/下颌约束守卫；闭眼合成保留 `origin/main` 经 `test_eyelid_arc.py` 验证的 `_lid_skin` 与 `_closed_lash_coverage(local_solid)`。
+  3. `core/segment_engine/part_split.py`：保留 `origin/main` 经 `test_iris_colour.py` 验证的 `_chromatic_iris` 彩色虹膜与暗睫毛分离逻辑。
+  4. `live2d_builder/mesh/generator.py` & `live2d_builder/mesh/test_mesh_quality.py`：合并保留 9 点关节环、脸部五官特征环、颈领铰链带与 `origin/main` 的手掌/小手长轴中线布点，并保留两边全部网格单测。
+  5. `live2d_builder/physics/config.py` & `core/segment_engine/standard_hierarchy.py`：合并保留 `origin/main` 独立的纵向回摆链（`HairPitch` / `HairPitchBack` / `HairPitchSide`），修复合并引入的变量名回归 `has_generic_front -> generic_front_layers`，并在 `standard.cdi3.json` 参数目录补齐 `ParamHairSwingFrontL/R` 与 `ParamHairPitch/Side/Back` 声明。
+  6. `scripts/release_policy.py` & `scripts/test_build_desktop_bundle_prune.py`：合并保留 `origin/main` 的 `APP_RESOURCES` 白名单与 `feat/native-studio-ux-ia` 的 `FORBIDDEN_WEB_SUFFIXES` + 更严格开发者路径正则；更新 `copy_app_tree` 测试夹具使用合规的 `prompts/qa.md` 与 `templates/export_rules.md`。
+  7. `web/` 清理：按纯原生架构决定移除合并带入的 4 处修改/删除冲突文件与 2 个新增 `web/lib/use-pointer-gaze*.ts` 文件。
+  8. `docs/audit/EXECUTION_LOG.md`：完整保留双方所有审计记录，无条目丢失。
+- **合并后全栈实测验证（全部退出码 `0`）**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（42 Rust / 60 Go 文件，0 禁令/非回环 URL/本地 Web/Tauri 残留，5/5 授权门禁，13 个 P0 守卫模块 0 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`83 passed; 0 failed`**，0 warning）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（`39.33s`，0 warning）。
+  - `(cd api && go test -count=1 ./...)` → 退出码 **`0`**（`live2d-api`、`config`、`handlers`、`services` 4 个测试包全绿）。
+  - `.venv-verify/bin/python -B -m pytest -q -p no:cacheprovider drivers/live2d_runtime core live2d_builder scripts tests` → 退出码 **`0`**（**`522 passed, 2 skipped`**；2 项跳过：`test_hair_roll.py:70` 需 Node 23+、`test_pet_runner.py:7` 缺 `pygame`）。
+- **证据等级与状态**：**A**（全栈 Rust/Go/Python 编译、单元测试与红线门禁实测全通过）；本地 `main` 已完成无损快进合并提交，待用户确认后推送至 `origin/main`（及按需清理已合并的旧分支）。
+
 ## 侧转远眼收窄
 
 yaw02 使用 ISNet CPU 全量构建和四缓冲原生验证，输出九姿态统计及模型差异包。512 项测试和 4 子测试通过。正面左右响应比仍为 1.00，横转极值近眼与远眼比为 2.18、2.21。详见 [九姿态对照](EYE_YAW_BENCHMARK.md) 与 [研究方法](RESEARCH_METHODS.md)。
@@ -185,6 +208,388 @@ Linux Xvfb，400×600，Core 冻结时钟。按左右眼实际网格位置为远
 - P3。原质量报告可将缺失统计误判为通过。build_meta.json 新增逐层 mesh_quality，生产门禁按清单比对网格集合、拓扑、覆盖和权重，缺失测量阻断。旧产物缺少该证据时需重建绑定。最终 validation/quality-report.json 仍为 blocked，唯一失败检查为 required_parts。30 段 WebM 经帧数回读，头部九宫格仍有明显标注线残留及转头空间感不足。
 - P1。python tools/probe_dead_parameters.py --model <model3.json> --runtime-scan <新私有目录> 退出 0。读取 Core 的 41 部件、41 Drawable、52 参数，冻结时钟逐参数渲染 260 帧并写入 runtime.json 和 52 张响应图。四个左右前发及侧发参数、耳摆、尾摆未出现像素变化。仅测项目自产样例。两次构建 MOC3 的 SHA-256 均为 e1636c8a644251b8ddda3ea387e609ea97d1f7587caf8003ec719fe7366b283f。
 - python -B -m pytest -q -p no:cacheprovider 退出 0，364 passed、4 subtests。实测产物在任务工作区 studio-check/verified、studio-check/scan、studio-check/pet.png。参考素材和本地报告留在仓库外。
+
+## 2026-12-29 · 软件功能布局、信息架构与交互体验全面优化（命令面板、上下文交互、渐进披露、全快捷键与多分辨率实机验证，分支 `main`）
+
+- **背景与目标**：围绕真实用户的任务效率、入口清晰度、跨模块衔接、新手门槛与专业上限，对纯原生工作台 `native/studio`（首页 + 6 大核心模式 + 顶栏/状态栏 + 设置中心）进行全链路信息架构、操作流与交互体验重构；保留所有已有有效功能，改动保持在 `main` 本地工作区未提交、未推送。
+- **核心改动清单（11 个 Rust 源码文件 + 1 个红线检查脚本）**：
+  1. **全局命令面板（`native/studio/src/command_palette.rs`，新增，纳入 `scripts/check_native_redlines.py` 第 13 个 P0 零 `.unwrap()` 模块）**：
+     - 实现 `Ctrl+K` 召唤的全局命令面板，内置 34 项真实可执行业务命令（`PaletteAction`），支持中/英/拼音多词模糊与子序列匹配（`score_match`）、最近使用优先加权、`↑↓`/`Enter`/`Esc` 全键盘导航与主题化遮罩弹窗，附 3 项单元测试。
+  2. **全局快捷键引擎、输入焦点修复、跨模式撤销重做与 OS 拖放导入（`native/studio/src/main.rs`）**：
+     - 补齐 `Ctrl+K`、`Ctrl+1..6`、`Ctrl+O`、`Ctrl+E`、`Ctrl+,`、`Ctrl+S`、`Ctrl+0`、`Ctrl+[`、`Ctrl+]`、`Ctrl+\`、`Ctrl+Z`、`Ctrl+Shift+Z`/`Ctrl+Y`、`Space`（模式 3 播放/暂停）、`I`（模式 3 录关键帧）。
+     - 修复 `egui` 实机验证中发现的真实焦点缺陷：点击任意按钮/菜单后 `ctx.wants_keyboard_input()` 仍返回 `true` 导致全局快捷键被静默吞掉；改用 `egui::text_edit::TextEditState::load(ctx, id).is_some()` 精准区分文本输入态，确保全部全局快捷键实时生效且不干扰打字。
+     - 新增上下文感知 `can_undo_active`/`can_redo_active`/`perform_undo`/`perform_redo`（自动路由至当前模式的历史栈），实现 `toggle_solo_layer`（独显并自动快照/恢复可见性）、`toggle_focus_mode`、`has_unsaved_edits` 脏状态追踪（保存或重置后清除），以及全局拖放路由 `handle_file_drops`（`.psd`/立绘/`.motion3.json`/`.model3.json`/`.zip`/`.iki`/`project.json`/`layers.json`/视频文件）。
+     - 补充 4 类原生文件选择路由（`PathAction::MotionFile` / `MotionVideo` / `FaceVideo` / `BatchAddImage`）。
+  3. **顶栏、状态栏、模式 1 与首页重构（`ui_workspace.rs`、`ui_home.rs`、`theme.rs`、`settings_center.rs`）**：
+     - 顶栏集成跨模式撤销/重做（悬停显示步数）、`⌘` 命令面板入口、`基础/专家` 渐进披露开关（持久化至 `settings.json`），将旧版 `"打开项目库"` 明确重命名为 `"旧版远程项目快照（兼容）"`，并实现 `< 1160px` 紧凑响应式模式（`960×640` 零裁切）。
+     - 状态栏新增可点击的 `● 未保存` 琥珀色提醒胶囊与 `左栏`/`右栏`/`专注` 常驻切换胶囊（与 `Ctrl+[`/`]`/`\` 同步）。
+     - 模式 1 新增 `全部`/`仅可见`/`隐藏件` 筛选、8 项图层右键上下文菜单（独显 Solo、显隐、上下移、复制、向下合并、AI 局部补画、带 `Ctrl+Z` 提示的删除）、Solo 还原横幅、`Ctrl+滚轮` 缩放；清理右侧冗余重复的撤销/导出按钮，代之以「画布概览」与「下一步与交付」衔接卡。
+     - 首页 6 阶段流程条改为可点击直达对应模式，统一主库入口为 `作品与角色库`，增加 `⌘ 命令面板 (Ctrl+K)` 与拖放提示。
+     - `theme::badge()` 补充 `TextWrapMode::Extend` 彻底修复短徽章在换行流中拆成两行；同步更新帮助中心快捷键表与实际绑定 1:1 对齐。
+  4. **模式 2–6 渐进披露与跨模式衔接（`rig.rs`、`motion.rs`、`face_capture.rs`、`pet_center.rs`、`production.rs`）**：
+     - 模式 2：本地 2.5D 实时绑定就绪卡（含顶点/三角/翻转实时指标与直达动画/桌宠入口）置顶，外部 Cubism 导入与右侧对比预览默认折叠，支持滚轮缩放，修短 720p 视口 HUD 后缀为 `"拖拽/滚轮"` 消除 2 字裁切。
+     - 模式 3：新增动画/视频 `浏览…` 按钮、空态一键示例/导入引导、参数快照点击直达轨道、视频重定向与外部预览默认折叠，打通 `Space`/`I`。
+     - 模式 4：统一 `segmented_tab` 源切换、视频文件 `浏览…`、3 档 One-Euro 平滑预设（`流畅直播`/`均衡默认`/`高响应`）+ 高级参数折叠、绿色 `本地 2.5D 角色已联动` 徽章与 3 步空闲上手引导条。
+     - 模式 5：右栏切换升级为 `segmented_tab`，新增 4 个高频试听短语胶囊与 `Ctrl+Enter` 立即合成，折叠语音克隆与模型包长表单以在 `720p` 首屏完整呈现 50 音色与合成按钮，并在导出旁提供 `选模型包…` 快捷入口。
+     - 模式 6：新增 `+ 加入当前立绘` 跨模式直传按钮、`+ 浏览添加…`、3 档分段质量档位与默认折叠的「高级调度与预算上限」。
+- **实测命令、退出码与真实产物验收**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（42 Rust / 60 Go 文件，0 禁令/非回环 URL/本地 Web/Tauri 残留，5/5 授权门禁，13 个 P0 守卫模块 0 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`83 passed; 0 failed`**，0 warning）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning，产出 `native/studio/target/release/pygmalion-studio`）。
+  - `git diff --check` → 退出码 **`0`**。
+  - Xvfb 多分辨率实机交互回读（`.venv-verify/bin/python scratch/verify_ux_ia.py`，经 XTest `xdotool` 真实键鼠操作捕获 15 张 PNG 并全部经 `view_file` 人工视觉复核，零崩溃、零裁切）：
+    - `1280×720`：`ux_01_home_720p.png`、`ux_02_cmd_palette_720p.png`（`Ctrl+K` 搜索 `"focus"`）、`ux_03_mode1_overview_720p.png`、`ux_04_mode1_context_menu_720p.png`（右键 8 项菜单）、`ux_05_mode1_solo_unsaved_720p.png`（Solo 隔离 + `● 未保存` + 顶栏撤销激活）、`ux_06_mode1_focus_mode_720p.png`（`Ctrl+\` 专注模式）、`ux_07_mode2_rig_720p.png`（`Ctrl+Z` 恢复后 `Ctrl+2` 本地 2.5D 置顶且 HUD 零裁切）、`ux_08_mode3_motion_space_720p.png`（`Ctrl+3` + `Space` 实时播放）、`ux_09_mode4_face_720p.png`、`ux_10_mode5_pet_720p.png`、`ux_11_mode6_batch_720p.png`、`ux_12_settings_shortcut_720p.png`（`Ctrl+,`）。
+    - `1920×1080`：`ux_13_mode1_1080p.png`、`ux_14_mode2_rig_1080p.png`。
+    - `960×640`：`ux_15_mode1_960x640_compact.png`（顶栏自动短名压缩，全部控件完整可点）。
+  - 优化报告交付件：`ux_ia_optimization_report.md`（位于本次会话产物目录）。
+- **证据等级与诚实边界**：
+  - **A**（信息架构重构、34 命令全局面板、焦点修复后的全套快捷键、图层筛选/右键菜单/Solo/专注模式/脏状态、模式 1–6 渐进披露与跨模式衔接、83 项单测、Release 构建、红线守卫与 3 种分辨率 15 张实机交互截图人工回读）：全部通过。
+  - **B**（操作系统桌面拖拽文件进窗口的真实投递与 Windows 原生 `rfd` 文件选择弹窗）：代码路径与扩展名路由已实现并编译通过，但无头 Xvfb 无法模拟宿主机桌面拖放与 Windows 原生对话框，待 Windows/桌面宿主机实机验收。
+  - **C**（关闭主窗口时的未保存二次确认弹窗、定时自动保存恢复与自定义快捷键编辑器）：本轮已具备 `● 未保存` 状态指示与一键快照保存，但关闭拦截弹窗与定时恢复留待下一迭代补齐。
+
+## 2026-12-28 · 全新品牌主视觉启动加载页（纯原生 `splash.rs` 替换旧版 Tauri `desktop/launch/` 与占位 Spinner，分支 `main`）
+
+- **背景与目标**：先从 `HEAD:desktop/dist/index.html` 与 `HEAD:desktop/launch/` 真实还原并向用户展示原版启动加载页（正常态/失败态），随后按用户要求基于项目看板娘风格生成全新 `16:9` 主视觉，用纯原生 Rust/egui 实现惊艳的新版启动页替换旧方案。改动保留在 `main` 本地工作区未提交、未推送。
+- **核心改动**：
+  1. **生成并优化品牌主视觉（`native/studio/assets/splash.jpg`，新增）**：参考 `native/studio/assets/mascot.png` 生成 `1344×756` 高质量 JPEG（`158 KB`，左上角 RGB `(20, 18, 39)` 与深靛蓝画布 `(19, 18, 40)` 无缝衔接，右侧展现同源角色与悬浮 Live2D 三角网格/贝塞尔控制点，左侧留白供原生字标与进度条排版，零文字零水印）。
+  2. **纯原生动画启动页模块（`native/studio/src/splash.rs`，新增，纳入 `check_native_redlines.py` 12 个 P0 零 `.unwrap()` 模块）**：
+     - 双主题适配：深色全屏无缝暗角融合（40 阶三次缓降暗角，无条带），浅色采用珍珠薰衣草背景 + 柔光圆角展卡。
+     - 动效与遥测：呼吸微缩放、旋转 Live2D 轨道弧、22 颗确定性闪烁光粒、青→紫→粉三色渐变扫光进度条与发光头火花、4 项启动里程碑状态点（`界面引擎` / `角色素材` / `2.5D 核心` / `本地侧车或离线模式`）、`0.46s` 三次缓出淡入首页、`0.65s` 后支持点击或 `Esc`/`Enter`/`Space` 跳过。
+     - 失败恢复 UI：玫瑰红警示状态 + 第 4 个状态点转红，直接展示真实错误并支持 `重试启动核心` 与 `离线进入工作台`。
+     - 新增 3 项单测（内嵌图片解码、状态机流转、失败重试/跳过恢复）。
+  3. **接入启动入口（`native/studio/src/runtime.rs`、`native/studio/src/main.rs`）**：新增 `Runtime::is_pending()`；替换 `main.rs` 原先简陋的 `ui.spinner(); "正在加载工作台素材…"` 占位页，并支持 `--preview-splash`、`--preview-splash-error`、`--no-splash` 参数。
+- **实测命令、退出码与真实产物验收**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（41 Rust / 60 Go 文件，0 禁令/非回环 URL/本地 Web/Tauri 残留，5/5 授权门禁，12 P0 模块 0 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`80 passed; 0 failed`**，0 warning）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（`34.24s`，0 warning）。
+  - `git diff --check` → 退出码 **`0`**。
+  - Xvfb `1280×720` 实机回读（`view_file` 人工视觉验收）：`new_splash_loading.png`（深色）、`new_splash_light.png`（浅色）、`new_splash_error.png`（失败态红点与双恢复按钮）、`new_splash_live_transition.gif`（18 帧无参启动过渡动画）、`new_splash_landed_home.png`（无缝落入首页）。
+- **证据等级与诚实边界**：
+  - **A**（生成主视觉、纯原生渲染、双主题切换、错误恢复、0 警告测试/Release 构建与 Xvfb 截图/GIF 回读）：全部通过。
+  - **B**（Windows 宿主机真机 GPU 60fps 帧率及真实 Go 侧车冷启动耗时下的进度衔接）：待 Windows 实机验收。
+
+## 2026-12-28 · 纯原生工作台 UI 精修与双主题重设计（深靛蓝精修 + 珍珠薰衣草浅色主题、全页面布局缺陷修复与 21 张实机截图验收，分支 `main`）
+
+- **用户决策与目标**：保留现行深靛蓝品牌基调并全面提升专业创作工作台质感，同步修复已知布局/渲染缺陷、统一控件与弹窗视觉语言、压缩 Mode 1 左侧栏首屏层级、澄清 Mode 2 纯本地 2.5D 状态文案、完整打通高对比度浅色模式。改动保留在 `main` 工作区未提交、未推送。
+- **核心改动清单（`native/studio/src/`）**：
+  1. **双主题令牌引擎与控件系统（`theme.rs` + 19 个模块 355 处令牌迁移 + 29 处硬编码深色字面量清零）**：
+     - 将 20 项固定深色常量升级为线程安全 `AtomicU8` 驱动的语义函数（`Dark` 深靛蓝 `#131228` / `Light` 珍珠薰衣草 `#EEEBF5`），补齐 `top_bar_bg`/`status_bar_bg`/`viewport_bg`/`status_ok_bg`/`status_warn_bg`/`badge_coral_bg`/`badge_cyan_bg`/`grid_line`/`grid_axis`。
+     - 将基础控件圆角统一为 `CornerRadius::same(4)`，修复 `14×14` 复选框坍缩为圆形的问题。
+     - 新增 `primary_btn(label, enabled)` / `outline_btn(label, enabled)`（禁用态渲染中性灰板，彻底消除粉灰发暗按钮），覆盖 `ui_home.rs`、`ui_workspace.rs`、`rig.rs`、`motion.rs`、`face_capture.rs`、`pet_center.rs`、`companion_chat.rs`、`production.rs`、`library_hub.rs`、`settings_center.rs`、`retouch.rs`、`main.rs`。
+     - 新增 `modal_window_frame()` 与 `draw_modal_scrim(ctx)`（`interactable(false)` 防止点击遮罩反压弹窗层级）及 `segmented_tab`（底部珊瑚红指示线），统一接入全部 8 处 `egui::Window::new(...)`；并修复 `generation.rs`/`retouch.rs` 未打开时误绘全局遮罩的缺陷。
+  2. **功能布局与页面缺陷修复**：
+     - **首页（`ui_home.rs`）**：深色保留无缝渐变遮罩融合吉祥物，浅色将吉祥物立绘收拢为右侧圆角深靛蓝展卡避免黑白拼接生硬；适配状态条/最近记录缺失行底色。
+     - **顶栏与状态栏（`ui_workspace.rs`）**：顶栏当前模式增加珊瑚红底部指示条，「导出」改为弹窗开关并支持 `Esc` 关闭；状态栏修正 `时间轴/日志 ▲/▼` 箭头方向，并将 `Go :8080 离线` 状态胶囊改为可点击直达「设置 → 系统体检」。
+     - **模式 1「创作与分层」（`ui_workspace.rs`）**：压缩素材卡片并默认折叠 `AI 分层引擎选项`，收紧图层树行高与间距，`1280×720` 首屏可见图层由 4 层提升至 **14 层**；浮动工具栏收拢为单行。
+     - **模式 2「绑定与网格」（`rig.rs`）**：当 `live_preview.has_layers()` 时展示绿色「已就绪 · 纯本地 2.5D 实时绑定」状态卡，明确区分本地实时网格与可选外部 `.model3.json`。
+     - **模式 3「动画与曲线」（`motion.rs`）**：收窄左右侧栏至 `232px`/`252px`，播放控制条收拢为单行，移除关键帧表 `min_col_width(100.0)` 并改为紧凑列与 `定位`/`删` 按钮，彻底消除 `1280×720` 右侧裁切。
+     - **模式 4「实时面捕」（`face_capture.rs`）**：隐私授权文案精简为「仅本地处理，不上传不落日志」，消除末字孤行换行。
+     - **模式 5「桌宠中心」（`pet_center.rs`）**：字幕气泡改用 `painter.layout` 自动换行并按实际文字尺寸动态计算胶囊宽高，彻底修复文字溢出边框；「打包独立桌宠包 (pet.json)」改为描边按钮。
+     - **模式 6「批量生产」（`production.rs`）**：修复队列请求非 `pending` 时仍常驻旋转的 spinner；空态升级为 `ui.columns(5)` 居中五阶段流程卡，零溢出。
+- **实测命令、退出码与真实产物验收**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（40 Rust / 60 Go 文件，0 禁令/非回环 URL/本地 Web/Tauri 残留，5/5 授权门禁，11 P0 模块 0 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`77 passed; 0 failed`**，0 warning）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（`33.13s`，0 warning）。
+  - `git diff --check` → 退出码 **`0`**。
+  - Xvfb `1280×720` 双主题实机截图回读（`capture_full_tour.py` 14 张深色 + 补截 7 张无遮挡浅色，全部经 `view_file` 人工复核）：
+    - 深色：`tour_00_home.png`、`tour_01_create_layers.png`（14 层可见）、`tour_02_rig_live25d.png`、`tour_02b_rig_overlays.png`、`tour_03_motion_curves.png`（单行播控 + 关键帧表完整）、`tour_04_face_capture.png`、`tour_05_pet_voices.png`（动态换行气泡 + 3 个克隆音色回读）、`tour_05b_pet_chat.png`、`tour_06_production.png`（5 阶段居中 + 无假转圈）、`tour_07_export_modal.png`、`tour_08a_settings_engine.png`、`tour_08b_settings_models.png`、`tour_08c_settings_diagnostics.png`、`tour_08d_settings_compliance.png`。
+    - 浅色：`tour_light_00_home.png`、`tour_light_01_create_layers.png`、`tour_light_02_rig_live25d.png`、`tour_light_03_motion_curves.png`、`tour_light_05_pet_voices.png`、`tour_light_06_production.png`、`tour_light_08d_settings_compliance.png`。
+- **证据等级与诚实边界**：
+  - **A**（双主题令牌引擎、控件/弹窗视觉一致性、布局缺陷修复、0 警告测试/Release 构建与 `1280×720` 21 张实机截图人工复核）：全部通过。
+  - **B**（Windows 实机 DPI 缩放、真实鼠标拖动/快捷键与高刷屏手感）：待 Windows 宿主机验收。
+
+## 2026-12-28 · 纯原生桌面架构重构（彻底移除 Web 前端与 Tauri WebView、功能 100% 迁移至 Rust 原生工作台、无头 Go 计算侧车与全链路合规门禁，分支 `main`）
+
+- **用户决策与架构目标**：
+  - 用户明确要求：**彻底删除所有 Web 前端与旧 Tauri WebView 壳，将其具备的全部真实功能迁移至 Rust 原生工作台 `native/studio`（`pygmalion-studio`），确保正式使用过程中绝不以本地 Web 页面形式存在、绝不打开浏览器，并实现完整合法合规**。
+  - 改动保持在 `main` 本地工作区未提交/未推送状态，等待用户审阅后再决定提交与推送。
+- **核心代码与架构改动**：
+  1. **Web 前端与旧 Tauri 壳功能 100% 迁移至 Rust 原生工作台（`native/studio/src/` + `scripts/studio_video_retarget.py`）**：
+     - 新增 `native/studio/src/window_state.rs`（主窗口尺寸/位置多屏边界安全持久化 `main-window-state.json`、`keep-pet.json` 持久化、Windows `EnumWindows`/`DwmGetWindowAttribute` 前台窗口顶沿查询、独立桌宠包打包 `build_pet_package` 及防路径穿越守卫，3 项单测，0 `.unwrap()`）；
+     - 新增 `native/studio/src/library_hub.rs`（顶部「项目 → 作品 / 角色 / 回收站中心」弹窗，完整承载 4 大能力：作品与模型库 `GET/PATCH /api/generations`、回收站/恢复/安全清理预览/确认永久删除 `/trash` `/restore` `/purge-plan` `DELETE ?confirm=true`、角色库 CRUD + 三视图参考图 + 特征向量重算 `/api/characters*`、远程项目维护 `/api/projects/:id`，2 项单测，0 `.unwrap()`）；
+     - 新增 `native/studio/src/companion_chat.rs`（模式 5 桌宠中心右侧栏升级为 `语音 · 50 音色 & 克隆` | `AI 伴侣对话` 双标签页，支持 `POST /api/chat/stream` SSE 流式回复 + `/api/chat` 回退 + 中断取消、8 种情绪切换与自动识别联动 `live_preview.set_expression`、人设提示词与 20 条本地持久化记忆 `workspace/chat/<id>.json`、可选 5 分钟主动打招呼、以及一键离线 Kokoro/克隆音色朗读驱动 30fps 口型，2 项单测，0 `.unwrap()`）；
+     - 新增 `native/studio/src/settings_center.rs`（统一 7 标签设置弹窗：`引擎与密钥` 本地加密密钥保险库与 4 引擎连通测试、`模型与组件` 可选重模型许可门禁下载/取消与能力组安装/清理缓存、`系统体检` `/api/diagnostics` 结构化检查清单与剪贴板复制、`合规与隐私` 纯原生零本地 Web 声明、`帮助与快捷键` FAQ 与反馈、`音频驱动`、`本机 API 调试`，1 项单测，0 `.unwrap()`）；
+     - 新增 `scripts/studio_video_retarget.py`（纯离线 Python/OpenCV 本地视频→`.motion3.json` 动作重定向 CLI，取代已删除的浏览器 MediaPipe WASM 方案），并接入 `native/studio/src/motion.rs`（含新增轨道按钮与离线视频生成 `.motion3.json` 卡片）及 `native/studio/src/face_capture.rs`（支持 30fps 实时录制并烘焙为 `.motion3.json` 载入动画工作台）；
+     - 同步修复与增强：`rig.rs` 大小写不敏感拦截 `Connection refused` 原始报错；`pet_center.rs` 优化 720p 音色列表高度使主合成按钮首屏可见，并接入多实例上限（最高 8 实例）、置顶/鼠标穿透参数（同步落地于 `drivers/desktop_pet/native_window.py` `WS_EX_TRANSPARENT` / `PYGMALION_PET_TOPMOST`）与「打包独立桌宠包 (pet.json)」；`diagnostics.rs` 修复 `面捕与对话` → `面捕与语音` 分组名；`ui_workspace.rs` 导出弹窗补齐侧车 `/export/live2d` 与 `/export/psd` 触发。
+  2. **Go 后端彻底转为纯无头本地 JSON 计算侧车（`api/`）**：
+     - 删除 `api/webui/`（`embed.go` + `dist/`）与 `api/next_prefix_test.go`；
+     - 改写 `api/main.go`：移除 `webui` 导入、`-desktop-managed` 内嵌 `studio.html` 强依赖、`http.FileServer`/`serveHTML`/`rootHeal`/`stripNextPrefix` 与 Web 横幅；未知路径统一走 `r.NoRoute` 返回 JSON 404（绝不返回 `text/html`）；将 `Content-Security-Policy` 收紧为 `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`、`Permissions-Policy` 收紧为 `camera=(), microphone=(), geolocation=()`；
+     - 更新 `api/config/config.go`（默认 `AllowedOrigins` 移除 `:3000`）、`api/desktop_managed_test.go`（端到端验证无头启动、`/api/info` 200 JSON、`/studio` 404 JSON 零 HTML）与 `api/p4_csp_permissions_test.go`（无头严格 CSP/Permissions-Policy 回归测试）。
+  3. **彻底清理 Web 前端、旧 Tauri 壳与启动/打包/CI/许可合规链**：
+     - 彻底删除：`web/`、`desktop/{Cargo.toml,Cargo.lock,build.rs,tauri.conf.json,installer-hooks.nsh,src/,capabilities/,dist/,launch/,bin/}`、`scripts/{check_desktop_web.py,test_check_desktop_web.py,version-assets.mjs,build_tauri_release.*,run_tauri_dev.*,test_dance_video.py,render_pose.py}`、`Studio-local.cmd`（保留 `desktop/studio-preview.iss`、`desktop/icons/`、`desktop/bundle/.gitkeep`）；
+     - 重写为纯原生：`start.py`（零浏览器打开、零 Node/Next）、`install.py` / `install.sh`、`run_all_tests.sh`、`scripts/build_desktop.{sh,bat}`、`scripts/generate_icon.py`、`scripts/check_desktop_env.ps1`、`scripts/fossa_license_inventory.py`（指向 `native/studio/Cargo.lock`）、`.github/dependabot.yml`、`.github/workflows/{ci,tauri-build}.yml`；
+     - 发布策略与永久合规门禁：`scripts/build_desktop_bundle.py` 与 `scripts/release_policy.py` 纳入 `scripts/studio_video_retarget.py` 并在 `audit_release` 中 fail-closed 拦截根与 `app/` 下的 `.html`/`.htm`/`web`/`webui`/`_next`/`tauri` 产物（同步更新单测 `scripts/test_release_policy.py`、`scripts/test_build_desktop_bundle_prune.py`、`core/segment_engine/test_segment_custom.py`）；`NOTICE` 移除已删除的 npm/Next/React/Pixi/MediaPipe-WASM 条目并完整登记 Rust（`eframe`/`egui`/`image`/`psd`/`ort`/`ureq`/`serde`/`rfd`/`tray-icon`/`windows-sys`）与 Go（`gin`/`gzip`/标准库）署名；`scripts/check_native_redlines.py` 扩展至 11 个 P0 模块 0 生产 `.unwrap()` 并永久强制校验零本地 Web/Tauri 路径与零 Go `text/html`。
+- **实测命令、退出码与真实产物验收（Linux x86_64，Go 1.26，Rust 1.100，Python 3.12 `.venv-verify`）**：
+  - `python3 scripts/check_native_redlines.py && bash scripts/check-license-bundle.sh .` → 退出码 **`0`**（扫描 `40` 个 Rust 源文件与 `60` 个 Go 源文件，0 禁令二进制/模式/非回环 URL，0 本地 Web/Tauri 残留，`5/5` 显式授权门禁通过，`11` 个受保护原生模块 `0` 处生产 `.unwrap()`，**FF-15 `LICENSE`/`NOTICE` 逐字节一致**）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`77 passed; 0 failed`**，`0` compiler warning）；`cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（`36.80s`，`0` warning）。
+  - `cd api && go vet ./... && go test ./...` → 退出码 **`0`**（`live2d-api` / `config` / `handlers` / `services` 全绿，含真实无头子进程 `TestDesktopManagedProcess`）；`go build -trimpath -tags nomsgpack -o <scratch>/live2d-api-headless .` → 退出码 **`0`**（二进制体积由 `52.3 MB` 降至 **`24.8 MB`**，零内嵌 Web 资源）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py scripts/test_build_desktop_bundle_prune.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`294 passed`** in `47.73s`）。
+  - **离线视频重定向 + 真实编译产物 `live2d-api-headless` 无头端到端验收**（`.venv-verify/bin/python <scratch>/e2e_headless_pure_native.py`，退出码 **`0`**）：
+    - `scripts/studio_video_retarget.py` 处理真实合成 `.mp4`（`18,209 B`）→ 回读 `12,265 B` 合法 `.motion3.json`（`Version=3`，`9` 条参数曲线含 `ParamAngleX/Y/Z`、`ParamMouthOpenY`、`ParamEyeLOpen/ROpen`、`ParamBodyAngleX`、`ParamBreath`、`ParamHairFront`，`Duration=1.9333s`）；
+    - `live2d-api-headless -desktop-managed` 经 stdin 64 位十六进制令牌启动成功，`/__desktop/health` 返回 `200`，`/` 返回 `200 application/json` 与严格 `CSP: default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`，`/studio` `/voice` `/index.html` `/_next/static/app.js` `/characters` 全部返回 **`404 application/json`（0 `text/html`）**，`/api/voice/list` 返回 **`50` 个内置音色**，`/api/settings` `/api/diagnostics` `/api/generations` `/api/characters` `/api/capabilities` 均返回 `200 JSON`，关闭 stdin 后退出码 `0` 且日志零令牌泄露。
+  - **纯原生 `1280×720` Xvfb 实机截图回读**（`.venv-verify/bin/python <scratch>/capture_pure_native_ui.py`，退出码 **`0`**，逐张通过 `view_file` 人工视觉复核）：
+    - `pure_native_1_rig.png`（模式 2 绑定：原始 `Connection refused` 报错已消除，2.5D 实时角色 `3766V/5778T/Inv 0 · 0.5ms`）；
+    - `pure_native_2_motion_retarget.png`（模式 3 动画：新增离线视频动作重定向卡片）；
+    - `pure_native_3_pet_voices_720p.png`（模式 5 桌宠语音：720p 首屏完整展示主合成按钮、`打包独立桌宠包 (pet.json)` 与双标签切换）；
+    - `pure_native_4_pet_chat_tab.png`（模式 5 AI 伴侣对话：SSE 流式对话、情绪切换、人设与本地记忆面板）；
+    - `pure_native_5_settings_7tabs.png` & `pure_native_6_settings_compliance.png`（7 标签统一设置弹窗：加密密钥保险库 + 纯原生零本地 Web FAQ 与快捷键）；
+    - `pure_native_7_library_hub.png`（作品/角色/远程项目/回收站 4 标签管理中心弹窗）。
+  - `git diff --check` → 退出码 **`0`**。
+- **证据等级与诚实边界**：
+  - **A**（纯原生桌面端功能迁移、无头 Go 计算引擎、零本地 Web/Tauri 静态与运行时门禁、离线视频重定向、FF-15 许可/NOTICE 完整性、`1280×720` 纯原生实机 UI 视觉回读）：全部自动化测试与真实产物回读通过。
+  - **B**（Windows 宿主机 `Inno Setup 6` 安装包打包、Windows `EnumWindows`/`DwmGetWindowAttribute` 顶沿吸附与 `WS_EX_TRANSPARENT` 鼠标穿透实机交互）：本环境为 Linux 无头容器，需在 Windows 宿主机或 GitHub Actions `windows-latest` 流水线实测最终确认。
+
+## 2026-12-28 · `main` 主形态统一对齐（Rust 原生主壳 + Go API + Next.js Web 语音台 + 桌面打包与能力白名单，分支 `main`）
+
+- **用户决策与分支收口**：
+  - 用户明确确认：**以 `main` 分支统一形态为主**——保留 `origin/main` 的默认桌面壳架构（`native/studio` `pygmalion-studio.exe` + Inno Setup 6 安装包 + `live2d-api.exe` 内嵌 `web/out`），并将全部 v4–v8 能力（本地离线 Kokoro v1.1 TTS、50 种内置分类音色、OpenVoice V2 零样本声音克隆/融合、30fps AEIOU 口型、52 槽位分层桥接脚本）同步贯穿至 Go API、Next.js Web UI 与桌面打包/发布策略清单。
+  - 已将本地 `main` 干净快进至 `origin/main`（`271673b`）并快进合并 `feat/a-grade-core-breakthrough`（`b5ff876`，领先 `origin/main` 3 个本地提交，**未推送**）；当前主形态统一改动留作 `main` 工作区未提交变更，等待用户审阅后再决定提交/推送。
+- **核心改动清单（`main` 未提交）**：
+  1. **Go 后端语音合成/克隆/融合服务与路由**：
+     - 新增 `api/services/voice_service.go`（`VoiceService`：调用 `scripts/studio_voice.py` 子进程并复用 `configurePythonProcess`/`killPythonProcess`，严格校验音色 ID/文件名/符号链接，缺省授权时 fail-closed 返回 `ErrVoiceConsentMissing`，与 Rust 原生壳共享 `workspace/voices` 声纹目录）。
+     - 新增 `api/handlers/voice.go` 与 `api/handlers/voice_test.go`（注册 `GET /api/voice/status`、`GET /api/voice/list`、`POST /api/voice/synthesize`、`POST /api/voice/clone` [25 MB 限制 + `RIFF..WAVE` 魔数校验 + 即时清理临时 WAV]、`POST /api/voice/blend`、`DELETE /api/voice/profiles/:id`、`GET /api/voice/audio/:file`），并挂载至 `api/main.go` 与 `api/handlers/handlers.go`。
+  2. **Next.js Web 语音合成与克隆工作台**：
+     - 更新 `web/lib/api-client.ts`（新增 7 个强类型语音 API 方法与类型定义）与 `web/pages/voice.tsx`（升级为完整 50 音色 7 分类筛选 + 实时搜索 + 语速/音色迁移强度调节 + 合成试听/下载 + 零样本克隆授权门禁表单 + 双声线融合 + 30fps AEIOU 口型与本地麦克风/音频分析）。
+  3. **桌面打包、能力组、发布策略、Rust 兼容目录与许可署名对齐**：
+     - `requirements.desktop.txt`：新增 `sherpa-onnx>=2.0.0`（Apache-2.0，经 `importlib.metadata` 实测仅依赖 `sherpa-onnx-core`，不引入 `onnxruntime`，与 Windows `onnxruntime-directml` 零冲突）。
+     - `core/capabilities.py`、`api/services/capability_manager.go`、`api/services/capability_install_steps_test.go`：保留原 `tts`（`edge-tts`）兼容，新增 `tts_local`（`sherpa-onnx>=2.0.0`，单步安装不触发 DirectML 冲突）。
+     - `scripts/build_desktop_bundle.py` 与 `scripts/release_policy.py`：在 `APP_FILES` 中统一纳入 `scripts/studio_voice.py`、`scripts/studio_segment_52.py`、`scripts/download_models.py`、`scripts/windows/hashes.json`，修复 `copy_app_tree` 为嵌套脚本路径自动创建父目录，在 `audit_release` 中精确白名单放行且 fail-closed 拦截未授权 `app/scripts/*` 文件，并在 `SMOKE_OPTIONAL` 中登记 `sherpa_onnx`；新增 `scripts/test_build_desktop_bundle_prune.py` 与 `scripts/test_release_policy.py` 回归测试。
+     - `NOTICE`：登记随包组件 `sherpa-onnx`（Apache-2.0）及按需下载权重 `kokoro-multi-lang-v1_1`（Apache-2.0）与 `OpenVoice V2 ONNX`（MIT）。
+     - `native/studio/src/compatibility.rs`：将 6 项新增 `/voice/*` 路由（含 `POST /voice/clone` 字段名 `file`）同步登记至原生兼容操作台。
+     - `.github/workflows/ci.yml` 与 `.github/workflows/tauri-build.yml`：CI `python-checks` 补齐 `llm_bridge/tts/test_voice_clone_and_tts.py` 与 `scripts/test_release_policy.py`；桌面构建路径过滤补齐 `scripts/studio_*.py`、`scripts/download_models.py`、`scripts/release_policy.py`、`scripts/windows/hashes.json`。
+- **实测命令、退出码与跨栈真实产物验收（Linux x86_64，Go 1.26，Node 22 / Next.js 16.5.2，Rust 1.100，Python 3.12 `.venv-verify`）**：
+  - `cd web && npm test && npx tsc --noEmit && NEXT_STATIC_EXPORT=1 npm run build && cd .. && bash scripts/check-license-bundle.sh web/public web/out` → 退出码 **`0`**（4/4 Web 测试通过，TypeScript `0` 错，21/21 静态页面含 `/voice` 导出成功，**FF-15 `LICENSE`/`NOTICE` 逐字节校验通过**）。
+  - `cd api && go vet ./... && go test ./... && go build -trimpath -tags nomsgpack -o <scratch>/live2d-api-test .` → 退出码 **`0`**（`live2d-api` / `config` / `handlers` / `services` 全绿，二进制编译成功）。
+  - `python3 scripts/check_native_redlines.py && cargo test --locked --manifest-path native/studio/Cargo.toml --quiet` → 退出码 **`0`**（36 Rust 文件，5/5 门禁，0 生产 `.unwrap()`；**`69 passed; 0 failed`**）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py scripts/test_build_desktop_bundle_prune.py scripts/test_check_desktop_web.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`301 passed, 4 subtests passed`** in 57.82s）。
+  - **真实编译产物 `live2d-api-test` 实时 HTTP 端到端语音闭环验收**（`.venv-verify/bin/python -B <scratch>/e2e_voice_api.py`，退出码 **`0`**，真实绑定 `127.0.0.1:18879` 并在结束后清理进程）：
+    - `GET /api/voice/status` → HTTP `200`，`builtin_count=50`，`tts_available=true`，`clone_available=true`；
+    - `GET /api/voice/list` & `?category=loli` → HTTP `200`，`50` 内置音色 / `7` 分组 / `8` 萝莉音色；
+    - `GET /api/capabilities` → HTTP `200`，`tts_local`（`sherpa_onnx=true`, `installed=true`）正常回报；
+    - `POST /api/voice/synthesize`（`loli_soft`）+ `GET /api/voice/audio/...` → HTTP `200`，回读 PCM-16 WAV `297,536 B` / `6.198 s`，中位基频 **`363.64 Hz`**，削波 **`0`**，`186` 帧 30fps 口型；
+    - `POST /api/voice/clone`（未授权）→ HTTP **`403`**（fail-closed 拦阻）；
+    - `POST /api/voice/clone`（已授权 + 跨性别 `zh_female_gentle`→男声参考样本）+ `POST /api/voice/synthesize`（`clone:e2e_cloned_male`）→ HTTP `200`，声纹余弦相似度 **`0.4976 → 0.8426`**（**`+0.3450`**），中位基频 **`141.35 Hz`**，削波 **`0`**，`194` 帧 30fps 口型；
+    - `POST /api/voice/blend`（50/50 融合）→ HTTP `200`；`DELETE /api/voice/profiles/:id` → HTTP `200`（`3/3 deleted`）。
+  - `git diff --check` → 退出码 **`0`**。
+- **证据等级与诚实边界**：
+  - **A**（跨栈 Go API / Next.js Web 语音台 / Rust 原生壳兼容目录 / 桌面打包脚本与发布策略单测 / 实时 HTTP WAV 合成与 OpenVoice V2 克隆融合闭环）：全部自动化测试与真实 HTTP 回读通过。
+  - **B**（Windows Inno Setup 6 安装包真实构建与宿主机安装验收）：本环境为 Linux 无头容器，无法直接运行 `ISCC.exe` / Windows 嵌入式 Python `win_amd64` 轮子装配；已通过隔离单测、发布策略校验与 `tauri-build.yml` 路径同步，待在 Windows CI（`windows-latest`）或本机 Windows 宿主机实测确认。
+
+## 2026-12-28 · v8 内置 50 种常见离线神经音色库（萝莉/少女/御姐/正太/大叔/播音/英文）与工作台分类检索升级（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求先内置 50 种常见音色（“目前需要先内置50种常见的音色出来，比如说萝莉音等”）。严格遵循真实声学实测原则，**先对本地 `kokoro-multi-lang-v1_1` 全部 103 个真实神经音色（`sid 0..102`）逐一跑出基频 F0（`99.8–313.7 Hz`）与频谱质心（`766–2607 Hz`）建档**（`scratch/kokoro_103_profile.json`），再精准编排 50 种常见音色，保证 **46/46 个中文音色全部采用互不重复的真实独立神经 `speaker_id`**，并保留全部 10 个旧音色 ID 兼容。本轮改动与 v6/v7 一并保持**未提交、未推送**。
+- 主要代码改动（未提交、未推送）：
+  1. **声学音色塑形与角色音效模块（`llm_bridge/tts/voice_fx.py`，新增）**：
+     - 实现零第三方依赖（NumPy + SciPy）的相位声码器时域伸缩 + 多相重采样 [`shift_pitch_and_formant`](llm_bridge/tts/voice_fx.py)（在保持语速不变的前提下同步平移基频与声道共振峰，打造自然不发尖的萝莉/正太/Q版团子/低沉魔王音色）；
+     - 实现 4 种干净角色音效 [`apply_voice_fx`](llm_bridge/tts/voice_fx.py)（`whisper` 轻语气声、`cyber` 赛博 AI、`radio` 复古广播、`ethereal` 空灵混响），全路径有限值与防削波保护。
+  2. **50 种分类内置音色库（`llm_bridge/tts/local_tts.py`、`llm_bridge/tts/voice_studio.py`、`llm_bridge/tts/__init__.py`、`scripts/studio_voice.py`）**：
+     - 7 大创作分组共 **50 种音色**：`loli` 萝莉萌系（8：软萌萝莉/傲娇萝莉/奶声甜萝莉/慵懒猫系萝莉/元气小萝莉/小恶魔萝莉/精灵萌宠/Q版团子）、`girl` 少女偶像（10）、`yujie` 御姐熟女（8）、`boy` 少年正太（6）、`male` 青年大叔（8）、`special` 播音特色（6）、`en` 英文双语（4）；
+     - `scripts/studio_voice.py list-voices` 新增 `--category` 过滤并输出分组统计；克隆流程对基底音色自动关闭预设 FX（`apply_preset_shaping=False`）确保 OpenVoice V2 声纹纯净。
+  3. **Rust 原生工作台 50 音色分类检索面板（`native/studio/src/voice_presets.rs` 新增、`native/studio/src/pet_center.rs`、`native/studio/src/main.rs`、`scripts/check_native_redlines.py`）**：
+     - 新增零 `.unwrap()` 的 `voice_presets.rs`（与 Python 50 音色库 1:1 精确镜像，纳入 `check_native_redlines.py` P0 守卫与 Python/Rust 一致性单测）；
+     - 模式 5「桌宠中心」右侧栏升级为**当前音色摘要条 + 7 分类标签（`全部 50` / `萝莉萌系` / `少女偶像` / `御姐熟女` / `少年正太` / `青年大叔` / `播音特色` / `英文双语` + `★ 已克隆`）+ 实时关键词搜索框 + 带标签/基频与悬停简介的可滚动音色列表**。
+  4. **新增单测**：`llm_bridge/tts/test_voice_clone_and_tts.py`（50 音色完整性与 46/46 唯一中文 speaker、Python↔Rust 1:1 校验、`voice_fx` ±2 半音基频与 4 音效检验、真模型萝莉→御姐→正太→魔王基频阶梯校验）；`native/studio/src/voice_presets.rs`（50 音色唯一性与分类/搜索过滤测试）。
+- 实测命令、退出码与真实声学/界面产物回读（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（36 个 Rust 文件，0 违例，`5/5` 门禁通过，`0` 生产 `.unwrap()` 于 7 个 P0 模块）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`69 passed; 0 failed`**）；Release 编译 `0` warning。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`275 passed`**，含 11/11 语音单测与真模型测试）。
+  - **50/50 全量真实 WAV 合成与逐个回读验证**（`.venv-verify/bin/python scratch/run_50_voices_bench.py`，退出码 **`0`**，总耗时 `86.1s`，报告 `scratch/voice_50_bench/report_50_voices.json`，视觉回读总图 `v8_50_voices_catalog_audit.png`，精选可试听 WAV `v8_loli_soft.wav`、`v8_loli_tsundere.wav`、`v8_yujie_queen.wav`、`v8_boy_shota.wav`、`v8_male_ceo.wav`、`v8_spec_cyber_ai.wav`）：
+    - `50/50` PCM-16 WAV 回读全部有限值、**`0` 削波样本**、**`0` NaN/Inf**；
+    - 实测各分类中位基频呈清晰阶梯分布：`萝莉萌系 (8)` **`326.6 Hz`** (`307.7–358.2 Hz`) > `少女偶像 (10)` **`261.6 Hz`** (`226.4–311.7 Hz`) > `御姐熟女 (8)` **`210.6 Hz`** (`189.0–233.0 Hz`) > `少年正太 (6)` **`166.7 Hz`** (`160.5–186.8 Hz`) > `青年大叔 (8)` **`134.8 Hz`** (`110.6–177.8 Hz`)，`播音特色 (6)` `110.9–262.3 Hz`，`英文双语 (4)` `162.2–240.0 Hz`。
+  - **Xvfb `1280×720` Release GUI 实测**（`.venv-verify/bin/python scratch/run_v8_50voices_gui_audit.py`，退出码 **`0`**，视觉回读 `v8_gui_50_voices_studio.png` 与 `v8_gui_50_voices_loli_tab.png`）：分类标签、搜索框、当前选中 `软萌萝莉 (336Hz)`、可滚动 50 音色列表及 3 个已克隆音色均完整渲染，0 崩溃、0 遮挡 ✅。
+- 证据等级与诚实边界：
+  - **A**（50 种内置离线音色全量 WAV 合成、声学基频分层、零削波回读、Python↔Rust 1:1 镜像与 Xvfb 分类检索界面）：50/50 WAV 真实回读通过、`v8_50_voices_catalog_audit.png` 与 `v8_gui_50_voices_studio.png` 视觉回读通过、`69` Rust + `275` Python 单测全绿。
+  - **B**（主观人耳试听与 Windows 外放调优）：本容器无物理声卡，需用户在 Windows 宿主机实际试听 6 份示范 WAV 及工作台内 50 音色后按个人偏好微调个别音色的默认语速或半音偏移。
+
+## 2026-12-28 · v7 本地离线神经语音合成（Kokoro v1.1）与零样本声音克隆（OpenVoice V2 ONNX）全链路落地（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求制作语音合成与声音克隆能力（“可以实现语音的克隆及自己合成出语音出来”），要求全本地、无外部 API、商业许可洁净、非静音占位、打通 Python 推理与 Rust 原生工作台 `pygmalion-studio` 并驱动 2.5D Live2D 实时口型。本轮改动与 v6 改动一并保持**未提交、未推送**。
+- 模型与运行时许可、来源、哈希与资源实测登记（遵循 `AGENTS.md`；全部模型权重存放于 `.gitignore` 忽略目录 `assets/models/`，零权重入库）：
+  1. **推理运行时**：`sherpa-onnx==2.0.4`（**Apache-2.0**）+ `onnxruntime==1.32.0`（**MIT**）+ `scipy==1.18.1`（BSD-3）+ `numpy==2.5.5`（BSD-3）；**零 PyTorch 依赖**。
+  2. **本地基础神经语音（TTS）**：`kokoro-multi-lang-v1_1`（FP32 ONNX，源自 `hexgrad/Kokoro-82M-v1.1-zh` / `k2-fsa/sherpa-onnx` 发布包 `kokoro-multi-lang-v1_1.tar.bz2`，许可：**Apache-2.0**，允许商用与再分发，无非商用限制；显式排除存在 STFT 0/0 NaN 缺陷的 `kokoro-int8`）：
+     - 本地路径：`assets/models/tts/kokoro-multi-lang-v1_1/`（已核对包内 `LICENSE` 为 Apache-2.0）；
+     - 归档 SHA256（锁定于 `scripts/windows/hashes.json`）：`6875844c082121da6e448dcb1e7f22f579042589e48611907a7d4913e88bed62`；
+     - `model.onnx`：`311 MiB`，SHA256 `99db0bc8fd0c5033d249fe922db16768b71b4a6b26cfd93d206fbf66c76efb5f`；`voices.bin`：`52 MiB`（`103` 个中/英音色，`24,000 Hz`）。
+  3. **零样本声音克隆**：`OpenVoice V2 ONNX`（源自 `Miyauel/openvoice-v2-onnx`，精确转换自 `myshell-ai/OpenVoiceV2@f36e7ed`，许可：**MIT**，已核对本地 `LICENSE` `Copyright (c) 2024 MyShell.ai`，允许商用与再分发；显式拒绝 `k2-fsa/ZipVoice` Emilia 权重因其为 `CC-BY-NC-4.0` 非商用）：
+     - 本地路径：`assets/models/voice_clone/openvoice_v2/`；
+     - `tone_encoder.onnx`：`3.2 MiB`（`3,258,308 B`），SHA256 `48792fdb95ee11599bdf4d3651373a049f2663ee53596027527ffcc6ba3e030f`；
+     - `tone_converter.onnx`：`123 MiB`（`128,054,712 B`），SHA256 `8d03607f8657844f42fed754a2b1488313acf3a33af071ce2413c53f79bf5f6f`（`22,050 Hz`，256 维声纹嵌入）；
+     - 资源实测（CPU `CPUExecutionProvider`）：参考音频声纹提取 `576–605 ms`，6.6s 中文句合成 `6.13 s`（基础）/ `8.46–10.40 s`（含跨性别零样本克隆与相似度复核），无需独显即可离线运行，有 CUDA 时自动优先 `CUDAExecutionProvider`。
+  4. **可选轻量中文回退**：在 `scripts/download_models.py` 与 `scripts/windows/hashes.json` 中一并登记 `--model tts-piper`（`vits-piper-zh_CN-xiao_ya-medium`，**MIT**），所有下载均经 `_download_checked()` 强 SHA256 校验与 `tarfile.extractall(..., filter="data")` 安全解包。
+- 主要代码改动（未提交、未推送）：
+  1. **Python 语音合成、克隆与真音频口型引擎（`llm_bridge/tts/`、`scripts/studio_voice.py`、`drivers/audio/studio.py`）**：
+     - `llm_bridge/tts/lip_sync.py`（新增）：`load_wav_mono`（8/16/24/32-bit PCM & float WAV + 多相重采样，无 ffmpeg 依赖）、`save_wav_pcm16`（原子写出 + NaN/空波形拦截）、`trim_silence`、`estimate_median_f0_hz`、`extract_audio_metrics`、`extract_lip_sync_timeline`（30fps 真实 RMS `mouth_open` + 5 个严格互斥 F1/F2 共振峰频带唯一映射 `A/I/U/E/O`）。
+     - `llm_bridge/tts/voice_clone.py`（新增）：`validate_voice_id`（防路径穿越与 Windows 保留名）、`compute_linear_spectrogram`（对齐 OpenVoice V2 反射填充 384 + 周期 Hann 窗 STFT）、`embedding_cosine_similarity`、`OpenVoiceV2Cloner`（纯 ONNX Runtime 动态张量绑定 + 长音频分段平均声纹）、`VoiceProfileStore`（**fail-closed 合法授权门禁 `consent_confirmed=True`**、原子保存 `profile.json` + `embedding.npy`、`enroll_from_wav`、`blend_profiles`、`delete_profile`）。
+     - `llm_bridge/tts/local_tts.py`（新增）：`LocalNeuralTTSProvider(TTSProvider)`，内置 10 项经基频实测验证的 Kokoro v1.1 中/英音色预设（`zh_female_gentle/clear/bright`、`zh_neutral_alto`、`zh_male_warm/clear/deep`、`en_female_maple/sol/vale`）与 `sid:<0..102>` 直选、`suggest_base_voice_for_f0` 自动匹配基频基底音色。
+     - `llm_bridge/tts/voice_studio.py`（新增）+ `llm_bridge/tts/__init__.py`（更新）：统一门面 `VoiceStudioService`，串联基础合成、零样本音色克隆、双音色融合、删除、声纹余弦相似度复核与 30fps 口型 JSON 导出。
+     - `scripts/studio_voice.py`（新增）：单行 JSON-over-stdout 统一桥接 CLI（`status` / `list-voices` / `clone` / `blend` / `delete` / `synthesize` + 可选 `--play`）。
+     - `drivers/audio/studio.py`（更新）：`tts` 模式改为默认优先本地离线 `LocalNeuralTTSProvider`，未安装时再回退 `EdgeTTSProvider`。
+     - `llm_bridge/tts/test_voice_clone_and_tts.py`（新增）：9 项单测与真模型端到端集成测试（涵盖 WAV 读写重采样、F0 测准、全部 A/I/U/E/O+静音共振峰辨识、ID 安全校验、fail-closed 授权拦截、双音色融合、真模型中英合成与跨性别零样本克隆相似度跃升校验、CLI 子进程测试）。
+  2. **Rust 原生工作台集成与红线门禁（`native/studio/src/`、`scripts/check_native_redlines.py`）**：
+     - `compliance.rs`：新增 `#[serde(default)]` 与 `voice_cloning_ownership_consent: bool`（默认 `false` fail-closed，兼容旧版 `settings.json`），新增 Kokoro/OpenVoice V2/sherpa-onnx 许可卡片与显式声音克隆授权勾选框。
+     - `workspace_store.rs`：`WorkspaceLayout::open` 新增 `voices` 目录并暴露 `voices_dir()`。
+     - `param_mixer.rs` + `main.rs`：`LipSyncInput` 新增连续五元音权重 `vowels: Option<[f32; 5]>`，实现真实音频共振峰平滑驱动 `vowel_a/i/u/e/o` 与 `mouth_open`，兼容原有单音素路径。
+     - `pet_center.rs`：扩展 `TtsEngine::{LocalNeural, VoiceClone, LocalPiper, LocalVoicevox, EdgeTtsOnline}`（`PersistedRoster` 保持 `#[serde(default)]` 兼容旧名单）；升级 `LipSyncPlayer` 支持 30fps 真实音频 `AudioLipSyncTimeline` 帧播放；在模式 5 右侧栏新增可滚动的**本地神经语音合成**与**零样本声音克隆（OpenVoice V2 · MIT）**工作台（非阻塞后台线程调用 `scripts/studio_voice.py`、受 `consent.voice_cloning_ownership_consent` 强门控、支持参考 `.wav` 声纹提取、克隆音色切换/删除、双音色融合、实时声学指标展示与 2.5D 角色同步张嘴）；生产代码 `0` 处 `.unwrap()`。
+     - `scripts/check_native_redlines.py`：升级至 `5/5` 显式隐私/授权门禁校验（纳入 `pet_center.rs` 的 `voice_cloning_ownership_consent`）。
+- 实测命令、退出码与真实声学/界面产物回读（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（35 个 Rust 文件，0 违例，**`5/5` 门禁通过**，`0` 生产 `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`68 passed; 0 failed`**）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ llm_bridge/tts/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`273 passed`**，含 9/9 语音合成与克隆测试）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 真模型神经合成 + 跨性别零样本声音克隆 + 双音色融合基准（`.venv-verify/bin/python scratch/run_voice_bench.py`，退出码 **`0`**，报告 `scratch/voice_bench/voice_bench_report.json`，频谱/波形/口型视觉回读图 `v7_voice_clone_acoustic_audit.png`，可播放 WAV 产物 `v7_demo_zh_female.wav`、`v7_demo_zh_male.wav`、`v7_demo_en_female.wav`、`v7_demo_cloned_to_male.wav`、`v7_demo_cloned_blended.wav`）：
+    - 未传 `--consent-confirmed` 克隆请求：被 fail-closed 拦截（退出码 `1`，JSON 错误明示授权要求）✅；
+    - 跨性别克隆（女声基底 `zh_female_gentle` `233.01 Hz` → 深沉男声参考 `ref_male` `139.53 Hz`）：256 维声纹余弦相似度 **`0.5036 → 0.8717`（`+0.3681`）**，中位基频 F0 迁移至 **`140.45 Hz`**（与目标参考仅差 `0.92 Hz`），`6.653s`、`-17.25 dBFS`、`0` 削波、`200` 帧 30fps AEIOU 口型 ✅；
+    - 反向跨性别克隆（男声基底 `zh_male_warm` → 元气女声参考 `ref_female` `266.67 Hz`）：声纹相似度 **`0.3965 → 0.8019`（`+0.4054`）**，F0 迁移至 **`272.22 Hz`**，`6.339s`、`-17.20 dBFS`、`0` 削波 ✅；
+    - 50/50 双音色融合（`demo_ref_male + demo_ref_female`）：F0 **`198.65 Hz`**（精确居中），与融合目标声纹相似度 **`0.7344`**，`6.780s`、`-18.81 dBFS`、`0` 削波 ✅；
+    - `7/7` 份合成与克隆 PCM-16 WAV 回读通过（全部有限值、`0` NaN、`0` 削波样本、`-16.15` 至 `-21.37 dBFS`）。
+  - Xvfb `1280×720` Release GUI 实测（`.venv-verify/bin/python scratch/run_v7_voice_gui_audit.py`，退出码 **`0`**，视觉回读 `v7_gui_voice_clone_studio.png` 与 `v7_gui_voice_clone_scrolled.png`）：
+    - 在模式 5「桌宠中心」点击 `合成语音并驱动口型`，Rust 后台线程成功调用 `scripts/studio_voice.py` 生成真实 WAV（`speech_1798426249545.wav`）与 30fps 口型 JSON（`speech_1798426249545_lipsync.json`），状态栏实时显示 `Kokoro 本地神经语音 完成：7.90s · -26.1dBFS · F0 229Hz`，绿色 `音频共振峰` 徽标点亮，2.5D 角色同步张嘴说话（`Mouth 39%–42%`）同时眼球跟随鼠标，右侧克隆工作台完整列出 3 个已保存克隆音色且未勾选授权时克隆按钮保持禁用，`0` 崩溃、`0` 布局遮挡 ✅。
+- 证据等级与诚实残余缺口：
+  - **A**（本地神经 TTS 合成、OpenVoice V2 零样本声音克隆/融合、fail-closed 授权门禁、30fps 真实音频 AEIOU 共振峰口型与 Rust 工作台端到端集成）：7/7 WAV 回读零削波、双方向跨性别声纹余弦相似度 `+0.368/+0.405` 实测跃升、`v7_voice_clone_acoustic_audit.png` 频谱/口型回读通过、`v7_gui_voice_clone_studio.png` Xvfb 实机按钮触发合成并驱动 2.5D 角色张嘴通过、`68` Rust + `273` Python 单测全绿、`5/5` 门禁通过。
+  - **B**（宿主机物理扬声器外放与真实人声麦克风录音克隆）：当前运行环境为 Linux 无头容器（无声卡/麦克风硬件），`scripts/studio_voice.py --play` 已如实降级提示无扬声器并保留 WAV 文件；Windows 真机 `winsound` 外放听感与真实真人录音样本的零样本克隆主观音质仍需在 Windows 宿主实机听测验收。
+
+## 2026-12-28 · v6 彩色虹膜与闭眼实体化、兽尾/纯色开衫拆分、全身颈/眼白补全与 Rust 2.5D 立体转头深化（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：在 commit `3e0a336` 基础上继续自主推进核心视觉质量突破。首先直接回读 5 角色 v5 Rust 2.5D 实时渲染拼接图（`scratch/v5_live25d_inspect.png`），定位并根治了 4 项单测无法暴露的真实视觉缺陷：
+  1. `demo_catgirl`/`male_jacket`/`gothic_collar`/`fantasy_asym` 眨眼时彩色虹膜仍透出（根因：`self_split.py` 仅按白/墨线抓眼，彩色动漫虹膜被遗留在 `face` 或渗入 `hair_back`、`composer.py` 闭眼图未填内部空洞、`eyewhite_*` 眼白底图补全仅在 `portrait=True` 时运行）；
+  2. `chibi_q` 转头/低头时 `hair_back` 滑出两只绿色“幽灵眼”与下巴颈影黑缝（根因：绿虹膜与下巴暖色阴影被兜底规则归入 `hair_back`，且全身模式未启运动感知型颈部下巴/衣领后伸补全）；
+  3. `chibi_q` 纯色薄荷绿开衫袖管并入 `clothes_top`，`fantasy_asym` 白色狐尾留在 `accessories` 未触发 `Tail` 骨与尾部物理；
+  4. Rust 2.5D 转头（±28°）立体景深偏保守、张嘴以中点拉伸上侵人中。
+- 主要代码改动（未提交、未推送）：
+  1. **完整彩色虹膜/眼白拆分 + 兽尾提升 + 纯色开衫切袖（`core/segment_engine/self_split.py`、`core/segment_engine/part_split.py`）**：
+     - `self_split.py`：将 `"tail"` 注册进 `STANDARD_PARTS`；`_Geometry.in_eye_socket_core` + `_assign_part` 在 `nose`/`hair` 之前直接捕获眼窝核心内彩色动漫虹膜，并增设下颌/颈中轴防渗入 `hair_back` 护栏；`_carve_face_features` 回收 `hair_back` 中孤立眼窝虹膜块、闭合眼轮廓内部空洞并同步从 `hair_back` 扣除；新增 `_carve_uniform_sleeves`（纯色宽开衫沿肩-腋凹口切出双袖）与 `_promote_protruding_tail`（边缘合并后将大型远外侧兽尾提升为独立 `tail` 层、回收孤立下巴颈影至 `neck`）。
+     - `part_split.py`：`split_eye_parts` 升级为**亮度 + 低饱和度**联合拆分（明亮高饱和度天蓝/翠绿/浅紫虹膜完整留在 `irides_*`，避免被亮度阈值切裂进 `eyewhite_*`）。
+  2. **全身运动感知型遮挡补全与实体闭眼（`core/segment_engine/composer.py`）**：
+     - 全身模式启用 `neck` 向上伸入下巴后方（`0.24*fh`）与向下伸入衣领后方（`0.08*fh`）的遮挡补全；
+     - 全身模式放开 `eyewhite_*` 的 `_sclera_base` 眼白底图补全（眼动时虹膜后方不再漏肤色）；
+     - `_synthesize_eyelid` 闭合眼部掩码内部空洞并外扩 1px（裁剪于脸部有效区），补充浅色睫毛兜底，保证闭眼图 100% 实体覆盖整颗眼球。
+  3. **Rust 2.5D 立体转头深化、清晰闭眼与上唇锚定张嘴（`native/studio/src/live_preview.rs`）**：
+     - `deform_vertex_25d` 深化 `C^∞` 高斯颅骨景深（`rz 0.40→0.54`、`yaw 0.65→0.78`、`pitch 0.55→0.66`、`focal 4.2→3.55`），新增 `HeadBase` 3/4 颊轮廓内收与下颌转向微雕（严格保正定 Jacobian），提升前发/侧发视差层级；
+     - 嘴部张开锚定上唇上缘向下展开（不侵占人中）；同步 GPU 与离屏光栅的闭眼/口内渐隐区间（`open<=0.18` 睁眼完全淡出，闭眼睑平滑全不透明）。
+  4. **新增单测**：`core/segment_engine/test_standard_hierarchy.py`（+2：彩色虹膜捕获与饱和度拆分 + 兽尾归类与纯色开衫切袖）。
+- 实测命令、退出码与 5 角色全链路验证（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（35 Rust 文件，0 违例，4/4 门禁）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`65 passed; 0 failed`**）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`264 passed`** in 15.19s）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 5 角色 v6 全链路实测（`.venv-verify/bin/python scratch/run_v6_full_bench.py`，退出码 **`0`**，完整指标 `scratch/audit_25d_v7_eye_3d/v6_metrics.json`，已逐张视觉回读 `v6_live25d_showcase.png`、`v6_seg_head_contact_sheet.png`、`v6_seg_body_audit.png`、`v6_mesh_rig_showcase.png` 并生成 5 角色动图 `v6_5char_live25d.gif`）：
+    - `demo_catgirl`：`46L`，左眼 `(w:915, i:645, lid:1086)`（对比 v5 `lid:501` 翻倍并 100% 实心闭眼），Python `5178v/6845t` (`maxAR=12.28`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3707v/5686t`、`inv_42f=0`、`xpbd_nan=0`、`mae=6.69`、`PSD=5,165 KB` ✅。
+    - `male_jacket`：`39L`，左眼 `(w:274, i:157, lid:399)`，Python `4815v/6652t` (`maxAR=12.50`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3117v/4724t`、`inv_42f=0`、`xpbd_nan=0`、`mae=5.65`、`PSD=4,604 KB` ✅。
+    - `gothic_collar`：`45L`，左眼 `(w:1128, i:773, lid:1411)`（对比 v5 `lid:256` 提升 5.5×，紫虹膜完全闭眼不透色），Python `6602v/9652t` (`maxAR=11.32`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3568v/5392t`、`inv_42f=0`、`xpbd_nan=0`、`mae=7.63`、`PSD=5,355 KB` ✅。
+    - `chibi_q`：`45L`，左眼 `(w:4220, i:2243, lid:4809)`，**`Back Hair` 幽灵绿眼与下巴颈影 100% 清除**，**纯薄荷绿开衫双袖完整切出且双肘分离（`arms=6`）**，Python `7067v/9156t` (`maxAR=12.36`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3796v/5762t`、`inv_42f=0`、`xpbd_nan=0`、`mae=7.57`、`PSD=5,489 KB` ✅。
+    - `fantasy_asym`：`43L`，**`tail=True/True`（独立 `tail` 层 + `Tail` 骨骼 + `TailSwing` 变形器 + `physics3.json` 第 16 组尾物理 + Rust `PartGroup::Tail` XPBD 摇尾全部自动打通）**，左眼 `(w:1354, i:944, lid:1619)`，Python `8268v/11358t` (`maxAR=11.77`, `sliv=0`, `uncov=0`, `off=0`, `legX=False`, `unb=0`)；Rust `3319v/4914t`、`inv_42f=0`、`xpbd_nan=0`、`mae=10.97`、`PSD=5,231 KB` ✅。
+- 证据等级与诚实残余缺口：
+  - **A**（5 角色 2.5D 立体转头、全量 5/5 实体闭眼、眼白底图补全、颈部下巴后伸补全、兽尾全链路打通、自适应网格/骨骼/变形器/XPBD 稳定零翻转）：210/210 帧零翻转三角、18,000 帧零 XPBD NaN、264 Python + 65 Rust 单测全绿、5/5 PSD 双向回读通过。
+  - **B**（全身与头部分层 v6）：5 类跨画风角色均完成端到端视觉回读，待扩充真实外部画师立绘大批量留出集实测。
+  - **C**（诚实记录的残余缺口）：① `chibi_q` 在极限低头（`turn_dn_c`）时下巴描线下方仍有一条轻微深色领口交界影（来自原画领口深色描线）；② `gothic_collar` 袖口蕾丝碎边落在 `accessories`；③ 导出包（RLE PSD / `physics3.json` / `Exp3` / `Animation` / `.vtube.json`）、Windows 透明穿透桌宠、物理摄像头 30/60fps 实测延迟与本地 TTS 语音出声仍需 Windows 真机宿主验收。
+
+## 2026-12-27 · v5 全身分层纠偏、自适应网格自动布点与骨骼/变形器/权重修复（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求重点解决剩余的**全身/头部分层问题**与**网格绑定、自动布点、骨骼枢轴、变形器覆盖与蒙皮权重问题**。本轮改动与前轮商业导出器改动一并保持**未提交、未推送**，零引入参考模型任何像素/贴图/专有资产。
+- 实测前视觉诊断发现的根因（基线留档 `scratch/diag_seg_mesh_rig/`）：
+  1. `demo_catgirl` 垂过腰线的外侧裸露小臂落入 `legs/thigh_L/R`，导致髋关节钉在手肘；`chibi_q` 双马尾高光丝与额顶刘海高光渗入 `face`/`neck`，使 `Head` 枢轴飙到眼线以上（`y=252`）；`fantasy_asym` 白色狐尾误入 `legwear`、左狼耳尖误入 `arm_R` 使 `ArmBack_R` 飞到耳尖（`y=157`）。
+  2. `BoneHierarchy._proportion_positions` 采用原点中心坐标系（`Neck=(0,60)`、`Tail=(0,200)`）且左右符号与图像坐标相反，导致未实测骨骼飞离画布、无尾巴角色挂出悬空 `Tail` 骨、纯裤装角色（`male_jacket`）左右腿骨 X 形交叉；`face_shadow`、`neck_shadow`、`hair_side_L/R` 存在漏绑或左右绑反。
+  3. Python `MeshGenerator` 凸包过滤对凹口空空气跨接三角过宽（`maxAR 18.3–19.5`），面部/关节/发丝特征自动布点稀疏；Rust `live_preview.rs` 使用可分离均匀网格且 `clothes_bottom` 未归入 `SkirtCloth`，高曲率薄层（`gothic_collar`）边缘贴合后出现 2 处翻转三角。
+- 主要代码改动（未提交）：
+  1. **全身与头部分层纠偏（`core/segment_engine/self_split.py`）**：
+     - `_Geometry` 引入头身比自适应腰线 `waist_frac = clip(0.30 + (head_ratio - 0.14) * 1.25, 0.28, 0.43)` 与解剖腿带半宽 `leg_zone_half_w`；
+     - `_assign_part` 收紧 `face`/`neck` 横向边界（`0.62*face_w` / `0.48*face_w`）并强制 `neck` 起点 `>= eye_y`、`cy >= mouth_y`，将额顶与外侧浅暖高光归回 `hair_front`/`hair_back`；在头区拦截兽耳/发饰/刘海暗部（避免进入 `arms`/`clothes_top`）；腰线以下腿带外侧的垂臂/长袖归入 `arms`/`hands`；`legwear` 限定 `cy >= waist_y + 0.34*lower_h` 且 `lat <= 1.05*leg_zone_half_w`（挡掉白色狐尾）；
+     - `_carve_face_features` 增加逐列 `has_chin_below` 下巴边界保护，降低 V 脸下巴描线误切为 `lip_lower`。
+  2. **骨骼枢轴、映射与变形器完整覆盖（`live2d_builder/bones/deformers.py`、`live2d_builder/pipeline.py`）**：
+     - `deformers.py`：将 `Tail` 骨骼归组从 `"body"` 改为 `"tail"`（无尾角色自动裁剪）；补齐 `face_shadow → Face`、`hair_front_left/right → Hair_Front`、`hair_side_l/r → Hair_Side_L/R` 映射；`get_bone_positions` 全部未实测骨骼改在图像坐标系派生并令未实测 `Leg_L/R`、`Calf_L/R` 沿同侧 `Waist → Foot_L/R` 插值（杜绝 `(0,60)`/`(0,200)` 离画布枢轴与左右腿交叉）；`DEFAULT_WARP_DEFORMERS` 将 `face_shadow`/`neck_shadow`/`hair_side_L/R` 分别接入 `HeadRig`/`NeckBand`/`HairSideSwing_L/R`。
+     - `pipeline.py`：`_anatomical_joint_positions` 实测输出 `Neck`/`Head`（叠加 `face_box` 下缘防拉偏保护）、`Chest`/`Waist`/`Body`/`Skirt`（钉腰线而非裙底）、`Eye_L/R`/`Mouth`/`Nose` 与纵向有序下肢枢轴。
+  3. **Python 自适应网格与自动布点升级（`live2d_builder/mesh/generator.py`）**：
+     - 收紧 `SLIVER_AR = 12.5`、`SLIVER_MIN_EDGE = 6.0`；`_build_delaunay` + `_triangle_opaque_ratio` 剔除凹口长边空气桥（`opaque_ratio < 0.30`）同时保持 `0` 漏覆盖像素；`_subdivide_boundary` 新增曲率感知局部加密（`cos_theta < 0.74` 处 `0.58×` 步长）；
+     - `_feature_seeds` 实现 8 点关节扇环、面部眼/嘴/鼻与颌颊内缩轮廓环、颈领横向带、3 轨发束/裙摆流向中心线；`_tiny_feature_mesh` 升级为 5×3 轮廓贴合弧形面片；`constrain_weights` 新增 `neck_hinge` 平滑过渡与 4 轮网格邻接反距离拉普拉斯平滑。
+  4. **Rust 原生工作台自适应网格与解剖权重（`native/studio/src/live_preview.rs`）**：
+     - `clothes_bottom`/`bottomwear` 映射至 `PartGroup::SkirtCloth`；
+     - 以 `build_adaptive_mesh` 替换固定规则网格：剔除空单元、压缩顶点、轮廓外缘带 `1.5px` 安全余量贴合、2 轮带相对面积下限守卫（`>= orig_areas * 0.55`、`pull <= 0.45`）的拉普拉斯松弛；
+     - 以基于 `FaceMetrics` 关节枢轴的 `anatomical_skin_weight` 替换线性高度热力权重。
+  5. **新增单测**：`live2d_builder/mesh/test_mesh_quality.py`（+2：凹口零空气桥 + 面部/弧形细特征自动布点）、`live2d_builder/bones/test_bone_weights.py`（+2：v4 层全绑定/零离画布枢轴/`neck_hinge` + 纯裤装未实测腿骨不交叉）、`native/studio/src/live_preview.rs`（+2：自适应压缩贴合零翻转 + 解剖权重衰减）。
+- 实测命令、退出码与 5 角色全链路验证（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（35 个 Rust 文件，0 违例，4/4 授权门禁通过）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`65 passed; 0 failed`**）。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（0 warning）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`262 passed`** in 17.42s）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 5 角色全链路回归（`.venv-verify/bin/python scratch/run_v5_seg_mesh_bench.py`，退出码 **`0`**，完整指标 `scratch/audit_25d_v6_seg_mesh/v5_metrics.json`，视觉图已回读 `v5_mesh_rig_showcase.png`、`v5_seg_body_audit.png`、`v5_seg_head_contact_sheet.png`）：
+    - `demo_catgirl`：`42L` (`yunet`)，双臂按肘拆分（`arm_upper/lower_L/R + hand_L/R`），Python 网格 `4974v/6536t`（`maxAR=12.28`、`slivers=0`、`uncov=0`、`deg=0`、`nm=0`、`seeds=124/131/155`），`bad_weights=0`、`off_canvas=[]`、`leg_crossed=False`、`unbound=[]`、`Tail=False`；Rust `3339v/5124t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=6.64`、`PSD=4,849 KB` 回读通过。
+    - `male_jacket`：`38L` (`yunet`)，双臂按肘拆分，未实测 `Leg/Calf` 沿双腿平行插值无交叉（`leg_crossed=False`），Python `4746v/6479t`（`maxAR=12.50`、`sliv=0`、`uncov=0`、`seeds=81/93/146`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `3070v/4640t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=5.62`、`PSD=4,522 KB` 回读通过。
+    - `gothic_collar`：`45L` (`yunet`)，双臂按肘拆分、裙身与上衣分离，Python `6068v/8926t`（`maxAR=11.32`、`sliv=0`、`uncov=0`、`seeds=115/165/139`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `3593v/5400t`、**`inv_42f 2 → 0`**、`xpbd_nan=0`、`rest_mae_fg_255=7.63`、`PSD=5,344 KB` 回读通过。
+    - `chibi_q`：`44L` (`skin_heuristic`)，额顶刘海高光与双马尾高光不再渗入 `face`/`neck`，**`Head` 枢轴由 `[436,252]` 回归真实颈部 `[446,497]`（`Neck=[446,527]`）**，绿开衫无头部杂块，Python `7490v/9189t`（`maxAR=12.05`、`sliv=0`、`uncov=0`、`seeds=108/147/256`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `3793v/5698t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=7.67`、`PSD=5,399 KB` 回读通过。
+    - `fantasy_asym`：`40L` (`yunet`)，金色肩甲脱离 `face`、白狐尾脱离 `legs`、狼耳尖脱离 `arm_R`（**`ArmBack_R` 由耳尖 `[301,157]` 回归真实肩关节 `[296,373]`**），Python `7438v/10260t`（`maxAR=12.20`、`sliv=0`、`uncov=0`、`seeds=79/201/98`），`bad_weights=0`、`off_canvas=[]`、`unbound=[]`；Rust `2841v/4140t`、`inv_42f=0`、`xpbd_nan=0`、`rest_mae_fg_255=10.85`、`PSD=5,056 KB` 回读通过。
+- 证据等级与诚实残余缺口：
+  - **A**（自适应网格、自动布点、骨骼枢轴、变形器绑定、权重约束与 Rust 2.5D 拓扑稳定性）：5 角色 209 层实现 `0` 狭长三角（`maxAR <= 12.50`）、`0` 漏覆盖像素、`0` 退化/非流形边、`0` 离画布/交叉骨骼、`0` 漏绑变形器、`0` 异常权重，Rust 5×42 = **210 帧零翻转三角**与 18,000 帧零 XPBD NaN，`262/262` Python + `65/65` Rust 单测全绿，`5/5` RLE PSD 双向回读通过。
+  - **B**（全身与头部分层 v5）：5 角色头/发/躯干/四肢/下装主结构纠偏已通过 `v5_seg_body_audit.png`、`v5_seg_head_contact_sheet.png` 与 `v5_mesh_rig_showcase.png` 视觉回读验收，待扩展更多真实外部画师立绘留出评测。
+  - **C**（诚实记录的残余缺口）：① `chibi_q` 纯色薄荷绿开衫无袖笼暗线，袖管仍保留在 `clothes_top`，且 `hair_back` 残留少量绿眼/颈影碎块；② `fantasy_asym` 白色狐尾已从 `legs` 剥离但目前归在 `accessories` 而非专用 `tail` 层（同色披风/铠甲纯颜色难以无神经网络区分）；③ `gothic_collar` 淡闭嘴线 `lip_lower` 仍略触下巴阴影、袖口蕾丝碎边归入 `accessories`；④ RLE PSD 及商业导出包尚未在 Windows 真机 Cubism 5.3 / VTube Studio 宿主中实机加载验证。
+
+## 2026-12-27 · 商业导出器升级（60fps `physics3` / 16 项 `Exp3` / 60fps `Animation`）与 v4 分层精度突破（分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：用户要求升级两个商业导出器（`physics3.json`、`Exp3` + `Animation`），并实现分层语义精度突破（解决 v3 遗留的浅肤色脸颊误划为眼、蜜桃粉发色并入脸部与 Q 版嘴唇偏移问题）。全程遵守红线：**零**复制或引入参考模型的任何贴图、像素或专有资产；本轮改动**未提交、未推送**。
+- 模型与许可登记（遵循 `AGENTS.md`）：
+  - 下载并校验本地人脸检测权重 `assets/models/face/face_detection_yunet_2023mar.onnx`（命令 `.venv-verify/bin/python scripts/download_models.py --model face`，退出码 **`0`**）；
+  - 来源：OpenCV Zoo（`opencv_zoo/models/face_detection_yunet`），版本 `2023mar`，许可：**Apache-2.0**（允许商用与再分发，遵循 NOTICE 声明），用途限制：仅用于本地 2D 人脸锚点定位，不上传任何画面；
+  - 体积与哈希：`232,589 B`（`227 KiB`），SHA256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`（与 `scripts/windows/hashes.json` 锁定值完全一致）；
+  - 仓库隔离：`assets/models/` 保持 `.gitignore` 忽略，`git status -s` 不追踪任何权重；CPU 实测单图检测 + 全链路分层耗时 `15.46–37.62s`（5 角色 `832×1248`）。
+- 主要改动（11 个修改文件 + 1 个新增测试文件，均未提交）：
+  1. **分层语义精度突破（`core/segment_engine/face_detect.py`、`core/segment_engine/self_split.py`）**：
+     - `face_detect.py`：两阶段 YuNet 检测（`0.40 → 0.22` 白底前景复检 + `_plausible_yunet_landmarks` 几何门控）；`detect_face_skin` 新增 `_exclude_warm_crown_hair`，纯 CV 无权重回退模式也能将蜜桃粉/浅金发冠与淡肤色分离。
+     - `self_split.py`：`_Geometry` 自适应学习每个角色的发冠原型 `hair_rgb` 与下半脸核心肤色 `skin_rgb`，新增 `matches_crown_hair`、`near_eye_anchor` 与收紧的 `in_central_mouth_zone`；`_assign_part` 修复瓷白肤色满足 `_is_light` 时整张脸被划入 `eyes_*` 的根因（`comp.light and not comp.skin and geo.near_eye_anchor(comp)`），并在色距更近发冠时覆盖误判肤色；`_carve_face_features` 加入 `cool_sclera` 冷白眼白证据、限定多连通域眼部抓取在 `socket_band` 内防止眉毛粘连、对动漫偏短人中将嘴部搜索中心上移 `0.06*gap` 并按 `0.46*(mouth_y - eye_y)` 设鼻尖上界与下巴下界保护，消除颈影误吞与淡微笑线漏检。
+  2. **60fps 商业 `physics3.json` 导出器升级（`live2d_builder/physics/config.py`、`live2d_builder/pipeline.py`）**：
+     - 扩展 `hair_side_L/R` 侧发识别词；新增 `_tapered_chain`（发根→发梢渐缩 `Radius`/`Delay`）与 `_layer_height_scale`（按实测图层像素高度自适应弹性参数）；
+     - 新增 `build_face_micro_physics`（左右眼高光/眼睑微物理、脸颊弹性、胸口微物理）、`build_controller_driven_physics`（`AngleX/Y/Z → ParamAngleX/Y/Z` 控制驱动链路）、`build_commercial_profile`（完整 60fps 无环物理配置）与 `validate_physics_dag`（Kahn 拓扑排序无环检验 + 输出唯一性 + `VertexIndex`/`Meta` 校验）；保留旧 `length/damping/stiffness/mass` 兼容路径（`Live2DBuilder` 保持 `controller_driven=False`）。
+  3. **商业 `Exp3` 与 60fps `Animation` 导出器 + `vtube.json` 接线（`live2d_builder/blendshapes/expressions.py`、`live2d_builder/motion/motion3.py`、`live2d_builder/exporter/vtube_json.py`、`live2d_builder/exporter/moc3_pipeline.py`、`core/segment_engine/standard_hierarchy.py`、`scripts/studio_segment_52.py`）**：
+     - `expressions.py`：新增 `EXPRESSION_MUTEX_GROUPS` 互斥分组、16 项原子可开关表情 `ATOMIC_EXPRESSION_SWITCHES`、`build_atomic_pack` 与 `export_commercial_pack`（写出 `Exp3/*.exp3.json` + `Exp3/manifest.json`，`FadeInTime=0.25`，绝对眼/腮红/泪光开关使用 `Overwrite` 并显式归零互斥特效，兼容原有 28 项 `STANDARD_EXPRESSIONS`）。
+     - `motion3.py`：新增 `AngleX/Y/Z` 控制驱动振幅、10.0s 循环 `tracking_lost`（脱捕）预设、三次 smoothstep 眨眼曲线、60fps `export_commercial_animation_pack`（`Animation/IDLE.motion3.json`、`TrackingLost.motion3.json` 等 10 个片段 + `manifest.json`，无科学计数法且不与物理输出参数冲突）与 `validate_motion3_document`。
+     - `vtube_json.py` / `moc3_pipeline.py` / `standard_hierarchy.py` / `studio_segment_52.py`：新增 16 项 VTube Studio 表情热键生成器 `build_vts_expression_hotkeys`、`tracking_lost_animation` 接线、`Motion3Builder(fps=60.0)` 升级，并由 `write_commercial_runtime_pack` 随单张立绘自动产出 `standard.physics3.json`、`Exp3/`、`Animation/` 与 `<stem>.vtube.json`。
+  4. **新增回归测试**：`live2d_builder/test_commercial_exporters.py`（4 项）、`core/segment_engine/test_standard_hierarchy.py`（+2 项瓷白肤色与蜜桃粉发色回归）。
+- 实测命令、退出码与产物验证（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（扫描 `35` 个 Rust 文件，0 违例，4/4 授权门禁通过）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → 退出码 **`0`**（**`63 passed; 0 failed`**）。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`258 passed`** in 14.55s）。
+  - `git diff --check` → 退出码 **`0`**。
+  - 5 角色全链路实测（`scripts/studio_segment_52.py` → `validate_physics_dag` & `ModelValidator.validate_physics3` → `ModelValidator.validate_expressions` → `validate_motion3_document` → `pygmalion-studio --audit-25d` + `--psd` → `psd_tools` 回读），全部退出码 **`0`**，产物位于 `scratch/v4_precision_breakthrough/` 与 `scratch/audit_25d_v5_precision/v4_metrics.json`，视觉对比接触表已回读 `v4_precision_contact_sheet.png`：
+    - `demo_catgirl`：`yunet`，`40L/18G`，`face=16,497 px`，`eyewhite=343/444 px`，`mouth=20 px (x=[0.504,0.514], y=[0.204,0.207])`，`hair_front=17,848 px + side=2,000/1,653 px`，`phys=15g/47v @60fps`，`Exp3=16`，`Anim=10 @60fps`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=6.72`（层合成 MAE `1.41`），`PSD=4,692 KB` 回读通过；v3 `+28°` 颈侧小暗三角已消除。
+    - `male_jacket`：`yunet`，`41L/20G`，`face=9,819 px`，`eyewhite=241/419 px`，`lip=80/2 px (x=[0.492,0.499])`，`hair_front=10,088 px`，`phys=15g/46v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=5.89`（层合成 `1.13`），`PSD=4,760 KB` 回读通过。
+    - `gothic_collar`：`yunet`，`46L/22G`，**`face 1,103 → 12,543 px`**，**`eyewhite 6,708 脸颊误吞 → 177/151 px`**，`lip=122/369 px`，`hair_front=14,365 px + side_L=534 px`，`phys=15g/46v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=7.76`（层合成 `1.10`），`PSD=5,404 KB` 回读通过。
+    - `chibi_q`：`skin_heuristic`，`43L/21G`，**`hair_front 0 → 51,183 px`**，**`eyewhite 发夹误判 → 2,891/2,408 px` 对称绿眼**，**`mouth 6,773 脸颊误吞 → 27 px` 居中微笑 (`x=[0.506,0.522]`)**，`phys=15g/47v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=7.73`（层合成 `1.52`），`PSD=5,369 KB` 回读通过。
+    - `fantasy_asym`：`yunet`，`38L/19G`，**`face 3,493 → 16,162 px`**，**`eyewhite 7.3k/3.4k 误吞 → 1,049/727 px`**，`mouth=160 px (x=[0.470,0.508])`，`hair_front_left=4,566 px + hair_front_right=5,762 px`（合计 `10,328 px` 银发刘海），`phys=14g/42v`，`Exp3=16`，`Anim=10`，`inv_42f=0`，`xpbd_nan=0`，`rest_mae_fg_255=11.07`（层合成 `1.11`），`PSD=4,922 KB` 回读通过。
+- 证据等级与诚实缺口：
+  - **A**（商业导出器与离线闭环）：60fps 无环 `physics3.json`（含 `Controller → Physics → Driven`、渐缩链、五官微物理与 DAG 校验）、16 项互斥 `Exp3/*.exp3.json` + VTS 热键映射、60fps `Animation/*.motion3.json`（含 10s `TrackingLost` 与 smoothstep 眨眼）、258/258 Python 单测、63/63 Rust 单测、210 帧零翻转三角与 5/5 PSD 双向回读。
+  - **B**（v4 多角色语义分层大幅突破）：5/5 角色实现双眼对称分离、嘴部居中检出、前发/侧发分离与瓷白肤色/蜜桃粉发色修复，已通过 `v4_precision_contact_sheet.png` 逐格视觉验收；待补充真实外部画师立绘（非生成测试图）的更大规模留出评测。
+  - **C**（诚实记录的残余 CPU 启发式细节与待宿主验证项）：① `gothic_collar` 淡闭嘴线极弱，`lip_lower` 仍触及下巴描线；② `chibi_q` 两侧双马尾最亮高光丝色值接近颊肤色，少量高光丝仍留在 `face` 层；③ `fantasy_asym` 右肩金色肩甲局部近似肤色并入 `face`、嘴缘略触下巴线；④ 生成的 `standard.physics3.json`、`Exp3/`、`Animation/`、`.vtube.json` 与 RLE PSD 尚未在 Windows 真机 Cubism 5.3 / VTube Studio 宿主中实机加载验证（本环境为 Linux 无头容器）。
+
+## 2026-12-27 · 商业 Live2D 标准层级结构分层升级（净室 Schema v3，分支 `feat/a-grade-core-breakthrough`）
+
+- 触发需求：对齐用户提供的商业 Live2D/VTube Studio 模型公开 JSON 层级规范（仅学习公开目录树/分组/命名约定，**零**复制或引入任何参考贴图、水印、资产）。
+- 主要改动（未提交/未推送）：
+  1. **`core/segment_engine/standard_hierarchy.py`（新增）**：
+     - 定义 21 个标准参数组 `STANDARD_PARAMETER_GROUPS` 与 46 个真实绑定核心参数 `STANDARD_CORE_PARAMETERS`（无死参数占位）；
+     - `classify_hierarchy_node` 将图层映射至 `头/后发`、`头/前发`、`头/侧发`、`头/五官/左眼|右眼|眉毛|嘴|鼻子|脸红|表情特效`、`头/脸/脸底|阴影`、`身体/脖子/颈底|阴影`、`身体/领子`、`身体/上身`、`身体/手臂`、`身体/裙子`、`身体/腿`、`身体/尾巴` 标准目录树；
+     - `sanitize_eye_midline`：强制左右眼鼻梁中轴隔离（本轮实测发现上游 `SelfSplitSegmenter` 输出复数键 `eyes_left`/`eyes_right`，已补齐 `eyes_` 前缀、改用双眼**外眼角中点**避免单眼溢出拉偏中轴，并将裁剪像素归还 `face`）；
+     - `sanitize_mouth_bounds`：限制嘴唇宽度 `<= 0.42 * face_w`，溢出像素归还 `face`；
+     - `extract_standard_sublayers`：从宽幅 `hair_front` 分离 `hair_side_L`/`hair_side_R`，基于原图真实像素提取 `face_shadow`（刘海阴影）与 `neck_shadow`（下颌颈影）叠加层；
+     - `write_standard_metadata` 写出 `hierarchy.json` 与 `standard.cdi3.json`（Version 3）。
+  2. **`core/segment_engine/composer.py`**：在 `STANDARD_LAYER_ORDER` 注册 `neck_shadow`、`face_shadow`、`hair_side_L/R`、`hair_side_left/right`。
+  3. **`scripts/studio_segment_52.py`**：串联上述净化/子层提取（阴影层作为独立 alpha 叠加层紧随 `face`/`neck`，确保底层皮肤完整不破洞），回填 `group_path`/`parent_part`/`display_name_cn`/`part_id` 至 `layers.json` 并输出 `hierarchy.json` / `standard.cdi3.json`。
+  4. **`core/segment_engine/test_standard_hierarchy.py`（新增）**：5 项单测（含复数 `eyes_left`/`eyes_right` 中轴隔离回归）。
+- 实测结果与退出码（Linux x86_64，`.venv-verify/` Python 3.12.16，CPU）：
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → 退出码 **`0`**（**`252 passed`** in 14.60s）。
+  - 5 角色 `scripts/studio_segment_52.py` → `scratch/v3_std_hierarchy/` 全部退出码 **`0`**：
+    - `demo_catgirl`：`39` 层 / `19` 目录组 / `21` 参数组，`hair_side=7,847 px`，`face_shadow=307 px`，`eye_clip=0`。
+    - `male_jacket`：`44` 层 / `21` 目录组 / `21` 参数组，`face_shadow=447 px`，`neck_shadow=117 px`，`eye_clip=26 px`。
+    - `gothic_collar`：`38` 层 / `21` 目录组 / `21` 参数组，`hair_side_L=664 px`，`face_shadow=145 px`，`neck_shadow=352 px`，`eye_clip=2,388 px`（`eyewhite_right` 左界 `0.444 → 0.500`）。
+    - `chibi_q`：`40` 层 / `17` 目录组 / `21` 参数组，`face_shadow=341 px`，`mouth_clip=6,773 px`。
+    - `fantasy_asym`：`38` 层 / `19` 目录组 / `21` 参数组，`hair_side_L=1,208 px`，`face_shadow=256 px`，`neck_shadow=1,027 px`，`eye_clip=2,438 px`（`eyewhite_left` 右界 `0.556 → 0.500`，`eyewhite_right` 左界 `0.489 → 0.500`）。
+  - Rust `pygmalion-studio --audit-25d` + `--psd` 回读（5 角色 × 42 帧 = 210 帧，退出码 **`0`**）：
+    - 全部 **0 翻转三角**（`inv_42f=0`）、**0 XPBD NaN**（3,600 帧）、**5/5 RLE PSD `psd_tools` 双向回读通过**（38–44 层，`4.6–5.1 MB`）；
+    - `rest_mae_fg_255`：`demo_catgirl=6.62`、`male_jacket=5.95`、`gothic_collar=7.84`、`chibi_q=7.60`、`fantasy_asym=11.38`。
+  - 视觉对比表回读：`v3_std_hierarchy_contact_sheet.png`。
+- 证据等级与诚实缺口：
+  - **A**（结构与工程闭环）：`hierarchy.json` / `standard.cdi3.json`（21 参数组 / 46 核心参数）规范输出、鼻梁中轴硬隔离、阴影叠加层与侧发独立拆分、252/252 Python 单测、210 帧零翻转三角、5/5 PSD 回读。
+  - **C**（CPU 启发式语义精度缺口）：`gothic_collar` / `fantasy_asym` 上游 `SelfSplitSegmenter` 仍将眼部蒙版外扩至部分脸颊皮肤；`chibi_q` Q 版嘴唇蒙版仍落在脸颊两侧（`x=[0.374, 0.624]`）；`demo_catgirl` 在 `+28°` 极限转头时颈侧偶现小块暗三角。达到商业手绘 PSD 级（如 148 部件含眼镜/换装/尾巴开关）需在 GPU 环境接入真实神经网络语义分割/Matting 权重及画师多素材复核。
 
 ## 2026-12-23 · 5 模式统一工作台布局落地（对齐效果图与 6 项产品决策，分支 `feat/native-studio-polish`）
 
@@ -2513,3 +2918,41 @@ fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未
   - `cargo test --locked --manifest-path native/studio/Cargo.toml` → `27 passed, 0 failed`（新增 `angle_x_parallax_and_asymmetric_foreshortening` 验证远侧透视收窄与前后发视差）。
   - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → `exit=0`，0 warnings。
   - Xvfb 1280×720 录制 28 帧全景 GIF `p2_v2_live_9axis_rig.gif`、头部近景特写 GIF `p2_v2_head_closeup.gif` 与静态帧 `p2_v2_1280_rig_live2d.png`，在 `Angle(+27°, +17°, +6°)` 下五官/刘海/脸型整体贴合无撕裂。
+
+## 2026-12-27 A 级核心技术突破与多角色泛化深度审计（分支 `feat/a-grade-core-breakthrough`）
+
+- **目标与范围**：在最新 `origin/main`（`271673b`）基础上，完成全项目静态+实机深度审计、P0/P1 阻断缺陷修复、统一角色语义图与多角色分层优化、自适应网格升级、C∞ 高斯 3D 椭球无翻转立体转头、独立 XPBD 物理引擎、多输入参数混合器、时间轴/桌宠 2.5D 实时舞台打通及 5 角色跨画风实测。
+- **核心改动清单**：
+  - **P0/P1 稳定性与跨平台编译修复**：
+    - `native/studio/src/runtime_tools.rs`：删除重复 `#[cfg(windows)] stop_pet`（修复 Windows CI `E0592`）；修复 `set_angle_xy` 分隔符 `,`→`\n`；增加 Windows 安装包 `{exe_dir}/app` 与 `{exe_dir}/python/python.exe` 回退及 `CREATE_NO_WINDOW`。
+    - `native/studio/src/rig_tools.rs`：修复 `refine()` 在 `K > 1` 邻接三角形上的重心索引复用缺陷（改为独立递增索引与逐三角形平均蒙皮权重）并补充回归单测 `refine_multi_triangle_assigns_distinct_indices_and_weights`。
+    - `native/studio/src/retouch.rs`：消除 60Hz 主线程整图 PNG+base64 编码卡顿；补齐 `revision += 1` 预览刷新与迭代补画保留逻辑。
+    - `native/studio/src/main.rs`、`inference.rs`、`layer_ir.rs`、`rig.rs`、`motion.rs`、`compatibility.rs`、`gaze.rs`：修复导入 PSD 后 `run_image_check` 读空画布、`match_slot` 精确/最长匹配、`mod_time` UTF-8 字符切片、覆盖保存 `.motion3.json`、ZIP 128 MiB 上限、双目内聚对称偏移、兼容面板 `/rig-editor/recompile` 与 `/tracking/start` fail-closed 门禁；`.github/workflows/ci.yml` 增加 `native-studio-checks` 任务。
+    - `live2d_builder/exporter/moc3_pipeline.py`、`blendshapes/expressions.py`、`physics/config.py`、`mesh/generator.py`：修复 `_head_transform` / `_torso_lean` 90° X/Y 轴颠倒与 `ensure_front_facing` 逐三角形 CCW 绕序；修复闭眼表情 `"Add"`→`"Overwrite"`；修复物理摆长 `Radius` 与 `VertexIndex` 链映射；升级 `_tiny_feature_mesh` 为 4×3 曲面网格并切换 `_contour_polylines` 为 `RETR_CCOMP`（孔洞感知）。
+    - `core/segment_engine/face_detect.py`、`scripts/release_policy.py`：清理个人开发机路径残留与正则表达式净化。
+  - **统一角色语义图与分层补图突破**：
+    - `core/segment_engine/character_graph.py`（新增）：生成 `character_graph.json` 统一语义图（规范锚点、`standard`/`chibi`/`bust` 比例自适应、部件 `depth_z`/`pivot`/`clip_mask`/`physics_chain`/`provenance`）。
+    - `core/segment_engine/neural.py`、`self_split.py`、`scripts/studio_segment_52.py`：色相无关高饱和虹膜种子（支持暖琥珀/红棕眼）、保留单侧可见眉与细微二次元嘴兜底、`_remove_enclosed_bg_pockets` 封闭背景白洞清理、边缘反白边去晕染、前发分离兜底并输出 `character_graph.json`。
+  - **2.5D 立体引擎、XPBD 独立物理与多输入混合**：
+    - `native/studio/src/physics_engine.rs`（新增）：固定子步 XPBD 引擎（9 条解剖链：前发、左右侧发、左右后发、左右耳、裙摆、尾巴；距离约束、弹性恢复、头部防穿透椭圆碰撞体、dt 突变与 NaN 保护）。
+    - `native/studio/src/param_mixer.rs`（新增）：24+ 标准参数 `RigParams` 与多源混合器 `ParamMixer`（Manual / Timeline / FaceCapture / Gaze / 8 种 ExpressionPreset / LipSync AEIOU / Procedural Breath & Blink 并行组合互不覆盖）。
+    - `native/studio/src/live_preview.rs`（重写）：基于实测部位锚点的自适应余弦加密+透明块剔除网格、Rest-Normalized C∞ 高斯 3D 椭球投影、下颌锚定俯仰、长后发渐隐防撕裂、单调无翻转眨眼+隐藏眼睑置顶绘制+泪滴层分离、C¹ 微分同胚眼白内虹膜限位、可拖拽 3×3 Warp 变形器（9 方向关键形插值）、5 项专业叠加层（网格与翻转告警/3×3变形器/骨骼权重热力图/XPBD物理链与碰撞体/深度图）与确定性离屏光栅审计器。
+    - `native/studio/src/rig.rs`、`motion.rs`、`face_capture.rs`、`pet_center.rs`、`main.rs`：接入 9 自由度/表情预设/XPBD 参数调节面板、动画曲线实时 2.5D 角色视口、面捕真帧 One-Euro 平滑+`Drop` 清理、桌宠真 2.5D 交互舞台（鼠标实时眼神跟随+拖拽/下落/抚摸/音素口型同步，修复 `walk`/`jump` 计时与重复 ID）及 `--audit-25d <LAYERS_JSON> <OUT_DIR>` CLI。
+- **验证命令与实测结果**：
+  - `python3 scripts/check_native_redlines.py` → exit `0`（35 Rust files，0 forbidden patterns，4/4 consent gates，0 production `.unwrap()`）。
+  - `cargo test --locked --manifest-path native/studio/Cargo.toml` → exit `0`，**63 passed; 0 failed**，0 warnings。
+  - `cargo build --locked --release --manifest-path native/studio/Cargo.toml` → exit `0`，0 warnings；产物 `native/studio/target/release/pygmalion-studio`。
+  - `.venv-verify/bin/python -B -m pytest -q core/segment_engine/ live2d_builder/ scripts/test_release_policy.py --ignore=core/segment_engine/test_kmeans_memory.py` → exit `0`，**247 passed**（14.86s）。
+  - 5 角色跨画风分层与 `--audit-25d` + `--psd` 回读实测（输入：猫耳标准立绘、男性机能夹克短发、哥特高领长发蕾丝、2.5头身 Q 版双马尾、白狼兽耳非对称披风）：
+    - 封闭白洞清理像素：`demo_catgirl` 3,964 px、`male_jacket` 3,488 px、`gothic_collar` 9,145 px、`chibi_q` 2,739 px、`fantasy_asym` 2,369 px；`chibi_q` 自动识别为 `chibi` 比例；5/5 输出 `character_graph.json`。
+    - 2.5D 动态几何与物理（每角色 42 帧：静止 + 9 方向 + 8 表情/眼动/眨眼/口型 + 24 帧连续转头动画，共 210 帧；外加 3,600 帧含 5.0s dt 尖峰 XPBD 压力测试）：
+      - `demo_catgirl`：36 层 / 3638V / 3880T / **42 帧总翻转三角 0** / 前景重建 MAE 6.57 / XPBD NaN 0 / PSD 4,379 KB 回读 OK。
+      - `male_jacket`：42 层 / 4193V / 5278T / **42 帧总翻转三角 0** / 前景重建 MAE 5.94 / XPBD NaN 0 / PSD 4,832 KB 回读 OK。
+      - `gothic_collar`：33 层 / 3505V / 4080T / **42 帧总翻转三角 0** / 前景重建 MAE 7.87 / XPBD NaN 0 / PSD 4,465 KB 回读 OK。
+      - `chibi_q`：39 层 / 4305V / 4642T / **42 帧总翻转三角 0** / 前景重建 MAE 7.69 / XPBD NaN 0 / PSD 5,030 KB 回读 OK。
+      - `fantasy_asym`：34 层 / 3512V / 3882T / **42 帧总翻转三角 0** / 前景重建 MAE 11.39 / XPBD NaN 0 / PSD 4,721 KB 回读 OK。
+  - Xvfb `1280×720` 真机工作台实测：以导出的 36 层 RLE PSD 启动 `pygmalion-studio --open-psd`，依次切换并截图/录屏验证 `1 创作与分层`、`2 绑定与网格`（实时 0.4ms、3638V/3886T/Inv 0、5 项叠加层与 14 帧 GIF）、`3 动画与曲线`（曲线驱动 2.5D 角色同步转头）、`4 实时面捕`（本地零上传门禁+参数条）、`5 桌宠中心`（真实 2.5D 角色+鼠标视线跟随+口型字幕），全程 0 崩溃、0 布局重叠。
+- **诚实证据分级与硬件阻塞边界**：
+  - 核心 2.5D 立体变形器 / 9 方向转头 / XPBD 独立物理 / 多输入混合 / PSD 导出回读 / 5 阶段工作台联动：**A**（Linux 本地单测、5 角色 210 帧离线光栅审计、PSD 回读与 Xvfb 1280×720 真机实拍闭环通过）。
+  - 52 槽位语义分层（无深度学习权重环境下）：**C/B**（5 角色白洞/去晕染/语义图显著提升且通过目视检验，但本机无 GPU/ISNet/SAM2 权重，个别角色在纯规则回退下仍有双目连通或细小配饰并入情况，需部署已批准 ONNX 权重实测）。
+  - Windows 安装包实机安装卸载、Windows 透明穿透桌宠宿主、Cubism 5.3 / VTube Studio 实机导入、物理摄像头帧采集与 Piper/VOICEVOX 音频出声：**B/D（受当前无 Windows/无 GPU/无摄像头/无 TTS 二进制沙盒环境阻塞，明确标记待宿主实机验收，不虚报达标）**。

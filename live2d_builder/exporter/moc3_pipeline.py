@@ -115,24 +115,25 @@ _DEGREES_PER_UNIT = 1.0
 
 def ensure_front_facing(vertices: List[List[float]],
                         triangles: List[List[int]]) -> List[List[int]]:
-    """把三角形统一成 y 向上模型坐标里的 CCW（正面）。
+    """把每个三角形逐个统一成 y 向上模型坐标里的 CCW（正面）。
 
     像素坐标 y 向下，翻成 y 向上会把每个三角形的手性反过来；运行时开启背面
-    剔除时，整批网格会被当成背面全部丢弃 —— 实测真实导出的模型在官方运行时
-    里一个像素都画不出来，翻转手性后立刻画出 3.6 万像素
-    （复现：tools/bisect_moc3_fields.py 的 A/G 两组）。
+    剔除时，任何单个反向三角形都会形成透明破洞。逐三角形校验符号面积并翻转
+    CW 三角形，确保所有面片均为正面。
     """
     if not triangles:
         return triangles
-    area = 0.0
+    fixed: List[List[int]] = []
     for a, b, c in triangles:
         ax, ay = vertices[a]
         bx, by = vertices[b]
         cx, cy = vertices[c]
-        area += (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    if area >= 0:
-        return triangles
-    return [[a, c, b] for a, b, c in triangles]
+        area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area2 < 0.0:
+            fixed.append([a, c, b])
+        else:
+            fixed.append([a, b, c])
+    return fixed
 
 
 def _affected_bones(groups: set, standard_bones: Dict[str, Dict]) -> set:
@@ -325,7 +326,7 @@ def _sincos(degrees: float) -> tuple:
 
 def _head_transform(x, y, px, py, shift_x, shift_y,
                     sin_x, cos_x, sin_y, cos_y, sin_z, cos_z, depth, weight):
-    """线性蒙皮：v' = v + w·(T(v) − v)，T = 绕 Head 关节的 点头/转头/侧转 复合。
+    """线性蒙皮：v' = v + w·(T(v) − v)，T = 绕 Head 关节的 左右转头/抬头低头/侧转 复合。
 
     * 点头 θy（ParamAngleY）：垂直偏移按 cos θy 缩放（上下轮廓压扁）；
     * 转头 θx（ParamAngleX）：水平偏移按 cos θx 缩放（左右轮廓压扁）；
@@ -1177,8 +1178,8 @@ def _torso_depth(mesh_rect, options):
 def _torso_lean(values, width, height, bottom, y):
     """躯干倾摆在某个高度上的位移 ``(dx, dy)``：越靠上位移越大，胯部钉住。"""
     depth = min(1.0, max(0.0, (bottom - y) / height))   # 0 = 胯部, 1 = 肩
-    lean_x = values.get("angle_y", 0.0) * TORSO_LEAN_X + values.get("sway", 0.0) * TORSO_LEAN_X
-    lean_y = values.get("angle_x", 0.0)
+    lean_x = values.get("angle_x", 0.0) * TORSO_LEAN_X + values.get("sway", 0.0) * TORSO_LEAN_X
+    lean_y = values.get("angle_y", 0.0)
     breath = values.get("breath", 0.0)
     return (lean_x * width * depth,
             -lean_y * TORSO_LEAN_Y * height * depth
@@ -3431,8 +3432,8 @@ def write_idle_motion(output_dir: str, character_name: str,
         if skipped:
             log.info(f"physics 负责的参数不排 motion 曲线（避免双写）：{skipped}")
 
-    builder = Motion3Builder()
-    # 出厂动作组：idle（程序化待机）+ 关键帧动作（nod / look / talk）。
+    builder = Motion3Builder(fps=60.0)
+    # 出厂动作组：60fps idle（程序化待机）+ 关键帧动作（nod / look / talk / tracking_lost 等）。
     # 缺参数的组会自动跳过，因此没有头部或嘴部键形的模型只会得到它能做的组。
     documents = builder.build_action_set(animatable, defaults=defaults)
     if not documents:
@@ -3448,11 +3449,22 @@ def write_idle_motion(output_dir: str, character_name: str,
              for entries in manifest.values() for entry in entries]
     # VTS 配置：没有它，导入后不会自动播放待机动作，物理链就没有输入，
     # 头发/裙摆在整个使用期间一动不动（实测：两帧画面完全一致）。
-    idle_file = next((entry["File"] for entries in manifest.values()
-                      for entry in entries), "")
+    idle_entries = manifest.get("idle") or []
+    idle_file = (
+        idle_entries[0]["File"]
+        if idle_entries
+        else next((entry["File"] for entries in manifest.values() for entry in entries), "")
+    )
+    tl_entries = manifest.get("tracking_lost") or []
+    tl_file = tl_entries[0]["File"] if tl_entries else ""
     try:
         from live2d_builder.exporter.vtube_json import write_vtube_json
-        write_vtube_json(str(out), character_name, idle_animation=idle_file)
+        write_vtube_json(
+            str(out),
+            character_name,
+            idle_animation=idle_file,
+            tracking_lost_animation=tl_file,
+        )
     except OSError as exc:
         log.warning(f"VTube Studio 配置写出失败（不影响模型本身）：{exc}")
     if files:

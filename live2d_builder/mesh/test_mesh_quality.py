@@ -155,7 +155,6 @@ def test_isolated_gap_blob_is_fanned_not_patched_per_pixel():
     assert 0 < blob_tris <= 16, f"孤立块用了 {blob_tris} 个三角形（逐像素补片会是 256 个）"
 
 
-
 def test_small_hand_preserves_contour_and_wrist_at_canvas_scale(tmp_path):
     from live2d_builder.pipeline import Live2DBuilder
 
@@ -173,3 +172,55 @@ def test_small_hand_preserves_contour_and_wrist_at_canvas_scale(tmp_path):
     assert len(mesh["vertices"]) > 6
     coverage = builder.mesh_gen.coverage_mask(mesh, mask.shape)
     assert not coverage[175, 89]
+
+
+def test_concave_notch_has_no_giant_air_bridge_and_full_coverage():
+    """U 形/猫耳状深凹口不能拉出跨越透明空隙的巨型桥接三角形，且可见像素 100% 覆盖。"""
+    mask = np.zeros((220, 220), dtype=bool)
+    mask[100:180, 30:190] = True   # 头部底座
+    mask[20:110, 30:70] = True     # 左猫耳
+    mask[20:110, 150:190] = True   # 右猫耳（中间 [20..99, 71..149] 为深凹空隙）
+    image = _layer(mask)
+    generator = MeshGenerator(internal_spacing=20, contour_spacing=12)
+    mesh = generator.generate_combined_mesh(image, layer_name="hair_back")
+
+    assert generator.uncovered_count(mesh, image) == 0
+    covered = generator.coverage_mask(mesh, mask.shape).astype(bool)
+    # 凹口核心透明区 [25:85, 82:138] 不应被巨型空气桥接三角形盖住
+    notch_leaked = int(covered[25:85, 82:138].sum())
+    assert notch_leaked == 0, f"深凹空隙被桥接三角形误盖 {notch_leaked}px"
+    quality = generator.validate_mesh_quality(
+        np.asarray(mesh["vertices"]), mesh["indices"])
+    assert quality["max_aspect_ratio"] <= generator.SLIVER_AR, quality["warnings"]
+
+
+def test_face_and_curved_tiny_feature_auto_placement():
+    """脸部应围绕五官锚点自动布设特征点，弯弧小特征（嘴/眉）网格应贴合曲率且零遗漏。"""
+    yy, xx = np.mgrid[0:240, 0:200]
+    face_mask = ((xx - 100) / 55.0) ** 2 + ((yy - 110) / 70.0) ** 2 < 1.0
+    face_img = _layer(face_mask)
+    gen = MeshGenerator(internal_spacing=20, contour_spacing=12)
+    joints = {"Eye_L": (78.0, 96.0), "Eye_R": (122.0, 96.0), "Mouth": (100.0, 146.0)}
+    face_mesh = gen.generate_combined_mesh(face_img, layer_name="face", joints=joints)
+    assert gen.uncovered_count(face_mesh, face_img) == 0
+    assert face_mesh["sampling"]["landmarks"] >= 10, face_mesh["sampling"]
+
+    # 弯月形细微笑线（120px）：走自适应曲线 Delaunay，0 遗漏
+    smile = np.zeros((100, 100), dtype=bool)
+    for x in range(30, 70):
+        yc = int(round(52 + 8.0 * ((x - 50) / 20.0) ** 2))
+        smile[yc - 1:yc + 2, x] = True
+    smile_img = _layer(smile)
+    smile_mesh = gen.generate_combined_mesh(smile_img, layer_name="mouth")
+    assert gen.uncovered_count(smile_mesh, smile_img) == 0
+    assert len(smile_mesh["vertices"]) >= 12
+
+    # 极细微笑线（42px <= 80px）：走 5x3 贴合弧形兜底面片（15 顶点，两端高于/低于中段体现弯曲）
+    tiny_smile = np.zeros((100, 100), dtype=bool)
+    for x in range(40, 61):
+        yc = int(round(50 + 5.0 * ((x - 50) / 10.0) ** 2))
+        tiny_smile[yc:yc + 2, x] = True
+    tiny_img = _layer(tiny_smile)
+    tiny_mesh = gen.generate_combined_mesh(tiny_img, layer_name="mouth")
+    assert gen.uncovered_count(tiny_mesh, tiny_img) == 0
+    assert len(tiny_mesh["vertices"]) >= 15

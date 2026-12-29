@@ -79,7 +79,7 @@ if [ -d ".venv" ]; then
 fi
 echo "Quick start:"
 echo "  python -m core.workflow '蓝发猫耳少女' --deploy-desktop"
-echo "  python start.py                # 启动 Go API + Next.js"
+echo "  python start.py                # 启动纯原生桌面工作台（Rust + 无头 Go 引擎）"
 echo "  python install.py --check      # 仅检测环境"
 echo "  python install.py --dry-run    # 预览将执行的命令"
 

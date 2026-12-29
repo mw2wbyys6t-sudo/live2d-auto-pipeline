@@ -82,11 +82,13 @@ class LayerComposer:
         # 像素，谁在前都看不出来。脸层被清成纯皮肤后（见 FACE_PARTS），顺序立刻
         # 显形——实测眼睛被脸盖成几块碎片。
         "neck",
+        "neck_shadow",
         # Neck completion extends beneath the jaw. Keeping it behind both face
         # aliases prevents inferred skin from covering the chin at rest and
         # during head rotation. Explicit caller-supplied orders remain valid.
         "face_base",
         "face",
+        "face_shadow",
         # 19 类的耳朵（52 层里排在脸之后、五官之前）
         "ears",
         # 腮红：合成层，画在脸皮上、五官之下。静止时**不可见**（不透明度 0），
@@ -130,8 +132,8 @@ class LayerComposer:
         "mouth",
         # 19 类的眼镜：压在眼睛之上、刘海之下。
         "eyewear",
-        # 刘海：必须排在闭眼图之后（画在闭眼图前），否则闭眼图的补色会盖住刘海。
-        # 分束后的 `*_left` / `*_right` 与母层相邻（split_hair_bangs_strands）。
+        # 侧发（鬓角）与刘海：侧发排在刘海之下，便于转头视差与独立物理摆动。
+        "hair_side_L", "hair_side_R", "hair_side_left", "hair_side_right",
         "hair_front_left", "hair_front_right",
         "hair_bangs_left", "hair_bangs_right",
         "hair_front", "hair_bangs",
@@ -699,6 +701,35 @@ class LayerComposer:
                 if part in self.FACE_PARTS:
                     occluded_mask |= actual_features & (img_arr[...,3]>=250)
                     occluded_by=list(dict.fromkeys([*occluded_by,*(p for p in self.FACE_FEATURE_PARTS if p in part_masks)]))
+            elif part == "neck" and "face" in part_masks and mask.any():
+                # 运动感知型颈部遮挡补全：在全身立绘模式下同样把颈部向上伸入下巴后方、
+                # 向下微伸入衣领后方，避免低头/抬头/±28°转头时下巴与衣领之间裂出黑缝。
+                f_ys, f_xs = np.nonzero(part_masks["face"])
+                n_ys, n_xs = np.nonzero(mask)
+                if f_xs.size and n_xs.size:
+                    fx0, fx1 = int(f_xs.min()), int(f_xs.max())
+                    fy0, fy1 = int(f_ys.min()), int(f_ys.max())
+                    fw = max(1, fx1 - fx0 + 1)
+                    fh = max(1, fy1 - fy0 + 1)
+                    nx0, nx1 = int(n_xs.min()), int(n_xs.max())
+                    ny0, ny1 = int(n_ys.min()), int(n_ys.max())
+                    band_x0 = max(nx0, fx0 + int(fw * 0.16))
+                    band_x1 = min(nx1, fx1 - int(fw * 0.16))
+                    if band_x1 <= band_x0 + 4:
+                        band_x0, band_x1 = nx0, nx1
+                    yy, xx = np.ogrid[:h, :w]
+                    in_col = (xx >= band_x0) & (xx <= band_x1)
+                    chin_under = in_col & (yy >= max(0, fy1 - int(fh * 0.24))) & (yy <= ny0 + 2)
+                    chin_fill = chin_under & (part_masks["face"] | (img_arr[..., 3] >= 200)) & ~mask
+                    collar_mask = np.zeros((h, w), dtype=bool)
+                    for ck in ("clothes_top", "collar"):
+                        if ck in part_masks:
+                            collar_mask |= part_masks[ck]
+                    collar_under = in_col & (yy >= ny1 - 2) & (yy <= min(h - 1, ny1 + int(fh * 0.08))) & collar_mask & ~mask
+                    neck_ext = chin_fill | collar_under
+                    if neck_ext.any():
+                        occluded_mask |= neck_ext
+                        occluded_by = list(dict.fromkeys([*occluded_by, "face"]))
             if part == "neck" and portrait and "face" in part_masks:
                 occluded_mask = self._limit_neck_fill(mask, occluded_mask, part_masks["face"])
             if part in self.FACE_PARTS and "neck" in part_masks:
@@ -771,13 +802,13 @@ class LayerComposer:
                 layer_arr[mask] = locked[mask]
                 layer_arr[~(mask | occluded_mask)] = 0
 
-            if portrait and part.startswith('eyewhite_'):
-                side=part.split('_')[-1]
-                detail=np.zeros_like(mask)
-                for k in ('irides_'+side,'eye_pupil_'+side[0].upper(),'eye_highlight_'+side[0].upper()):
+            if part.startswith("eyewhite_"):
+                side = part.split("_")[-1]
+                detail = np.zeros_like(mask)
+                for k in ("irides_" + side, "eye_pupil_" + side[0].upper(), "eye_highlight_" + side[0].upper()):
                     if k in part_masks:
                         detail |= part_masks[k]
-                layer_arr=self._sclera_base(layer_arr,mask,detail & (img_arr[...,3]>=250))
+                layer_arr = self._sclera_base(layer_arr, mask, detail & (img_arr[..., 3] >= 200))
             if portrait:
                 Image.fromarray(raw_mask & (img_arr[...,3]>0)).save(out/'masks'/f'{part}.source.png')
                 Image.fromarray(occluded_mask if completed else np.zeros_like(mask)).save(out/'masks'/f'{part}.fill.png')
@@ -1685,21 +1716,31 @@ class LayerComposer:
         upper[y0:(y0 + y1) // 2 + 1, :] = True
         lash = dark & upper
         if not lash.any():
-            return None
+            # 浅色/彩色睫毛兜底：只要眼上半部存在明显比眼白暗的像素即可合成闭眼睫毛线
+            upper_px = eye[y0:(y0 + y1) // 2 + 1, x0:x1 + 1]
+            upper_solid = solid[y0:(y0 + y1) // 2 + 1, x0:x1 + 1]
+            if not upper_solid.any():
+                return None
+            u_lum = upper_px[..., :3].mean(axis=2)
+            thr = float(np.percentile(u_lum[upper_solid], 25))
+            lash = np.zeros_like(dark)
+            lash[y0:(y0 + y1) // 2 + 1, x0:x1 + 1] = upper_solid & (u_lum <= min(130.0, thr + 6.0))
+            if not lash.any():
+                return None
 
         # Match the local underpainting without copying iris residue or lash ink.
         skin = self._skin_color_below(face, y1)
         if skin is None:
             return None
         body = self._lid_skin(face[y0:y1 + 1, x0:x1 + 1], skin)
+        local_solid = solid[y0:y1 + 1, x0:x1 + 1]
 
         lid = np.zeros((h, w, 4), dtype=np.uint8)
         region = lid[y0:y1 + 1, x0:x1 + 1]
         region[..., :3] = np.clip(body, 0, 255).astype(np.uint8)
-        region[..., 3] = np.where(solid[y0:y1 + 1, x0:x1 + 1], 255, 0)
+        region[..., 3] = np.where(local_solid, 255, 0)
 
         # 闭眼时只留一条干净柔和的闭合睫毛弧线（不再叠加顶部旧睫毛，避免出现双线空心椭圆）
-        local_solid = solid[y0:y1 + 1, x0:x1 + 1]
         local_lash = lash[y0:y1 + 1, x0:x1 + 1]
         lash_color = (
             np.median(eye[y0:y1 + 1, x0:x1 + 1][local_lash, :3], axis=0).astype(np.uint8)

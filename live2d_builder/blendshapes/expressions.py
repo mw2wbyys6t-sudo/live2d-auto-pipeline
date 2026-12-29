@@ -8,7 +8,7 @@ vowel mouth shapes, and more.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.logger import get_logger
 
@@ -199,12 +199,17 @@ class ExpressionBuilder:
         if overrides:
             base.update(overrides)
 
+        _OVERWRITE_PARAMS = frozenset({
+            "ParamEyeLOpen",
+            "ParamEyeROpen",
+        })
         parameters: List[Dict[str, Any]] = []
         for pid, val in base.items():
+            blend = "Overwrite" if pid in _OVERWRITE_PARAMS else "Add"
             parameters.append({
                 "Id": pid,
                 "Value": float(val),
-                "Blend": "Add",
+                "Blend": blend,
             })
 
         return {
@@ -264,3 +269,288 @@ class ExpressionBuilder:
 
         log.info(f"Exported {len(manifest)} expressions to {expr_dir}")
         return manifest
+
+    def build_atomic_pack(
+        self,
+        fade_in: float = 0.25,
+        fade_out: float = 0.25,
+    ) -> List[Dict[str, Any]]:
+        """Build commercial atomic mutually-exclusive expression switches for ``Exp3/``.
+
+        Each switch cleanly clears conflicting facial parameters within its
+        mutual-exclusion group and uses ``Overwrite`` for absolute eye/effect
+        states so toggles never leave stuck blush, tears, or open eyelids.
+        """
+        overwrite_ids = frozenset({
+            "ParamEyeLOpen",
+            "ParamEyeROpen",
+            "ParamEyeLSmile",
+            "ParamEyeRSmile",
+            "ParamCheek",
+            "ParamTears",
+        })
+        pack: List[Dict[str, Any]] = []
+        for spec in ATOMIC_EXPRESSION_SWITCHES:
+            params: List[Dict[str, Any]] = []
+            for pid, val in spec["params"].items():
+                blend = "Overwrite" if pid in overwrite_ids else "Add"
+                params.append({
+                    "Id": pid,
+                    "Value": float(val),
+                    "Blend": blend,
+                })
+            data = {
+                "Type": "Live2D Expression",
+                "FadeInTime": float(spec.get("fade_in", fade_in)),
+                "FadeOutTime": float(spec.get("fade_out", fade_out)),
+                "Parameters": params,
+            }
+            pack.append({
+                "id": spec["id"],
+                "name": spec["name"],
+                "display_name_cn": spec["display_name_cn"],
+                "mutex_group": spec["mutex_group"],
+                "file": f"Exp3/{spec['id']}.exp3.json",
+                "data": data,
+            })
+        return pack
+
+    def export_commercial_pack(
+        self,
+        output_dir: str,
+        fade_in: float = 0.25,
+        fade_out: float = 0.25,
+    ) -> Dict[str, Any]:
+        """Write atomic ``Exp3/*.exp3.json`` files and ``Exp3/manifest.json``."""
+        import json
+        from pathlib import Path
+
+        out = Path(output_dir)
+        exp_dir = out / "Exp3"
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        pack = self.build_atomic_pack(fade_in=fade_in, fade_out=fade_out)
+
+        entries: List[Dict[str, Any]] = []
+        mutex_map: Dict[str, List[str]] = {}
+        for item in pack:
+            fpath = exp_dir / f"{item['id']}.exp3.json"
+            fpath.write_text(
+                json.dumps(item["data"], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            mutex_map.setdefault(item["mutex_group"], []).append(item["id"])
+            entries.append({
+                "id": item["id"],
+                "name": item["name"],
+                "display_name_cn": item["display_name_cn"],
+                "mutex_group": item["mutex_group"],
+                "file": item["file"],
+                "parameter_count": len(item["data"]["Parameters"]),
+            })
+
+        manifest = {
+            "schema_version": 1,
+            "standard_profile": "vts_atomic_exp3_pack_v1",
+            "count": len(entries),
+            "mutex_groups": mutex_map,
+            "expressions": entries,
+        }
+        manifest_path = exp_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        log.info(f"Exported {len(entries)} atomic Exp3 switches to {exp_dir}")
+        return manifest
+
+
+# Clean-room commercial atomic expression switch definitions with explicit mutual exclusion.
+EXPRESSION_MUTEX_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "mood": (
+        "smile", "happy", "angry", "sad", "surprised",
+        "crying", "shy", "sleepy", "smug", "love", "scared",
+    ),
+    "eye_override": ("blink", "wink_left", "wink_right"),
+    "effect_cheek": ("cheek_blush",),
+    "effect_tears": ("tears_on",),
+}
+
+ATOMIC_EXPRESSION_SWITCHES: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "smile",
+        "name": "Smile",
+        "display_name_cn": "微笑",
+        "mutex_group": "mood",
+        "params": {
+            "ParamMouthForm": 1.0, "ParamMouthOpenY": 0.15,
+            "ParamEyeLOpen": 0.92, "ParamEyeROpen": 0.92,
+            "ParamBrowLY": 0.15, "ParamBrowRY": 0.15,
+            "ParamCheek": 0.45, "ParamTears": 0.0,
+        },
+    },
+    {
+        "id": "happy",
+        "name": "Happy",
+        "display_name_cn": "开心",
+        "mutex_group": "mood",
+        "params": {
+            "ParamMouthForm": 1.0, "ParamMouthOpenY": 0.55,
+            "ParamEyeLOpen": 0.72, "ParamEyeROpen": 0.72,
+            "ParamBrowLY": 0.35, "ParamBrowRY": 0.35,
+            "ParamCheek": 0.80, "ParamTears": 0.0,
+        },
+    },
+    {
+        "id": "angry",
+        "name": "Angry",
+        "display_name_cn": "生气",
+        "mutex_group": "mood",
+        "params": {
+            "ParamBrowLY": -0.80, "ParamBrowRY": -0.80,
+            "ParamBrowLAngle": -0.75, "ParamBrowRAngle": -0.75,
+            "ParamMouthForm": -0.85, "ParamMouthOpenY": 0.12,
+            "ParamEyeLOpen": 1.0, "ParamEyeROpen": 1.0,
+            "ParamCheek": 0.0, "ParamTears": 0.0,
+        },
+    },
+    {
+        "id": "sad",
+        "name": "Sad",
+        "display_name_cn": "委屈/难过",
+        "mutex_group": "mood",
+        "params": {
+            "ParamBrowLY": -0.55, "ParamBrowRY": -0.55,
+            "ParamBrowLAngle": 0.65, "ParamBrowRAngle": 0.65,
+            "ParamMouthForm": -0.55, "ParamMouthOpenY": 0.10,
+            "ParamEyeLOpen": 0.72, "ParamEyeROpen": 0.72,
+            "ParamCheek": 0.0, "ParamTears": 0.25,
+        },
+    },
+    {
+        "id": "surprised",
+        "name": "Surprised",
+        "display_name_cn": "惊讶",
+        "mutex_group": "mood",
+        "params": {
+            "ParamMouthOpenY": 0.82, "ParamMouthForm": -0.15,
+            "ParamEyeLOpen": 1.0, "ParamEyeROpen": 1.0,
+            "ParamBrowLY": 0.85, "ParamBrowRY": 0.85,
+            "ParamCheek": 0.0, "ParamTears": 0.0,
+        },
+    },
+    {
+        "id": "crying",
+        "name": "Crying",
+        "display_name_cn": "流泪",
+        "mutex_group": "mood",
+        "params": {
+            "ParamTears": 1.0, "ParamCheek": 0.35,
+            "ParamEyeLOpen": 0.35, "ParamEyeROpen": 0.35,
+            "ParamBrowLY": -0.60, "ParamBrowRY": -0.60,
+            "ParamBrowLAngle": 0.75, "ParamBrowRAngle": 0.75,
+            "ParamMouthForm": -0.70, "ParamMouthOpenY": 0.32,
+        },
+    },
+    {
+        "id": "shy",
+        "name": "Shy",
+        "display_name_cn": "害羞",
+        "mutex_group": "mood",
+        "params": {
+            "ParamCheek": 1.0, "ParamTears": 0.0,
+            "ParamEyeLOpen": 0.65, "ParamEyeROpen": 0.65,
+            "ParamBrowLY": 0.22, "ParamBrowRY": 0.22,
+            "ParamMouthForm": 0.35, "ParamMouthOpenY": 0.0,
+        },
+    },
+    {
+        "id": "sleepy",
+        "name": "Sleepy",
+        "display_name_cn": "困倦",
+        "mutex_group": "mood",
+        "params": {
+            "ParamEyeLOpen": 0.22, "ParamEyeROpen": 0.22,
+            "ParamBrowLY": -0.30, "ParamBrowRY": -0.30,
+            "ParamMouthOpenY": 0.12, "ParamMouthForm": -0.20,
+            "ParamCheek": 0.0, "ParamTears": 0.0,
+        },
+    },
+    {
+        "id": "smug",
+        "name": "Smug",
+        "display_name_cn": "得意",
+        "mutex_group": "mood",
+        "params": {
+            "ParamMouthForm": 0.65, "ParamMouthOpenY": 0.05,
+            "ParamEyeLOpen": 0.60, "ParamEyeROpen": 0.82,
+            "ParamBrowLAngle": -0.35, "ParamBrowRAngle": 0.25,
+            "ParamCheek": 0.15, "ParamTears": 0.0,
+        },
+    },
+    {
+        "id": "love",
+        "name": "Love",
+        "display_name_cn": "心动",
+        "mutex_group": "mood",
+        "params": {
+            "ParamCheek": 1.0, "ParamTears": 0.0,
+            "ParamMouthForm": 1.0, "ParamMouthOpenY": 0.25,
+            "ParamEyeLOpen": 0.58, "ParamEyeROpen": 0.58,
+            "ParamBrowLY": 0.32, "ParamBrowRY": 0.32,
+        },
+    },
+    {
+        "id": "scared",
+        "name": "Scared",
+        "display_name_cn": "害怕",
+        "mutex_group": "mood",
+        "params": {
+            "ParamEyeLOpen": 1.0, "ParamEyeROpen": 1.0,
+            "ParamBrowLY": 0.90, "ParamBrowRY": 0.90,
+            "ParamBrowLAngle": 0.55, "ParamBrowRAngle": 0.55,
+            "ParamMouthOpenY": 0.60, "ParamMouthForm": -0.35,
+            "ParamCheek": 0.0, "ParamTears": 0.30,
+        },
+    },
+    {
+        "id": "blink",
+        "name": "EyesClosed",
+        "display_name_cn": "闭眼",
+        "mutex_group": "eye_override",
+        "fade_in": 0.12,
+        "fade_out": 0.18,
+        "params": {"ParamEyeLOpen": 0.0, "ParamEyeROpen": 0.0},
+    },
+    {
+        "id": "wink_left",
+        "name": "WinkLeft",
+        "display_name_cn": "左眼眨眼",
+        "mutex_group": "eye_override",
+        "fade_in": 0.15,
+        "fade_out": 0.18,
+        "params": {"ParamEyeLOpen": 0.0, "ParamEyeROpen": 1.0, "ParamMouthForm": 0.55},
+    },
+    {
+        "id": "wink_right",
+        "name": "WinkRight",
+        "display_name_cn": "右眼眨眼",
+        "mutex_group": "eye_override",
+        "fade_in": 0.15,
+        "fade_out": 0.18,
+        "params": {"ParamEyeLOpen": 1.0, "ParamEyeROpen": 0.0, "ParamMouthForm": 0.55},
+    },
+    {
+        "id": "cheek_blush",
+        "name": "BlushToggle",
+        "display_name_cn": "脸红开关",
+        "mutex_group": "effect_cheek",
+        "params": {"ParamCheek": 1.0},
+    },
+    {
+        "id": "tears_on",
+        "name": "TearsToggle",
+        "display_name_cn": "眼泪开关",
+        "mutex_group": "effect_tears",
+        "params": {"ParamTears": 1.0},
+    },
+)

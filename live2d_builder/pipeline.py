@@ -667,6 +667,58 @@ class Live2DBuilder:
             return None
 
         out: Dict[str, Tuple[float, float]] = {}
+
+        # 头部 / 颈部 / 腰部 / 裙腰枢轴：按真实解剖交界（而非质心/裙边底缘）定位。
+        face_box = _first("face", "face_base")
+        neck_box = _first("neck")
+        torso_box = _first("clothes_top", "torso", "body")
+        skirt_box = _first("clothes_bottom", "skirt", "skirt_body", "bottomwear")
+        if neck_box is not None:
+            nx0, ny0, nx1, ny1 = neck_box
+            if face_box is not None:
+                fx0, fy0, fx1, fy1 = face_box
+                ny0 = max(ny0, fy0 + 0.78 * max(1.0, fy1 - fy0))
+                if ny1 <= ny0:
+                    ny1 = ny0 + 0.16 * max(1.0, fy1 - fy0)
+            ncx = (nx0 + nx1) / 2.0
+            out["Neck"] = (ncx, ny0 + 0.72 * max(1.0, ny1 - ny0))
+            out["Head"] = (ncx, ny0 + 0.25 * max(1.0, ny1 - ny0))
+        elif face_box is not None:
+            fx0, fy0, fx1, fy1 = face_box
+            fcx = (fx0 + fx1) / 2.0
+            fh = max(1.0, fy1 - fy0)
+            out["Head"] = (fcx, fy1 + 0.04 * fh)
+            neck_y = (
+                (fy1 + torso_box[1]) / 2.0
+                if torso_box is not None and torso_box[1] > fy1
+                else fy1 + 0.16 * fh
+            )
+            out["Neck"] = (fcx, neck_y)
+
+        if torso_box is not None:
+            tx0, ty0, tx1, ty1 = torso_box
+            out["Chest"] = ((tx0 + tx1) / 2.0, ty0 + 0.42 * max(1.0, ty1 - ty0))
+            out["Waist"] = ((tx0 + tx1) / 2.0, ty1)
+            out["Body"] = ((tx0 + tx1) / 2.0, ty1)
+        if skirt_box is not None:
+            sk0, sy0, sk1, sy1 = skirt_box
+            # 裙摆枢轴钉在腰线（顶边下 8%），绝不落到脚踝/裙边质心
+            out["Skirt"] = ((sk0 + sk1) / 2.0, sy0 + 0.08 * max(1.0, sy1 - sy0))
+            if "Waist" not in out:
+                out["Waist"] = ((sk0 + sk1) / 2.0, sy0)
+                out["Body"] = ((sk0 + sk1) / 2.0, sy0)
+
+        # 五官锚点枢轴：让 face 网格自动围绕双眼、鼻、嘴布设解剖特征环
+        for bone_key, candidates in (
+            ("Eye_L", ("eyewhite_left", "eye_white_L", "eyelid_left", "eyes_left")),
+            ("Eye_R", ("eyewhite_right", "eye_white_R", "eyelid_right", "eyes_right")),
+            ("Mouth", ("mouth", "lip_upper", "lip_lower", "mouth_cavity")),
+            ("Nose", ("nose",)),
+        ):
+            fbox = _first(*candidates)
+            if fbox is not None:
+                out[bone_key] = ((fbox[0] + fbox[2]) / 2.0, (fbox[1] + fbox[3]) / 2.0)
+
         for side in ("L", "R"):
             upper_arm = _first(f"arm_upper_{side}", f"arm_{side}")
             lower_arm = _first(f"arm_lower_{side}", f"forearm_{side}")
@@ -700,10 +752,10 @@ class Live2DBuilder:
             if thigh is not None:
                 tx0, ty0, tx1, ty1 = thigh
                 # Hip socket tucked inside upper thigh/hip extension under the skirt
-                hip_y=ty0 + 0.12 * max(1.0, ty1 - ty0)
+                hip_y = ty0 + 0.12 * max(1.0, ty1 - ty0)
                 if "waist" in layers:
                     # A trouser cut has no long skirt hiding its top edge.
-                    hip_y=ty0 + 0.035 * max(1.,ty1-ty0)
+                    hip_y = ty0 + 0.035 * max(1., ty1 - ty0)
                 out[f"Leg_{side}"] = ((tx0 + tx1) / 2.0, hip_y)
 
             if thigh is not None and calf is not None:
@@ -714,17 +766,29 @@ class Live2DBuilder:
                 kx = _band_center_x((f"calf_{side}", f"leg_lower_{side}"), ky, 8)
                 if kx is None:
                     kx = ((tx0 + tx1) / 2.0 + (cx0 + cx1) / 2.0) / 2.0
+                if f"Leg_{side}" in out and ky < out[f"Leg_{side}"][1] + 4.0:
+                    ky = max(out[f"Leg_{side}"][1] + 4.0, (ty1 + cy0) / 2.0)
                 out[f"Calf_{side}"] = (kx, ky)
             elif calf is not None:
                 cx0, cy0, cx1, cy1 = calf
                 out[f"Calf_{side}"] = ((cx0 + cx1) / 2.0, cy0 + 0.08 * max(1.0, cy1 - cy0))
 
+            ankle_y_floor = max(
+                out[f"Calf_{side}"][1] + 4.0 if f"Calf_{side}" in out else 0.0,
+                out[f"Leg_{side}"][1] + 8.0 if f"Leg_{side}" in out else 0.0,
+            )
             if calf is not None:
                 cx0, _cy0, cx1, cy1 = calf
-                out[f"Foot_{side}"] = ((cx0 + cx1) / 2.0, cy1)
+                out[f"Foot_{side}"] = ((cx0 + cx1) / 2.0, max(cy1, ankle_y_floor))
             elif sock is not None:
                 sx0, sy0, sx1, sy1 = sock
-                out[f"Foot_{side}"] = ((sx0 + sx1) / 2.0, sy0 + 0.10 * max(1.0, sy1 - sy0))
+                fy = sy0 + 0.10 * max(1.0, sy1 - sy0)
+                if fy < ankle_y_floor:
+                    fy = max(sy1 - 0.10 * max(1.0, sy1 - sy0), ankle_y_floor)
+                out[f"Foot_{side}"] = ((sx0 + sx1) / 2.0, fy)
+            elif thigh is not None:
+                tx0, _ty0, tx1, ty1 = thigh
+                out[f"Foot_{side}"] = ((tx0 + tx1) / 2.0, max(ty1, ankle_y_floor))
 
         return out
 
@@ -835,23 +899,27 @@ class Live2DBuilder:
         return self.expressions.build_all()
 
     def _generate_physics(self, layers: Dict[str, Image.Image]) -> Dict[str, Any]:
-        """Build physics3.json configuration for hair, body, breath, etc."""
-        # 全部走 layer_naming 的整词匹配：中文（头发_后）、下划线（hair_back）、
-        # 单词（bottomwear）、序号前缀（000_hair）都能命中；`tail` 也不会因为
-        # `detail` 里含 tail 就误判成尾巴。
+        """Build 60fps tapered physics3.json configuration for hair, body, breath, etc."""
         hair_layers = [n for n in layers if matches_keywords(n, HAIR_KEYWORDS)]
         skirt_layers = [n for n in layers if is_skirt_layer(n)]
         accessory_layers = [n for n in layers if matches_keywords(n, ACCESSORY_KEYWORDS)]
         has_ears = any(matches_keywords(n, ANIMAL_EAR_KEYWORDS) for n in layers)
         has_tail = any(matches_keywords(n, TAIL_KEYWORDS) for n in layers)
 
+        layer_heights: Dict[str, float] = {}
+        for name, img in layers.items():
+            if isinstance(img, Image.Image):
+                box = self._bbox_of(img)
+                if box is not None:
+                    layer_heights[name] = max(1.0, float(box[3] - box[1]))
+
         self.physics.reset()
         if hair_layers:
-            self.physics.build_hair_physics(hair_layers)
+            self.physics.build_hair_physics(hair_layers, layer_heights=layer_heights)
         self.physics.build_body_physics()
         self.physics.build_breathing_physics()
         if skirt_layers:
-            self.physics.build_skirt_physics(skirt_layers)
+            self.physics.build_skirt_physics(skirt_layers, layer_heights=layer_heights)
         if accessory_layers:
             self.physics.build_accessory_physics(accessory_layers)
         self.physics.build_ear_tail_physics(has_ears, has_tail)

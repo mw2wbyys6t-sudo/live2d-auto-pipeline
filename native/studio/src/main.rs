@@ -2,6 +2,8 @@
 
 mod api;
 mod checks;
+mod command_palette;
+mod companion_chat;
 mod compatibility;
 mod compliance;
 mod desktop_probe;
@@ -13,10 +15,13 @@ mod i18n;
 mod inference;
 mod layer_ir;
 mod legacy_projects;
+mod library_hub;
 mod live_preview;
 mod motion;
 mod paint;
+mod param_mixer;
 mod pet_center;
+mod physics_engine;
 mod production;
 mod project;
 mod psd;
@@ -27,11 +32,15 @@ mod rig;
 mod rig_tools;
 mod runtime;
 mod runtime_tools;
+mod settings_center;
+mod splash;
 mod theme;
 #[cfg(windows)]
 mod tray;
 mod ui_home;
 mod ui_workspace;
+mod voice_presets;
+mod window_state;
 mod workspace_store;
 
 use std::{
@@ -97,12 +106,34 @@ fn main() -> ExitCode {
             .map_err(|error| error.to_string());
         return report_path(result);
     }
+    if let [command, manifest, output] = args.as_slice()
+        && command == "--audit-25d"
+    {
+        return report_path(run_audit_25d(Path::new(manifest), Path::new(output)));
+    }
 
-    let opening_psd = match args.as_slice() {
+    let mut preview_splash = false;
+    let mut preview_splash_error = false;
+    let mut no_splash = false;
+    let mut filtered = Vec::new();
+    for a in &args {
+        if a == "--preview-splash" {
+            preview_splash = true;
+        } else if a == "--preview-splash-error" {
+            preview_splash = true;
+            preview_splash_error = true;
+        } else if a == "--no-splash" {
+            no_splash = true;
+        } else {
+            filtered.push(a.clone());
+        }
+    }
+
+    let opening_psd = match filtered.as_slice() {
         [cmd, file] if cmd == "--open-psd" => Some(PathBuf::from(file)),
         _ => None,
     };
-    let (image, manifest, runtime) = match args.as_slice() {
+    let (image, manifest, runtime) = match filtered.as_slice() {
         [] => (None, None, inference::default_runtime()),
         _ if opening_psd.is_some() => (None, None, inference::default_runtime()),
         [command, image, manifest, runtime] if command == "--open" => (
@@ -112,15 +143,22 @@ fn main() -> ExitCode {
         ),
         _ => {
             eprintln!(
-                "Usage: pygmalion-native-studio [--open IMAGE MODEL_JSON ONNX_RUNTIME | --open-psd FILE | --segment IMAGE MODEL_JSON ONNX_RUNTIME OUTPUT_FOLDER | --psd LAYERS_JSON OUTPUT_FOLDER | --import-psd FILE OUTPUT_FOLDER]"
+                "Usage: pygmalion-studio [--preview-splash | --preview-splash-error | --no-splash] [--open IMAGE MODEL_JSON ONNX_RUNTIME | --open-psd FILE | --segment IMAGE MODEL_JSON ONNX_RUNTIME OUTPUT_FOLDER | --psd LAYERS_JSON OUTPUT_FOLDER | --import-psd FILE OUTPUT_FOLDER | --audit-25d LAYERS_JSON OUTPUT_FOLDER]"
             );
             return ExitCode::FAILURE;
         }
     };
 
-    let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1240.0, 800.0])
-        .with_min_inner_size([840.0, 560.0]);
+    let show_splash = preview_splash || (!no_splash && opening_psd.is_none() && image.is_none());
+
+    let saved_win = window_state::load_window_state();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([saved_win.width, saved_win.height])
+        .with_min_inner_size([840.0, 560.0])
+        .with_maximized(saved_win.maximized);
+    if let (Some(x), Some(y)) = (saved_win.x, saved_win.y) {
+        viewport = viewport.with_position([x, y]);
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -132,6 +170,11 @@ fn main() -> ExitCode {
             theme::install_system_font(&cc.egui_ctx);
             theme::install_theme(&cc.egui_ctx);
             let mut studio = Studio::new(&cc.egui_ctx, image, manifest, runtime);
+            studio.splash = splash::SplashScreen::new(
+                show_splash,
+                preview_splash,
+                preview_splash_error,
+            );
             if let Some(path) = opening_psd {
                 studio.home = false;
                 studio.apply_path(&cc.egui_ctx, PathAction::ImportPsd, path);
@@ -166,6 +209,194 @@ fn report_path(result: Result<PathBuf, String>) -> ExitCode {
     }
 }
 
+fn run_audit_25d(manifest: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("create out dir failed: {e}"))?;
+    let doc = Segmentation::reopen(manifest).map_err(|e| format!("reopen layers failed: {e}"))?;
+    let mut lp = live_preview::LivePreview::default();
+    lp.load_segmentation_headless(&doc);
+    lp.auto_showcase = false;
+    lp.auto_breath_blink = false;
+    lp.physics.config.wind_strength = 0.0;
+
+    let bg = [18_u8, 17, 36, 255];
+    let (out_w, out_h) = (512_u32, 512_u32);
+
+    // 1. Neutral rest frame & zero-distortion verification
+    lp.params = param_mixer::RigParams::default();
+    lp.set_expression(param_mixer::ExpressionPreset::Neutral);
+    lp.physics.reset();
+    lp.step_simulation(1.0 / 60.0, true);
+    let (rest_img, rest_stats) = lp.render_software_frame(out_w, out_h, bg);
+    rest_img
+        .save(out_dir.join("rest.png"))
+        .map_err(|e| format!("save rest.png: {e}"))?;
+
+    // 2. 9-direction head turn grid (-30, 0, +30) x (-30, 0, +30) with XPBD inertia response
+    let mut nine_dir_reports = Vec::new();
+    let mut total_inverted_all_poses = rest_stats.inverted_triangles;
+    let mut max_frame_ms = rest_stats.frame_ms;
+
+    for &(iy_lbl, ay) in &[("up", 28.0_f32), ("mid", 0.0_f32), ("dn", -28.0_f32)] {
+        for &(ix_lbl, ax) in &[("l", -28.0_f32), ("c", 0.0_f32), ("r", 28.0_f32)] {
+            lp.params = param_mixer::RigParams::default();
+            lp.physics.reset();
+            lp.step_simulation(1.0 / 60.0, true);
+            for step in 1..=18 {
+                let frac = step as f32 / 18.0;
+                lp.params.angle_x = ax * frac;
+                lp.params.angle_y = ay * frac;
+                lp.params.angle_z = -ax * 0.20 * frac;
+                lp.params.body_angle_x = ax * 0.16 * frac;
+                lp.params.eyeball_x = (ax / 30.0) * 0.45 * frac;
+                lp.params.eyeball_l_x = lp.params.eyeball_x;
+                lp.params.eyeball_r_x = lp.params.eyeball_x;
+                lp.params.eyeball_y = (ay / 30.0) * 0.35 * frac;
+                lp.step_simulation(1.0 / 60.0, true);
+            }
+            let (frame, stats) = lp.render_software_frame(out_w, out_h, bg);
+            let fname = format!("turn_{iy_lbl}_{ix_lbl}.png");
+            frame
+                .save(out_dir.join(&fname))
+                .map_err(|e| format!("save {fname}: {e}"))?;
+            total_inverted_all_poses += stats.inverted_triangles;
+            max_frame_ms = max_frame_ms.max(stats.frame_ms);
+            nine_dir_reports.push(serde_json::json!({
+                "file": fname,
+                "angle_x": ax,
+                "angle_y": ay,
+                "verts": stats.vertex_count,
+                "tris": stats.triangle_count,
+                "inverted_tris": stats.inverted_triangles,
+                "frame_ms": (stats.frame_ms * 100.0).round() / 100.0,
+                "hair_sway": (lp.physics.front_sway_scalar() * 1000.0).round() / 1000.0,
+            }));
+        }
+    }
+
+    // 3. Expression, gaze & eye-clipping poses
+    let special_poses: [(&str, fn(&mut live_preview::LivePreview)); 8] = [
+        ("gaze_left", |lp| {
+            lp.params.eyeball_x = -1.0;
+            lp.params.eyeball_l_x = -1.0;
+            lp.params.eyeball_r_x = -1.0;
+            lp.params.angle_x = -10.0;
+        }),
+        ("gaze_right", |lp| {
+            lp.params.eyeball_x = 1.0;
+            lp.params.eyeball_l_x = 1.0;
+            lp.params.eyeball_r_x = 1.0;
+            lp.params.angle_x = 10.0;
+        }),
+        ("blink_closed", |lp| {
+            lp.params.eye_l_open = 0.0;
+            lp.params.eye_r_open = 0.0;
+        }),
+        ("wink_left", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::WinkLeft);
+        }),
+        ("expr_happy", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::Happy);
+        }),
+        ("expr_surprised", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::Surprised);
+        }),
+        ("expr_angry", |lp| {
+            lp.set_expression(param_mixer::ExpressionPreset::Angry);
+        }),
+        ("mouth_vowel_o", |lp| {
+            lp.set_lip_sync(param_mixer::LipSyncInput {
+                active: true,
+                mouth_open: 0.9,
+                vowel: Some('O'),
+                vowels: None,
+            });
+        }),
+    ];
+    let mut special_reports = Vec::new();
+    for (name, setup) in special_poses {
+        lp.params = param_mixer::RigParams::default();
+        lp.set_expression(param_mixer::ExpressionPreset::Neutral);
+        lp.set_lip_sync(param_mixer::LipSyncInput::default());
+        lp.physics.reset();
+        setup(&mut lp);
+        lp.step_simulation(1.0 / 60.0, true);
+        let (frame, stats) = lp.render_software_frame(out_w, out_h, bg);
+        let fname = format!("{name}.png");
+        frame
+            .save(out_dir.join(&fname))
+            .map_err(|e| format!("save {fname}: {e}"))?;
+        total_inverted_all_poses += stats.inverted_triangles;
+        special_reports.push(serde_json::json!({
+            "file": fname,
+            "inverted_tris": stats.inverted_triangles,
+            "frame_ms": (stats.frame_ms * 100.0).round() / 100.0,
+        }));
+    }
+
+    // 4. 24-frame smooth animated figure-8 turn + blink + speech + XPBD hair/cloth showcase
+    lp.params = param_mixer::RigParams::default();
+    lp.set_expression(param_mixer::ExpressionPreset::Neutral);
+    lp.set_lip_sync(param_mixer::LipSyncInput::default());
+    lp.physics.config.wind_strength = 0.16;
+    lp.physics.reset();
+    lp.auto_showcase = true;
+    lp.auto_breath_blink = true;
+    for f in 0..24 {
+        for _ in 0..4 {
+            lp.step_simulation(1.0 / 60.0, false);
+        }
+        let (frame, stats) = lp.render_software_frame(384, 384, bg);
+        frame
+            .save(out_dir.join(format!("seq_{f:02}.png")))
+            .map_err(|e| format!("save seq_{f:02}.png: {e}"))?;
+        total_inverted_all_poses += stats.inverted_triangles;
+    }
+
+    // 5. 3,600-frame XPBD physics long-run stability + dt-spike stress test
+    lp.physics.reset();
+    let mut nan_nodes = 0_usize;
+    let mut max_sway = 0.0_f32;
+    for frame in 0..3600 {
+        let t = frame as f32 / 60.0;
+        let dt = if frame % 600 == 0 { 5.0 } else { 1.0 / 60.0 };
+        lp.physics.step(
+            dt,
+            (t * 2.0).sin() * 28.0,
+            (t * 1.3).cos() * 20.0,
+            (t * 1.6).sin() * 12.0,
+            (t * 0.8).sin() * 7.0,
+            (t * 0.6).cos() * 4.0,
+        );
+        max_sway = max_sway.max(lp.physics.front_sway_scalar().abs());
+    }
+    for chain in &lp.physics.chains {
+        for node in &chain.nodes {
+            if !node.pos[0].is_finite() || !node.pos[1].is_finite() {
+                nan_nodes += 1;
+            }
+        }
+    }
+
+    let report_path = out_dir.join("audit_25d_report.json");
+    let report = serde_json::json!({
+        "manifest": manifest.display().to_string(),
+        "layer_count": rest_stats.layer_count,
+        "vertex_count": rest_stats.vertex_count,
+        "triangle_count": rest_stats.triangle_count,
+        "rest_inverted_tris": rest_stats.inverted_triangles,
+        "total_inverted_tris_across_all_42_frames": total_inverted_all_poses,
+        "max_frame_ms_sw_512": (max_frame_ms * 100.0).round() / 100.0,
+        "xpbd_chains": lp.physics.chains.len(),
+        "xpbd_3600_nan_nodes": nan_nodes,
+        "xpbd_3600_max_front_sway": (max_sway * 1000.0).round() / 1000.0,
+        "nine_dir": nine_dir_reports,
+        "special": special_reports,
+    });
+    workspace_store::write_json_atomic(&report_path, &report)
+        .map_err(|e| format!("write audit report: {e}"))?;
+    Ok(report_path)
+}
+
 pub(crate) enum JobResult {
     Segmented(Result<Segmentation, String>),
     Reopened(Result<Segmentation, String>, recent::Entry),
@@ -190,7 +421,7 @@ pub(crate) enum JobResult {
     ModelImported(Result<legacy_projects::ImportedModel, String>),
 }
 
-#[derive(Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) enum PathAction {
     Image,
     Manifest,
@@ -205,6 +436,10 @@ pub(crate) enum PathAction {
     Export,
     ExportPsd,
     ExportModelPack,
+    MotionFile,
+    MotionVideo,
+    FaceVideo,
+    BatchAddImage,
 }
 
 impl PathAction {
@@ -223,23 +458,37 @@ impl PathAction {
             Self::Export => "选择 PNG 导出目录",
             Self::ExportPsd => "选择 PSD 导出目录",
             Self::ExportModelPack => "选择模型包交付导出目录",
+            Self::MotionFile => "选择动作文件（.motion3.json）",
+            Self::MotionVideo => "选择动作重定向参考视频（.mp4 / .mov / .webm）",
+            Self::FaceVideo => "选择本地面捕视频文件（.mp4 / .webm / .mov）",
+            Self::BatchAddImage => "添加立绘至批量生产队列（PNG / JPEG / WebP）",
         }
     }
 
     pub(crate) fn short_tag(self) -> &'static str {
         match self {
             Self::OpenProject | Self::SaveProject => "项目",
-            Self::Image => "立绘",
+            Self::Image | Self::BatchAddImage => "立绘",
             Self::ImportPsd | Self::ImportComplexPsd | Self::ExportPsd => "PSD",
             Self::Reopen | Self::ImportPng | Self::Export => "图层",
             Self::ImportModelPack | Self::ExportModelPack => "模型包",
             Self::Manifest => "模型",
             Self::Runtime => "ORT",
+            Self::MotionFile => "动作",
+            Self::MotionVideo | Self::FaceVideo => "视频",
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum LayerFilter {
+    #[default]
+    All,
+    VisibleOnly,
+    HiddenPartsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) enum Stage {
     Create,
     Layers,
@@ -272,8 +521,11 @@ impl Stage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     #[default]
-    Compliance,
+    Engine,
+    Downloads,
     Diagnostics,
+    Compliance,
+    Help,
     Voice,
     LegacyApi,
 }
@@ -282,12 +534,21 @@ pub(crate) struct Studio {
     pub(crate) home: bool,
     pub(crate) paint: Option<paint::Editor>,
     pub(crate) project_library: legacy_projects::Library,
+    pub(crate) library_hub: library_hub::LibraryHub,
+    pub(crate) companion_chat: companion_chat::CompanionChat,
+    pub(crate) settings_center: settings_center::SettingsCenter,
+    pub(crate) splash: splash::SplashScreen,
+    pub(crate) command_palette: command_palette::CommandPalette,
+    last_window_state: Option<window_state::SavedWindowState>,
     pub(crate) generation: generation::Panel,
     painted_source: Option<tempfile::NamedTempFile>,
     pub(crate) stage: Stage,
     pub(crate) zoom: f32,
     pub(crate) checkerboard: bool,
     pub(crate) layer_search: String,
+    pub(crate) layer_filter: LayerFilter,
+    pub(crate) solo_snapshot: Option<(usize, Vec<bool>)>,
+    pub(crate) has_unsaved_edits: bool,
     pub(crate) recent: Vec<recent::Entry>,
     pub(crate) mascot: Option<egui::TextureHandle>,
     startup: Option<mpsc::Receiver<Result<RgbaImage, String>>>,
@@ -347,18 +608,27 @@ impl Studio {
         event_log.push(
             compliance::LogLevel::Info,
             "BOOT",
-            "Pygmalion Studio initialized (local-first; Cubism Core external; zero upload)",
+            "Pygmalion Studio initialized (pure native desktop; zero local web UI; zero upload)",
         );
         let mut studio = Self {
             home: image.is_none(),
             paint: None,
             project_library: legacy_projects::Library::default(),
+            library_hub: library_hub::LibraryHub::default(),
+            companion_chat: companion_chat::CompanionChat::default(),
+            settings_center: settings_center::SettingsCenter::default(),
+            splash: splash::SplashScreen::default(),
+            command_palette: command_palette::CommandPalette::default(),
+            last_window_state: None,
             generation: generation::Panel::default(),
             painted_source: None,
             stage: Stage::Create,
             zoom: 1.0,
             checkerboard: true,
             layer_search: String::new(),
+            layer_filter: LayerFilter::All,
+            solo_snapshot: None,
+            has_unsaved_edits: false,
             recent: recent::load(),
             mascot: None,
             startup: None,
@@ -381,7 +651,7 @@ impl Studio {
             retouch: None,
             settings,
             compliance_open: false,
-            settings_tab: SettingsTab::Compliance,
+            settings_tab: SettingsTab::Engine,
             export_open: false,
             show_timeline_drawer: false,
             link_face_to_pet: true,
@@ -401,7 +671,7 @@ impl Studio {
             redo: Vec::new(),
             job: None,
             path_dialog: None,
-            status: "就绪 · 请选择立绘与分层模型".into(),
+            status: "就绪 · 拖入立绘/PSD 或按 Ctrl+K 呼出快捷命令面板".into(),
             error: None,
         };
         if let Some(path) = image {
@@ -431,12 +701,16 @@ impl Studio {
         self.production_work = None;
         self.production_source = None;
         self.layer_search.clear();
+        self.layer_filter = LayerFilter::All;
+        self.solo_snapshot = None;
+        self.has_unsaved_edits = false;
         self.layer_preview = None;
         self.selected_layer = None;
         self.composite_preview = None;
         self.show_source = true;
         self.undo.clear();
         self.redo.clear();
+        self.live_preview.invalidate();
         self.error = None;
         self.status = "等待分层".into();
     }
@@ -581,7 +855,7 @@ impl Studio {
         {
             let picker = rfd::FileDialog::new().set_title(action.title());
             let path = match action {
-                PathAction::Image => picker
+                PathAction::Image | PathAction::BatchAddImage => picker
                     .add_filter("PNG / JPEG / WebP", &["png", "jpg", "jpeg", "webp"])
                     .pick_file(),
                 PathAction::Manifest => picker.add_filter("model.json", &["json"]).pick_file(),
@@ -594,6 +868,12 @@ impl Studio {
                     .add_filter("Live2D / Iki Model Pack", &["json", "iki", "zip", "moc3"])
                     .pick_file(),
                 PathAction::Reopen => picker.add_filter("layers.json", &["json"]).pick_file(),
+                PathAction::MotionFile => picker
+                    .add_filter("Live2D Motion (.motion3.json)", &["json"])
+                    .pick_file(),
+                PathAction::MotionVideo | PathAction::FaceVideo => picker
+                    .add_filter("Video (.mp4 / .mov / .webm)", &["mp4", "mov", "webm", "mkv"])
+                    .pick_file(),
                 PathAction::Export
                 | PathAction::ExportPsd
                 | PathAction::ExportModelPack
@@ -608,7 +888,7 @@ impl Studio {
         {
             let _ = ctx;
             let initial = match action {
-                PathAction::Image => self.image.as_deref(),
+                PathAction::Image | PathAction::BatchAddImage => self.image.as_deref(),
                 PathAction::Manifest => self.manifest.as_deref(),
                 PathAction::Runtime => Some(self.runtime.as_path()),
                 PathAction::Reopen
@@ -616,7 +896,10 @@ impl Studio {
                 | PathAction::ImportPsd
                 | PathAction::ImportComplexPsd
                 | PathAction::ImportModelPack
-                | PathAction::OpenProject => None,
+                | PathAction::OpenProject
+                | PathAction::MotionFile
+                | PathAction::MotionVideo
+                | PathAction::FaceVideo => None,
                 PathAction::Export
                 | PathAction::ExportPsd
                 | PathAction::ExportModelPack
@@ -744,6 +1027,30 @@ impl Studio {
             PathAction::Export => self.start_export(ctx, path, false),
             PathAction::ExportPsd => self.start_export(ctx, path, true),
             PathAction::ExportModelPack => self.export_model_pack_to_dir(path),
+            PathAction::MotionFile => {
+                self.home = false;
+                self.stage = Stage::Motion;
+                self.motion.load_from_path(&path);
+                self.status = format!("已载入动作文件：{}", path.display());
+            }
+            PathAction::MotionVideo => {
+                self.home = false;
+                self.stage = Stage::Motion;
+                self.motion.set_video_path(&path);
+                self.status = format!("已设置动作重定向参考视频：{}", path.display());
+            }
+            PathAction::FaceVideo => {
+                self.home = false;
+                self.stage = Stage::FaceCapture;
+                self.face_capture.set_video_path(&path);
+                self.status = format!("已设置面捕本地视频源：{}", path.display());
+            }
+            PathAction::BatchAddImage => {
+                self.home = false;
+                self.stage = Stage::Production;
+                self.production.append_source_path(&path);
+                self.status = format!("已添加立绘到批量队列：{}", path.display());
+            }
         }
     }
 
@@ -809,8 +1116,9 @@ impl Studio {
             }
             let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
+                let can_accept = !path.trim().is_empty();
                 let accept = ui
-                    .add_enabled(!path.trim().is_empty(), theme::primary_button("确定"))
+                    .add_enabled(can_accept, theme::primary_btn("确定", can_accept))
                     .clicked();
                 let cancel = ui.button("取消").clicked();
                 ((accept || enter) && !path.trim().is_empty(), cancel)
@@ -912,6 +1220,7 @@ impl Studio {
                 self.remember(entry);
             }
             JobResult::ProjectSaved(Ok(path)) => {
+                self.has_unsaved_edits = false;
                 self.status = format!("已保存项目快照 {}", path.display());
                 self.remember(recent::Entry {
                     path,
@@ -1017,7 +1326,12 @@ impl Studio {
 
     pub(crate) fn run_image_check(&mut self) {
         let image = if let Some(seg) = &self.segmentation {
-            Some(seg.image.clone())
+            let has_base_pixels = seg.image.pixels().any(|p| p.0[3] > 0);
+            Some(if has_base_pixels {
+                seg.image.clone()
+            } else {
+                seg.composite()
+            })
         } else {
             self.image
                 .as_deref()
@@ -1108,6 +1422,7 @@ impl Studio {
             }
             self.layer_preview = None;
             self.composite_preview = None;
+            self.live_preview.invalidate();
             self.select_layer(ctx, Some(selected));
             self.status = format!("已应用：{note}（可撤销）");
         } else {
@@ -1203,11 +1518,367 @@ impl Studio {
         });
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context, busy: bool) {
-        if self.home || self.path_dialog.is_some() || ctx.wants_keyboard_input() {
+    pub(crate) fn can_undo_active(&self) -> (bool, usize) {
+        match self.stage.normalized() {
+            Stage::Create => (!self.undo.is_empty(), self.undo.len()),
+            Stage::Rig => {
+                let n = self.rig.undo_count();
+                (n > 0, n)
+            }
+            _ => (false, 0),
+        }
+    }
+
+    pub(crate) fn can_redo_active(&self) -> (bool, usize) {
+        match self.stage.normalized() {
+            Stage::Create => (!self.redo.is_empty(), self.redo.len()),
+            Stage::Rig => {
+                let n = self.rig.redo_count();
+                (n > 0, n)
+            }
+            _ => (false, 0),
+        }
+    }
+
+    pub(crate) fn perform_undo(&mut self) {
+        match self.stage.normalized() {
+            Stage::Create => {
+                if !self.undo.is_empty() {
+                    self.restore_stack(true);
+                    self.status = format!("已撤销图层操作（剩余可撤 {} 步）", self.undo.len());
+                }
+            }
+            Stage::Rig => {
+                if self.rig.undo_count() > 0 {
+                    self.rig.undo();
+                    self.status = format!("已撤销绑定编辑（剩余可撤 {} 步）", self.rig.undo_count());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn perform_redo(&mut self) {
+        match self.stage.normalized() {
+            Stage::Create => {
+                if !self.redo.is_empty() {
+                    self.restore_stack(false);
+                    self.status = format!("已重做图层操作（剩余可重做 {} 步）", self.redo.len());
+                }
+            }
+            Stage::Rig => {
+                if self.rig.redo_count() > 0 {
+                    self.rig.redo();
+                    self.status = format!("已重做绑定编辑（剩余可重做 {} 步）", self.rig.redo_count());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn toggle_focus_mode(&mut self) {
+        if self.settings.show_left_panel || self.settings.show_right_panel {
+            self.settings.show_left_panel = false;
+            self.settings.show_right_panel = false;
+            self.status = "已进入画布专注模式（按 Ctrl+\\ 或点击底部「专注」恢复左右栏）".into();
+        } else {
+            self.settings.show_left_panel = true;
+            self.settings.show_right_panel = true;
+            self.status = "已恢复左右工具面板".into();
+        }
+        self.persist_settings();
+    }
+
+    pub(crate) fn toggle_solo_layer(&mut self, index: usize) {
+        if let Some((solo_idx, saved_vis)) = self.solo_snapshot.take() {
+            if solo_idx == index {
+                self.edit_stack(|layers| {
+                    for (layer, vis) in layers.iter_mut().zip(saved_vis.into_iter()) {
+                        layer.visible = vis;
+                    }
+                });
+                self.status = "已退出图层独显模式，恢复原始显隐状态".into();
+                return;
+            }
+            // Switch solo directly to another layer while keeping original saved_vis
+            let name = self
+                .segmentation
+                .as_ref()
+                .and_then(|doc| doc.layers.get(index))
+                .map(|l| l.name.clone())
+                .unwrap_or_default();
+            self.solo_snapshot = Some((index, saved_vis));
+            self.edit_stack(|layers| {
+                for (i, l) in layers.iter_mut().enumerate() {
+                    l.visible = i == index;
+                }
+            });
+            self.status = format!("正在独显图层「{name}」（再次右键或点击顶部横幅恢复）");
             return;
         }
-        let (stage_key, undo, redo, save, fit) = ctx.input(|input| {
+        let Some(doc) = &self.segmentation else {
+            return;
+        };
+        if index >= doc.layers.len() {
+            return;
+        }
+        let saved_vis: Vec<bool> = doc.layers.iter().map(|l| l.visible).collect();
+        let name = doc.layers[index].name.clone();
+        self.solo_snapshot = Some((index, saved_vis));
+        self.edit_stack(|layers| {
+            for (i, l) in layers.iter_mut().enumerate() {
+                l.visible = i == index;
+            }
+        });
+        self.status = format!("正在独显图层「{name}」（右键或点击顶部横幅恢复全显）");
+    }
+
+    pub(crate) fn execute_palette_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: command_palette::PaletteAction,
+        busy: bool,
+    ) {
+        use command_palette::PaletteAction;
+        match action {
+            PaletteAction::GoHome => self.home = true,
+            PaletteAction::SwitchStage(stage) => {
+                self.home = false;
+                self.stage = stage;
+            }
+            PaletteAction::OpenLibraryHub => {
+                let port = self.compatibility.port();
+                self.library_hub
+                    .open_tab(library_hub::LibraryTab::Works, ctx, port);
+            }
+            PaletteAction::OpenExportModal => {
+                self.export_open = true;
+            }
+            PaletteAction::OpenSettings(tab) => {
+                self.compliance_open = true;
+                self.settings_tab = tab;
+            }
+            PaletteAction::ChoosePath(path_act) => {
+                if !busy {
+                    self.home = false;
+                    self.choose_path(ctx, path_act);
+                }
+            }
+            PaletteAction::StartAutoSegment => {
+                if !busy && self.image.is_some() {
+                    self.home = false;
+                    self.stage = Stage::Create;
+                    self.start_segmentation(ctx);
+                } else {
+                    self.status = "请先打开一张立绘图片后再运行自动分层".into();
+                }
+            }
+            PaletteAction::Undo => {
+                if !busy {
+                    self.perform_undo();
+                }
+            }
+            PaletteAction::Redo => {
+                if !busy {
+                    self.perform_redo();
+                }
+            }
+            PaletteAction::FitZoom => {
+                self.zoom = 1.0;
+                self.rig.reset_zoom();
+                self.status = "视口缩放已重置为 100%".into();
+            }
+            PaletteAction::ToggleLeftPanel => {
+                self.settings.show_left_panel = !self.settings.show_left_panel;
+                self.persist_settings();
+            }
+            PaletteAction::ToggleRightPanel => {
+                self.settings.show_right_panel = !self.settings.show_right_panel;
+                self.persist_settings();
+            }
+            PaletteAction::ToggleFocusMode => {
+                self.toggle_focus_mode();
+            }
+            PaletteAction::ToggleTimelineDrawer => {
+                self.show_timeline_drawer = !self.show_timeline_drawer;
+            }
+            PaletteAction::ToggleLogDrawer => {
+                self.settings.show_log_drawer = !self.settings.show_log_drawer;
+                self.persist_settings();
+            }
+            PaletteAction::ToggleExpertMode => {
+                self.settings.expert_mode = !self.settings.expert_mode;
+                self.status = if self.settings.expert_mode {
+                    "已切换为「专家模式」：高级滤波、AI 引擎与预算参数默认展开".into()
+                } else {
+                    "已切换为「基础模式」：高级参数默认折叠以保持界面清爽".into()
+                };
+                self.persist_settings();
+            }
+            PaletteAction::ToggleTheme => {
+                self.settings.theme.toggle();
+                theme::install_theme_mode(ctx, self.settings.theme);
+                self.persist_settings();
+            }
+            PaletteAction::ToggleLanguage => {
+                self.settings.lang.toggle();
+                self.persist_settings();
+            }
+            PaletteAction::MotionLoadDemo => {
+                self.home = false;
+                self.stage = Stage::Motion;
+                self.motion.load_demo_motion();
+                self.motion.toggle_play();
+            }
+            PaletteAction::MotionTogglePlay => {
+                self.home = false;
+                self.stage = Stage::Motion;
+                self.motion.toggle_play();
+            }
+            PaletteAction::RigResetPose => {
+                self.rig.reset_live_pose(&mut self.live_preview);
+                self.status = "2.5D 角色姿态与物理链已回正".into();
+            }
+            PaletteAction::RigToggleAutoShowcase => {
+                self.home = false;
+                self.stage = Stage::Rig;
+                self.live_preview.auto_showcase = !self.live_preview.auto_showcase;
+                self.status = if self.live_preview.auto_showcase {
+                    "已开启 9 方向自动巡演".into()
+                } else {
+                    "已暂停 9 方向自动巡演".into()
+                };
+            }
+        }
+    }
+
+    fn handle_file_drops(&mut self, ctx: &egui::Context, busy: bool) {
+        let (hovered_count, dropped_paths): (usize, Vec<PathBuf>) = ctx.input(|i| {
+            let hovered = i.raw.hovered_files.len();
+            let dropped = i
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect();
+            (hovered, dropped)
+        });
+
+        if hovered_count > 0 {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop-overlay"),
+            ));
+            painter.rect_filled(screen, 0.0, egui::Color32::from_rgba_unmultiplied(15, 14, 34, 180));
+            let box_rect = egui::Rect::from_center_size(screen.center(), egui::vec2(440.0, 140.0));
+            painter.rect(
+                box_rect,
+                egui::CornerRadius::same(16),
+                theme::bg_elevated(),
+                egui::Stroke::new(2.0_f32, theme::accent_coral()),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                box_rect.center() - egui::vec2(0.0, 14.0),
+                egui::Align2::CENTER_CENTER,
+                format!("松开即可导入 {hovered_count} 个本地文件"),
+                egui::FontId::proportional(18.0),
+                theme::text_primary(),
+            );
+            painter.text(
+                box_rect.center() + egui::vec2(0.0, 18.0),
+                egui::Align2::CENTER_CENTER,
+                "支持立绘 PNG/JPG/WebP · 分层 PSD · 动作 .motion3.json · 项目快照 · 模型包 ZIP",
+                egui::FontId::proportional(11.5),
+                theme::text_secondary(),
+            );
+        }
+
+        if busy || dropped_paths.is_empty() {
+            return;
+        }
+        for path in dropped_paths {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "psd" {
+                self.home = false;
+                self.apply_path(ctx, PathAction::ImportPsd, path);
+            } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                if !self.home && self.stage.normalized() == Stage::Production {
+                    self.apply_path(ctx, PathAction::BatchAddImage, path);
+                } else {
+                    self.home = false;
+                    self.apply_path(ctx, PathAction::Image, path);
+                }
+            } else if lower.ends_with(".motion3.json") {
+                self.apply_path(ctx, PathAction::MotionFile, path);
+            } else if lower.ends_with(".model3.json") || ext == "zip" || ext == "iki" {
+                self.apply_path(ctx, PathAction::ImportModelPack, path);
+            } else if lower.ends_with("project.json") {
+                self.home = false;
+                self.apply_path(ctx, PathAction::OpenProject, path);
+            } else if lower.ends_with("layers.json") {
+                self.home = false;
+                self.apply_path(ctx, PathAction::Reopen, path);
+            } else if matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv") {
+                if !self.home && self.stage.normalized() == Stage::FaceCapture {
+                    self.apply_path(ctx, PathAction::FaceVideo, path);
+                } else {
+                    self.apply_path(ctx, PathAction::MotionVideo, path);
+                }
+            } else {
+                self.error = Some(format!(
+                    "不支持拖放导入此文件格式：{}（支持 PNG/JPG/WebP/PSD/.motion3.json/.model3.json/ZIP/MP4）",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, busy: bool) {
+        if self.path_dialog.is_some() {
+            return;
+        }
+        // Ctrl+K works everywhere (even when editing text or on Home)
+        let toggle_palette = ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            cmd && i.key_pressed(egui::Key::K)
+        });
+        if toggle_palette {
+            self.command_palette.toggle();
+            return;
+        }
+        if self.command_palette.open {
+            return;
+        }
+
+        // Only yield bare keys (Space / I) and text-local Undo/Redo when a TextEdit actually has focus.
+        // Clicking buttons, checkboxes, sliders, or menus sets egui wants_keyboard_input()=true
+        // even though no text input is active, which previously swallowed global shortcuts!
+        let editing_text = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some());
+
+        let (
+            stage_key,
+            open_img,
+            open_export,
+            open_settings,
+            undo,
+            redo,
+            save,
+            fit,
+            toggle_left,
+            toggle_right,
+            toggle_focus,
+            space,
+            insert_kf,
+        ) = ctx.input(|input| {
             let cmd = input.modifiers.command || input.modifiers.ctrl;
             let shift = input.modifiers.shift;
             let stage_key = if cmd {
@@ -1226,32 +1897,56 @@ impl Studio {
             };
             (
                 stage_key,
-                cmd && !shift && input.key_pressed(egui::Key::Z),
-                cmd && ((shift && input.key_pressed(egui::Key::Z)) || input.key_pressed(egui::Key::Y)),
+                cmd && input.key_pressed(egui::Key::O),
+                cmd && input.key_pressed(egui::Key::E),
+                cmd && input.key_pressed(egui::Key::Comma),
+                !editing_text && cmd && !shift && input.key_pressed(egui::Key::Z),
+                !editing_text
+                    && cmd
+                    && ((shift && input.key_pressed(egui::Key::Z)) || input.key_pressed(egui::Key::Y)),
                 cmd && input.key_pressed(egui::Key::S),
                 cmd && input.key_pressed(egui::Key::Num0),
+                cmd && input.key_pressed(egui::Key::OpenBracket),
+                cmd && input.key_pressed(egui::Key::CloseBracket),
+                cmd && input.key_pressed(egui::Key::Backslash),
+                !editing_text && !cmd && input.key_pressed(egui::Key::Space),
+                !editing_text && !cmd && input.key_pressed(egui::Key::I),
             )
         });
+
         if let Some(stage) = stage_key {
+            self.home = false;
             self.stage = stage;
         }
+        if open_img && !busy {
+            self.home = false;
+            self.choose_path(ctx, PathAction::Image);
+        }
+        if open_settings {
+            self.compliance_open = !self.compliance_open;
+        }
+        if self.home {
+            return;
+        }
+        if open_export && !busy {
+            self.export_open = !self.export_open;
+        }
+        if toggle_left {
+            self.settings.show_left_panel = !self.settings.show_left_panel;
+            self.persist_settings();
+        }
+        if toggle_right {
+            self.settings.show_right_panel = !self.settings.show_right_panel;
+            self.persist_settings();
+        }
+        if toggle_focus {
+            self.toggle_focus_mode();
+        }
         if !busy {
-            match self.stage.normalized() {
-                Stage::Create => {
-                    if undo {
-                        self.restore_stack(true);
-                    } else if redo {
-                        self.restore_stack(false);
-                    }
-                }
-                Stage::Rig => {
-                    if undo {
-                        self.rig.undo();
-                    } else if redo {
-                        self.rig.redo();
-                    }
-                }
-                _ => {}
+            if undo {
+                self.perform_undo();
+            } else if redo {
+                self.perform_redo();
             }
         }
         if !busy && save && (self.image.is_some() || self.segmentation.is_some()) {
@@ -1259,6 +1954,14 @@ impl Studio {
         }
         if fit {
             self.zoom = 1.0;
+            self.rig.reset_zoom();
+        }
+        if self.stage.normalized() == Stage::Motion {
+            if space {
+                self.motion.toggle_play();
+            } else if insert_kf {
+                self.motion.insert_keyframe_at_playhead();
+            }
         }
     }
 
@@ -1276,6 +1979,7 @@ impl Studio {
         self.undo.push(document.layers.clone());
         self.redo.clear();
         edit(&mut document.layers);
+        self.has_unsaved_edits = true;
         self.invalidate_preview();
     }
 
@@ -1304,6 +2008,7 @@ impl Studio {
     fn invalidate_preview(&mut self) {
         self.composite_preview = None;
         self.layer_preview = None;
+        self.live_preview.invalidate();
         self.show_source = false;
     }
 
@@ -1420,36 +2125,16 @@ impl eframe::App for Studio {
                     self.startup = None;
                     self.error = Some("启动素材加载提前结束".into());
                 }
-                Err(mpsc::TryRecvError::Empty) if self.home => {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::new().fill(theme::BG_CANVAS))
-                        .show(ctx, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space((ui.available_height() * 0.38).max(16.0));
-                                ui.label(
-                                    egui::RichText::new("Pygmalion Studio")
-                                        .size(34.0)
-                                        .strong()
-                                        .color(theme::TEXT_PRIMARY),
-                                );
-                                ui.add_space(10.0);
-                                ui.spinner();
-                                ui.label(
-                                    egui::RichText::new("正在加载工作台素材…")
-                                        .color(theme::TEXT_MUTED),
-                                );
-                            });
-                        });
-                    return;
-                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
-        self.receive_result(ctx);
         if let Some(error) = self.backend.poll() {
-            self.error = Some(error);
             self.compatibility.set_port(8080);
+            if self.splash.is_blocking() {
+                self.splash.set_error(error.clone());
+            }
+            self.error = Some(error);
         }
         if self.backend.managed() {
             let managed_port = self.backend.port();
@@ -1457,6 +2142,30 @@ impl eframe::App for Studio {
                 self.compatibility.set_port(managed_port);
             }
         }
+
+        if self.splash.is_blocking() {
+            let action = self.splash.show(
+                ctx,
+                self.settings.lang,
+                self.mascot.is_some() || self.startup.is_none(),
+                self.backend.is_pending(),
+                self.backend.managed(),
+            );
+            match action {
+                splash::SplashAction::RetryCore => {
+                    self.error = None;
+                    self.backend = runtime::Runtime::start();
+                    self.splash.clear_error_and_retry();
+                }
+                splash::SplashAction::Dismiss => {
+                    self.splash.dismiss();
+                }
+                splash::SplashAction::None => {}
+            }
+            return;
+        }
+
+        self.receive_result(ctx);
         let port = self.compatibility.port();
         self.env_probe.poll(ctx, port);
         if self.job.is_none()
@@ -1464,15 +2173,54 @@ impl eframe::App for Studio {
         {
             self.open_legacy_project(ctx, project);
         }
-        self.compatibility.update(ctx);
+        self.compatibility.update(ctx, &self.settings.consent);
+        self.library_hub.poll(ctx, port);
+        self.settings_center.poll(ctx, port);
+        if let Some(chat_emotion) = self.companion_chat.poll(ctx, port) {
+            self.live_preview.set_expression(chat_emotion);
+        }
         self.rig.poll(ctx);
         self.diagnostics.poll();
-        self.tools.publish_motion(self.motion.parameter_frame());
+        let motion_active = self.motion.is_playing()
+            || self.stage.normalized() == Stage::Motion
+            || (self.show_timeline_drawer && self.motion.has_document());
+        let motion_frame = self.motion.parameter_frame();
+        if motion_active {
+            self.live_preview.set_timeline_frame(motion_frame.clone());
+        } else {
+            self.live_preview.set_timeline_frame(Vec::new());
+        }
+        self.tools.publish_motion(motion_frame);
+        if !self.face_capture.tracking_active
+            || (self.stage.normalized() != Stage::FaceCapture
+                && !(self.stage.normalized() == Stage::Pet && self.link_face_to_pet))
+        {
+            self.live_preview.set_face_capture_frame(None);
+        }
         self.generation.task_center(ctx, port);
         self.tools.poll(ctx);
         #[cfg(windows)]
         if let Some(tray) = &mut self.tray {
             tray.update(ctx, &mut self.tools);
+        }
+
+        // Persist main window geometry cleanly when resized/moved
+        let vp = ctx.input(|i| i.viewport().clone());
+        if let Some(inner) = vp.inner_rect
+            && !vp.minimized.unwrap_or(false)
+            && !vp.fullscreen.unwrap_or(false)
+        {
+            let cur = window_state::SavedWindowState {
+                width: inner.width().round(),
+                height: inner.height().round(),
+                x: vp.outer_rect.map(|r| r.min.x.round()),
+                y: vp.outer_rect.map(|r| r.min.y.round()),
+                maximized: vp.maximized.unwrap_or(false),
+            };
+            if cur.is_valid() && self.last_window_state.as_ref() != Some(&cur) {
+                window_state::save_window_state(&cur);
+                self.last_window_state = Some(cur);
+            }
         }
 
         let busy = self.job.is_some();
@@ -1514,25 +2262,48 @@ impl eframe::App for Studio {
                     &mut self.tools,
                     self.settings.consent.allow_experimental_moc3,
                     &mut self.show_timeline_drawer,
-                    self.segmentation.as_ref(),
-                    &mut self.live_preview,
-                ),
-                Stage::Motion => self.motion.draw_embedded(ctx, &mut self.tools),
-                Stage::FaceCapture => self.face_capture.draw_embedded(
-                    ctx,
-                    port,
-                    self.settings.lang,
-                    &mut self.settings.consent,
-                    &mut settings_dirty,
-                    &mut self.event_log,
                     self.settings.show_left_panel,
                     self.settings.show_right_panel,
-                    &mut self.link_face_to_pet,
-                    &self.tools.model,
+                    self.settings.expert_mode,
                     &mut jump_stage,
                     self.segmentation.as_ref(),
                     &mut self.live_preview,
                 ),
+                Stage::Motion => self.motion.draw_embedded(
+                    ctx,
+                    &mut self.tools,
+                    self.settings.show_left_panel,
+                    self.settings.show_right_panel,
+                    self.settings.expert_mode,
+                    &mut trigger_action,
+                    self.segmentation.as_ref(),
+                    &mut self.live_preview,
+                ),
+                Stage::FaceCapture => {
+                    if let Some(baked) = self.face_capture.draw_embedded(
+                        ctx,
+                        port,
+                        self.settings.lang,
+                        &mut self.settings.consent,
+                        &mut settings_dirty,
+                        &mut self.event_log,
+                        self.settings.show_left_panel,
+                        self.settings.show_right_panel,
+                        self.settings.expert_mode,
+                        &mut self.link_face_to_pet,
+                        &self.tools.model,
+                        &mut jump_stage,
+                        &mut trigger_action,
+                        self.segmentation.as_ref(),
+                        &mut self.live_preview,
+                    ) {
+                        self.motion.load_document(
+                            baked,
+                            "已从面捕录制烘焙 .motion3.json 曲线（可直接播放、微调与另存）",
+                        );
+                        jump_stage = Some(Stage::Motion);
+                    }
+                }
                 Stage::Pet => {
                     let lang = self.settings.lang;
                     let show_left = self.settings.show_left_panel;
@@ -1540,6 +2311,7 @@ impl eframe::App for Studio {
                     let mut consent_copy = self.settings.consent.clone();
                     self.pet_center.draw_embedded(
                         ctx,
+                        port,
                         lang,
                         &mut self.settings,
                         &mut settings_dirty,
@@ -1551,11 +2323,22 @@ impl eframe::App for Studio {
                         self.link_face_to_pet,
                         &mut jump_stage,
                         &mut trigger_action,
+                        self.segmentation.as_ref(),
+                        &mut self.live_preview,
+                        &mut self.companion_chat,
                     );
                     self.settings.consent = consent_copy;
                 }
                 Stage::Production => {
-                    if let Some(request) = self.production.draw_embedded(ctx, port, busy) {
+                    if let Some(request) = self.production.draw_embedded(
+                        ctx,
+                        port,
+                        busy,
+                        self.settings.show_left_panel,
+                        self.settings.expert_mode,
+                        self.image.as_deref(),
+                        &mut trigger_action,
+                    ) {
                         match request {
                             production::Request::OpenWorkbench { job_id, work } => {
                                 self.start_production_open(ctx, port, job_id, work);
@@ -1583,6 +2366,29 @@ impl eframe::App for Studio {
             }
         }
 
+        if let Some(lib_action) = self.library_hub.draw_modal(ctx, port, self.settings.lang) {
+            match lib_action {
+                library_hub::LibraryAction::OpenModelInRig(model_url) => {
+                    self.home = false;
+                    self.stage = Stage::Rig;
+                    self.tools.model = model_url;
+                    self.library_hub.open = false;
+                }
+                library_hub::LibraryAction::SelectCharacterForGen { id, name } => {
+                    self.companion_chat.character_id = id;
+                    self.companion_chat.character_name = name.clone();
+                    self.status = format!("已关联当前角色：{name}");
+                    self.library_hub.open = false;
+                }
+                library_hub::LibraryAction::OpenImagePath(path_str) => {
+                    self.home = false;
+                    self.stage = Stage::Create;
+                    self.apply_path(ctx, PathAction::Image, PathBuf::from(path_str));
+                    self.library_hub.open = false;
+                }
+            }
+        }
+
         if let Some(next) = jump_stage {
             self.stage = next;
         }
@@ -1592,10 +2398,24 @@ impl eframe::App for Studio {
 
         ui_workspace::draw_settings_modal(self, ctx, port, &mut settings_dirty);
         ui_workspace::draw_export_modal(self, ctx, busy);
+        if let Some(pal_act) = self.command_palette.show(ctx, self.settings.lang) {
+            self.execute_palette_action(ctx, pal_act, busy);
+        }
         if settings_dirty {
             self.persist_settings();
         }
 
         self.show_path_dialog(ctx);
+        self.handle_file_drops(ctx, busy);
+
+        if self.splash.is_leaving() {
+            let _ = self.splash.show(
+                ctx,
+                self.settings.lang,
+                self.mascot.is_some() || self.startup.is_none(),
+                self.backend.is_pending(),
+                self.backend.managed(),
+            );
+        }
     }
 }

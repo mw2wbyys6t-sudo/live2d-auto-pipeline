@@ -47,11 +47,20 @@ ROOT_FILES = {
     "live2d-api.exe", "face_tracker.exe", "onnxruntime.dll",
 }
 APP_DIRS = {"core", "drivers", "live2d_builder", "llm_bridge", "prompts", "templates"}
-APP_FILES = {"local_image_generator.py", "LICENSE", "requirements.desktop.txt"}
+APP_FILES = {
+    "local_image_generator.py",
+    "LICENSE",
+    "requirements.desktop.txt",
+    "scripts/studio_voice.py",
+    "scripts/studio_segment_52.py",
+    "scripts/studio_video_retarget.py",
+    "scripts/download_models.py",
+    "scripts/windows/hashes.json",
+}
 FORBIDDEN_DIRS = {
     ".git", ".cache", ".pytest_cache", "__pycache__", "training", "datasets",
     "checkpoints", "experiments", "annotations", "logs", "output", "outputs",
-    "node_modules", "tests",
+    "node_modules", "tests", "web", "webui", "_next", "tauri",
 }
 APP_RESOURCES = {
     "core/segment_engine/sd15_manifest.json",
@@ -59,8 +68,11 @@ APP_RESOURCES = {
     "prompts/qa.md", "prompts/rigging.md", "prompts/split.md",
     "templates/cubism_params.md", "templates/export_rules.md", "templates/psd_structure.md",
 }
-OWN_TEXT = {".md",".py", ".json", ".yaml", ".yml", ".toml", ".txt"}
-ABSOLUTE_DEVELOPER_PATH = re.compile(r"(?i)(?:[c-z]:[\\/](?:users|codex1)[\\/]|/Users/|/home/)")
+FORBIDDEN_WEB_SUFFIXES = {".html", ".htm"}
+OWN_TEXT = {".md", ".py", ".json", ".yaml", ".yml", ".toml", ".txt"}
+ABSOLUTE_DEVELOPER_PATH = re.compile(
+    r"(?i)(?:[c-z]:[\\/](?:users|codex1|documents|desktop|projects|work|workspace|杂物|前沿虚拟偶像)[\\/]|/Users/|/home/)"
+)
 SECRET = re.compile(r"(?:sk-[A-Za-z0-9_-]{24,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
 
 
@@ -96,6 +108,12 @@ def audit_release(root: Path, *, model_hashes: dict[str, str] | None = None,
         if path.is_dir():
             continue
         parts = rel.parts
+        if parts[0] not in {"python", "models"} and (
+            path.suffix.lower() in FORBIDDEN_WEB_SUFFIXES
+            or any(p.lower() in {"web", "webui", "_next", "tauri"} for p in parts)
+            or path.name.lower() == "tauri.conf.json"
+        ):
+            errors.append(f"forbidden local web/tauri resource: {name}")
         if parts[0] == "models":
             asset = PurePosixPath(*parts[1:]).as_posix()
             approved = expected.get(asset) or OPTIONAL_MODEL_HASHES.get(asset)
@@ -106,7 +124,8 @@ def audit_release(root: Path, *, model_hashes: dict[str, str] | None = None,
             seen_models.add(asset)
         elif parts[0] == "app":
             app = parts[1:]
-            if not app or (app[0] not in APP_DIRS and not (len(app) == 1 and app[0] in APP_FILES)):
+            app_rel = PurePosixPath(*app).as_posix() if app else ""
+            if not app or (app[0] not in APP_DIRS and app_rel not in APP_FILES):
                 errors.append(f"unapproved application resource: {name}")
             elif any(p.lower() in FORBIDDEN_DIRS for p in app) or path.name.startswith("test_"):
                 errors.append(f"development resource: {name}")

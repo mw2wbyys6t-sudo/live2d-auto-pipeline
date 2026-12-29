@@ -22,6 +22,7 @@ var capabilityPlans = map[string][]string{
 	"mediapipe": {"mediapipe"},
 	"asr":       {"faster-whisper"},
 	"tts":       {"edge-tts"},
+	"tts_local": {"sherpa-onnx>=2.0.0"},
 	"diffusion": {"torch==2.14.1", "torchvision==0.29.1", "diffusers==0.43.0", "transformers==5.19.0", "accelerate==1.16.0", "safetensors==0.8.0"},
 }
 

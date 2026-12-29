@@ -38,11 +38,23 @@ pub fn refine(mesh: &Value, vertex: usize) -> Result<Value, String> {
     if indices.is_empty() || indices.len() % 3 != 0 {
         return Err("网格面数组为空或长度无效".into());
     }
-    if !indices
-        .chunks_exact(3)
-        .any(|tri| tri.iter().any(|value| value.as_u64() == Some(vertex as u64)))
-    {
+    let mut adjacent_tris: Vec<[usize; 3]> = Vec::new();
+    for tri in indices.chunks_exact(3) {
+        let Some([a, b, c]) = parse_triangle(tri) else {
+            return Err("网格面顶点索引无效".into());
+        };
+        if a >= n || b >= n || c >= n {
+            return Err("网格面顶点索引超出范围".into());
+        }
+        if a == vertex || b == vertex || c == vertex {
+            adjacent_tris.push([a, b, c]);
+        }
+    }
+    if adjacent_tris.is_empty() {
         return Err("孤立点没有相邻三角形".into());
+    }
+    if n + adjacent_tris.len() >= 32767 {
+        return Err("顶点数超过安全上限".into());
     }
 
     let refine_array = |array: &Value| -> Result<Value, String> {
@@ -51,16 +63,11 @@ pub fn refine(mesh: &Value, vertex: usize) -> Result<Value, String> {
             return Err("关键形或 UV 长度不一致".into());
         }
         let mut out = values.clone();
-        for tri in indices.chunks_exact(3) {
-            let Some([a, b, c]) = parse_triangle(tri) else {
-                return Err("网格面顶点索引无效".into());
-            };
-            if a == vertex || b == vertex || c == vertex {
-                for dim in 0..2 {
-                    let average =
-                        (values[2 * a + dim] + values[2 * b + dim] + values[2 * c + dim]) / 3.0;
-                    out.push(average);
-                }
+        for &[a, b, c] in &adjacent_tris {
+            for dim in 0..2 {
+                let average =
+                    (values[2 * a + dim] + values[2 * b + dim] + values[2 * c + dim]) / 3.0;
+                out.push(average);
             }
         }
         Ok(serde_json::json!(out))
@@ -82,23 +89,25 @@ pub fn refine(mesh: &Value, vertex: usize) -> Result<Value, String> {
         }
         out["keyforms"] = keyforms;
     }
-    let new_index = Value::from(n as u64);
-    let mut new_indices = Vec::with_capacity(indices.len() + 6);
+    let mut next_index = n as u64;
+    let mut new_indices = Vec::with_capacity(indices.len() + adjacent_tris.len() * 6);
     for tri in indices.chunks_exact(3) {
         let Some([a, b, c]) = parse_triangle(tri) else {
             return Err("网格面顶点索引无效".into());
         };
         if a == vertex || b == vertex || c == vertex {
+            let center = Value::from(next_index);
+            next_index += 1;
             new_indices.extend([
                 tri[0].clone(),
                 tri[1].clone(),
-                new_index.clone(),
+                center.clone(),
                 tri[1].clone(),
                 tri[2].clone(),
-                new_index.clone(),
+                center.clone(),
                 tri[2].clone(),
                 tri[0].clone(),
-                new_index.clone(),
+                center,
             ]);
         } else {
             new_indices.extend(tri.iter().cloned());
@@ -117,7 +126,7 @@ pub fn refine(mesh: &Value, vertex: usize) -> Result<Value, String> {
             .as_array()
             .map(Vec::len)
             .ok_or("权重行格式无效")?;
-        let mut weights = Vec::with_capacity(rows.len() + 1);
+        let mut weights = Vec::with_capacity(rows.len() + adjacent_tris.len());
         for row in rows {
             let values = row.as_array().ok_or("权重行格式无效")?;
             if values.len() != width {
@@ -125,27 +134,28 @@ pub fn refine(mesh: &Value, vertex: usize) -> Result<Value, String> {
             }
             weights.push(row.clone());
         }
-        let mut appended = Vec::with_capacity(width);
-        for j in 0..width {
-            let mut sum = 0.0;
-            for tri in indices.chunks_exact(3) {
-                let Some([a, b, c]) = parse_triangle(tri) else {
-                    return Err("网格面顶点索引无效".into());
-                };
-                if a == vertex || b == vertex || c == vertex {
-                    let total = [
-                        rows[a].as_array().and_then(|r| r.get(j)).and_then(Value::as_f64),
-                        rows[b].as_array().and_then(|r| r.get(j)).and_then(Value::as_f64),
-                        rows[c].as_array().and_then(|r| r.get(j)).and_then(Value::as_f64),
-                    ];
-                    if let [Some(va), Some(vb), Some(vc)] = total {
-                        sum += (va + vb + vc) / 3.0;
-                    }
-                }
+        for &[a, b, c] in &adjacent_tris {
+            let mut appended = Vec::with_capacity(width);
+            for j in 0..width {
+                let va = rows[a]
+                    .as_array()
+                    .and_then(|r| r.get(j))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let vb = rows[b]
+                    .as_array()
+                    .and_then(|r| r.get(j))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let vc = rows[c]
+                    .as_array()
+                    .and_then(|r| r.get(j))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                appended.push(Value::from((va + vb + vc) / 3.0));
             }
-            appended.push(Value::from(sum));
+            weights.push(Value::Array(appended));
         }
-        weights.push(Value::Array(appended));
         let mut skinning = skinning.clone();
         skinning["weights"] = Value::Array(weights);
         out["skinning"] = skinning;
@@ -357,6 +367,34 @@ mod tests {
         // 原网格不被修改
         assert_eq!(mesh["vertices"].as_array().unwrap().len(), 6);
         assert!(refine(&mesh, 3).is_err());
+    }
+
+    #[test]
+    fn refine_multi_triangle_assigns_distinct_indices_and_weights() {
+        let mesh = serde_json::json!({
+            "id": "quad",
+            "vertices": [0, 0, 6, 0, 6, 6, 0, 6],
+            "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+            "indices": [0, 1, 2, 0, 2, 3],
+            "skinning": {"weights": [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0], [0.5, 0.5]]}
+        });
+        let refined = refine(&mesh, 0).unwrap();
+        // 4 original + 2 barycentres = 6 vertices (12 floats)
+        assert_eq!(refined["vertices"].as_array().unwrap().len(), 12);
+        let indices: Vec<u64> = refined["indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(indices.len(), 18);
+        assert!(indices.contains(&4) && indices.contains(&5));
+        let weights = refined["skinning"]["weights"].as_array().unwrap();
+        assert_eq!(weights.len(), 6);
+        for row in weights {
+            let sum: f64 = row.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).sum();
+            assert!((sum - 1.0).abs() < 1e-6, "weight row sum={sum}");
+        }
     }
 
     #[test]

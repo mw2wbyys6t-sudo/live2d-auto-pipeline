@@ -111,8 +111,8 @@ class MeshGenerator:
     #: 长宽比（``longest² / (4√3·area)``，等边三角形 = 1）超过 ``SLIVER_AR``
     #: 且最长边长于 ``SLIVER_MIN_EDGE`` 的三角形沿最长边作红绿细分：共享边两侧
     #: 同时劈开，顶点落在原边上，覆盖面积逐位不变、不留 T 形接缝。
-    SLIVER_AR = 18.5
-    SLIVER_MIN_EDGE = 8.0
+    SLIVER_AR = 12.5
+    SLIVER_MIN_EDGE = 6.0
     SLIVER_MAX_ROUNDS = 8
 
     #: Exclude triangles whose doubled area is below this pixel-space tolerance.
@@ -136,38 +136,72 @@ class MeshGenerator:
     INNER_MARGIN_FACTOR = 0.25
 
     def _tiny_feature_mesh(self, mask: np.ndarray, w: int, h: int) -> Dict:
-        """小部件兜底：用 alpha 包围盒的 **3×2 面片**代替 Delaunay 网格。
+        """小部件兜底：沿真实上下轮廓曲线贴合的 **5×3 弧形面片**（15 顶点、16 三角形）。
 
-        四边形覆盖的区域里，图层本身是透明的，所以画面不会多出像素；只是让
-        "有内容但点太少" 的图层也能进模型、能被参数驱动。
-
-        为什么是 3 列而不是 4 个角点：变形器/键形只能移动**顶点**，4 角面片的内部
-        形变只能是双线性插值，中间的列即使被控制网格推动也不影响任何顶点 ——
-        实测 ``ParamMouthForm``（口型）与 ``ParamBrowAngle``（眉角）这类"两端动、
-        中间不动"的形变，在 4 角面片上退化成整体平移（嘴整体上移 4px）。
-        加一列中间顶点后，弯曲才真的能表达出来。
+        相比死板的包围盒矩形，按每一采样列的真实像素上下界 ``[y_top(x), y_bot(x)]``
+        布点（四周留 1.5px 抗锯齿出血并做单调平滑防翻转），使弯眉、上眼睑弧线、
+        微笑嘴角都拥有贴合曲率的控制点，``ParamMouthForm`` / ``ParamEyeOpen`` /
+        ``ParamBrowAngle`` 弯曲变形不再像硬纸板整体平移。
         """
         ys, xs = np.where(mask > 0)
         if len(xs) == 0:
             return self._empty_mesh(w, h)
-        # 四周各留 1px：抗锯齿边低于 alpha_threshold 不计入 mask，没余量会被切掉
-        x0 = float(max(0, int(xs.min()) - 1))
-        x1 = float(min(w - 1, int(xs.max()) + 1))
-        y0 = float(max(0, int(ys.min()) - 1))
-        y1 = float(min(h - 1, int(ys.max()) + 1))
+        # 四周留足抗锯齿余量（1.5px），避免边缘裁切
+        x0 = float(max(0.0, float(xs.min()) - 1.5))
+        x1 = float(min(float(w - 1), float(xs.max()) + 1.5))
+        y0 = float(max(0.0, float(ys.min()) - 1.5))
+        y1 = float(min(float(h - 1), float(ys.max()) + 1.5))
         if x1 - x0 < 2.0 or y1 - y0 < 1.0:
             return self._empty_mesh(w, h)
-        xm = (x0 + x1) / 2.0
-        pts = np.array([[x0, y0], [xm, y0], [x1, y0],
-                        [x0, y1], [xm, y1], [x1, y1]], dtype=float)
+        cols, rows = 5, 3
+        xs_lin = np.linspace(x0, x1, cols)
+        # 按列窗口采样本部件的真实上/下轮廓曲线（保底最小高度 2px 防翻转）
+        col_top = np.empty(cols, dtype=float)
+        col_bot = np.empty(cols, dtype=float)
+        half_win = max(1.5, (x1 - x0) / (2.0 * cols))
+        for ci, xv in enumerate(xs_lin):
+            cx0 = max(0, int(math.floor(xv - half_win)))
+            cx1 = min(w - 1, int(math.ceil(xv + half_win)))
+            sub = mask[int(math.floor(y0)):int(math.ceil(y1)) + 1, cx0:cx1 + 1]
+            sub_ys = np.where(sub > 0)[0]
+            if sub_ys.size > 0:
+                base_y = int(math.floor(y0))
+                t_y = max(y0, float(base_y + sub_ys.min()) - 1.5)
+                b_y = min(y1, float(base_y + sub_ys.max()) + 1.5)
+                if b_y - t_y < 2.0:
+                    mid = 0.5 * (t_y + b_y)
+                    t_y = max(0.0, mid - 1.0)
+                    b_y = min(float(h - 1), mid + 1.0)
+                col_top[ci] = t_y
+                col_bot[ci] = b_y
+            else:
+                col_top[ci] = y0
+                col_bot[ci] = y1
+        # 与全局外框做温和混合（0.75 贴合轮廓 + 0.25 外框），避免窄角列塌缩又保持全覆盖
+        col_top = np.minimum(col_top, 0.75 * col_top + 0.25 * y0)
+        col_bot = np.maximum(col_bot, 0.75 * col_bot + 0.25 * y1)
+        pts = np.empty((rows * cols, 2), dtype=float)
+        for r in range(rows):
+            frac = r / float(rows - 1)
+            for c in range(cols):
+                pts[r * cols + c, 0] = xs_lin[c]
+                pts[r * cols + c, 1] = col_top[c] + (col_bot[c] - col_top[c]) * frac
         norm = pts.copy()
         norm[:, 0] /= w
         norm[:, 1] /= h
+        indices: List[List[int]] = []
+        for r in range(rows - 1):
+            for c in range(cols - 1):
+                a = r * cols + c
+                b = a + 1
+                d = a + cols
+                e = d + 1
+                indices.append([a, b, e])
+                indices.append([a, e, d])
         return {
             "vertices": pts,
             "vertices_norm": norm,
-            # 2 行 × 2 列 = 4 个四边形、8 个三角形
-            "indices": [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]],
+            "indices": indices,
             "width": w,
             "height": h,
         }
@@ -282,10 +316,13 @@ class MeshGenerator:
 
     @staticmethod
     def _feature_seeds(arr, mask, distance, bbox, step, name, joints, boundary):
-        """Select semantic anchors first, then high-contrast texture corners.
+        """Select part-aware anatomical anchors first, then high-contrast texture corners.
 
-        Reuse the interior point budget by suppressing regular samples in
-        populated cells. Spacing is measured in full canvas pixels.
+        - **Face**: vertical symmetry spine + jawline/cheek inset ring + eye/mouth anchors.
+        - **Limbs**: 8-point radial joint fan rings around shoulder/elbow/hip/knee/ankle pivots.
+        - **Hair/Skirt/Tail**: 3-track root-to-tip flow ribbons (left/medial/right) for crease-free sway.
+        - **Neck/Collar**: horizontal articulation bands across the neck hinge.
+        Reuse the interior point budget by suppressing regular samples in populated cells.
         """
         x0, y0, x1, y1 = bbox
         roi = np.s_[y0:y1+1, x0:x1+1]
@@ -295,10 +332,12 @@ class MeshGenerator:
         if min(height, width) < 3:
             return [], {}
         tag = name.lower()
+        is_face_base = tag in ("face", "face_base", "face_shadow")
         face = tag.startswith(("eye", "brow", "iris", "irides", "mouth", "lip", "face"))
         flowing = tag.startswith(("hair", "skirt", "ribbon", "clothes_bottom", "tail", "wing"))
         limb = tag.startswith(("arm", "thigh", "calf", "leg", "hand", "boot", "cuff", "foot"))
-        density = 0.58 if face else 0.72 if flowing or limb else 1.0
+        neck_collar = tag.startswith(("neck", "collar"))
+        density = 0.56 if face else 0.70 if (flowing or limb or neck_collar) else 1.0
         spacing = max(1.4, step*density)
         min_wall = max(1., min(.38*spacing, float(dist.max())*.6))
         eligible = (dist>=min_wall) & (local>0)
@@ -308,7 +347,7 @@ class MeshGenerator:
 
         def accept(x, y, family, separation):
             candidate = np.array([x+x0, y+y0], float)
-            if len(border) and ((border-candidate)**2).sum(1).min() < (.45*separation)**2:
+            if len(border) and ((border-candidate)**2).sum(1).min() < (.42*separation)**2:
                 return False
             if selected and ((np.asarray(selected)-candidate)**2).sum(1).min() < separation**2:
                 return False
@@ -316,47 +355,108 @@ class MeshGenerator:
             stats[family] += 1
             return True
 
+        def snap_eligible(xx, yy, radius, family, separation):
+            xi, yi = int(round(xx)), int(round(yy))
+            r = int(max(2., radius))
+            sx, sy = max(0, xi - r), max(0, yi - r)
+            ex, ey = min(width, xi + r + 1), min(height, yi + r + 1)
+            if sx >= ex or sy >= ey:
+                return False
+            ys_e, xs_e = np.where(eligible[sy:ey, sx:ex])
+            if not len(xs_e):
+                return False
+            j = int(np.argmin((xs_e + sx - xi)**2 + (ys_e + sy - yi)**2))
+            return accept(xs_e[j] + sx, ys_e[j] + sy, family, separation)
+
         if limb:
             side = tag.rsplit("_", 1)[-1].upper()
             chain = ("ArmBack", "ForearmBack", "Hand") if tag.startswith(
-                ("arm","cuff","hand")) else ("Leg", "Calf", "Foot")
+                ("arm", "cuff", "hand")) else ("Leg", "Calf", "Foot")
             for label in chain:
                 center = joints.get(f"{label}_{side}")
                 if center is None or not np.isfinite(center).all():
                     continue
-                xx, yy = float(center[0])-x0, float(center[1])-y0
-                if xx < -step or xx >= width+step or yy < -step or yy >= height+step:
+                xx, yy = float(center[0]) - x0, float(center[1]) - y0
+                if xx < -step or xx >= width + step or yy < -step or yy >= height + step:
                     continue
-                hw = max(2., min(.12*height, spacing*.68))
-                for dx, dy in ((0,0),(-hw,0),(hw,0),(0,-hw),(0,hw)):
-                    xi, yi = int(round(xx+dx)), int(round(yy+dy))
-                    r = int(max(2., hw*.6))
-                    sx, sy = max(0,xi-r), max(0,yi-r)
-                    if sx>=width or sy>=height or xi+r<0 or yi+r<0:
-                        continue
-                    y, x = np.where(eligible[sy:yi+r+1,sx:xi+r+1])
-                    if not len(x):
-                        continue
-                    j = np.argmin((x+sx-xi)**2+(y+sy-yi)**2)
-                    accept(x[j]+sx, y[j]+sy, "landmarks", max(1.2,.48*spacing))
+                hw = max(2., min(.14 * max(height, width), spacing * .72))
+                diag = hw * 0.7071
+                offsets = (
+                    (0, 0), (-hw, 0), (hw, 0), (0, -hw), (0, hw),
+                    (-diag, -diag), (diag, -diag), (-diag, diag), (diag, diag),
+                )
+                for dx, dy in offsets:
+                    snap_eligible(xx + dx, yy + dy, hw * .6, "landmarks", max(1.2, .45 * spacing))
+
+        if is_face_base:
+            # 1) 脸部五官锚点环（若管线传入 Eye_L/Eye_R/Mouth/Nose 枢轴则精准围绕布点）
+            for label in ("Eye_L", "Eye_R", "Mouth", "Nose"):
+                center = joints.get(label)
+                if center is None or not np.isfinite(center).all():
+                    continue
+                xx, yy = float(center[0]) - x0, float(center[1]) - y0
+                if xx < -step or xx >= width + step or yy < -step or yy >= height + step:
+                    continue
+                ring_r = max(3.0, min(0.14 * width, spacing * 0.85))
+                snap_eligible(xx, yy, ring_r * 0.6, "landmarks", max(1.4, 0.50 * spacing))
+                for ang in (0.0, 1.047, 2.094, 3.1416, 4.1888, 5.236):
+                    snap_eligible(
+                        xx + math.cos(ang) * ring_r,
+                        yy + math.sin(ang) * ring_r * 0.75,
+                        ring_r * 0.5,
+                        "landmarks",
+                        max(1.4, 0.52 * spacing),
+                    )
+            # 2) 下颌/脸颊内缩轮廓环（使 2.5D 转头时脸缘平滑弯曲而非硬折）
+            dmax = float(dist.max())
+            if dmax >= spacing * 0.9:
+                inset_lo = max(min_wall * 1.15, dmax * 0.22)
+                inset_hi = max(inset_lo + 1.5, dmax * 0.36)
+                ring_rows = np.linspace(0.14, 0.90, min(10, max(4, int(height / spacing))))
+                for t in ring_rows:
+                    ry = min(height - 1, int(t * height))
+                    xs_ring = np.flatnonzero((dist[ry] >= inset_lo) & (dist[ry] <= inset_hi) & (local[ry] > 0))
+                    if xs_ring.size >= 2:
+                        accept(float(xs_ring[0]), float(ry), "landmarks", 0.72 * spacing)
+                        accept(float(xs_ring[-1]), float(ry), "landmarks", 0.72 * spacing)
+
+        if neck_collar:
+            # 颈部与衣领：水平铰链带布点，支撑 NeckBand 扭转不折皱
+            for t in (0.20, 0.50, 0.80):
+                ry = min(height - 1, int(t * height))
+                xs_row = np.flatnonzero(eligible[ry])
+                if xs_row.size >= 3:
+                    for q in (0.15, 0.50, 0.85):
+                        qx = float(xs_row[min(xs_row.size - 1, int(q * (xs_row.size - 1)))])
+                        accept(qx, float(ry), "landmarks", 0.65 * spacing)
+
         if flowing or face or tag.startswith(("hand_", "palm_")):
-            # On elongated pieces, sample medials along the long axis and
-            # retain both the root and the tip even for smooth, flat colours.
+            # 顺流向中轴 + 宽幅部件的左/中/右三轨布点（发束/裙摆/手掌弯曲不生斜折）
             vertical = height > width
             response = dist if vertical else dist.T
-            edges = np.linspace(.08, .94, min(14,max(3,int(len(response)/spacing))))
+            mask_view = eligible if vertical else eligible.T
+            edges = np.linspace(.08, .94, min(16, max(3, int(len(response) / spacing))))
             for t in edges:
-                j = min(len(response)-1,int(t*len(response)))
+                j = min(len(response) - 1, int(t * len(response)))
                 u = int(np.argmax(response[j]))
-                if response[j,u] >= min_wall:
-                    accept(u if vertical else j, j if vertical else u, "centerline", .75*spacing)
+                if response[j, u] >= min_wall:
+                    accept(u if vertical else j, j if vertical else u, "centerline", .72 * spacing)
+                if flowing:
+                    span_u = np.flatnonzero(mask_view[j])
+                    if span_u.size >= 4 and (int(span_u[-1]) - int(span_u[0])) >= 2.2 * spacing:
+                        u_lo = float(span_u[int(0.22 * (span_u.size - 1))])
+                        u_hi = float(span_u[int(0.78 * (span_u.size - 1))])
+                        for ut in (u_lo, u_hi):
+                            accept(ut if vertical else float(j), float(j) if vertical else ut,
+                                   "centerline", .75 * spacing)
+
         budget = min(90, max(3, int(local.sum() / (step**2) * (.58 if face or flowing else .26))))
         corners = cv2.goodFeaturesToTrack(
-            cv2.cvtColor(arr[roi][...,:3], cv2.COLOR_RGB2GRAY), maxCorners=budget,
+            cv2.cvtColor(arr[roi][..., :3], cv2.COLOR_RGB2GRAY), maxCorners=budget,
             qualityLevel=.035, minDistance=spacing, mask=eligible.astype(np.uint8), blockSize=3)
         if corners is not None:
-            for x, y in corners.reshape(-1,2):
-                accept(x, y, "texture", spacing*.78)
+            for x, y in corners.reshape(-1, 2):
+                accept(x, y, "texture", spacing * .78)
         return selected, stats
 
     @staticmethod
@@ -375,56 +475,69 @@ class MeshGenerator:
         values = np.asarray(skin["weights"], float)
         if values.shape != (len(points), len(names)):
             raise ValueError(f"Invalid weight dimensions for {name}")
-        rigid = tag.startswith(("eye","iris","irides","hand","boot","foot","cuff","mouth",
-                                "lip","teeth","tongue","nose","tear","brow","ear","collar"))
+        rigid = tag.startswith(("eye", "iris", "irides", "hand", "boot", "foot", "cuff", "mouth",
+                                "lip", "teeth", "tongue", "nose", "tear", "brow", "ear", "collar"))
         bend = owned.startswith(("ArmBack_", "ForearmBack_", "Leg_", "Calf_"))
-        flow = tag.startswith(("hair","ribbon","skirt","tail","wing","clothes_bottom"))
-        if len(names)==1 or rigid:
+        flow = tag.startswith(("hair", "ribbon", "skirt", "tail", "wing", "clothes_bottom"))
+        neck_hinge = owned == "Neck" and tag.startswith("neck")
+        if len(names) == 1 or rigid:
             return {"bone_names": [owned], "weights": [[1.0] for _ in points],
                     "method": "owned_rigid"}
         if len(names) != 2:
             return skin
         parent = names[1]
-        if (owned.endswith(("_L","_R")) and parent.endswith(("_L","_R"))
+        if (owned.endswith(("_L", "_R")) and parent.endswith(("_L", "_R"))
                 and parent[-1] != owned[-1]):
             raise ValueError(f"Cross-side parent link {owned} -> {parent}")
-        assigned = np.nan_to_num(values[:,0], nan=1.)
+        assigned = np.nan_to_num(values[:, 0], nan=1.)
         pivot = positions.get(owned)
-        pinned = np.zeros(len(points),dtype=bool)
+        pinned = np.zeros(len(points), dtype=bool)
         if bend and pivot is not None:
             # The proximal ring follows the parent. Only the child moves
             # beyond the transition band, even when two limbs cross.
             along = np.linalg.norm(points - np.asarray(pivot), axis=1)
-            length = max(1.,float(np.percentile(along,94)))
-            t = np.clip(along / (.31*length), 0., 1.)
-            assigned = .52 + .48*t*t*(3.-2.*t)
-            pinned = (t>.96)|(t<.10)
+            length = max(1., float(np.percentile(along, 94)))
+            t = np.clip(along / (.31 * length), 0., 1.)
+            assigned = .52 + .48 * t * t * (3. - 2. * t)
+            pinned = (t > .96) | (t < .10)
+        elif neck_hinge:
+            # 脖子底缘固定在躯干（parent=Body），顶缘平滑过渡到颈/头枢轴
+            y_min, y_max = float(points[:, 1].min()), float(points[:, 1].max())
+            t = np.clip((y_max - points[:, 1]) / max(1.0, y_max - y_min), 0.0, 1.0)
+            assigned = 0.20 + 0.80 * t * t * (3.0 - 2.0 * t)
+            pinned = (t <= 0.10) | (t >= 0.90)
         elif flow:
-            span = np.ptp(points,axis=0)
-            axis = 1 if span[1] >= .4*span[0] else 0
-            dist = points[:,axis] - points[:,axis].min()
+            span = np.ptp(points, axis=0)
+            axis = 1 if span[1] >= .4 * span[0] else 0
+            dist = points[:, axis] - points[:, axis].min()
             if axis == 0 and pivot is not None:
-                dist = abs(points[:,0]-float(pivot[0]))
-            t = np.clip(dist/max(1.,float(dist.max())),0.,1.)
-            assigned = .12+.88*t*t*(3.-2.*t)
-            pinned = (t<=.08)|(t>=.92)
+                dist = abs(points[:, 0] - float(pivot[0]))
+            t = np.clip(dist / max(1., float(dist.max())), 0., 1.)
+            assigned = .12 + .88 * t * t * (3. - 2. * t)
+            pinned = (t <= .08) | (t >= .92)
         elif not bend:
             # Head/torso groups need their local parent for rigid turns.
             assigned = np.clip(assigned, .55, 1.)
-        tri = np.asarray(mesh["indices"],int).reshape(-1,3)
+        tri = np.asarray(mesh["indices"], int).reshape(-1, 3)
         if len(tri):
-            edges = np.vstack([tri[:,[0,1]],tri[:,[1,2]],tri[:,[2,0]]])
-            edges = np.unique(np.vstack([edges, edges[:,::-1]]),axis=0)
-            a,b = edges.T
-            inv = 1./np.maximum(1.,np.linalg.norm(points[a]-points[b],axis=1))
-            mass = np.bincount(a,weights=inv,minlength=len(assigned))
-            for _ in range(3):
-                average = np.bincount(a,weights=inv*assigned[b],minlength=len(assigned))
-                use = (mass>0)&~pinned
-                assigned[use] = .68*assigned[use]+.32*average[use]/mass[use]
-        assigned = np.clip(assigned,0.,1.)
-        return {"bone_names": names, "weights": np.stack([assigned,1.-assigned],axis=1).tolist(),
-                "method": "proximal_ring" if bend else "root_tip" if flow else "bounded_adjacency"}
+            edges = np.vstack([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]])
+            edges = np.unique(np.vstack([edges, edges[:, ::-1]]), axis=0)
+            a, b = edges.T
+            inv = 1. / np.maximum(1., np.linalg.norm(points[a] - points[b], axis=1))
+            mass = np.bincount(a, weights=inv, minlength=len(assigned))
+            for _ in range(4):
+                average = np.bincount(a, weights=inv * assigned[b], minlength=len(assigned))
+                use = (mass > 0) & ~pinned
+                assigned[use] = .65 * assigned[use] + .35 * average[use] / mass[use]
+        assigned = np.clip(assigned, 0., 1.)
+        method = (
+            "proximal_ring" if bend
+            else "neck_hinge" if neck_hinge
+            else "root_tip" if flow
+            else "bounded_adjacency"
+        )
+        return {"bone_names": names, "weights": np.stack([assigned, 1. - assigned], axis=1).tolist(),
+                "method": method}
 
     @staticmethod
     def topology_report(mesh, uncovered):
@@ -474,12 +587,14 @@ class MeshGenerator:
 
         vertices: List[Tuple[float, float]] = []
 
-        # Dense contour —— 按连通域逐条补点，绝不跨块连线（见
-        # ``_contour_polylines`` 的说明）。
+        # Dense curvature-aware contour —— 按连通域逐条补点，并在高曲率转角处加密顶点
         for line in self._contour_polylines(
                 mask, target_spacing=contour_spacing, include_tiny=full_coverage):
             vertices.extend(
-                self._subdivide_boundary(line, target_spacing=contour_spacing))
+                self._subdivide_boundary(
+                    line, target_spacing=contour_spacing, curvature_refine=True
+                )
+            )
 
         # Hexagonal staggered interior grid (borrowed from Cubism auto-mesh):
         # odd rows offset half a step, row spacing = step*sqrt(3)/2. Delaunay of a
@@ -753,7 +868,7 @@ class MeshGenerator:
         if binary.dtype != np.uint8:
             binary = (binary > 0).astype(np.uint8)
         contours, _ = cv2.findContours(
-            binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
         lines: List[List[Tuple[float, float]]] = []
         for cnt in contours:
             cnt = cnt.squeeze()
@@ -799,13 +914,37 @@ class MeshGenerator:
     def _subdivide_boundary(
         points: List[Tuple[float, float]],
         target_spacing: float,
+        curvature_refine: bool = False,
     ) -> List[Tuple[float, float]]:
         """Insert extra vertices along the boundary polyline so that no
-        consecutive pair is farther apart than ``target_spacing``."""
+        consecutive pair is farther apart than ``target_spacing``.
+
+        When ``curvature_refine=True``, segments adjacent to sharp turning angles
+        (ear tips, eye/lip corners, chin point, collar lapels, fingertips) use
+        tighter spacing ``0.58 * target_spacing`` (min 4px) for smooth bending.
+        """
         if len(points) < 2:
             return list(points)
-        result: List[Tuple[float, float]] = []
         n = len(points)
+        sharp: Optional[List[bool]] = None
+        if curvature_refine and n >= 3:
+            sharp = [False] * n
+            for i in range(n):
+                p_prev = points[(i - 1) % n]
+                p_curr = points[i]
+                p_next = points[(i + 1) % n]
+                v1x, v1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+                v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+                n1 = math.hypot(v1x, v1y)
+                n2 = math.hypot(v2x, v2y)
+                if n1 > 1e-6 and n2 > 1e-6:
+                    cos_t = (v1x * v2x + v1y * v2y) / (n1 * n2)
+                    # Turning angle > ~42 deg => high-curvature feature corner
+                    if cos_t < 0.74:
+                        sharp[i] = True
+
+        result: List[Tuple[float, float]] = []
+        fine_spacing = max(4.0, float(target_spacing) * 0.58)
         for i in range(n):
             p0 = points[i]
             p1 = points[(i + 1) % n]
@@ -813,9 +952,14 @@ class MeshGenerator:
             dx = p1[0] - p0[0]
             dy = p1[1] - p0[1]
             dist = math.hypot(dx, dy)
-            if dist <= target_spacing:
+            seg_spacing = (
+                fine_spacing
+                if (sharp is not None and (sharp[i] or sharp[(i + 1) % n]))
+                else float(target_spacing)
+            )
+            if dist <= seg_spacing:
                 continue
-            n_sub = max(1, int(math.ceil(dist / target_spacing)) - 1)
+            n_sub = max(1, int(math.ceil(dist / seg_spacing)) - 1)
             for k in range(1, n_sub + 1):
                 t = k / (n_sub + 1)
                 result.append((p0[0] + dx * t, p0[1] + dy * t))
@@ -1018,12 +1162,25 @@ class MeshGenerator:
             cy = int(round(pts[t].mean(axis=0)[1]))
             cx = max(0, min(w - 1, cx))
             cy = max(0, min(h - 1, cy))
-            # 质心落在透明区的三角形，只要压到 1 个不透明像素也保留：内部洞、
-            # 狭窄凹口边缘的像素只能由这类三角形盖住。
-            if filter_mask[cy, cx] > 0 or (
-                    keep_touching and opaque_box is not None
-                    and self._touches_opaque(pts[t], mask, opaque_box)):
+            # 质心落在透明区的三角形：短边贴边片只要压到不透明像素就保留；
+            # 但跨越大凹口（如猫耳之间、左右袖之间跨裙摆）的长弦空洞桥接三角形
+            # 必须满足有效像素填充率 >= 0.30，避免在透明空隙里拉出巨型畸形三角。
+            if filter_mask[cy, cx] > 0:
                 kept.append((int(t[0]), int(t[1]), int(t[2])))
+            elif keep_touching and opaque_box is not None:
+                longest = max(
+                    math.hypot(b[0] - a[0], b[1] - a[1]),
+                    math.hypot(c[0] - b[0], c[1] - b[1]),
+                    math.hypot(a[0] - c[0], a[1] - c[1]),
+                )
+                bridge_len = max(2.4 * float(self.contour_spacing), 26.0)
+                if longest <= bridge_len:
+                    if self._touches_opaque(pts[t], mask, opaque_box):
+                        kept.append((int(t[0]), int(t[1]), int(t[2])))
+                else:
+                    hit, ratio = self._triangle_opaque_ratio(pts[t], mask, opaque_box)
+                    if hit and ratio >= 0.30:
+                        kept.append((int(t[0]), int(t[1]), int(t[2])))
         if cross_component_skipped:
             log.debug(
                 f"mesh: dropped {cross_component_skipped} triangles bridging "
@@ -1059,18 +1216,30 @@ class MeshGenerator:
                      lineType=cv2.LINE_8, shift=self.COVERAGE_SHIFT)
         return canvas
 
-    def _touches_opaque(self, tri: np.ndarray, mask: np.ndarray,
-                        box: Tuple[int, int, int, int]) -> bool:
-        """三角形内是否至少压到 1 个不透明像素的**中心**。"""
+    def _triangle_opaque_ratio(
+        self, tri: np.ndarray, mask: np.ndarray, box: Tuple[int, int, int, int]
+    ) -> Tuple[bool, float]:
+        """返回 ``(是否压到不透明像素, 有效像素占三角形光栅面积的比例)``。"""
         h, w = mask.shape
         x0 = max(0, box[0], int(math.floor(float(tri[:, 0].min()))))
         y0 = max(0, box[1], int(math.floor(float(tri[:, 1].min()))))
         x1 = min(w - 1, box[2], int(math.ceil(float(tri[:, 0].max()))))
         y1 = min(h - 1, box[3], int(math.ceil(float(tri[:, 1].max()))))
         if x0 > x1 or y0 > y1:
-            return False
+            return False, 0.0
         sub = mask[y0:y1 + 1, x0:x1 + 1]
-        return bool(np.any(self._raster_triangle(tri, (x0, y0), sub.shape) & sub))
+        rast = self._raster_triangle(tri, (x0, y0), sub.shape)
+        total = int(rast.sum())
+        if total <= 0:
+            return False, 0.0
+        hit = int((rast & sub).sum())
+        return hit > 0, float(hit) / float(total)
+
+    def _touches_opaque(self, tri: np.ndarray, mask: np.ndarray,
+                        box: Tuple[int, int, int, int]) -> bool:
+        """三角形内是否至少压到 1 个不透明像素的**中心**。"""
+        hit, _ratio = self._triangle_opaque_ratio(tri, mask, box)
+        return hit
 
     def coverage_mask(self, mesh: Dict, shape: Tuple[int, int]) -> np.ndarray:
         """网格三角形盖住的像素（1/0 图，像素中心判定）。
