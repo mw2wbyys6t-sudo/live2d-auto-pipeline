@@ -23,7 +23,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-rfd = { version = "0.15", default-features = false }
+rfd = { version = "0.18", default-features = false }
 
 [profile.dev]
 debug = 0
