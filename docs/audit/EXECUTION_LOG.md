@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 原生遮罩缓冲区与参考基线修正
+
+Linux DISPLAY=:0，live2d-py 0.8.1，400×600。私有 studio-check/eye-region.py 与 eye-buffers.py 在用户参考模型上实测 1、2、3、4、6、8 个遮罩缓冲区，正面最小眼开度下视线响应依次 362、19、18、20、20、18。单缓冲时可见虹膜越过闭眼线，多缓冲明显缓解。选择 4 为保守默认，未证明最优。maskcompare.py 单缓冲与四缓冲各 18 帧，参考全画面每帧约 2.6 万像素通道变化 ≥8，候选 arc01 同阈值 0。mask4-gate.py 各 45 帧，见 reference-mask4-gate.json 和 candidate-mask4-gate.json。run_matrix(scan_parameters=True) 从 arc01 包回读，review_required，mask_buffer_count=4。audit-playback.py 解码 30 段 1110 帧，两次静态回读一致，退出 0。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，510 项和 4 子测试通过。见 mask4-playback.log、mask4-tests.log、mask-budget-comparison.png。
+
 ## 眨眼与视线联动检查
 
 Linux DISPLAY=:0，400×600 原生运行时。studio-check/eye-gate.py 对参考和 arc01 分别渲染横转三档、双眼开度从最小到默认三档、中央与四个对角视线，共各 45 帧。按五帧任一通道极差 ≥8 统计像素。最小开度正面和两侧参考 362/226/226，样例 0/0/0。仅作复核。volatile-build.py blinkgate 以 docs/assets/demo_input.png 和 ISNet CPU 专业构建，退出 0，blinkgate.json 与 candidate-eye-gate.json 逐字节一致，结果无新增复核项，原补绘与分层问题保留。临时包 unzip -tq 和 audit-playback.py 通过，30 段 1110 帧，两次静态回读相同。未持久化重复模型。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，508 项和 4 子测试通过。见 blinkgate.log、blinkgate-tests.log、reference-eye-gate.json。

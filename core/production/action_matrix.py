@@ -437,6 +437,7 @@ def run_matrix(manifest, output, *, fps=15, seconds=2.4, width=400, height=600,
             raise ValueError("Core rendered an empty rest frame")
         if scan_parameters:
             measurements, summary = measure_parameters(worker, metadata, document, baseline)
+            summary["mask_buffer_count"] = metadata.get("mask_buffer_count")
             summary["pose_controls"] = measure_pose_controls(worker, metadata)
             summary["blink_gaze"] = measure_blink_gaze(worker, metadata)
             _write(destination / "parameter-scan.json", {"parameters": measurements, "summary": summary})

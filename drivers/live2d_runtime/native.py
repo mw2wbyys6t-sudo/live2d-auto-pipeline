@@ -207,7 +207,9 @@ class CubismModelSession:
     必须用 ``SetAndSaveParameterValueById`` 写，否则下一次 Update 会把写入抹掉。
     """
 
-    def __init__(self, width=600, height=800, mask_buffer_count=1):
+    # One mask atlas can alias independent clipping groups on dense models.
+    # Keep an explicit override for hosts with a known mask budget.
+    def __init__(self, width=600, height=800, mask_buffer_count=4):
         if width <= 0 or height <= 0:
             raise ValueError('Canvas dimensions must be positive')
         self.width, self.height = width, height
@@ -216,6 +218,10 @@ class CubismModelSession:
         self.parameter_ids = []
         self.frames_drawn = 0
         self.last_error = None
+
+    @property
+    def mask_buffer_count(self):
+        return self._mask_buffer_count
 
     def load_model(self, manifest: str):
         self.close()

@@ -90,6 +90,7 @@ class NativePreview:
         for _ in range(2):
             self.session.update(0.0)
         return {"backend": "cubism_native", "width": self.width, "height": self.height,
+                "mask_buffer_count": self.session.mask_buffer_count,
                 "parameters": definitions, "drawable_count": len(model.GetDrawableIds()),
                 "canvas": list(model.GetCanvasSizePixel()),
                 "max_frame_rate": 30, "mesh_editing": False,
