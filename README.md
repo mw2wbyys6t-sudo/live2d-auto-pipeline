@@ -32,17 +32,6 @@
 
 导出的模型可以直接导入 **Live2D Cubism** 或 **VTube Studio**。桌面安装包自带完整运行时，装完即用，无需配置 Python 环境。
 
-## 演示
-
-<p align="center">
-  <img src="docs/assets/live2d_demo_v9_full.gif" alt="Pygmalion Studio 完整流程演示：一句话生成可驱动的 Live2D 模型" width="320">
-</p>
-
-这段动图来自流水线的真实产物，不是后期合成的宣传片：输入一句角色描述后，系统自动完成 **立绘生成 → 部件分层 → 网格 / 骨骼绑定 → moc3 编译 → 模型打包**。演示循环播放九组自动生成的动作（待机呼吸、点头、环顾、说话、挥手、欢呼、90° 弯肘与跳舞），眨眼、呼吸和摆动来自自动生成的参数、物理与动作配置，导出的模型可直接导入 Live2D Cubism 或 VTube Studio。
-
-> 动图约 5.9 MB，首次打开需要少量加载时间；下方工作台截图展示操作界面。
-
-![工作台界面](docs/assets/screenshots/workbench.png)
 
 ## 开发历程
 
@@ -67,81 +56,7 @@ pip install -r requirements.txt
 python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐风格"
 ```
 
-## 处理流水线
 
-| 阶段 | 做什么 | 主要实现 |
-|---|---|---|
-| 1. 生成 | 提示词生成角色立绘，可多候选择优 | `core/image_gen/` |
-| 2. 分层 | 把立绘拆成可驱动的部件图层，并做质量门禁 | `core/segment_engine/` |
-| 3. 绑定 | 生成网格、骨骼、变形器与物理参数 | `live2d_builder/` |
-| 4. 交付 | 编译 moc3、生成 PSD、打包模型与预览 | `live2d_builder/exporter/`、`core/psd/` |
-
-分层后端可以替换：K-means 不依赖额外权重，立即可用；默认的 ISNet 前景 + 颜色启发式需要 ISNet 权重，缺失时降级为颜色启发式（`semantic_hsv_fallback`）而不是中断整个流程；另有仓库自有的 `self_split`（Canny 边缘 + 连通域 + YuNet 几何先验 + 颜色 + 前景掩码）可在显式点名时使用。SAM/SAM2+GroundingDINO 后端已按产品决定移除，传入旧名字会直接得到 `ValueError`，不会被静默换成别的算法。
-
-### 全流程原理图
-
-![全自动工作流总览](docs/assets/diagrams/workflow_overview.svg)
-
-一句话输入后并不是直接“变出模型”，而是经过五个可检查的环节：**生图/预处理 → 自动分层 → 质量门禁 → 自动绑定 → 编译交付**。每个环节都会把结论写入磁盘或结构化 JSON，最后由工作台和发布流程决定是否放行；任何一步失败都会返回明确的阻塞原因，不把“看起来成功”当成交付成功。
-
-### 自动化是怎么实现的
-
-1. **任务入口**：前端调用 `POST /api/generate/character`，Go 服务按客户端任务 ID 做幂等登记，把任务快照写入磁盘；状态按 `queued → running → succeeded / failed` 推进，服务重启会把未完成任务标记为「已中断」，不会假装成功。
-2. **流程编排**：Go 侧以 `--json` 模式启动 `core/workflow.py`，由它在单个任务内串起生图、QA、优化、分层、PSD、52 层映射、自动绑定、moc3 编译与校验，每一步的结论都写入结构化 JSON。
-3. **降级与门禁**：生图、分层后端都有回退路径（例如 ISNet 权重缺失时退到颜色启发式），但交付结论只认实测证据——`rig_ready`、`quality_ready`、`psd_success` 与官方 Cubism Core 的 `runtime_ready` 任一不达标都会返回具体阻塞原因，而不是「假成功」。
-4. **桌面与 CI 自动化**：桌面宿主启动时自动拉起本地核心并校验服务身份，退出时清理进程树；GitHub Actions / CircleCI 自动执行 Python、Go、TypeScript 回归和桌面安装包构建。
-
-> **已经落地的验收记录**（来自仓库审计与 Windows 验收文档，不是口头承诺）：
-> - Windows 0.10.13 预览包在空目录静默安装后，29,949 个文件与 `release-manifest.json` / 输入壳逐字节一致；桌面窗口能启动已安装 API。
-> - Cubism Editor FREE 5.3.02 可导入 1024×1536 PSD 并保存、重开后保留角色与图层树；Steam VTube Studio 在修正 idle motion 文件名解析后成功加载 MOC3 / model3 并显示姿态变化与眨眼。
-> - 该轮记录 Python 测试 396 项 + 4 个子测试通过、Go 包测试通过；离线运行时 20 个必需 import 与 29,947 项资源清单检查通过。
-> - 同一份验收也如实记录：10 角色批量处理得到 7 个质量阻断、3 个待复核；摄像头标定与直播未在该轮验收。
-
-## 分层是怎么自动完成的
-
-![自动分层原理图](docs/assets/diagrams/layering_principle.svg)
-
-通俗地说，分层就是“先沿着描线把画面切成一块块，再根据位置和颜色猜它是头发、脸、眼睛还是衣服，最后检查有没有切错”：
-
-1. **找边界**：用 alpha 通道、边框底色或 ISNet 得到角色前景；再用灰度 + 饱和度双通道 Canny 描线作为分割边界，把相邻部件断开。
-2. **找锚点**：识别脸框、眼睛、鼻嘴、中轴、下巴与腰线，给每个连通块提供“它在脸内、头上、身体还是四肢”的几何依据。
-3. **认部位**：按肤色、发色、浅色衣物、墨线、暖色嘴分开判断；同时限制鼻区和嘴区，避免刘海高光、颈侧发带被误认成五官。
-4. **对齐槽位**：把结果映射到 52 个标准槽位（头/发、面部、身体、服装等），补齐左右侧别与前后层序。
-5. **遮挡补全与辅助层**：被挡住的区域用 Laplace / Telea 等确定性方法补画；再按规则生成腮红、眼睑、泪痕等辅助层。
-6. **质量门禁**：检查必需部件是否齐全、五官是否落在脸内、是否碎片化、是否重复/越界、层序与前景解释率是否合理；通过才交给下一步绑定与导出。
-
-目前可以显式选择的后端有：`self_split`（描线 + 连通域 + 几何锚点 + 颜色规则，不依赖大模型权重）、`isnet`（有前景权重时剪影更干净）、`kmeans`（最轻量的颜色聚类预览）。没有学习式前景权重时，结果会如实标成 `semantic_hsv_fallback`，只用于预览，不会伪装成 `rig_ready`。
-
-![分层、骨架与动作同屏联调截图](docs/audit/evidence/20261216-layering-rerun/page_8778.png)
-
-上图是 2026-12-16 开发过程的真实验收截图（来自 `docs/audit/evidence/20261216-layering-rerun/`）：左侧是合成后的角色、骨架和播放控制，右侧是图层列表与每层绑定的骨骼链。对应的验收 JSON 记录为：可见像素归属率 1.0、轮廓外泄漏 0、拆层/合成 XOR 0、质量门缺陷 0，13/13 项检查 PASS。2026-12-19 的袖子拆层更新后（`docs/audit/evidence/20261219-sleeve-wave/acceptance_ai.json`）记录为 32 层、900×1600 画布、同样 13/13 PASS。
-
-v0.10.13 还修复了 5 条分层的质量误报/缺陷：上下唇聚合为 `mouth`、腮红清除孤立小噪点、浅色衣物不再误并入头发、眼白补底与同侧虹膜不再被判重复/重叠、加鼻区约束避免把刘海高光和发带拼成鼻子碎片。本地完整工作流复跑（`docs/audit/EXECUTION_LOG.md` 2026-12-29 条）得到 46 层、`defect_count=0`、几何质量 `passed`，PSD 正常导出并用 `psd-tools` 回读。
-
-## 自动布点与网格化绑定是怎么做的
-
-![自动布点与网格化绑定原理图](docs/assets/diagrams/rigging_principle.svg)
-
-图层本身只是一张图片，不会自己动。自动绑定分四步：**读取部位名 → 沿轮廓自动布点并三角化 → 生成骨骼/变形器并给顶点分配权重 → 编译动作、物理与 moc3**。转头、眨眼、说话或摆动时，引擎移动的是网格顶点，三角形会把贴图一起带着变形，所以看起来像角色在动。
-
-开发分支留下的真实效果对比（都来自 `docs/audit/evidence/` 的实测产物）：
-
-| 挥手 0° / 45° / 75° 前后对比 | 转头 -22° / 0° / +22° | 眨眼序列 |
-|---|---|---|
-| ![挥手前后对比](docs/audit/evidence/20261219-sleeve-wave/wave_pose_strip_ai.png) | ![转头对比](docs/audit/evidence/20261218-wave-turn/turn_pose_strip_ai.png) | ![眨眼序列](docs/audit/evidence/20261217-eyelid/blink_strip.png) |
-
-- **挥手**（`20261219-sleeve-wave/arm_pose_after_ai.json`）：袖子拆层并修正肩/肘权重后，肩缝最大 **0.709px**、肘缝最大 **0.927px**、腋下拉伸最大 **0.807px**，各项达标；上图为修改前（上排）与修改后（下排）的 0°/45°/75° 对比。
-- **转头**（`20261218-wave-turn/turn_pose_ai.json`）：偏航 -22°/0°/+22° 时颈缝为 **0.075 / 0 / 0.106px**、胸缝 0、眼睛脱出脸部 0、内部空洞 0。
-- **眨眼**：重做为真实眼睑闭合序列；验收记录见 `20261217-eyelid/verify.json` 与 `realtime.json`。
-- 2026-12-27 的分支审计还记录了：5 个角色 × 42 帧（静止 / 9 方向 / 表情 / 连续转头）总翻转三角 0、PSD 回读 5/5、63 项 Rust 单测与 247 项 Python 回归通过（见 `docs/audit/EXECUTION_LOG.md` 对应条目）。
-
-如实保留的边界：合成方块素材在 75° 抬手时腋下仍有 48–54px 的可见开口（没有真实袖子可拆），挥手动作只对可拆袖子的 AI 素材启用；长后发、领口与极限姿势仍需人工复核，自动绑定是“可用的起点”，不冒充专业精修成品。
-
-## 实时面捕与录制门禁
-
-实时面捕支持摄像头和本地视频两条本地输入链路：Rust 工作台把 `source`、`camera_id`、`video_path`、`video_loop` 传给 Go 的 `POST /api/tracking/start`；视频由 `scripts/face_video_tracker.py` 在本机用 OpenCV（有 YuNet 权重用 YuNet，否则肤色区域兜底）输出与 `face_tracker` 相同的 JSON Lines 协议。没有真实帧时不再生成正弦模拟流；最新帧只有 1 秒有效期，录制按钮仅在存在真实帧时可用，录制中帧流中断会立刻停止并清空缓冲，避免把模拟数据写进动作文件。
-
-2026-12-29 的验证记录：`scripts/test_face_video_tracker.py` 3 项通过、`cargo test --locked --manifest-path native/studio/Cargo.toml` 85 项通过、Go 服务/接口测试通过，本机用视频文件跑通服务端到端面捕并收到真实 `live2d_params` 帧；红线检查 42 个 Rust 文件 / 60 个 Go 文件 0 违规。当前环境没有真实摄像头硬件，摄像头实机采集仍需在带设备的宿主上复验。
 
 ## 运行架构
 
