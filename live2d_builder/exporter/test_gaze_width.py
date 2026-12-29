@@ -77,3 +77,19 @@ def test_clipped_gaze_shares_aperture_pivot_during_blink():
         assert mid[1] == (i, 16.2)
         assert a.keyform_shapes[i+8].vertices == shape.vertices
         assert c.keyform_shapes[i+4].vertices == shape.vertices
+
+
+@pytest.mark.parametrize("yaw", [-1, 1])
+def test_eye_foreshortening_follows_screen_position_not_parameter_name(yaw):
+    from live2d_builder.exporter.moc3_pipeline import _eye_deform, _eye_yaw_side
+
+    left, right = (0, 0, 10, 8), (18, 0, 28, 8)
+    for eye, peer in ((left, right), (right, left)):
+        options = {"eye_side": _eye_yaw_side(eye, peer)}
+        points = [(eye[0], 4), (eye[2], 4)]
+        a, b = _eye_deform(points, eye, eye, {"yaw": yaw}, options)
+        if eye == (right if yaw > 0 else left):
+            assert eye[0] < a[0] < b[0] < eye[2]
+        else:
+            assert [a, b] == points
+    assert _eye_yaw_side(left, (8, 0, 20, 8)) == 0

@@ -1,5 +1,9 @@
 # 审计执行日志
 
+## 侧转远眼收窄
+
+yaw02 使用 ISNet CPU 全量构建和四缓冲原生验证，输出九姿态统计及模型差异包。512 项测试和 4 子测试通过。正面左右响应比仍为 1.00，横转极值近眼与远眼比为 2.18、2.21。详见 [九姿态对照](EYE_YAW_BENCHMARK.md) 与 [研究方法](RESEARCH_METHODS.md)。
+
 ## 原生遮罩缓冲区与参考基线修正
 
 Linux DISPLAY=:0，live2d-py 0.8.1，400×600。私有 studio-check/eye-region.py 与 eye-buffers.py 在用户参考模型上实测 1、2、3、4、6、8 个遮罩缓冲区，正面最小眼开度下视线响应依次 362、19、18、20、20、18。单缓冲时可见虹膜越过闭眼线，多缓冲明显缓解。选择 4 为保守默认，未证明最优。maskcompare.py 单缓冲与四缓冲各 18 帧，参考全画面每帧约 2.6 万像素通道变化 ≥8，候选 arc01 同阈值 0。mask4-gate.py 各 45 帧，见 reference-mask4-gate.json 和 candidate-mask4-gate.json。run_matrix(scan_parameters=True) 从 arc01 包回读，review_required，mask_buffer_count=4。audit-playback.py 解码 30 段 1110 帧，两次静态回读一致，退出 0。pytest drivers/live2d_runtime core live2d_builder scripts tests 退出 0，510 项和 4 子测试通过。见 mask4-playback.log、mask4-tests.log、mask-budget-comparison.png。

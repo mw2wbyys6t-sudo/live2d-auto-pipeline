@@ -1060,6 +1060,15 @@ def _mouth_deform(points, rect, mesh_rect, values, options):
     return out
 
 
+def _eye_yaw_side(eye, peer):
+    """Positive yaw moves the nose right, foreshortening the screen-right eye."""
+    if eye[2] < peer[0]:
+        return -1
+    if eye[0] > peer[2]:
+        return 1
+    return 0
+
+
 def _eye_deform(points, rect, mesh_rect, values, options):
     """睁闭眼：把眼球向下收拢到闭眼睫毛弧线高度（0.62），模拟上眼皮自然合下。"""
     top = float(mesh_rect[1])
@@ -2168,10 +2177,7 @@ def build_deformers(specs: List[MeshSpec],
                 peer = "EyeBlink_R" if name == "EyeBlink_L" else "EyeBlink_L"
                 if members_by_name.get(peer) and parents.get(peer) == "HeadRig":
                     other = _rest_rect(members_by_name[peer])
-                    if mesh_rect[2] < other[0]:
-                        options["eye_side"] = 1
-                    elif mesh_rect[0] > other[2]:
-                        options["eye_side"] = -1
+                    options["eye_side"] = _eye_yaw_side(mesh_rect, other)
             if profile == "hair_sway":
                 # 自适应分割数：长发/宽发束按自身尺寸补足控制点，作者表的值是下限。
                 n_rows, n_cols = adaptive_hair_grid(mesh_rect, n_rows, n_cols)
