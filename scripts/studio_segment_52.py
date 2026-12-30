@@ -7,15 +7,17 @@ single portrait image and emits:
   - <output>/layers.json (compatible with native/studio Segmentation::reopen)
   - <output>/summary.json (quantified report: layer count, hidden parts, timing)
 
-Strict local-only execution: no external APIs, no eval/pickle, no third-party
-weights bundled.
+Runs offline. Professional mode uses an optional hash-pinned local checkpoint.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -27,7 +29,14 @@ if str(REPO_ROOT) not in sys.path:
 from PIL import Image
 import numpy as np
 
+# Select the installed runtime without constructing a model before admission.
+if __name__ == "__main__":
+    from core.optional_runtime import activate
+    activate("diffusion")
+
 from core.segment_engine.character_graph import build_character_graph, write_character_graph
+from core.segment_engine.anime_body import MODES, refine
+from core.segment_engine.inference_guard import inference_slot
 from core.segment_engine.composer import LayerComposer
 from core.segment_engine.self_split import SelfSplitSegmenter
 from core.segment_engine.standard_hierarchy import (
@@ -59,6 +68,7 @@ HIDDEN_KEYWORDS = (
 )
 
 IGNORED_PNGS = {"preview.png", "composite_preview.png", "original.png", "transparent.png"}
+COMPLETION_STRATEGIES = ("auto", "lama", "classical", "sd15", "sd15_materials")
 DEFAULT_HIDDEN_LAYERS = set(LayerComposer.REST_INVISIBLE_PARTS) | {
     "eyelid_left",
     "eyelid_right",
@@ -217,15 +227,158 @@ def _ensure_hair_front_split(part_masks: Dict[str, np.ndarray]) -> Dict[str, np.
     return out
 
 
-def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> Dict:
-    t0 = time.monotonic()
+def _completion_metadata(meta: Dict) -> Dict:
+    result = {key: value for key, value in meta.items() if key.startswith("completion_")}
+    result.setdefault("completion_method", None)
+    result.setdefault("completion_info", None)
+    if "completion_evidence" not in result:
+        evidence = {
+            key: meta[f"completion_{key}"]
+            for key in ("content_score", "boundary_score", "hole_pixels", "support_score",
+                        "texture_score", "semantic_flags")
+            if meta.get(f"completion_{key}") is not None
+        }
+        if evidence and result["completion_method"] is not None:
+            evidence["method"] = result["completion_method"]
+        result["completion_evidence"] = evidence or None
+    result["completed"] = bool(meta.get("completed", False))
+    result["completed_pixels"] = int(meta.get("completed_pixels", 0))
+    for key in ("synthesized", "status", "provenance", "split_limited", "split_warnings"):
+        if key in meta:
+            result[key] = meta[key]
+    info = result["completion_info"] if isinstance(result["completion_info"], dict) else {}
+    evidence = result["completion_evidence"] if isinstance(result["completion_evidence"], dict) else {}
+    result["review_required"] = bool(
+        meta.get("review_required") or info.get("review_required") or evidence.get("review_required")
+        or result["completed"] or meta.get("synthesized") or meta.get("completion_rejected")
+        or meta.get("split_limited") or evidence.get("semantic_flags")
+        or meta.get("status") == "manual_required"
+    )
+    return result
+
+
+def _completion_summary(entries: List[Dict], requested: str) -> Dict:
+    methods = Counter(
+        entry["completion_method"] for entry in entries
+        if isinstance(entry.get("completion_method"), str) and entry["completion_method"]
+    )
+    generated = sum(
+        bool(entry.get("completed")) and (
+            entry.get("completion_method") == "sd15_inpaint"
+            or (entry.get("completion_info") or {}).get("is_generative") is True
+        )
+        for entry in entries
+    )
+    return {
+        "completion_strategy_requested": requested,
+        "completion_method_counts": dict(sorted(methods.items())),
+        "generated_part_count": generated,
+        "review_required": any(entry.get("review_required", False) for entry in entries),
+    }
+
+
+def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
+                   mode: str = "auto", completion: str = "auto") -> Dict:
+    if completion not in COMPLETION_STRATEGIES:
+        raise ValueError(f"Unknown completion strategy: {completion}")
     image_path = image_path.resolve(strict=True)
     if not image_path.is_file():
         raise FileNotFoundError(f"Input image not found: {image_path}")
-
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Failures after the first few generated parts must never mix old manifest
+    # entries with newly generated pixels. Publish only a complete attempt.
+    with inference_slot(), tempfile.TemporaryDirectory(dir=output_dir, prefix=".studio-attempt-") as tmp:
+        stage = Path(tmp)
+        summary = _build_layers(image_path, stage, max_side, mode, completion)
+        for fields in (summary, summary.get("commercial_pack", {})):
+            for key, value in fields.items():
+                if isinstance(value, str) and value.startswith(str(stage)):
+                    fields[key] = str(output_dir / Path(value).relative_to(stage))
+        (stage / "summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _publish_layers(stage, output_dir, image_path)
+        return summary
+
+
+def _publish_layers(stage: Path, output: Path, image_path: Path) -> None:
+    """Preserve prior files on failed publication and install the success markers last."""
+    order = {"layers.json": 1, "summary.json": 2}
+    files = sorted((f.relative_to(stage) for f in stage.rglob("*") if f.is_file()),
+                   key=lambda rel: (order.get(rel.as_posix(), 0), rel.as_posix()))
+    if not {"layers.json", "summary.json"} <= {p.as_posix() for p in files}:
+        raise ValueError("分层输出不完整，未发布")
+    root = output.resolve()
+    for rel in files:
+        destination = output / rel
+        if (not destination.resolve().is_relative_to(root) or destination.is_symlink()
+                or (destination.exists() and not destination.is_file())
+                or destination.resolve() == image_path):
+            raise ValueError(f"输出与原始文件或目录冲突，已保留现有内容 {rel}")
+    # Rollback data is a sibling of the attempt, so it is retained if a
+    # locked destination prevents restoring an earlier file on Windows.
+    backup = Path(tempfile.mkdtemp(dir=output, prefix=".studio-rollback-"))
+    installed, replaced = [], []
+    try:
+        for rel in files:
+            dest = output / rel
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            if dest.exists():
+                saved = backup / rel
+                saved.parent.mkdir(exist_ok=True, parents=True)
+                dest.replace(saved)
+                replaced.append(rel)
+            (stage / rel).replace(dest)
+            installed.append(rel)
+    except BaseException:
+        try:
+            for rel in reversed(installed):
+                (output / rel).replace(stage / rel)
+            for rel in reversed(replaced):
+                (backup / rel).replace(output / rel)
+        except OSError as exc:
+            raise RuntimeError(f"无法恢复全部原文件，请保留备份目录 {backup}") from exc
+        shutil.rmtree(backup)
+        raise
+    shutil.rmtree(backup)
+
+
+def _add_lining(stage: Path, entries: list, width: int, height: int, heights: dict):
+    """Finish the garment pass before creating any downstream hierarchy/graph."""
+    from scripts.studio_cloth_lining import build
+    source = stage / "layers.json"
+    source.write_text(json.dumps({"canvas": [width, height], "layers": entries},
+                                 ensure_ascii=False), encoding="utf-8")
+    with tempfile.TemporaryDirectory(dir=stage.parent, prefix=".lining-work-") as work:
+        try:
+            path = build(source, Path(work)/"result")
+        except ValueError as error:
+            raise ValueError(f"动作防露缝未执行：{error}。可改选「精细 · AI 部件」。") from error
+        updated = json.loads(path.read_text(encoding="utf-8"))
+        for entry in updated["layers"]:
+            raster = path.parent / entry["file"]
+            with Image.open(raster) as image:
+                bbox = image.convert("RGBA").getchannel("A").getbbox()
+                if bbox:
+                    heights[entry["name"]] = float(bbox[3]-bbox[1])
+            raster.replace(stage / entry["file"])
+        entries[:] = updated["layers"]
+        info = updated["completion_lining"]
+    provenance = stage / "layer_provenance.json"
+    if provenance.exists():
+        data = json.loads(provenance.read_text(encoding="utf-8"))
+        data["completion_lining"] = info
+        data["pre_lining_geometry"] = True
+        provenance.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return info
+
+
+def _build_layers(image_path: Path, output_dir: Path, max_side: int,
+                  mode: str, completion: str) -> Dict:
+    t0 = time.monotonic()
     img, bg_pockets_removed = _ensure_transparent_foreground(Image.open(image_path))
     orig_w, orig_h = img.size
+    if mode == "fast":
+        max_side = min(max_side, 768) if max_side > 0 else 768
     if max(orig_w, orig_h) > max_side > 0:
         scale = max_side / float(max(orig_w, orig_h))
         new_size = (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale))))
@@ -233,11 +386,31 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     width, height = img.size
 
     segmenter = SelfSplitSegmenter()
-    raw_masks = _ensure_hair_front_split(segmenter.segment(img))
+    rgba_arr = np.asarray(img.convert("RGBA"))
+    lined = mode == "professional_lined"
+    raw_masks, parsing = refine(rgba_arr, segmenter.segment(img), "professional" if lined else mode)
+    raw_masks = _ensure_hair_front_split(raw_masks)
     raw_masks, eye_midline_clipped = sanitize_eye_midline(raw_masks)
     raw_masks, mouth_clipped = sanitize_mouth_bounds(raw_masks)
-    rgba_arr = np.asarray(img.convert("RGBA"))
     part_masks, sublayer_stats = extract_standard_sublayers(raw_masks, rgba_arr)
+    # Separate visible brow pixels before the composer derives sclera, lashes
+    # and the closed-eye shapes. A partial or ambiguous pair stays untouched.
+    brow_report = None
+    joint_report = None
+    if mode in ("professional", "professional_lined"):
+        from core.segment_engine.brow_recovery import recover_brow_masks
+        from core.segment_engine.cartoon_joints import recover_cartoon_joints
+        from core.segment_engine.crossed_joints import recover_crossed_joints
+        part_masks, brow_report = recover_brow_masks(part_masks, rgba_arr)
+        if brow_report:
+            parsing = {**parsing, "brow_recovery": brow_report}
+            if "face_shadow" in part_masks:
+                sublayer_stats["face_shadow_px"] = int(part_masks["face_shadow"].sum())
+        part_masks, joint_report = recover_cartoon_joints(part_masks, rgba_arr)
+        if not joint_report:
+            part_masks, joint_report = recover_crossed_joints(part_masks, rgba_arr)
+        if joint_report:
+            parsing = {**parsing, "joint_recovery": joint_report}
     # Keep shadow overlays separate from composer mask partitioning so underlying
     # face/neck base skin stays completely intact for zero-hole rotation.
     shadow_masks = {}
@@ -251,6 +424,9 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         original_image=img,
         output_dir=str(output_dir),
         orphan_assign=True,
+        portrait_info={"detail": "basic"} if mode == "fast" else None,
+        completion_strategy=completion,
+        **({"recovered_brows": brow_report} if brow_report else {}),
     )
 
     # Export real pixel-grounded shadow overlay layers (face_shadow / neck_shadow)
@@ -266,7 +442,7 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
 
     png_map: Dict[str, Path] = {}
     for p in sorted(output_dir.iterdir()):
-        if p.is_file() and p.suffix.lower() == ".png" and p.name.lower() not in IGNORED_PNGS:
+        if p.stem in composed and p.is_file() and p.suffix.lower() == ".png" and p.name.lower() not in IGNORED_PNGS:
             png_map[p.stem] = p
 
     if not png_map:
@@ -307,22 +483,34 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         if bbox is not None:
             layer_heights[name] = float(max(1, bbox[3] - bbox[1]))
         meta = composed.get(name, {}) if isinstance(composed, dict) else {}
+        if (brow_report and name in brow_report["parts"]) or (
+            joint_report and name in joint_report["parts"]
+        ):
+            meta = {**meta, "review_required": True}
         default_vis = name.lower() not in DEFAULT_HIDDEN_LAYERS
         visible = bool(meta.get("visible", default_vis)) if default_vis else False
         opacity = int(meta.get("opacity", 255))
         opacity = max(0, min(255, opacity))
+        fit_mouth = (name == "mouth_cavity" and not visible and meta.get("synthesized") is True
+                     and meta.get("provenance") == "synthesized" and "mouth" in png_map)
         layers_entries.append(
             {
                 "name": name,
                 "file": file_path.name,
                 "visible": visible,
                 "opacity": opacity,
+                **_completion_metadata(meta),
+                **({"mouth_fit": "jaw_v1"} if fit_mouth else {}),
             }
         )
         if _is_hidden_part(name):
             hidden_parts.append(name)
 
     spill_trimmed_px, trimmed_by_layer = _trim_visible_spill(img, output_dir, layers_entries)
+    if lined:
+        lining = _add_lining(output_dir, layers_entries, width, height, layer_heights)
+        parsing = {**parsing, "requested_mode": mode, "base_mode": "professional",
+                   "completion_lining": lining}
     hierarchy, cdi3 = build_standard_hierarchy_and_cdi3(layers_entries)
     hierarchy_path, cdi3_path = write_standard_metadata(output_dir, hierarchy, cdi3)
     runtime_pack = write_commercial_runtime_pack(
@@ -332,11 +520,16 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         character_name=image_path.stem or "character",
     )
 
+    completion_summary = _completion_summary(layers_entries, completion)
+    if lined:
+        completion_summary.update(completion_lining=lining, review_required=True)
     manifest = {
-        "model": "self_split_52",
+        "model": parsing["engine"],
+        "parsing": parsing,
         "standard_profile": hierarchy["standard_profile"],
         "canvas": [width, height],
         "layers": layers_entries,
+        **completion_summary,
     }
     manifest_path = output_dir / "layers.json"
     manifest_path.write_text(
@@ -380,12 +573,10 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         "character_graph_json": str(graph_path),
         "commercial_pack": runtime_pack,
         "elapsed_sec": elapsed,
-        "engine": "self_split_52",
+        "engine": parsing["engine"],
+        "parsing": parsing,
+        **completion_summary,
     }
-    (output_dir / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
     return summary
 
 
@@ -394,9 +585,13 @@ def main() -> int:
     parser.add_argument("--image", required=True, help="Input portrait PNG/JPG path")
     parser.add_argument("--output", required=True, help="Output directory for layers + layers.json")
     parser.add_argument("--max-side", type=int, default=1536, help="Max canvas side in pixels")
+    parser.add_argument("--mode", choices=(*MODES, "professional_lined"), default="auto")
+    parser.add_argument("--completion", choices=COMPLETION_STRATEGIES, default="auto",
+                        help="Occluded-region completion strategy")
     args = parser.parse_args()
     try:
-        summary = run_segment_52(Path(args.image), Path(args.output), max_side=args.max_side)
+        summary = run_segment_52(Path(args.image), Path(args.output), max_side=args.max_side,
+                                 mode=args.mode, completion=args.completion)
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     except Exception as exc:

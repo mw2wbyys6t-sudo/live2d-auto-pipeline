@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""装配 Windows 桌面安装包的运行时资源目录（Tauri `bundle.resources` 的源）。
+"""装配原生 Windows 桌面安装包的运行时资源目录。
 
-产物（默认 `desktop/bundle/`，安装后即 Tauri 的 ``$RESOURCE`` 根）：
+产物默认位于 `desktop/bundle/`，由 Inno Setup 放到原生工作台旁。
 
     bundle/
-      live2d-api.exe          Go 后端（内嵌 Web 工作台 UI）
+      live2d-api.exe          Go 无头计算引擎
       face_tracker.exe        原生面捕（C++ build/ 优先，Rust release/ 兜底）
       onnxruntime.dll         面捕 load-dynamic 依赖（须与 exe 同目录）
       models/face_detection_yunet_2023mar.onnx
@@ -14,10 +14,9 @@
       app/                    Python 工程源码树（core/ drivers/ ...）
       BUILD-INFO.json         版本 + SHA256 + 体积清单
 
-``desktop/tauri.conf.json`` 用 resources 的 **map 形式** ``{"bundle/": ""}``
-把这些文件**扁平**落到 ``$RESOURCE``，与 ``api/config/desktop.go`` 的
-``resolveDesktopRoot`` 约定一致 —— ``<res>/app/core/workflow.py`` 就是布局标记，
-命中后 Go 自动把解释器/源码/用户数据目录全部解析到正确位置。
+``desktop/studio-preview.iss`` 将运行时目录放入安装目录。
+``api/config/desktop.go`` 根据 ``app/core/workflow.py`` 布局标记
+解析随包解释器、源码和独立用户数据目录。
 
 为什么用 Python 而不是 PS1：a) 仓库已有 ``scripts/build_portable.py`` 先例；
 b) 下载 / SHA256 / 离线 wheel 装配 / smoke 校验在 Linux 与 Windows 上同一套
@@ -40,6 +39,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -152,6 +152,11 @@ FACE_LANDMARKER_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
     "face_landmarker/float16/1/face_landmarker.task"
 )
+POSE_LANDMARKER_NAME = "pose_landmarker.task"
+POSE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+)
 
 # Python 工程源码树：只收运行时真正用到的部分（不含 tests/ tools/ docs/ api/）。
 APP_DIRS = ["core", "drivers", "live2d_builder", "llm_bridge", "prompts", "templates"]
@@ -161,7 +166,9 @@ APP_FILES = [
     "requirements.desktop.txt",
     "scripts/studio_voice.py",
     "scripts/studio_segment_52.py",
+    "scripts/studio_cloth_lining.py",
     "scripts/studio_video_retarget.py",
+    "scripts/face_video_tracker.py",
     "scripts/download_models.py",
     "scripts/windows/hashes.json",
 ]
@@ -209,7 +216,8 @@ if _optional_data:
 # 冒烟校验：required 缺失即失败；optional 缺失只告警（按需下载/机型相关）。
 SMOKE_REQUIRED = ["PIL", "numpy", "scipy", "sklearn", "cv2", "psd_tools",
                   "onnxruntime", "core.version", "live2d_builder.pipeline",
-                  "live2d_builder.exporter.bindings_recompile", "moc3"]
+                  "live2d_builder.exporter.bindings_recompile", "moc3",
+                  "mediapipe.tasks.python.vision"]
 # 注意：torch / torchvision / transformers 刻意**不在**这两个列表里。
 # 它们不随包分发（见 requirements.desktop.txt 与 core/capabilities.py 的设计
 # 契约），由应用内按需下载，缺失是**预期状态** —— 留在 optional 里只会让每次
@@ -242,16 +250,56 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def native_source_provenance(root: Path | None = None) -> dict:
+    """Identify the selected native sources without claiming a binary build match."""
+    root = (ROOT if root is None else root).resolve(strict=True)
+    source = root / "native/studio/src"
+    paths = [root / name for name in (
+        "native/studio/Cargo.toml", "native/studio/Cargo.lock", "desktop/studio-preview.iss")]
+    paths.extend(source.rglob("*.rs"))
+    files = {}
+    cargo = ""
+    if not source.is_dir() or not any(path.suffix == ".rs" for path in paths):
+        raise ValueError("Native source provenance requires the Studio source tree")
+    for path in sorted(paths, key=lambda value: value.relative_to(root).as_posix()):
+        name = path.relative_to(root).as_posix()
+        if not path.resolve(strict=True).is_relative_to(root):
+            raise ValueError(f"Linked native source is outside the source tree: {name}")
+        current = path
+        while current != root:
+            if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+                raise ValueError(f"Linked native source is not permitted: {name}")
+            current = current.parent
+        content = path.read_bytes()
+        files[name] = hashlib.sha256(content).hexdigest()
+        if name == "native/studio/Cargo.toml":
+            cargo = content.decode("utf-8-sig")
+    package = re.search(r"(?ms)^\[package\]\s*\n(.*?)(?=^\[|\Z)", cargo)
+    version = re.search(r'(?m)^\s*version\s*=\s*"([^"\r\n]+)"\s*(?:#.*)?$',
+                        package.group(1) if package else "")
+    if version is None:
+        raise ValueError("Native source provenance cannot read the Studio package version")
+    canonical = json.dumps(files, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {"algorithm": "sha256", "expected_version": version.group(1),
+            "file_count": len(files), "files": files,
+            "sha256": hashlib.sha256(canonical).hexdigest()}
+
+
+def native_shell_provenance(bundle: Path) -> dict:
+    """Record the actual staged shell independently of the current source record."""
+    shell = bundle / "pygmalion-studio.exe"
+    result = {"path": shell.name, "present": shell.is_file(), "build_source_verified": False}
+    if result["present"]:
+        result.update({"sha256": sha256_file(shell), "size_bytes": shell.stat().st_size})
+    return result
+
+
 def source_provenance() -> dict:
-    """记录这一版是从哪个提交出的、工作树脏不脏。
+    """Record Git identifiers when available and exact selected native source bytes.
 
-    为什么必须有：BUILD-INFO 此前只有 created_utc 与体积，没有源码版本。
-    实测为了判断「已装的那份 v0.10.10 到底是哪一代」，只能拿已装包里的
-    每个 .py 与仓库 HEAD 逐个比哈希（140 同 / 4 异）才反推出它等于哪个提交。
-    版本号在同版本重复出包时完全不动，所以日期和版本号都定不了代次。
-
-    git 不可用（浅克隆、无 .git、超时）时返回空字典：溯源信息缺失不该让
-    一次可用的构建失败。
+    Git failure does not remove the independently measured native source record.
+    The record identifies files observed during assembly. The builder does not
+    build the native shell, so this alone cannot attest the shell's build inputs.
     """
     def git(*args: str) -> str:
         try:
@@ -263,9 +311,10 @@ def source_provenance() -> dict:
         return out.stdout.strip() if out.returncode == 0 else ""
 
     commit = git("rev-parse", "HEAD")
+    result = {"native_source": native_source_provenance()}
     if not commit:
-        return {}
-    return {
+        return result
+    result.update({
         "git_commit": commit,
         "git_describe": git("describe", "--tags", "--always"),
         # 脏 = 产物里有未提交的改动，出问题时不能假定它等于那个 commit。
@@ -273,7 +322,8 @@ def source_provenance() -> dict:
         # api/webui/dist，按默认口径会让每个正常构建都变成 git_dirty=True，
         # 让 BUILD-INFO 看起来像「带着未提交改动打包」。
         "git_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
-    }
+    })
+    return result
 
 
 def run(cmd: list) -> None:
@@ -585,7 +635,7 @@ def release_path_protected(path: Path) -> bool:
 
 def release_path_excluded(path: Path, relative: Path) -> bool:
     # Required by torch._inductor even for CPU inference.
-    if relative.as_posix().endswith("/torch/_inductor/test_operators.py"):
+    if relative.parts[-3:] == ("torch", "_inductor", "test_operators.py"):
         return False
     if release_path_protected(relative):
         return False
@@ -613,7 +663,7 @@ def release_copy_ignore(directory: str, names: list[str]) -> set[str]:
     if any((parent / name).is_symlink() for name in names):
         raise ValueError("Symbolic links are not permitted in application sources")
     return {name for name in names
-            if release_path_excluded(parent / name, Path(name))
+            if release_path_excluded(parent / name, Path(parent.parent.name, parent.name, name))
             or (parent / name).is_file() and name.lower().endswith((".pyc", ".pyo"))}
 
 
@@ -747,6 +797,21 @@ def copy_pinned_resource(src: Path, dest: Path, expected: str, record: dict) -> 
     record[dest.parent.name + "/" + dest.name] = expected
 
 
+def copy_pose_resource(models_dir: Path, cache: Path, offline: bool,
+                       record: dict, source: Path | None = None) -> None:
+    """Include the required dance model in default builds as well as overrides."""
+    try:
+        from scripts.release_policy import MODEL_HASHES
+    except ModuleNotFoundError:
+        from release_policy import MODEL_HASHES
+    if source is None:
+        local = ROOT / "models" / POSE_LANDMARKER_NAME
+        source = (local if local.is_file() else
+                  download(POSE_LANDMARKER_URL, cache / POSE_LANDMARKER_NAME, offline=offline))
+    copy_pinned_resource(source, models_dir / POSE_LANDMARKER_NAME,
+                         MODEL_HASHES[POSE_LANDMARKER_NAME], record)
+
+
 def copy_sam2_resources(models_dir: Path, cache: Path, offline: bool, record: dict) -> None:
     try:
         from scripts.release_policy import SAM2_RESOURCE_HASHES
@@ -790,10 +855,9 @@ def smoke_test(bundle: Path) -> dict:
     if platform.system() != "Windows":
         print("  [跳过] 非 Windows 宿主，无法执行 win_amd64 解释器")
         return {}
-    full = (bundle / "models/sd15-inpaint").is_dir()
+    full = any((bundle / "models" / name).is_dir() for name in ("sd15-inpaint", "anime-body"))
     required = SMOKE_REQUIRED + (["torch", "torchvision", "diffusers", "transformers",
-                                 "accelerate", "safetensors", "OpenGL.GL", "live2d.v3",
-                                 "mediapipe.tasks.python.vision"] if full else [])
+                                 "accelerate", "safetensors", "OpenGL.GL", "live2d.v3"] if full else [])
     probes = list(dict.fromkeys(required + SMOKE_OPTIONAL))
     code = (
         "import importlib, json\n"
@@ -872,7 +936,7 @@ def smoke_test(bundle: Path) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="装配 Windows 桌面安装包运行时资源目录（Tauri resources 源）",
+        description="装配原生 Windows 桌面安装包运行时资源目录",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dest", default=str(ROOT / "desktop" / "bundle"),
                     help="产物根目录（默认 desktop/bundle）")
@@ -894,6 +958,10 @@ def main() -> int:
                          "isnet-anime.onnx，其次联网下载）")
     ap.add_argument("--sd15-inpaint-dir", type=Path,
                     help="显式加入已下载的固定版本 SD 1.5 补画模型及许可证，仍逐文件校验 SHA256")
+    ap.add_argument("--anime-body-dir", type=Path,
+                    help="显式加入固定版本 anime-body 精细分层模型及许可证，仍逐文件校验 SHA256")
+    ap.add_argument("--pose-landmarker", type=Path,
+                    help="显式加入固定版本 MediaPipe pose_landmarker.task")
     ap.add_argument("--skip-download", action="store_true",
                     help="完全离线：只用缓存中已有的下载物")
     ap.add_argument("--no-smoke-test", action="store_true", help="不跑随包解释器冒烟")
@@ -965,7 +1033,7 @@ def main() -> int:
         wheels_dir = cache / "wheels"
         download_wheels(requirements, wheels_dir, offline)
         install_wheels(requirements, wheels_dir, site_packages)
-        if args.sd15_inpaint_dir:
+        if args.sd15_inpaint_dir or args.anime_body_dir:
             full_requirements = ROOT / "requirements.desktop.diffusion.txt"
             full_cache = cache / "diffusion" / "wheels"
             download_wheels(full_requirements, full_cache, offline)
@@ -1071,6 +1139,12 @@ def main() -> int:
             for relative, expected in SD15_RESOURCE_HASHES.items():
                 _, name = relative.split("/", 1)
                 copy_pinned_resource(args.sd15_inpaint_dir / name, models_dir / relative, expected, record)
+        if args.anime_body_dir:
+            from release_policy import ANIME_BODY_RESOURCE_HASHES
+            for relative, expected in ANIME_BODY_RESOURCE_HASHES.items():
+                name = relative.split("/", 1)[1]
+                copy_pinned_resource(args.anime_body_dir / name, models_dir / relative, expected, record)
+        copy_pose_resource(models_dir, cache, offline, record, args.pose_landmarker)
         print(f"    [onnx] models/rembg/{ISNET_ANIME_NAME}  "
               f"{human((rembg_dir / ISNET_ANIME_NAME).stat().st_size)}")
 
@@ -1108,6 +1182,7 @@ def main() -> int:
     info = {
         "product": "Pygmalion Studio",
         "native_headless_engine": native_engine_record,
+        "native_shell": native_shell_provenance(dest),
         "python_embed": PYTHON_VERSION,
         "onnxruntime": ONNXRUNTIME_VERSION,
         # 随包 Python 的分层运行时 provider（装配期实测，不是声明值）。

@@ -77,6 +77,40 @@ Optional user-downloaded offline voice synthesis & cloning models (fetched on de
 - Kokoro Multi-Lang v1.1 (kokoro-multi-lang-v1_1, Apache-2.0): https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models
 - OpenVoice V2 Tone Color Converter ONNX (MIT): https://github.com/myshell-ai/OpenVoice (ONNX export: https://huggingface.co/onnx-community/OpenVoice-v2-ONNX)
 
+MediaPipe Pose Landmarker Lite, Google, float16 model bundle version 1.
+The unchanged bundle is distributed as models/pose_landmarker.task.
+Its SHA-256 is pinned in scripts/release_policy.py.
+https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+The BlazePose GHUM model card lists Apache License 2.0 for the Lite, Full
+and Heavy pose landmark models.
+https://storage.googleapis.com/mediapipe-assets/Model%20Card%20BlazePose%20GHUM%203D.pdf
+The Apache-2.0 terms are reproduced below.
+
+See-through body-part parsing model by The See-through Authors.
+The fixed checkpoint is an upstream 19-class SAM-HQ ViT-H fine-tune.
+https://github.com/shitagaki-lab/see-through
+https://huggingface.co/24yearsold/l2d_sam_iter2/tree/0b0608310fb7a89e32ecd7397147a249540cf1e7
+When included, the unchanged checkpoint, Apache-2.0 LICENSE, upstream NOTICE
+and README are distributed together in models/anime-body/. Their sizes and
+digests are recorded in core/segment_engine/anime_body_manifest.json.
+The model NOTICE identifies SAM-HQ and Meta Segment Anything as components.
+Training data, character images and output use require their own rights.
+
+The full offline edition includes a CPU PyTorch and torchvision runtime,
+diffusers, transformers, accelerate and safetensors in python/Lib/diffusion-packages.
+PyTorch and torchvision retain their upstream and bundled third-party licenses.
+The Hugging Face libraries use Apache-2.0. Full license texts and third-party
+notices accompany each distribution's metadata.
+https://github.com/pytorch/pytorch
+https://github.com/pytorch/vision
+https://github.com/huggingface/diffusers
+https://github.com/huggingface/transformers
+https://github.com/huggingface/accelerate
+https://github.com/huggingface/safetensors
+Optional SD 1.5 inpainting model files retain their CreativeML OpenRAIL-M
+license and model documentation in models/sd15-inpaint/. Its usage restrictions
+continue to apply to the model and generated content.
+
 SAM 2.1 · Meta Platforms, Inc. and affiliates, Apache-2.0.
 https://github.com/facebookresearch/sam2
 Pinned ONNX conversion by onnx-community, sam2.1-hiera-tiny-ONNX revision

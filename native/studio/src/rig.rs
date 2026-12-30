@@ -9,14 +9,16 @@ use serde_json::Value;
 
 use crate::{
     inference::Segmentation,
-    live_preview::{LivePreview, OverlayOptions},
+    live_preview::{LivePreview, OverlayOptions, PartGroup},
     param_mixer::ExpressionPreset,
     runtime_tools::Tools,
     theme,
 };
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    native: bool,
     source_url: String,
     model_url: String,
     version: String,
@@ -78,6 +80,7 @@ pub struct Editor {
     show_skeleton: bool,
     show_physics: bool,
     show_depth: bool,
+    edit_native_mesh: bool,
     status: String,
     status_is_error: bool,
     pending: Option<mpsc::Receiver<Result<Response, String>>>,
@@ -110,6 +113,7 @@ impl Default for Editor {
             show_skeleton: false,
             show_physics: false,
             show_depth: false,
+            edit_native_mesh: false,
             status: "从左侧选择模型或输入 /output/.../model3.json 读取绑定".into(),
             status_is_error: false,
             pending: None,
@@ -119,6 +123,28 @@ impl Default for Editor {
 }
 
 impl Editor {
+    pub fn document_snapshot(&self) -> Option<Value> {
+        self.state.as_ref().and_then(|state| serde_json::to_value(state).ok())
+    }
+
+    pub fn restore_document(&mut self, snapshot: Value) -> Result<(), String> {
+        let state: State = serde_json::from_value(snapshot).map_err(|error| error.to_string())?;
+        if state.native { LivePreview::validate_native_document(&state.document)?; }
+        if !state.document["meshes"].is_array()
+            || !state.document["parameters"].is_array()
+            || !state.document["deformers"].is_array()
+        {
+            return Err("项目绑定文档结构无效".into());
+        }
+        self.source = state.source_url.clone();
+        self.state = Some(state);
+        self.dirty = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.set_ok("项目绑定及关键形状已恢复");
+        Ok(())
+    }
+
     pub fn poll(&mut self, _ctx: &egui::Context) {
         let Some(pending) = &self.pending else {
             return;
@@ -205,6 +231,8 @@ impl Editor {
             && let Some(doc) = self.undo.pop()
         {
             self.redo.push(std::mem::replace(&mut state.document, doc));
+            self.shape = 0;
+            self.vertex = 0;
             self.dirty = true;
         }
     }
@@ -214,6 +242,8 @@ impl Editor {
             && let Some(doc) = self.redo.pop()
         {
             self.undo.push(std::mem::replace(&mut state.document, doc));
+            self.shape = 0;
+            self.vertex = 0;
             self.dirty = true;
         }
     }
@@ -232,6 +262,10 @@ impl Editor {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    pub fn mark_native_saved(&mut self) {
+        if self.state.as_ref().is_some_and(|s| s.native) { self.dirty = false; }
     }
 
     pub fn reset_zoom(&mut self) {
@@ -472,6 +506,25 @@ impl Editor {
         if let Some(seg) = segmentation {
             live_preview.sync_segmentation(ctx, seg);
         }
+        if let Some(state) = &self.state && state.native {
+            let ids = live_preview.native_layer_ids();
+            let meshes = state.document["meshes"].as_array().unwrap();
+            if meshes.len() != ids.len() || meshes.iter().any(|m| !ids.contains(&m["id"].as_str().unwrap_or(""))) {
+                self.state = None;
+                self.undo.clear();
+                self.redo.clear();
+                self.dirty = false;
+            }
+        }
+        if live_preview.has_layers() && self.state.is_none() {
+            self.state = Some(State {
+                native:true, source_url:String::new(), model_url:String::new(),
+                version:"本地项目".into(), preview_only:false,
+                document:live_preview.native_mesh_document(),
+            });
+            self.status = "本地图层已自动布点绑定，网格修改会保存到项目".into();
+        }
+        self.apply_native_document(live_preview);
         if !self.models_loaded && self.pending.is_none() {
             self.models_loaded = true;
             self.start_models(ctx, port);
@@ -491,7 +544,7 @@ impl Editor {
                     egui::ScrollArea::vertical()
                         .id_salt("rig-left-scroll")
                         .show(ui, |ui| {
-                            if self.state.is_none() {
+                            if self.state.as_ref().is_none_or(|s| s.native) {
                                 if live_preview.has_layers() {
                                     let st = live_preview.last_stats;
                                     theme::elevated_card_frame(theme::status_ok_bg()).show(ui, |ui| {
@@ -518,6 +571,20 @@ impl Editor {
                                             .size(11.0)
                                             .color(theme::text_secondary()),
                                         );
+                                        if let Some(seg) = segmentation {
+                                            let keys = self.mouth_keys();
+                                            let label = if keys > 0 {
+                                                format!("查看口型 · {keys} 个关键形态")
+                                            } else { "按嘴线与下巴校正口型".to_owned() };
+                                            if ui.add_sized([ui.available_width(),25.0], egui::Button::new(label))
+                                                .on_hover_text("仅拟合未手绘的隐藏口腔。保留已有口型、原图和动作曲线。")
+                                                .clicked()
+                                            {
+                                                if let Err(err) = self.inspect_or_fit_mouth(live_preview,seg) {
+                                                    self.set_err(err);
+                                                }
+                                            }
+                                        }
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
                                             let half = (ui.available_width() - 6.0) * 0.5;
@@ -655,7 +722,7 @@ impl Editor {
                                             self.start(ctx, port, self.source.trim().into(), None, false);
                                         }
                                         let mut pending_start: Option<(String, Option<Value>, bool)> = None;
-                                        if let Some(state) = &self.state {
+                                        if let Some(state) = &self.state && !state.native {
                                             if self.dirty {
                                                 if ui
                                                     .add_enabled(idle, theme::outline_btn("保存版本", idle))
@@ -699,7 +766,7 @@ impl Editor {
 
                             if let Some(state) = &self.state {
                                 ui.add_space(8.0);
-                                let meshes = state.document["meshes"].as_array().cloned().unwrap_or_default();
+                                let meshes = state.document["meshes"].as_array().map(Vec::as_slice).unwrap_or_default();
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("网格列表").size(13.0).strong());
                                     theme::badge(
@@ -719,7 +786,7 @@ impl Editor {
                                 });
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.mesh_search)
-                                        .hint_text("搜索网格 ID…")
+                                        .hint_text("搜索图层、绑定或网格 ID…")
                                         .desired_width(f32::INFINITY),
                                 );
                                 let query = self.mesh_search.trim().to_lowercase();
@@ -728,8 +795,11 @@ impl Editor {
                                     .max_height(280.0)
                                     .show(ui, |ui| {
                                         for (i, mesh) in meshes.iter().enumerate() {
-                                            let name = id(mesh);
-                                            if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                                            let mesh_id = id(mesh);
+                                            let name = mesh["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&mesh_id);
+                                            let role = mesh["binding"].as_str().unwrap_or("");
+                                            if !query.is_empty() && ![name, &mesh_id, role, role_label(role)]
+                                                .iter().any(|v| v.to_lowercase().contains(&query)) {
                                                 continue;
                                             }
                                             let v_cnt = mesh["vertices"].as_array().map_or(0, |v| v.len() / 2);
@@ -739,7 +809,8 @@ impl Editor {
                                             let selected = self.mesh == i;
                                             ui.horizontal(|ui| {
                                                 if ui
-                                                    .selectable_label(selected, &name)
+                                                    .selectable_label(selected, name)
+                                                    .on_hover_text(format!("{}\n{}", role_label(role), mesh_id))
                                                     .clicked()
                                                 {
                                                     self.mesh = i;
@@ -920,6 +991,10 @@ impl Editor {
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
+                    if self.state.as_ref().is_some_and(|s| s.native) {
+                        ui.selectable_value(&mut self.edit_native_mesh, false, "动作预览");
+                        ui.selectable_value(&mut self.edit_native_mesh, true, "编辑网格");
+                    }
                     ui.add(
                         egui::Slider::new(&mut self.zoom, 0.5..=4.0)
                             .logarithmic(true)
@@ -976,6 +1051,7 @@ impl Editor {
 
                 let mut canvas_change = None;
                 if let Some(state) = &self.state
+                    && (!state.native || self.edit_native_mesh)
                     && let Some(meshes) = state.document["meshes"]
                         .as_array()
                         .filter(|items| !items.is_empty())
@@ -999,6 +1075,7 @@ impl Editor {
                             self.zoom,
                             &mut self.vertex,
                             &mut self.drag,
+                            live_preview.native_mesh_texture(mesh["id"].as_str().unwrap_or("")),
                         );
                     }
                 } else if live_preview.has_layers() {
@@ -1112,6 +1189,47 @@ impl Editor {
                     self.apply_change(change);
                 }
             });
+        self.apply_native_document(live_preview);
+    }
+
+    fn mouth_keys(&self) -> usize {
+        self.state.as_ref().filter(|s| s.native)
+            .and_then(|s| s.document["meshes"].as_array())
+            .and_then(|list| list.iter().find(|m| m["name"]=="mouth_cavity"))
+            .and_then(|m| m["keyforms"]["vertices"].as_array()).map_or(0,Vec::len)
+    }
+
+    fn inspect_or_fit_mouth(&mut self, preview:&LivePreview, seg:&Segmentation) -> Result<(),String> {
+        let list = self.state.as_ref().filter(|s| s.native)
+            .and_then(|s| s.document["meshes"].as_array()).ok_or("请先载入本地绑定")?;
+        let existing = self.mouth_keys();
+        if existing > 0 {
+            self.mesh = list.iter().position(|m| m["name"]=="mouth_cavity").ok_or("未找到口腔网格")?;
+            self.shape = 1;
+            self.set_ok(format!("选中已有口型，共 {existing} 个关键形态"));
+        } else {
+            let (id,forms) = preview.fitted_mouth(seg)?;
+            let idx = list.iter().position(|m| m["id"]==id).ok_or("口腔网格和原图层不匹配")?;
+            if !list[idx]["keyforms"].is_null() { return Err("保留已有的口型关键形态".into()); }
+            self.mesh = idx;
+            self.apply_change(Change::KeyShape(forms,4));
+            self.set_ok("已按嘴线和下巴范围生成 8 个口型关键形态，可撤销并随工程保存");
+        }
+        self.mesh_search.clear();
+        self.vertex=0;
+        self.edit_native_mesh=true;
+        Ok(())
+    }
+
+    fn apply_native_document(&mut self, preview: &mut LivePreview) {
+        let Some(state) = &self.state else { return; };
+        if !state.native { return; }
+        if preview.native_document_is(&state.document) { return; }
+        if let Err(error) = preview.install_native_mesh_document(state.document.clone()) {
+            // A rejected drag cannot replace a previously usable mesh.
+            self.undo();
+            self.set_err(error);
+        }
     }
 
     fn edit_inspector(&mut self, ui: &mut egui::Ui) -> Option<Change> {
@@ -1130,7 +1248,25 @@ impl Editor {
             theme::card_frame().show(ui, |ui| {
                 ui.label(RichText::new("当前网格与顶点").size(12.5).strong());
                 ui.add_space(4.0);
-                ui.monospace(id(mesh));
+                if state.native {
+                    ui.label(RichText::new(mesh["name"].as_str().unwrap_or("未命名图层")).strong())
+                        .on_hover_text(id(mesh));
+                    let current = mesh.get("binding").and_then(|value|
+                        serde_json::from_value::<PartGroup>(value.clone()).ok());
+                    let mut selected = current;
+                    egui::ComboBox::from_id_salt("native-layer-binding")
+                        .selected_text(role_label(mesh["binding"].as_str().unwrap_or("")))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut selected, None, "自动识别绑定");
+                            for &(group, label) in NATIVE_ROLES {
+                                ui.selectable_value(&mut selected, Some(group), label);
+                            }
+                        }).response.on_hover_text("选择控制当前网格的部件，左右以角色自身为准。可撤销并随工程保存。");
+                    if selected != current { change = Some(Change::Binding(selected)); }
+                } else {
+                    ui.monospace(id(mesh));
+                }
                 if select(
                     ui,
                     "形状",
@@ -1292,6 +1428,15 @@ impl Editor {
         self.undo.push(state.document.clone());
         self.redo.clear();
         match change {
+            Change::Binding(binding) => {
+                if let Some(mesh) = state.document["meshes"][self.mesh].as_object_mut() {
+                    if let Some(role) = binding {
+                        mesh.insert("binding".into(), serde_json::json!(role));
+                    } else {
+                        mesh.remove("binding");
+                    }
+                }
+            }
             Change::KeyShape(keyforms, selected) => {
                 state.document["meshes"][self.mesh]["keyforms"] = keyforms;
                 self.shape = selected + 1;
@@ -1351,10 +1496,34 @@ impl Editor {
 }
 
 enum Change {
+    Binding(Option<PartGroup>),
     KeyShape(Value, usize),
     Vertex(usize, f64, f64),
     Parent(String),
     Document(Value, Option<usize>),
+}
+
+const NATIVE_ROLES: &[(PartGroup, &str)] = {
+    use PartGroup::*;
+    &[
+        (HeadBase,"头部"), (HairFront,"前发"), (HairBack,"后发"),
+        (HairSideL,"左侧发"), (HairSideR,"右侧发"), (EarL,"左耳"), (EarR,"右耳"),
+        (BrowL,"左眉"), (BrowR,"右眉"), (EyeWhiteL,"左眼白"), (EyeWhiteR,"右眼白"),
+        (IrisL,"左虹膜"), (IrisR,"右虹膜"), (EyelidL,"左眼睑"), (EyelidR,"右眼睑"),
+        (TearL,"左泪滴"), (TearR,"右泪滴"), (Nose,"鼻部"), (Cheek,"脸颊"),
+        (Mouth,"嘴唇"), (MouthCavity,"口腔"), (Neck,"颈部"), (Collar,"衣领"),
+        (Torso,"躯干"), (ArmUpperL,"左上臂"), (ArmUpperR,"右上臂"),
+        (ArmLowerL,"左前臂"), (ArmLowerR,"右前臂"), (HandL,"左手"), (HandR,"右手"),
+        (Legs,"双腿"), (LegUpperL,"左大腿"), (LegUpperR,"右大腿"),
+        (LegLowerL,"左小腿"), (LegLowerR,"右小腿"), (FootL,"左脚"), (FootR,"右脚"),
+        (SkirtCloth,"裙摆"), (Tail,"尾巴"), (Accessory,"配饰"),
+    ]
+};
+
+fn role_label(value: &str) -> &'static str {
+    let group = serde_json::from_value::<PartGroup>(Value::String(value.to_owned())).ok();
+    NATIVE_ROLES.iter().find(|(id, _)| Some(*id) == group)
+        .map_or("自动识别绑定", |(_, label)| *label)
 }
 
 fn id(item: &Value) -> String {
@@ -1391,6 +1560,7 @@ fn mesh_canvas(
     zoom: f32,
     selected: &mut usize,
     drag: &mut Option<(usize, egui::Pos2)>,
+    texture: Option<(egui::TextureId,Vec<[f32;2]>)>,
 ) -> Option<Change> {
     let size = egui::vec2(
         canvas["width"].as_f64()? as f32,
@@ -1469,6 +1639,16 @@ fn mesh_canvas(
                 *vertex = point;
             }
             if let Some(indices) = mesh["indices"].as_array() {
+                if let Some((id,uvs)) = &texture && uvs.len() == points.len() {
+                    let mut surface = egui::Mesh::with_texture(*id);
+                    for (pos,uv) in points.iter().zip(uvs) {
+                        surface.vertices.push(egui::epaint::Vertex {
+                            pos:*pos, uv:egui::pos2(uv[0],uv[1]), color:Color32::WHITE,
+                        });
+                    }
+                    surface.indices = indices.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect();
+                    painter.add(egui::Shape::mesh(surface));
+                }
                 let wire_stroke = Stroke::new(1.0_f32, Color32::from_rgb(109, 96, 168));
                 for triangle in indices.chunks_exact(3) {
                     let vertex =
@@ -1636,6 +1816,103 @@ fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn mouth_layers() -> Segmentation {
+        let dir = tempfile::tempdir().unwrap();
+        for (name,x0,y0,x1,y1) in [
+            ("face",10,10,110,110), ("mouth",56,93,64,95), ("mouth_cavity",52,95,69,108)
+        ] {
+            let mut img = image::RgbaImage::new(120,120);
+            for y in y0..y1 {
+                for x in x0..x1 { img.put_pixel(x,y,image::Rgba([128,26,56,255])); }
+            }
+            img.save(dir.path().join(format!("{name}.png"))).unwrap();
+        }
+        let mut seg = Segmentation::import_png_folder(dir.path()).unwrap();
+        let cavity = seg.layers.iter_mut().find(|l| l.name=="mouth_cavity").unwrap();
+        cavity.visible = false;
+        cavity.evidence.insert("synthesized".into(),true.into());
+        cavity.evidence.insert("provenance".into(),"synthesized".into());
+        seg
+    }
+    #[test]
+    fn mouth_fit_old_document_is_opt_in_reversible_and_preserves_uvs() {
+        let seg = mouth_layers();
+        let mut preview = LivePreview::default();
+        preview.load_segmentation_headless(&seg);
+        let doc = preview.native_mesh_document();
+        let mut editor = Editor::default();
+        editor.state = Some(State {native:true,source_url:String::new(),model_url:String::new(),
+            version:"test".into(),preview_only:false,document:doc.clone()});
+        assert_eq!(editor.mouth_keys(),0);
+        editor.inspect_or_fit_mouth(&preview,&seg).unwrap();
+        editor.apply_native_document(&mut preview);
+        assert_eq!(editor.mouth_keys(),8);
+        assert!(editor.is_dirty());
+        let after = editor.state.as_ref().unwrap().document.clone();
+        let i = editor.mesh;
+        let mesh = &after["meshes"][i];
+        assert_eq!(mesh["keyforms"]["axes"][0][0],"ParamMouthOpenY");
+        assert_ne!(mesh["keyforms"]["vertices"][0],mesh["keyforms"]["vertices"][7]);
+        for key in ["vertices","uvs","indices"] {
+            assert_eq!(mesh[key],doc["meshes"][i][key]);
+        }
+        assert!(preview.fitted_mouth(&seg).is_err());
+        editor.inspect_or_fit_mouth(&preview,&seg).unwrap();
+        assert_eq!(editor.undo_count(),1);
+        editor.undo();
+        editor.apply_native_document(&mut preview);
+        assert_eq!(editor.shape,0);
+        assert_eq!(editor.state.as_ref().unwrap().document,doc);
+        editor.redo();
+        editor.apply_native_document(&mut preview);
+        assert!(preview.native_document_is(&after));
+    }
+    #[test]
+    fn mouth_fit_requires_original_synthesized_pixels_and_saved_geometry_wins() {
+        let mut seg = mouth_layers();
+        let idx = seg.layers.iter().position(|l| l.name=="mouth_cavity").unwrap();
+        seg.layers[idx].evidence.insert("mouth_fit".into(),"jaw_v1".into());
+        let mut preview = LivePreview::default();
+        preview.load_segmentation_headless(&seg);
+        let mut doc = preview.native_mesh_document();
+        let i = doc["meshes"].as_array().unwrap().iter().position(|m|m["name"]=="mouth_cavity").unwrap();
+        assert_eq!(doc["meshes"][i]["keyforms"]["vertices"].as_array().unwrap().len(),8);
+        doc["meshes"][i]["keyforms"] = Value::Null;
+        let mut saved = LivePreview::default();
+        saved.install_native_mesh_document(doc).unwrap();
+        saved.load_segmentation_headless(&seg);
+        assert!(saved.native_mesh_document()["meshes"][i]["keyforms"].is_null());
+        for (key,value) in [("completion_evidence_scope","edited_pixels"),("provenance","artist")] {
+            let mut variant = seg.clone();
+            variant.layers[idx].evidence.insert(key.into(),value.into());
+            let mut custom = LivePreview::default();
+            custom.load_segmentation_headless(&variant);
+            assert!(custom.native_mesh_document()["meshes"][i]["keyforms"].is_null());
+            assert!(custom.fitted_mouth(&variant).is_err());
+        }
+    }
+    #[test]
+    fn native_role_edit_is_reversible_and_keeps_geometry() {
+        let mut editor = Editor::default();
+        editor.state = Some(State {native:true,source_url:String::new(),model_url:String::new(),
+            version:"test".into(),preview_only:false,
+            document:serde_json::json!({"meshes":[{"id":"arm","binding":"ArmUpperR","vertices":[1,2]}]})});
+        let mesh = |e:&Editor| e.state.as_ref().unwrap().document["meshes"][0].clone();
+        let initial = mesh(&editor);
+        editor.apply_change(Change::Binding(Some(PartGroup::ArmLowerR)));
+        assert_eq!(mesh(&editor)["binding"], "ArmLowerR");
+        assert_eq!(mesh(&editor)["vertices"], initial["vertices"]);
+        editor.undo();
+        assert_eq!(mesh(&editor),initial);
+        editor.redo();
+        assert_eq!(mesh(&editor)["binding"],"ArmLowerR");
+        editor.apply_change(Change::Binding(None));
+        assert!(mesh(&editor).get("binding").is_none());
+        assert!(editor.is_dirty());
+        for &(group, label) in NATIVE_ROLES {
+            assert_eq!(role_label(&format!("{group:?}")),label);
+        }
+    }
     #[test]
     fn adds_sorted_key_shape_to_single_axis() {
         let parameter = serde_json::json!({"id":"Angle","min":-30,"max":30,"default":0});

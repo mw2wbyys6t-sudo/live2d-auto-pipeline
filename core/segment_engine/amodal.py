@@ -39,12 +39,6 @@ except ImportError:  # pragma: no cover
     HAS_CV2 = False
     log.debug("opencv-python not available; amodal completion will use nearest-neighbor fill")
 
-try:
-    import torch  # type: ignore  # noqa: F401
-    HAS_TORCH = True
-except ImportError:  # pragma: no cover
-    HAS_TORCH = False
-
 
 def _plane_rate(lum: np.ndarray, mask: np.ndarray) -> float:
     """区域内亮度对坐标做最小二乘平面拟合，返回斜率模长（灰度/像素）。
@@ -145,6 +139,9 @@ class AmodalCompleter:
     #: 分开记录，两者不可互相替代。
     COMPLETION_CONFIDENCE = {
         "lama_onnx": 0.65,
+        # No calibrated quality prior is available for generated hidden parts.
+        "sd15_inpaint": 0.0,
+        "mirror_texture": 0.55,
         "laplace_harmonic": 0.40,
         "diffusion": 0.40,
         "telea": 0.60,
@@ -184,8 +181,9 @@ class AmodalCompleter:
 
         Args:
             device: Torch device string (``"auto"``, ``"cpu"``, ``"cuda"``).
-                当前补画算法全部是 CPU 上的 OpenCV/NumPy 实现，参数保留只为
-                与调用方（composer/workflow）的接口一致。
+                Used for compatibility with the calling workflow. Classical
+                methods run on CPU. The selected local model resolves its own
+                available inference device and records it in the evidence.
         """
         self.device = self._resolve_device(device)
         #: 最近一次 :meth:`complete` 实际使用的补画方法（供 composer 记入
@@ -197,15 +195,17 @@ class AmodalCompleter:
         #: 综合内容评分。与 ``COMPLETION_CONFIDENCE``（方法先验）分开记录：
         #: 先验说明「这个方法一般多可信」，这里说明「这一块补得怎么样」。
         self.last_evidence: Optional[Dict] = None
-        log.debug(f"AmodalCompleter ready (cv2={HAS_CV2}, torch={HAS_TORCH}, device={self.device})")
+        log.debug(f"AmodalCompleter ready (cv2={HAS_CV2}, device={self.device})")
 
     @staticmethod
     def _resolve_device(device: str) -> str:
         if device == "auto":
-            if HAS_TORCH:
+            # A queued CPU worker must not load the diffusion runtime on import.
+            try:
                 import torch  # type: ignore
-                return "cuda" if torch.cuda.is_available() else "cpu"
-            return "cpu"
+            except ImportError:
+                return "cpu"
+            return "cuda" if torch.cuda.is_available() else "cpu"
         return device
 
     # ------------------------------------------------------------------ public
@@ -343,6 +343,36 @@ class AmodalCompleter:
         prediction[occ] = np.clip(shaded + (anchor - shaded) * contact, 0, 255)
         return int(occ.sum())
 
+    @staticmethod
+    def _mirror_texture(source, known, occ):
+        """Only borrow from an observed, locally verified symmetric counterpart."""
+        columns = np.flatnonzero((known | occ).any(axis=0))
+        if not len(columns) or occ.sum() < 16:
+            return None
+        axis_twice = int(columns[0] + columns[-1])
+        y, x = np.nonzero(occ)
+        mirror_x = axis_twice - x
+        if np.any(mirror_x < 0) or np.any(mirror_x >= source.shape[1]):
+            return None
+        if not known[y, mirror_x].all():
+            return None
+        band = cv2.dilate(occ.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        sy, sx = np.nonzero(band & known)
+        paired = known[sy, axis_twice - sx]
+        if paired.sum() < 32 or paired.sum() < .95 * len(sy):
+            return None
+        sy, sx = sy[paired], sx[paired]
+        actual = source[sy, sx].astype(np.float32)
+        residual = actual - source[sy, axis_twice - sx]
+        mae = np.abs(residual).mean(axis=1)
+        # Flat colours provide no alignment evidence. Veto asymmetric
+        # accessories, outline mismatches and differently posed body parts.
+        if (actual.std(axis=0).max() < 10 or mae.mean() > 6 or np.percentile(mae, 95) > 16):
+            return None
+        candidate = source.copy()
+        candidate[y, x] = np.clip(np.rint(source[y, mirror_x] + np.median(residual, axis=0)), 0, 255)
+        return candidate
+
     def complete(
         self,
         image: Image.Image,
@@ -372,6 +402,8 @@ class AmodalCompleter:
             channel preserves visible source alpha and is opaque only on the
             completed area.
         """
+        if strategy not in {"auto", "lama", "classical", "sd15"}:
+            raise ValueError(f"Unknown completion strategy: {strategy}")
         if image.mode != "RGBA":
             image = image.convert("RGBA")
         arr = np.array(image)
@@ -384,6 +416,8 @@ class AmodalCompleter:
         if occ.shape != (h, w):
             raise ValueError(f"occluded_mask shape {occ.shape} != image shape {(h, w)}")
 
+        self.last_method = None
+        self.last_completion_info = None
         self.last_evidence = None
         # Nothing to fill
         if not occ.any():
@@ -418,6 +452,7 @@ class AmodalCompleter:
         known = vis & ~occ
         fill_known = self._prefer_interior_known(arr[:, :, :3], known)
         rgb = arr[:, :, :3].copy()
+        rgb[~fill_known] = 0
 
         unknown = (~fill_known).astype(np.uint8) * 255
         self.last_method = "unknown"
@@ -453,7 +488,7 @@ class AmodalCompleter:
         reason = ""
         candidates = {}
         try:
-            prediction = None if strategy == "classical" else generate(arr[..., :3], fill_known, occ, rgb)
+            prediction = None if strategy in {"classical", "sd15"} else generate(arr[..., :3], fill_known, occ, rgb)
             if prediction is not None:
                 # Evaluate only the actual visible colours and proposed fill.
                 ys,xs=np.nonzero(known|occ)
@@ -480,8 +515,41 @@ class AmodalCompleter:
         # Composite: keep original visible pixels bit-exact, take filled for occluded
         if strategy == "lama" and self.last_method != "lama_onnx":
             raise ValueError("LaMa 不可用或选区过小，请检查模型文件和选区")
+        generation_info = None
+        if strategy == "sd15":
+            from .sd15_inpaint import generate as generate_diffusion
+            # Only this part's known pixels may guide its hidden continuation.
+            # The original artwork contains other parts inside and around occ.
+            isolated = np.zeros_like(arr)
+            isolated[known] = arr[known]
+            generated, generation_info = generate_diffusion(isolated, occ, part=part, seed=19)
+            if (generated.shape != arr.shape or generated.dtype != np.uint8
+                    or not np.array_equal(generated[~occ], isolated[~occ])):
+                raise RuntimeError("生成式补画选区保护校验失败，未接受候选")
+            rgb = generated[..., :3]
+            self.last_method = "sd15_inpaint"
+            reason = ""
+        if strategy == "auto" and HAS_CV2 and part != "face":
+            mirror = self._mirror_texture(arr[..., :3], known, occ)
+            if mirror is not None:
+                ys, xs = np.nonzero(known | occ)
+                roi = np.s_[max(0, ys.min()-5):ys.max()+6, max(0, xs.min()-5):xs.max()+6]
+                for label, candidate in ((self.last_method, rgb), ("mirror_texture", mirror)):
+                    if label not in candidates:
+                        patch = candidate[roi].copy()
+                        patch[known[roi]] = arr[roi][known[roi], :3]
+                        metrics = self.content_evidence(patch, known[roi], occ[roi])
+                        candidates[label] = {k: metrics[k] for k in (
+                            "content_score", "boundary_score", "texture_score", "palette_score", "semantic_flags")}
+                baseline = candidates[self.last_method]
+                trial = candidates["mirror_texture"]
+                if ((trial["content_score"] or 0) > (baseline["content_score"] or 0) + .025
+                        and (trial["boundary_score"] or 0) >= (baseline["boundary_score"] or 0) - .03):
+                    self.last_method = "mirror_texture"
+                    rgb = mirror
+                    reason = "verified mirrored texture has better measured continuity and content"
         correction = {}
-        if part == "face" and HAS_CV2:
+        if part == "face" and HAS_CV2 and strategy != "sd15":
             try:
                 rgb, correction = self._skin_completion(arr[..., :3], known, occ, rgb)
             except (ValueError, np.linalg.LinAlgError, cv2.error) as exc:
@@ -489,10 +557,10 @@ class AmodalCompleter:
         out_rgb = arr[:, :, :3].copy()
         out_rgb[occ] = rgb[occ]
 
-        if waistband is not None and self.last_method != "lama_onnx":
+        if waistband is not None and self.last_method not in {"lama_onnx", "sd15_inpaint"}:
             correction["waist_extension_pixels"] = self._extend_waist(
                 out_rgb, known, occ, waistband)
-        if part == "hair_back" and HAS_CV2 and self.last_method != "lama_onnx":
+        if part == "hair_back" and HAS_CV2 and self.last_method not in {"lama_onnx", "sd15_inpaint"}:
             correction["strand_pixels"] = self._shade_long_lock(
                 arr[..., :3], known, occ, out_rgb)
         out_alpha = np.zeros((h, w), dtype=np.uint8)
@@ -500,11 +568,14 @@ class AmodalCompleter:
         out_alpha[occ] = 255
         boundary_mae = self._boundary_rgb_mae(out_rgb, known, occ)
         method = self.last_method or "unknown"
-        is_learned = method == "lama_onnx"
+        is_learned = method in {"lama_onnx", "sd15_inpaint"}
         self.last_completion_info = {
             "method": method,
             "method_prior": self.COMPLETION_CONFIDENCE.get(method, 0.0),
             "is_learned": is_learned,
+            "review_required": method == "sd15_inpaint",
+            **({"generation": generation_info, "method_prior_calibrated": False}
+               if generation_info is not None else {}),
             "fallback_reason": reason,
             "candidates": candidates,
             "correction": correction,
@@ -512,8 +583,8 @@ class AmodalCompleter:
             "visible_pixels": int(known.sum()),
             "boundary_rgb_mae": boundary_mae,
             "quality_note": (
-                "学习式遮挡补全推理"
-                if is_learned
+                "本地扩散模型生成隐藏区域，需要人工复核部件形状和纹理"
+                if method == "sd15_inpaint" else "学习式遮挡补全推理" if is_learned
                 else f"确定性经典填充（{method}），非学习式扩散模型语义重建"
             ),
         }
@@ -697,7 +768,12 @@ class AmodalCompleter:
             # 补画会把线整根截断——这是"局部连续但语义错误"的第三类证据。
             gray = cv2.cvtColor(np.ascontiguousarray(rgb, dtype=np.uint8),
                                 cv2.COLOR_RGB2GRAY)
-            edge = cv2.Canny(gray, 40, 120) > 0
+            # Foreground occluders and RGB stored under transparent pixels are
+            # not evidence for linework on this layer. Mask derivative kernels
+            # crossing its contour and normalize blur near the silhouette.
+            domain = (vis | occ).astype(np.uint8)
+            gray[domain == 0] = 0
+            edge = (cv2.Canny(gray, 40, 120) > 0) & (cv2.erode(domain, kernel) > 0)
             edge_ring = edge & ring_out
             if int(edge_ring.sum()) >= 8:
                 big = np.ones((11, 11), np.uint8)
@@ -720,7 +796,8 @@ class AmodalCompleter:
             ).astype(bool) & vis
             if ring_wide.any():
                 lum = gray.astype(np.float32)
-                hf = np.abs(lum - cv2.GaussianBlur(lum, (0, 0), 2.0))
+                den = cv2.GaussianBlur(domain.astype(np.float32), (0, 0), 2.0)
+                hf = np.abs(lum - cv2.GaussianBlur(lum, (0, 0), 2.0) / np.maximum(den, 1e-6))
                 hf_ring = float(np.median(hf[ring_wide]))
                 hf_fill = float(np.median(hf[occ]))
                 ratio = min(1.0, hf_fill / max(1e-3, hf_ring * cls.DETAIL_TARGET_RATIO))

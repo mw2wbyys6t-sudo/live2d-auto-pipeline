@@ -190,3 +190,74 @@ def test_unmeasured_leg_pivots_follow_same_side_feet_without_crossing():
     assert by_name["Calf_L"][0] > by_name["Calf_R"][0], f"Calf 左右交叉: {by_name['Calf_L']} vs {by_name['Calf_R']}"
     assert by_name["Waist"][1] < by_name["Leg_L"][1] < by_name["Calf_L"][1] < by_name["Foot_L"][1]
     assert by_name["Waist"][1] < by_name["Leg_R"][1] < by_name["Calf_R"][1] < by_name["Foot_R"][1]
+
+
+def test_numbered_lining_preserves_primary_torso_pivot_and_hat_keeps_its_name():
+    from live2d_builder.bones.deformers import BoneHierarchy, DeformerHierarchy
+    from live2d_builder.exporter.moc3_pipeline import resolve_membership
+
+    bones = BoneHierarchy()
+    centers = {"clothes_top": (120, 265), "031_ClothesTopLining": (145, 174),
+               "025_HeadWear": (118, 58), "face": (122, 115)}
+    for ordered in (centers, dict(reversed(list(centers.items())))):
+        names = list(ordered)
+        tree = bones.build(names, centroids=ordered)
+        assert bones.get_bone_positions(ordered)["Torso"] == centers["clothes_top"]
+        assert tree["layer_assignments"]["031_ClothesTopLining"] == "Torso"
+        assert tree["layer_assignments"]["025_HeadWear"] == "Hair_Top"
+        defs = DeformerHierarchy().build(tree, {}, layer_names=names)
+        assert resolve_membership(defs["deformers"], names) == {
+            "031_ClothesTopLining": "BodySway", "clothes_top": "BodySway",
+            "025_HeadWear": "HeadRig", "face": "HeadRig",
+        }
+
+
+def test_lining_and_headwear_inherit_moving_warps_in_compiled_model():
+    from live2d_builder.bones.deformers import BoneHierarchy, DeformerHierarchy
+    from live2d_builder.exporter.bindings_export import build_bindings_document
+    from live2d_builder.exporter.moc3_model import compile_static_rig
+    from live2d_builder.exporter.moc3_pipeline import build_rig_spec, resolve_membership
+
+    boxes = {"clothes_top": (100, 132, 295, 270), "clothes_top_lining": (116, 133, 279, 289),
+             "face": (134, 65, 240, 140), "headwear": (93, 39, 284, 80),
+             "ribbon": (188, 133, 219, 155), "hair_front": (120, 52, 270, 95)}
+    centers = {n: ((x + u) / 2, (y + v) / 2) for n, (x, y, u, v) in boxes.items()}
+    bones = BoneHierarchy()
+    tree = bones.build(list(boxes), centroids=centers)
+    meshes = {
+        name: {
+            "width": 400, "height": 400, "bbox": (x, y, u - x, v - y),
+            "vertices": [(x, y), (u, y), (u, v), (x, v)],
+            "indices": [(0, 1, 2), (0, 2, 3)],
+            "weights": {"bone_names": [tree["layer_assignments"][name]],
+                        "weights": [[1.] for _ in range(4)]},
+        } for name, (x, y, u, v) in boxes.items()
+    }
+    defs = DeformerHierarchy().build(tree, meshes, layer_names=list(meshes))
+    expected = {"face": "HeadRig", "headwear": "HeadRig", "hair_front": "HairFrontSwing",
+                "clothes_top": "BodySway", "clothes_top_lining": "BodySway",
+                "ribbon": "AccessorySwing"}
+    assert resolve_membership(defs["deformers"], meshes) == expected
+    params = [{"Id": "Param" + name, "Min": -30., "Max": 30., "Value": 0.}
+              for name in ("AngleX", "AngleY", "AngleZ", "HairSwing", "AccessorySwing",
+                           "BodyAngleZ", "BodyAngleX", "BodyAngleY", "BodySway")]
+    params.append({"Id": "ParamBreath", "Min": 0., "Max": 1., "Value": 0.})
+    rig = build_rig_spec({
+        "meshes": meshes, "deformer_tree": defs, "bone_positions": bones.get_bone_positions(centers),
+        "layer_order": list(meshes), "parameters": {"cubism_params": params},
+        "canvas_size": (400, 400),
+    }, {n: {"page": 0, "u0": 0., "v0": 0., "u1": 1., "v1": 1.} for n in meshes})
+    by_id = {d.deformer_id: d for d in rig.deformers}
+    assert by_id["HeadRig"].parent_deformer_id == "HeadRotationZ"
+    assert by_id["HeadRotationZ"].parent_deformer_id == "BodySway"
+    assert by_id["BodySway"].parent_deformer_id == "BodyRotationZ"
+    assert by_id["HeadRig"].is_keyformed and by_id["BodySway"].is_keyformed
+    for mesh in rig.meshes:
+        if mesh.mesh_id in {"clothes_top_lining", "headwear"}:
+            assert not mesh.keyform_axes and not mesh.keyform_parameter_id
+    doc = compile_static_rig(rig)
+    ids = doc.get("deformer.ids")
+    owners = doc.get("art_mesh.parent_deformer_indices")
+    assert all(i >= 0 for i in owners)
+    assert dict(zip(doc.get("art_mesh.ids"), (ids[i] for i in owners))) == expected
+    assert {m["id"]: m["deformer"] for m in build_bindings_document(rig)["meshes"]} == expected

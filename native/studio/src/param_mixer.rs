@@ -7,7 +7,7 @@
 //! all operate concurrently without clobbering one another.
 
 /// Full Live2D Cubism-aligned 2.5D rig parameter vector (9-DOF head + body + L/R eyes + brows + mouth + limbs).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RigParams {
     // 9-DOF head control (3 rotations + 3 spatial translations + 3 local shape corrections)
     pub angle_x: f32,
@@ -57,6 +57,19 @@ pub struct RigParams {
     pub arm_r_angle: f32,
     pub forearm_l_angle: f32,
     pub forearm_r_angle: f32,
+    // Defaults keep pre-dance project snapshots readable.
+    #[serde(default)]
+    pub thigh_l_angle: f32,
+    #[serde(default)]
+    pub thigh_r_angle: f32,
+    #[serde(default)]
+    pub calf_l_angle: f32,
+    #[serde(default)]
+    pub calf_r_angle: f32,
+    #[serde(default)]
+    pub move_x: f32,
+    #[serde(default)]
+    pub move_y: f32,
 }
 
 impl Default for RigParams {
@@ -99,6 +112,12 @@ impl Default for RigParams {
             arm_r_angle: 0.0,
             forearm_l_angle: 0.0,
             forearm_r_angle: 0.0,
+            thigh_l_angle: 0.0,
+            thigh_r_angle: 0.0,
+            calf_l_angle: 0.0,
+            calf_r_angle: 0.0,
+            move_x: 0.0,
+            move_y: 0.0,
         }
     }
 }
@@ -138,10 +157,16 @@ impl RigParams {
         self.vowel_u = self.vowel_u.clamp(0.0, 1.0);
         self.vowel_e = self.vowel_e.clamp(0.0, 1.0);
         self.vowel_o = self.vowel_o.clamp(0.0, 1.0);
-        self.arm_l_angle = self.arm_l_angle.clamp(-65.0, 65.0);
-        self.arm_r_angle = self.arm_r_angle.clamp(-65.0, 65.0);
-        self.forearm_l_angle = self.forearm_l_angle.clamp(-60.0, 60.0);
-        self.forearm_r_angle = self.forearm_r_angle.clamp(-60.0, 60.0);
+        self.arm_l_angle = self.arm_l_angle.clamp(-160.0, 160.0);
+        self.arm_r_angle = self.arm_r_angle.clamp(-160.0, 160.0);
+        self.forearm_l_angle = self.forearm_l_angle.clamp(-135.0, 135.0);
+        self.forearm_r_angle = self.forearm_r_angle.clamp(-135.0, 135.0);
+        self.thigh_l_angle = self.thigh_l_angle.clamp(-90.0, 90.0);
+        self.thigh_r_angle = self.thigh_r_angle.clamp(-90.0, 90.0);
+        self.calf_l_angle = self.calf_l_angle.clamp(-120.0, 120.0);
+        self.calf_r_angle = self.calf_r_angle.clamp(-120.0, 120.0);
+        self.move_x = self.move_x.clamp(-1.0, 1.0);
+        self.move_y = self.move_y.clamp(-1.0, 1.0);
     }
 
     /// Apply a Live2D standard parameter ID/value pair (used by Timeline, FaceCapture, and external drivers).
@@ -180,18 +205,25 @@ impl RigParams {
             "ParamBrowLAngle" => apply(&mut self.brow_l_angle, value),
             "ParamBrowRAngle" => apply(&mut self.brow_r_angle, value),
             "ParamCheek" => apply(&mut self.cheek_blush, value),
+            "ParamCheekPuff" => apply(&mut self.cheek_puff, value),
             "ParamMouthOpenY" => apply(&mut self.mouth_open, value),
             "ParamMouthForm" => apply(&mut self.mouth_form, value),
             "ParamArmLA" => apply(&mut self.arm_l_angle, value),
             "ParamArmRA" => apply(&mut self.arm_r_angle, value),
             "ParamArmLB" => apply(&mut self.forearm_l_angle, value),
             "ParamArmRB" => apply(&mut self.forearm_r_angle, value),
+            "ParamLegLA" => apply(&mut self.thigh_l_angle, value),
+            "ParamLegRA" => apply(&mut self.thigh_r_angle, value),
+            "ParamLegLB" => apply(&mut self.calf_l_angle, value),
+            "ParamLegRB" => apply(&mut self.calf_r_angle, value),
+            "ParamMoveX" => apply(&mut self.move_x, value),
+            "ParamMoveY" => apply(&mut self.move_y, value),
             _ => {}
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExpressionPreset {
     #[default]
     Neutral,

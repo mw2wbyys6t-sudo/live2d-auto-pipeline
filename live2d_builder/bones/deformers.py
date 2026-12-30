@@ -168,6 +168,7 @@ class BoneHierarchy:
         "ahoge": "Hair_Top",
         "hair_ornament": "Hair_Top",
         "headwear": "Hair_Top",
+        "head_wear": "Hair_Top",
         "ribbon": "Hair_Top",
         "scalp": "Hair_Back",
         # ---- 脸与五官 ----
@@ -237,6 +238,7 @@ class BoneHierarchy:
         "clothes_inner": "Torso",
         "clothes_outer": "Torso",
         "clothes_top": "Torso",
+        "clothes_top_lining": "Torso",
         "topwear": "Torso",
         "outer_body": "Torso",
         "shirt_fold": "Torso",
@@ -660,7 +662,7 @@ class BoneHierarchy:
         _secondary_bone_layers = (
             "sock_", "stocking_", "boot_", "shoes_", "foot_", "cuff_", "hand_", "palm_",
             "skirt_hem", "skirt_inner", "face_shadow", "neck_shadow", "hair_shadow",
-            "tear_", "cheek", "eyelid_",
+            "tear_", "cheek", "eyelid_", "clothes_top_lining",
         )
         primary_measured: set = set()
         for layer_name, (cx, cy) in (centroids or {}).items():
@@ -1314,7 +1316,8 @@ class DeformerHierarchy:
          # 不点名的话人类耳朵不随头转（ear_left/right 是旧管线写法）。
          # accessories 已交给 AccessorySwing（它 under 本变形器，照样跟随头部），
          # 一块网格只能挂一个变形器，这里不能再点名，否则两条互相覆盖。
-         "targets": ["face", "face_shadow", "nose", "ear_left", "ear_right",
+         # 分层器的 headwear 是贴头的帽饰，沿头部变形，独立飘带仍走 AccessorySwing。
+         "targets": ["face", "face_shadow", "nose", "headwear", "head_wear", "ear_left", "ear_right",
                     "ear_L", "ear_R",
                     "cheek", "tear_left", "tear_right",
                     "eyelid_left", "eyelid_right"]},
@@ -1399,7 +1402,8 @@ class DeformerHierarchy:
          "type": "warp", "profile": "torso",
          "parameters": ["ParamBodyAngleX", "ParamBodyAngleY",
                         "ParamBodySway", "ParamBreath"],
-         "targets": ["clothes_top", "clothes_inner", "clothes_outer",
+         # 衬底和上衣共用躯干坐标系，以免转身时接缝处再次露底。
+         "targets": ["clothes_top", "clothes_top_lining", "clothes_inner", "clothes_outer",
                      "waistband", "waist", "chest", "body", "brooch"]},
         # 导出阶段把 clothes_top 沿 neck 下缘 + 12px 重叠裁成一个窄片，登记为
         # clothes_top_neck 并挂进这条带；原 clothes_top 的下片仍留在 BodySway。

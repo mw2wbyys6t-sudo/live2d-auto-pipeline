@@ -1,12 +1,53 @@
 import numpy as np
+import pytest
 
 from core.segment_engine.standard_hierarchy import (
     STANDARD_PARAMETER_GROUPS,
     build_standard_hierarchy_and_cdi3,
+    classify_hierarchy_node,
     extract_standard_sublayers,
     sanitize_eye_midline,
     sanitize_mouth_bounds,
 )
+
+
+@pytest.mark.parametrize("name,parent,label", [
+    ("arm_lower_R", "Part_ArmR", "右臂"),
+    ("arm_lower_L", "Part_ArmL", "左臂"),
+    ("arm_lower", "Part_Arms", "手臂"),
+    ("arm_lower_right", "Part_ArmR", "右臂"),
+    ("armLowerR", "Part_ArmR", "右臂"),
+    ("leftArm", "Part_ArmL", "左臂"),
+    ("forearm_R", "Part_ArmR", "右臂"),
+    ("cuff-right", "Part_ArmR", "右臂"),
+    ("leg_lower_R", "Part_LegR", "右腿"),
+    ("boot_lace", "Part_Legs", "腿"),
+    ("eyelash_lower_R", "Part_EyeR", "右眼"),
+    ("eye_light", "Part_Eyes", "眼睛"),
+    ("eye_bright", "Part_Eyes", "眼睛"),
+    ("eyes_left", "Part_EyeL", "左眼"),
+    ("eye_highlight_L2", "Part_EyeL", "左眼"),
+])
+def test_explicit_hierarchy_side_matches_tokens_not_material_words(name, parent, label):
+    node = classify_hierarchy_node(name)
+    assert node["parent_part"] == parent
+    assert node["group_path"].split("/")[-1] == label
+
+
+def test_lower_arm_and_hand_share_the_same_hierarchy_and_cdi3_parent():
+    names = ["arm_upper_R", "arm_lower_R", "hand_R", "arm_lower_L", "hand_L"]
+    entries = [{"name": name} for name in names]
+    hierarchy, cdi3 = build_standard_hierarchy_and_cdi3(entries)
+    paths = {group["path"]: group["layers"] for group in hierarchy["groups"]}
+    assert paths["身体/手臂/右臂"] == names[:3]
+    assert paths["身体/手臂/左臂"] == names[3:]
+    assert [row["name"] for row in entries] == names
+    assert [row["parent_part"] for row in entries] == ["Part_ArmR"] * 3 + ["Part_ArmL"] * 2
+    assert [p["Id"] for p in cdi3["Parts"] if p["Id"].startswith("Part_Arm")] == [
+        "Part_ArmR", "Part_ArmL"]
+    assert classify_hierarchy_node("hair_side_lower_R")["display_name"] == "右侧发"
+    assert classify_hierarchy_node("hair_side_L2")["display_name"] == "左侧发"
+    assert classify_hierarchy_node("hair_side_long")["display_name"] == "侧发"
 
 
 def test_eye_midline_prevents_cross_bridge_bleed():

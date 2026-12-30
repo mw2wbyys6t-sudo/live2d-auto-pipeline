@@ -102,6 +102,7 @@ type ProductionQueue struct {
 	wg               sync.WaitGroup
 	closed           bool
 	skipped          int
+	fingerprintMu    sync.Mutex
 	fingerprintFiles map[string]productionFingerprintFile
 }
 
@@ -187,13 +188,29 @@ func validateProductionOptions(o *ProductionOptions) error {
 }
 
 func productionHash(path string) (string, error) {
+	return productionHashContext(context.Background(), path)
+}
+
+type productionHashReader struct {
+	ctx  context.Context
+	file *os.File
+}
+
+func (r productionHashReader) Read(buf []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.file.Read(buf)
+}
+
+func productionHashContext(ctx context.Context, path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
 	h := sha256.New()
-	if _, err = io.Copy(h, file); err != nil {
+	if _, err = io.Copy(h, productionHashReader{ctx, file}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -401,7 +418,11 @@ func (q *ProductionQueue) Control(id, action string, value int) (*ProductionJob,
 	default:
 		return nil, errors.New("未知任务操作")
 	}
-	job.Revision++
+	// A scheduling-only change must not invalidate a running attempt and
+	// leave its job stuck in "running" with no active worker.
+	if action != "priority" || job.Status != "running" {
+		job.Revision++
+	}
 	job.UpdatedAt = time.Now().UTC()
 	if err := q.save(job); err != nil {
 		q.jobs[id] = before
@@ -436,6 +457,10 @@ func (q *ProductionQueue) Artifact(id, relative string) (string, error) {
 }
 
 func (q *ProductionQueue) verifyCheckpoint(job *ProductionJob, result *ProductionStageResult) error {
+	return q.verifyCheckpointContext(context.Background(), job, result)
+}
+
+func (q *ProductionQueue) verifyCheckpointContext(ctx context.Context, job *ProductionJob, result *ProductionStageResult) error {
 	if result == nil || len(result.Artifacts) == 0 {
 		return errors.New("检查点没有产物")
 	}
@@ -448,7 +473,7 @@ func (q *ProductionQueue) verifyCheckpoint(job *ProductionJob, result *Productio
 		if err != nil || !info.Mode().IsRegular() || info.Size() != artifact.Size {
 			return errors.New("检查点产物缺失或大小发生变化")
 		}
-		hash, err := productionHash(path)
+		hash, err := productionHashContext(ctx, path)
 		if err != nil || hash != artifact.SHA256 {
 			return errors.New("检查点产物校验值发生变化")
 		}
@@ -485,11 +510,40 @@ func (q *ProductionQueue) runNext() bool {
 		q.mu.Unlock()
 		return false
 	}
+	// The model tree can be several GB. Validate a private copy so status,
+	// pause and cancellation remain available throughout the scan.
+	snapshot := cloneProductionJob(job)
+	checkCtx, stopChecking := context.WithCancel(q.ctx)
+	q.active[job.ID] = stopChecking
+	q.mu.Unlock()
+	index, fingerprint := q.prepareStage(checkCtx, snapshot)
+	stopChecking()
+	q.mu.Lock()
+	delete(q.active, snapshot.ID)
+	job = q.jobs[snapshot.ID]
+	if q.closed || job == nil || job.Status != "queued" || job.Revision != snapshot.Revision {
+		keepRunning := !q.closed
+		q.mu.Unlock()
+		return keepRunning
+	}
+	q.jobs[job.ID] = snapshot
+	job = snapshot
+	if job.Status != "queued" {
+		_ = q.save(job)
+		q.mu.Unlock()
+		return true
+	}
+	return q.runPreparedStage(job, index, fingerprint)
+}
+
+// prepareStage mutates only the worker's snapshot. Non-queued states are
+// committed by runNext after checking the live job's revision.
+func (q *ProductionQueue) prepareStage(ctx context.Context, job *ProductionJob) (int, string) {
 	root := filepath.Join(q.dir, job.ID)
 	source, sourceErr := ownedProductionPath(root, job.Source)
 	if sourceErr == nil {
 		var hash string
-		hash, sourceErr = productionHash(source)
+		hash, sourceErr = productionHashContext(ctx, source)
 		if sourceErr == nil && hash != job.SourceSHA256 {
 			sourceErr = errors.New("任务原图已被更改，请创建新任务")
 		}
@@ -497,17 +551,13 @@ func (q *ProductionQueue) runNext() bool {
 	if sourceErr != nil {
 		job.Status = "failed"
 		job.Error = sourceErr.Error()
-		_ = q.save(job)
-		q.mu.Unlock()
-		return true
+		return 0, ""
 	}
 	if job.ManualInput != "" {
-		if err := q.verifyCheckpoint(job, &ProductionStageResult{Artifacts: job.ManualArtifacts}); err != nil {
+		if err := q.verifyCheckpointContext(ctx, job, &ProductionStageResult{Artifacts: job.ManualArtifacts}); err != nil {
 			job.Status = "failed"
 			job.Error = "手工版本快照校验失败，原始图层和旧检查点已保留。" + err.Error()
-			_ = q.save(job)
-			q.mu.Unlock()
-			return true
+			return 0, ""
 		}
 	}
 	index := 0
@@ -517,8 +567,8 @@ func (q *ProductionQueue) runNext() bool {
 		if checkpoint == nil {
 			break
 		}
-		fingerprint, fingerprintErr := q.stageFingerprint(job, stage)
-		if fingerprintErr != nil || checkpoint.InputFingerprint == "" || checkpoint.InputFingerprint != fingerprint || q.verifyCheckpoint(job, checkpoint) != nil {
+		fingerprint, fingerprintErr := q.stageFingerprint(ctx, job, stage)
+		if fingerprintErr != nil || checkpoint.InputFingerprint == "" || checkpoint.InputFingerprint != fingerprint || q.verifyCheckpointContext(ctx, job, checkpoint) != nil {
 			for _, downstream := range ProductionStages[index:] {
 				delete(job.Checkpoints, downstream)
 			}
@@ -534,28 +584,30 @@ func (q *ProductionQueue) runNext() bool {
 		job.Stage = "delivery"
 		job.Progress = 100
 		job.UpdatedAt = time.Now().UTC()
-		_ = q.save(job)
-		q.mu.Unlock()
-		return true
+		return 0, ""
 	}
 	if (job.Options.TimeBudgetSeconds > 0 && job.MeasuredSeconds >= job.Options.TimeBudgetSeconds) || (job.Options.ComputeBudget > 0 && job.EstimatedComputeCost >= job.Options.ComputeBudget) {
 		job.Status = "budget_exceeded"
 		job.Error = "已达到本地计算预算。已完成产物与耗时记录保留。"
-		_ = q.save(job)
-		q.mu.Unlock()
-		return true
+		return 0, ""
 	}
 	stage := ProductionStages[index]
-	fingerprint, fingerprintErr := q.stageFingerprint(job, stage)
+	fingerprint, fingerprintErr := q.stageFingerprint(ctx, job, stage)
 	if fingerprintErr != nil {
 		job.Status, job.Error = "failed", "无法核验当前程序或模型资源。"+fingerprintErr.Error()
 		job.UpdatedAt = time.Now().UTC()
-		_ = q.save(job)
-		q.mu.Unlock()
-		return true
+		return 0, ""
 	}
+	return index, fingerprint
+}
+
+// Called with q.mu held. Only the state transitions require that lock.
+func (q *ProductionQueue) runPreparedStage(job *ProductionJob, index int, fingerprint string) bool {
+	root := filepath.Join(q.dir, job.ID)
+	stage := ProductionStages[index]
+	snapshot := cloneProductionJob(job)
 	previous := map[string]interface{}{}
-	for name, result := range job.Checkpoints {
+	for name, result := range snapshot.Checkpoints {
 		previous[name] = result.Data
 	}
 	output := fmt.Sprintf("attempts/%03d-%s", len(job.Attempts)+1, stage)
@@ -590,15 +642,30 @@ func (q *ProductionQueue) runNext() bool {
 	ctx, cancel := context.WithTimeout(q.ctx, timeout)
 	q.active[job.ID] = cancel
 	params := map[string]interface{}{"stage": stage, "tier": job.Options.Tier, "job_root": root, "source": job.Source, "output": output, "previous": previous}
-	if stage == "layers" && job.ManualInput != "" {
+	if job.usesManualInput(stage) {
 		params["manual_input"] = job.ManualInput
 	}
 	id := job.ID
 	q.mu.Unlock()
 	result, runErr := q.runner(ctx, params)
-	cancel()
 	finished := time.Now().UTC()
 	elapsed := time.Since(started).Seconds()
+	if runErr == nil {
+		if result == nil || result.Stage != stage {
+			runErr = errors.New("阶段返回值与请求不一致")
+		} else {
+			runErr = q.verifyCheckpointContext(ctx, snapshot, result)
+		}
+		if runErr == nil {
+			current, err := q.stageFingerprint(ctx, snapshot, stage)
+			if err != nil || current != fingerprint {
+				runErr = errors.New("运行期间程序或模型资源发生变化，本次文件已保留，请重试该阶段")
+			} else {
+				result.InputFingerprint = fingerprint
+			}
+		}
+	}
+	cancel()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	job = q.jobs[id]
@@ -620,21 +687,6 @@ func (q *ProductionQueue) runNext() bool {
 		}
 		_ = q.save(job)
 		return !q.closed
-	}
-	if runErr == nil {
-		if result == nil || result.Stage != stage {
-			runErr = errors.New("阶段返回值与请求不一致")
-		} else {
-			runErr = q.verifyCheckpoint(job, result)
-		}
-		if runErr == nil {
-			current, err := q.stageFingerprint(job, stage)
-			if err != nil || current != fingerprint {
-				runErr = errors.New("运行期间程序或模型资源发生变化，本次文件已保留，请重试该阶段")
-			} else {
-				result.InputFingerprint = fingerprint
-			}
-		}
 	}
 	if runErr != nil {
 		attempt.Status = "failed"

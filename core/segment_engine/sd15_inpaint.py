@@ -17,6 +17,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .inference_guard import available_commit, cpu_threads, inference_slot, require_commit
+
 MANIFEST_PATH = Path(__file__).with_name("sd15_manifest.json")
 MANIFEST = json.loads(MANIFEST_PATH.read_text(encoding="utf8"))
 _verified: dict[str, tuple[int, int, str]] = {}
@@ -26,19 +28,8 @@ _lock = threading.Lock()
 
 
 def _low_commit_memory() -> bool:
-    if os.name != "nt":
-        return False
-    try:
-        import ctypes
-        class MemoryStatus(ctypes.Structure):
-            _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
-                (name, ctypes.c_uint64) for name in ("total", "available", "page_total", "page_available",
-                                                   "virtual_total", "virtual_available", "extended")]
-        status = MemoryStatus()
-        status.length = ctypes.sizeof(status)
-        return bool(ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))) and status.page_available < 8 * (1 << 30)
-    except (OSError, AttributeError):
-        return False
+    free = available_commit()
+    return free is not None and free < 8 * (1 << 30)
 
 
 def model_directory() -> Path:
@@ -106,9 +97,14 @@ def _load_pipeline():
     key = (str(directory), device, tuple(sorted(_verified.items())))
     if _pipeline is not None and key == _pipeline_key:
         return _pipeline, device, torch
+    if device == "cpu":
+        # CPU expands the pinned half-precision tensors to float32. Keep
+        # another GiB available for the render, buffers and the rest of Studio.
+        weights = sum(item["size"] for item in MANIFEST["files"] if item["file"].endswith(".fp16.safetensors"))
+        require_commit(weights * 2 + (1 << 30))
     # Loading is always local. No model code or pickle files are accepted.
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+    torch.set_num_threads(max(1, min(cpu_threads(4), torch.get_num_threads(), os.cpu_count() or 1)))
     pipeline = StableDiffusionInpaintPipeline.from_pretrained(
         directory, torch_dtype=torch.float16 if device == "cuda" else torch.float32,
         variant="fp16", use_safetensors=True, local_files_only=True,
@@ -169,23 +165,35 @@ def generate(layer: np.ndarray, mask: np.ndarray, *, context: np.ndarray | None 
         raise ValueError("随机种子必须为 0..2147483647 的整数")
     if not isinstance(prompt, str) or len(prompt) > 600:
         raise ValueError("补画描述请控制在 600 字符以内")
-    source = context.copy() if context is not None else layer.copy()
-    # Preserve the edited layer's known pixels in the supplied full illustration.
-    visible = (layer[..., 3] > 32) & ~mask
-    source[visible] = layer[visible]
-    alpha = source[..., 3:4].astype(np.float32) / 255
-    rgb = np.clip(source[..., :3] * alpha + 245 * (1 - alpha), 0, 255).astype(np.uint8)
     left, top, right, bottom = _crop(mask)
     roi = np.s_[top:bottom, left:right]
     target = mask[roi]
-    if np.count_nonzero((source[roi][..., 3] > 32) & ~target) < 24:
+    source = (context if context is not None else layer)[roi].copy()
+    visible = (layer[roi][..., 3] > 32) & ~target
+    source[visible] = layer[roi][visible]
+    # Remove the reference *before* compositing, filtering or resizing. Even
+    # partially transparent pixels under the brush must not guide the model.
+    source[target] = 0
+    if np.count_nonzero(source[..., 3] > 32) < 24:
         raise ValueError("选区周围的可见上下文不足，请载入原始立绘或缩小选区")
-    # Remove the selected reference pixels before inference, including holdout tests.
-    clean = cv2.inpaint(rgb[roi], (target * 255).astype(np.uint8), 5, cv2.INPAINT_TELEA)
-    image = Image.fromarray(clean).resize((512, 512), Image.Resampling.LANCZOS)
-    selection = Image.fromarray((target * 255).astype(np.uint8)).resize((512, 512), Image.Resampling.NEAREST)
+    alpha = source[..., 3:4].astype(np.float32) / 255
+    rgb = np.clip(source[..., :3] * alpha + 245 * (1 - alpha), 0, 255).astype(np.uint8)
+    clean = cv2.inpaint(rgb, target.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
+    # Letterbox the model input. An area mask keeps sub-pixel line selections
+    # alive, even when a large working canvas is reduced to 512.
+    h, w = target.shape
+    scale = 512 / max(w, h)
+    size = max(1, round(w * scale)), max(1, round(h * scale))
+    dx, dy = (512 - size[0]) // 2, (512 - size[1]) // 2
+    clean = np.asarray(Image.fromarray(clean).resize(size, Image.Resampling.LANCZOS))
+    image = Image.fromarray(cv2.copyMakeBorder(
+        clean, dy, 512-size[1]-dy, dx, 512-size[0]-dx, cv2.BORDER_REPLICATE))
+    scaled = cv2.resize(target.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+    selection = Image.new("L", (512, 512))
+    selection.paste(Image.fromarray((scaled > 0).astype(np.uint8) * 255), (dx, dy))
     started = time.perf_counter()
-    with _lock:
+    with inference_slot(), _lock:
+        require_commit()
         try:
             pipeline, device, torch = _load_pipeline()
             result = pipeline(
@@ -203,7 +211,8 @@ def generate(layer: np.ndarray, mask: np.ndarray, *, context: np.ndarray | None 
     flags = result.nsfw_content_detected
     if flags is None or len(flags) != 1 or bool(flags[0]):
         raise RuntimeError("候选未通过模型安全检查，原图层保持不变。请调整选区或描述后重试")
-    generated = np.asarray(result.images[0].convert("RGB").resize((right-left, bottom-top), Image.Resampling.LANCZOS))
+    generated = np.asarray(result.images[0].convert("RGB").crop(
+        (dx, dy, dx + size[0], dy + size[1])).resize((w, h), Image.Resampling.LANCZOS))
     output = layer.copy()
     local = output[roi]
     local[target, :3] = generated[target]

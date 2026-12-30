@@ -1915,10 +1915,11 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "pygmalion-native-studio"
-version = "0.10.12"
+version = "0.10.18"
 dependencies = [
  "base64",
  "eframe",
+ "flate2",
  "image",
  "ort",
  "psd",

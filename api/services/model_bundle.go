@@ -23,23 +23,32 @@ type OptionalModelFile struct {
 //go:embed data/sd15_manifest.json
 var sd15ModelManifest []byte
 
+//go:embed data/anime_body_manifest.json
+var animeBodyManifest []byte
+
 func optionalModelCatalog() []OptionalComponent {
+	return []OptionalComponent{
+		pinnedComponent(sd15ModelManifest, "本机 SD 1.5 生成式局部补画，含安全检查器。先安装扩散运行时，下载约 2.6 GB。需复核生成细节。"),
+		pinnedComponent(animeBodyManifest, "本机动漫精细分层，识别 19 类部件并继续拆分五官和关节。需 PyTorch 运行时，下载约 1.3 GB。"),
+	}
+}
+
+func pinnedComponent(data []byte, note string) OptionalComponent {
 	var manifest struct {
 		Name       string              `json:"name"`
 		License    string              `json:"license"`
 		LicenseURL string              `json:"license_url"`
 		Files      []OptionalModelFile `json:"files"`
 	}
-	if err := json.Unmarshal(sd15ModelManifest, &manifest); err != nil {
+	if err := json.Unmarshal(data, &manifest); err != nil {
 		panic(err)
 	}
 	var total int64
 	for _, file := range manifest.Files {
 		total += file.Size
 	}
-	return []OptionalComponent{{Name: manifest.Name, RelPath: manifest.Name, SizeHintMB: int((total + (1 << 20) - 1) / (1 << 20)),
-		Note:        "本机 SD 1.5 生成式局部补画，含安全检查器。先安装扩散运行时，下载约 2.6 GB。需复核生成细节。",
-		RequiresPkg: "diffusion", License: manifest.License, LicenseURL: manifest.LicenseURL, Files: manifest.Files}}
+	return OptionalComponent{Name: manifest.Name, RelPath: manifest.Name, SizeHintMB: int((total + (1 << 20) - 1) / (1 << 20)),
+		Note: note, RequiresPkg: "diffusion", License: manifest.License, LicenseURL: manifest.LicenseURL, Files: manifest.Files}
 }
 
 func (m *ModelDownloader) modelPath(relative string) (string, error) {

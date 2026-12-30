@@ -14,13 +14,15 @@ import (
 // Only accept user-provided pixels and a selection. No filesystem paths are
 // supplied by this endpoint.
 type PatchRequest struct {
-	Layer   string `json:"layer"`
-	Mask    string `json:"mask"`
-	Part    string `json:"part"`
-	Method  string `json:"method"`
-	Context string `json:"context,omitempty"`
-	Prompt  string `json:"prompt,omitempty"`
-	Seed    *int   `json:"seed,omitempty"`
+	Layer          string `json:"layer"`
+	Mask           string `json:"mask"`
+	Part           string `json:"part"`
+	Method         string `json:"method"`
+	Context        string `json:"context,omitempty"`
+	Prompt         string `json:"prompt,omitempty"`
+	Seed           *int   `json:"seed,omitempty"`
+	CandidateCount *int   `json:"candidate_count,omitempty"`
+	Compact        bool   `json:"compact,omitempty"`
 }
 
 func patchSize(s string) (int, int, error) {
@@ -67,6 +69,13 @@ func (pb *PythonBridge) PatchLayer(ctx context.Context, req PatchRequest) (inter
 	if seed < 0 || int64(seed) > 2147483647 || len([]rune(req.Prompt)) > 600 {
 		return nil, errors.New("随机种子须为 0..2147483647，描述最多 600 字符")
 	}
+	count := 1
+	if req.CandidateCount != nil {
+		count = *req.CandidateCount
+	}
+	if count < 1 || count > 3 || (count > 1 && req.Method != "sd15") {
+		return nil, errors.New("SD 1.5 支持 1 到 3 张候选，其余模式仅支持 1 张")
+	}
 	if !pb.promptMu.TryLock() {
 		return nil, errors.New("本机图像任务正在运行，请完成或取消后重试")
 	}
@@ -79,6 +88,7 @@ func (pb *PythonBridge) PatchLayer(ctx context.Context, req PatchRequest) (inter
 	res, err := pb.runBridgeTask(ctx, patchScript, map[string]interface{}{
 		"image": req.Layer, "selection": req.Mask, "part": req.Part, "strategy": req.Method,
 		"context": req.Context, "prompt": req.Prompt, "seed": seed,
+		"candidate_count": count, "compact": req.Compact,
 	}, budget)
 	if err != nil {
 		return nil, fmt.Errorf("局部补画未完成: %w", err)

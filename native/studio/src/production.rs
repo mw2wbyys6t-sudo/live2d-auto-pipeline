@@ -132,6 +132,37 @@ pub struct Job {
     pub attempts: Option<Vec<Attempt>>,
 }
 
+fn layer_summary(data: &Value) -> Option<String> {
+    let count = data.get("layer_count")?.as_u64()?;
+    let mut fields = vec![format!("{count} 层")];
+    match data["method"].as_str() {
+        Some("anime_body_52") => fields.push("AI 部件细分".to_owned()),
+        Some("manual_edit") => fields.push("手工回流".to_owned()),
+        _ => {}
+    }
+    if let Some(lined) = data["lining_applied"].as_bool() {
+        fields.push(if lined { "已加衬底" } else { "未加衬底" }.to_owned());
+    }
+    if let Some(ok) = data["psd_readback"].as_bool() {
+        fields.push(if ok { "PSD 已回读" } else { "PSD 回读未通过" }.to_owned());
+    }
+    if let Some(counts) = data["completion_method_counts"].as_object() {
+        for (method, value) in counts {
+            let Some(n) = value.as_u64().filter(|n| *n > 0) else { continue };
+            let label = match method.as_str() {
+                "lama_onnx" => "LaMa",
+                "sd15_inpaint" => "SD 1.5",
+                "harmonic" => "调和补画",
+                "telea" => "Telea",
+                "cloth_extension" => "衣料延展",
+                _ => method.as_str(),
+            };
+            fields.push(format!("{label} × {n}"));
+        }
+    }
+    Some(fields.join("  ·  "))
+}
+
 impl Job {
     pub fn checkpoint(&self, stage: &str) -> Option<&Checkpoint> {
         self.checkpoints.as_ref()?.get(stage)
@@ -411,7 +442,7 @@ impl Panel {
                                 for (id, label, tip) in [
                                     ("fast", "快速预览", "速度优先 · 适合大批量初筛"),
                                     ("standard", "标准交付", "平衡质量与耗时 · 默认推荐"),
-                                    ("professional", "专业精修", "高精边缘与遮挡补全 · 耗时较长"),
+                                    ("professional", "专业精修", "AI 部件细分与自动补画，适合需要继续编辑的角色"),
                                 ] {
                                     if theme::segmented_tab(ui, self.options.tier == id, label)
                                         .on_hover_text(tip)
@@ -422,6 +453,13 @@ impl Panel {
                                 }
                             });
                             ui.add_space(4.0);
+                            if self.options.tier == "professional" {
+                                ui.label(
+                                    RichText::new("逐张处理，工作画布长边最多 1536 像素。识别出独立上衣和腰带时，会尝试增加防露缝衬底。")
+                                        .size(11.5)
+                                        .color(theme::text_secondary()),
+                                );
+                            }
                             egui::CollapsingHeader::new(
                                 RichText::new("高级调度与预算上限")
                                     .size(11.0)
@@ -689,6 +727,16 @@ impl Panel {
                             .color(theme::text_secondary()),
                         );
                         ui.add(egui::ProgressBar::new(job.progress.clamp(0, 100) as f32 / 100.0).show_percentage());
+                        if let Some(cp) = job.checkpoint("layers")
+                            && let Some(summary) = layer_summary(&cp.data)
+                        {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(summary).size(12.0).color(theme::accent_cyan()));
+                            if cp.data["review_required"].as_bool() == Some(true) {
+                                ui.label(RichText::new("补画待复核，请在工作台检查遮挡边缘和纹理。")
+                                    .size(11.5).color(theme::status_warn()));
+                            }
+                        }
                         if !job.error.is_empty() {
                             ui.label(RichText::new(&job.error).size(11.5).color(theme::status_err()));
                         }
@@ -1624,6 +1672,25 @@ mod tests {
         options.priority = 0;
         options.time_budget_seconds = -1.0;
         assert!(options.validate().is_err());
+    }
+
+    #[test]
+    fn layer_summary_uses_checkpoint_evidence_only() {
+        assert!(layer_summary(&serde_json::json!({})).is_none());
+        assert_eq!(layer_summary(&serde_json::json!({"layer_count": 7})).unwrap(), "7 层");
+        let detail = layer_summary(&serde_json::json!({
+            "layer_count": 47, "method": "anime_body_52", "psd_readback": true,
+            "lining_applied": true, "completion_method_counts": {"lama_onnx": 5, "sd15_inpaint": 0}
+        })).unwrap();
+        for part in ["47 层", "AI 部件细分", "PSD 已回读", "已加衬底", "LaMa × 5"] {
+            assert!(detail.contains(part));
+        }
+        assert!(!detail.contains("SD 1.5"));
+        let manual = layer_summary(&serde_json::json!({
+            "method": "manual_edit", "layer_count": 38, "psd_readback": false
+        })).unwrap();
+        assert!(manual.contains("手工回流") && manual.contains("回读未通过"));
+        assert!(!manual.contains("衬底"));
     }
 
     #[test]

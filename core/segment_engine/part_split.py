@@ -909,9 +909,79 @@ def _edge_band(mask: np.ndarray, edge: str, ratio: float) -> Tuple[Optional[np.n
     return band, mask & ~band
 
 
+def _collar_band(
+    mask: np.ndarray,
+    part_masks: Dict[str, np.ndarray],
+    image_rgb: Optional[np.ndarray] = None,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Extract clothing immediately supported by the neck.
+
+    A fixed top-of-bounding-box band works for high collars, but it selects
+    shoulder pixels on long coats and misses collars that sit below the jaw.
+    Use the detected neck as an anchor and keep only the coherent portion of
+    the garment in a narrow neck-height window. If the anchor is absent or the
+    evidence is too small, callers retain the original garment unchanged.
+    """
+    neck = np.asarray(part_masks.get("neck"), dtype=bool)
+    if neck.shape != mask.shape or not neck.any():
+        return None, None
+    rows, cols = np.nonzero(neck)
+    garment_rows, garment_cols = np.nonzero(mask)
+    if not len(garment_rows):
+        return None, None
+    face = np.asarray(part_masks.get("face"), dtype=bool)
+    face_h = int(np.ptp(np.nonzero(face)[0]) + 1) if face.shape == mask.shape and face.any() else int(np.ptp(rows) + 1)
+    # A collar may overlap the lower jaw, while a shirt body begins further
+    # below. Keep the window proportional to the face and neck sizes.
+    top = max(int(garment_rows.min()), int(rows.max()) - max(2, round(face_h * .08)))
+    bottom = min(int(garment_rows.max()), int(rows.max()) + max(3, round(face_h * .20)))
+    if bottom <= top:
+        return None, None
+    center = float(np.median(cols))
+    width = max(float(np.ptp(cols) + 1) * 1.8, face_h * .32)
+    x0 = max(int(garment_cols.min()), round(center - width / 2))
+    x1 = min(int(garment_cols.max()), round(center + width / 2))
+    yy, xx = np.ogrid[:mask.shape[0], :mask.shape[1]]
+    candidate = mask & (yy >= top) & (yy <= bottom) & (xx >= x0) & (xx <= x1)
+    if not candidate.any():
+        return None, None
+    # A fabric fold detached from the neckline must not become a collar.
+    try:
+        import cv2
+        radius = max(3, round(.13 * face_h))
+        support = cv2.dilate(neck.astype(np.uint8), np.ones((radius*2+1,)*2, np.uint8))
+        candidate &= support.astype(bool)
+        touching = cv2.dilate(neck.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+        if not (touching & candidate).any():
+            return None, None
+    except ImportError:  # pragma: no cover
+        return None, None
+    if image_rgb is not None and image_rgb.shape[:2] == mask.shape:
+        # The parser can put bare upper chest in topwear. Retain those pixels
+        # in the torso instead of promoting them to an invented fabric collar.
+        rgb = image_rgb[..., :3].astype(np.float32)
+        skin = np.median(rgb[neck], axis=0)
+        delta = rgb - skin
+        skin_colour = (
+            np.linalg.norm(delta - delta.mean(2, keepdims=True), axis=2) < 15
+        ) & (np.linalg.norm(delta, axis=2) < 85)
+        candidate &= ~skin_colour
+        cy, cx = np.nonzero(candidate)
+        if not cy.size or candidate.sum() < .30 * (np.ptp(cy)+1) * (np.ptp(cx)+1):
+            # A sparse necklace/chain over bare skin remains with the torso.
+            return None, None
+    if int(candidate.sum()) < max(8, int(mask.sum() * .01)) or not _is_coherent(candidate):
+        return None, None
+    if image_rgb is not None and image_rgb.shape[:2] == mask.shape and face.shape == mask.shape:
+        from core.segment_engine.garment_edges import neckline_bow
+        candidate = neckline_bow(candidate, mask, image_rgb, center, face_h)
+    return candidate, mask & ~candidate
+
+
 def split_garment_details(
     part_masks: Dict[str, np.ndarray],
     size: Tuple[int, int],
+    image_rgb: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], List[str]]:
     """Promote cuffs, skirt hem and collar into independent layers.
 
@@ -934,9 +1004,27 @@ def split_garment_details(
         else:
             result[name] = mask
 
+    # Resolve the wrist before the horizontal cuff fallback. The hand can
+    # occur before the arm in imported dictionaries, so stage both together.
+    traced = set()
+    if image_rgb is not None and "face" in part_masks:
+        from core.segment_engine.garment_edges import hanging_wrist
+        part_masks = dict(part_masks)
+        for side in ("L", "R"):
+            arm, hand, cuff = f"arm_{side}", f"hand_{side}", f"cuff_{side}"
+            if arm not in part_masks or hand not in part_masks or cuff in part_masks:
+                continue
+            boundary = hanging_wrist(
+                np.asarray(part_masks[arm], dtype=bool), np.asarray(part_masks[hand], dtype=bool),
+                np.asarray(part_masks["face"], dtype=bool), image_rgb)
+            if boundary is not None:
+                part_masks[arm], part_masks[cuff], part_masks[hand] = boundary
+                traced.add(arm)
+                derived.append(cuff)
+
     for name, mask in part_masks.items():
         specs = _BAND_DERIVATIONS.get(str(name))
-        if specs is None:
+        if specs is None or name in traced:
             _merge(str(name), np.asarray(mask, dtype=bool))
             continue
 
@@ -944,18 +1032,21 @@ def split_garment_details(
         remaining = np.asarray(mask, dtype=bool)
 
         for base, edge, ratio in specs:
-            band, remainder = _edge_band(remaining, edge, ratio)
+            # Raised wrists and crossed elbows are not the bottom of the
+            # arm box. Do not turn an arbitrary strip of elbow into a cuff.
+            if base == "cuff" and side and any(k in part_masks for k in ("hand_L", "hand_R")):
+                hand = part_masks.get(f"hand_{side}")
+                if hand is None or not hand.any() or not remaining.any():
+                    continue
+                if np.median(np.nonzero(hand)[0]) < np.percentile(np.nonzero(remaining)[0], 85):
+                    continue
+            if base == "collar":
+                band, remainder = _collar_band(remaining, part_masks, image_rgb)
+            else:
+                band, remainder = _edge_band(remaining, edge, ratio)
             if band is None or not band.any() or remainder is None or not remainder.any():
                 continue
 
-            if base == "collar":
-                if not _is_coherent(band):
-                    continue
-                face = part_masks.get("face")
-                if face is not None and face.any():
-                    chin = np.percentile(np.where(face)[0], 95)
-                    if np.median(np.where(band)[0]) < chin:
-                        continue
             if base == "skirt_hem":
                 halves = split_mask_sides(band, midline, min_side_ratio=0.25)
                 if len(halves) == 2:
@@ -1497,6 +1588,22 @@ def split_limb_segments(
                     upper, lower, record, cut_y = au, al, check, alt
                     break
         side = key.rsplit("_", 1)[-1]
+        hand = part_masks.get(f"hand_{side}")
+        if hand is not None and image_rgb is not None:
+            from core.segment_engine.folded_arm import partition_folded_arm, evaluate_folded_elbow
+            from core.segment_engine.crossed_joints import folded_foreground
+            foreground = folded_foreground(part_masks, side, lower)
+            folded = partition_folded_arm(source, hand, image_rgb, foreground=foreground)
+            if folded is None and foreground is not lower:
+                folded = partition_folded_arm(source, hand, image_rgb, foreground=lower)
+            if folded is not None:
+                upper, lower, material = folded
+                # Do not retain the initial straight-arm seam's success after
+                # changing ownership. The raised forearm starts at its wrist.
+                record = evaluate_folded_elbow(key, upper, lower, source, material)
+                warnings.append(
+                    f"{key} 根据腕部接触和袖面边缘拆分折臂，"
+                    f"接触宽度 {material['wrist_contact_width']}px，需复核遮挡区")
         result[f"arm_upper_{side}"] = upper
         result[f"arm_lower_{side}"] = lower
         if joint_records is not None:

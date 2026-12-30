@@ -21,6 +21,8 @@
 {res}\onnxruntime.dll                  面捕 load-dynamic 依赖
 {res}\models\face_detection_yunet_2023mar.onnx
 {res}\models\face_landmarker.task      MediaPipe Tasks 面捕模型
+{res}\models\pose_landmarker.task      MediaPipe Pose 舞蹈跟踪模型
+{res}\models\anime-body\checkpoint-18000.pt  anime-body 精细分层模型
 {res}\python\                          嵌入式 CPython 3.12 + 离线 site-packages
 {res}\app\                             Python 工程源码树（core/ drivers/ ...）
 ```
@@ -64,7 +66,7 @@ scripts\build_tauri_release.bat
 把「安装包自带运行时」装进 `desktop/bundle/`，再由 `tauri.conf.json` 的
 `resources: { "bundle/": "" }` **扁平**打进 `$RESOURCE`：
 
-- 下载并 SHA256 校验嵌入式 Python 3.12.10 / YuNet / onnxruntime / face_landmarker
+- 下载并 SHA256 校验嵌入式 Python 3.12.10 / YuNet / onnxruntime / face_landmarker / pose_landmarker / anime-body
   （锁定表：`scripts/windows/hashes.json`）
 - `pip download --only-binary=:all:` 拉 win_amd64 + cp312 轮子，
   `pip install --no-index --target` 离线装进 `python/Lib/site-packages`

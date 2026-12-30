@@ -93,7 +93,7 @@ def _source_highlight_rows(image):
             "rows": sorted(candidates, key=lambda item: -item["pixels"])[:32]}
 
 
-def _analysis(root, output, source, previous, tier):
+def _analysis(root, output, source, previous, tier, *, manual_input=None):
     from PIL import Image, ImageOps
     with Image.open(source) as original:
         if original.width * original.height > 16_777_216 or min(original.size) < 64:
@@ -101,15 +101,23 @@ def _analysis(root, output, source, previous, tier):
         image = ImageOps.exif_transpose(original).convert("RGBA")
     if image.getchannel("A").getextrema()[1] <= 10:
         raise ValueError("Source image has no visible foreground pixels")
+    work_canvas = {}
+    if tier == "professional":
+        from core.production.studio_layers import prepare_canvas
+        image, work_canvas = prepare_canvas(image, root, manual_input)
     image.save(output / "source.png")
     return {"source": _relative(root, output / "source.png"), "width": image.width,
             "height": image.height, "source_sha256": sha256(source),
+            **work_canvas,
             "analysis_scope": "dimensions_orientation_alpha",
             "highlight_review": _source_highlight_rows(image),
             "unobserved": ["identity", "hidden_anatomy", "material", "back_view"]}
 
 
 def _layers(root, output, source, previous, tier):
+    if tier == "professional":
+        from core.production.studio_layers import professional_layers
+        return professional_layers(root, output, _previous(root, previous, "analysis", "source"))
     from PIL import Image
     from psd_tools import PSDImage
     from core.segment_engine.semantic import SemanticSegmenter
@@ -144,7 +152,7 @@ def _layers(root, output, source, previous, tier):
             "warnings": manifest.get("warnings") or []}
 
 
-def _manual_layers(root, output, manual_input, previous):
+def _manual_layers(root, output, manual_input, previous, *, professional=False):
     """Import saved pixels without rerunning segmentation or changing history."""
     import numpy as np
     from PIL import Image
@@ -172,6 +180,11 @@ def _manual_layers(root, output, manual_input, previous):
     if not isinstance(parts, list) or not 1 <= len(parts) <= 128:
         raise ValueError("Manual snapshot requires 1 to 128 layers")
     parts = sorted(parts, key=lambda item: item.get("draw_index", 0))
+    if professional and len(edits) == len(parts) and set(states) == {p["name"] for p in parts}:
+        # Go's ListLayers uses the saved edit list as final drawing order.
+        order = {edit["name"]: index for index, edit in enumerate(edits)}
+        parts.sort(key=lambda item: order[item["name"]])
+    saved_states = []
     names, records, clean_guide = set(), [], []
     for index, part in enumerate(parts):
         name = part.get("name", "")
@@ -191,9 +204,15 @@ def _manual_layers(root, output, manual_input, previous):
         alpha = np.asarray(image.getchannel("A"))
         bbox = image.getchannel("A").getbbox()
         state = states.get(name, {})
-        opacity = state.get("opacity", 1.)
+        prior = inherited.get(name, {}) if professional else {}
+        opacity = state.get("opacity", prior.get("rest_opacity", 1.))
         if not isinstance(opacity, (int, float)) or not math.isfinite(opacity) or not 0 <= opacity <= 1:
             raise ValueError("Manual opacity must be finite and in 0..1")
+        if professional:
+            visible = state.get("visible", prior.get("visible", True))
+            if type(visible) is not bool or isinstance(opacity, bool):
+                raise ValueError("Manual layer visibility or opacity is invalid")
+            saved_states.append({"name": name, "visible": visible, "opacity": opacity})
         record = {"name": name, "path": str(target), "z": index,
                   "pixel_count": int(np.count_nonzero(alpha)),
                   "bbox": [bbox[0], bbox[1], bbox[2]-1, bbox[3]-1] if bbox else [0, 0, 0, 0],
@@ -214,7 +233,11 @@ def _manual_layers(root, output, manual_input, previous):
         entry.depth = None
     manifest.order_source = "manual"
     manifest.quality_ready = False
-    manifest_path = write_manifest(str(output), manifest)
+    if professional:
+        from core.production.studio_layers import write_workbench_manifest
+        manifest_path = write_workbench_manifest(output, manifest.to_dict(), saved_states)
+    else:
+        manifest_path = write_manifest(str(output), manifest)
     _write(output / "layer_guide.json", {"layers": clean_guide, "manual": True, "note": guide.get("note", "")})
     _write(output / "joints.json", {})
     result = PSDCreator().create_psd(str(output), str(output / "character.psd"), manifest_path=manifest_path)
@@ -229,6 +252,9 @@ def _manual_layers(root, output, manual_input, previous):
             "joints": _relative(root, output / "joints.json"),
             "psd": _relative(root, output / "character.psd"), "layer_count": len(records),
             "method": "manual_edit", "psd_readback": True, "rig_ready": manifest.rig_ready,
+            **({"review_required": True, "lining_applied": "clothes_top_lining" in names,
+                "completion_method_counts": {}}
+               if professional else {}),
             "reported_quality_ready": False, "warnings": manifest.warnings}
 
 
@@ -248,10 +274,10 @@ def _rig(root, output, source, previous, tier):
     # A stable internal name avoids invalid IDs and does not expose source paths.
     name = "Character"
     builder = Live2DBuilder(str(output), name)
-    builder.build(layers, layer_opacity={item["id"]: item.get("rest_opacity", 1.0)
+    builder.build(layers, layer_opacity={item["id"]: item.get("rest_opacity", 1.0) if item.get("visible", True) else 0.
                                         for item in manifest["layers"]},
                   joints=_read(_previous(root, previous, "layers", "joints")),
-                  layer_order=manifest["draw_order"] if manifest.get("order_source") == "manual" else None)
+                  layer_order=manifest["draw_order"] if manifest.get("order_source") in ("manual", "studio_52") else None)
     meta = _read(output / "build_meta.json")
     bindings = next(output.glob("*.bindings.json"))
     graph = link_rig(build_graph(manifest), _read(bindings))
@@ -505,8 +531,21 @@ def run_stage(params):
     output.mkdir(parents=True)
     started = time.perf_counter()
     cpu = time.process_time()
-    if stage == "layers" and params.get("manual_input"):
-        result = _manual_layers(root, output, params["manual_input"], params.get("previous") or {})
+    if stage == "layers":
+        if tier == "professional" and not params.get("manual_input"):
+            # Match studio_segment_52's entry point before importing the segmentation package.
+            from core.optional_runtime import activate
+            activate("diffusion")
+        from core.segment_engine.inference_guard import inference_slot
+        with inference_slot(wait_seconds=90):
+            if params.get("manual_input"):
+                result = _manual_layers(root, output, params["manual_input"], params.get("previous") or {},
+                                        professional=tier == "professional")
+            else:
+                result = _RUNNERS[stage](root, output, source, params.get("previous") or {}, tier)
+    elif stage == "analysis" and tier == "professional" and params.get("manual_input"):
+        result = _analysis(root, output, source, params.get("previous") or {}, tier,
+                           manual_input=params["manual_input"])
     else:
         result = _RUNNERS[stage](root, output, source, params.get("previous") or {}, tier)
     artifacts = [{"path": _relative(root, path), "size": path.stat().st_size, "sha256": sha256(path)}

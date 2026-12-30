@@ -10,7 +10,8 @@ func TestModelDownloaderListAndGuards(t *testing.T) {
 	if list == nil {
 		t.Fatal("清单为空时必须返回空数组（JSON []），不能是 nil")
 	}
-	if len(list) != 1 || list[0]["name"] != "sd15-inpaint" || list[0]["license"] != "CreativeML-OpenRAIL-M" {
+	if len(list) != 2 || list[0]["name"] != "sd15-inpaint" || list[0]["license"] != "CreativeML-OpenRAIL-M" ||
+		list[1]["name"] != "anime-body" || list[1]["license"] != "Apache-2.0" {
 		t.Fatalf("缺少固定版本和许可的补画模型清单: %v", list)
 	}
 

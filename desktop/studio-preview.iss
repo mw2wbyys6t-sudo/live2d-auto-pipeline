@@ -12,9 +12,9 @@ CloseApplications=no
 DiskSpanning=yes
 DiskSliceSize=2000000000
 AppName=Pygmalion Studio
-AppVersion=0.10.12
+AppVersion=0.10.18
 AppId=PygmalionStudioLocalPreview
-DefaultDirName={localappdata}\Programs\Pygmalion Studio
+DefaultDirName={code:GetDefaultInstallDir}
 DefaultGroupName=Pygmalion Studio
 PrivilegesRequired=lowest
 Uninstallable=not IsolatedCheck
@@ -44,6 +44,37 @@ Name: "desktopicon"; Description: "Create desktop shortcut"; Flags: unchecked
 [Run]
 Filename: "{app}\pygmalion-studio.exe"; WorkingDir: "{app}"; Description: "Open Pygmalion Studio"; Flags: nowait postinstall skipifsilent
 [Code]
+function GetDefaultInstallDir(Param: String): String;
+var
+  LocalAppData: String;
+begin
+  // Read the environment first. This avoids ExpandConstant('{localappdata}')
+  // and therefore does not depend on a healthy Shell Folders registry entry.
+  LocalAppData := Trim(GetEnv('LOCALAPPDATA'));
+  if LocalAppData <> '' then
+    Result := AddBackslash(LocalAppData) + 'Programs\Pygmalion Studio'
+  else begin
+    // Some managed Windows profiles omit LOCALAPPDATA even though the
+    // conventional per-user location is available.
+    LocalAppData := Trim(GetEnv('USERPROFILE'));
+    if LocalAppData <> '' then
+      Result := AddBackslash(LocalAppData) + 'AppData\Local\Programs\Pygmalion Studio'
+    else begin
+      // Keep the last fallback inside a guarded block. A broken ShellFolder
+      // mapping must produce a usable default, rather than aborting setup.
+      try
+        LocalAppData := Trim(ExpandConstant('{tmp}'));
+      except
+        LocalAppData := '';
+      end;
+      if LocalAppData = '' then
+        Result := 'Pygmalion Studio'
+      else
+        Result := AddBackslash(LocalAppData) + 'Pygmalion Studio';
+    end;
+  end;
+end;
+
 function IsolatedCheck: Boolean;
 begin
   Result := ExpandConstant('{param:StudioTest|0}') = '1';

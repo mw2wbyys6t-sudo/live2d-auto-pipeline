@@ -468,6 +468,8 @@ class LayerComposer:
         underlay: bool = False,
         portrait_info: Optional[Dict] = None,
         portrait_raster=None,
+        completion_strategy: str = "auto",
+        recovered_brows: Optional[Dict] = None,
     ) -> Dict[str, Dict]:
         """Extract, complete, and save per-part RGBA layers.
 
@@ -479,12 +481,16 @@ class LayerComposer:
                 layer to a host layer (see :mod:`orphan_pixels`). Default off.
             underlay: If True, add a full-body underlay layer beneath every
                 part (see :mod:`underlay`). Default off.
+            recovered_brows: Optional evidence from recover_brow_masks. The
+                face pass records interpolation counts in this report.
 
         Returns:
             Dict keyed by part name with metadata:
             ``path``, ``bbox``, ``size``, ``pixel_count``, ``mean_color``,
             ``occluded_by``, ``completed``.
         """
+        if completion_strategy not in {"auto", "lama", "classical", "sd15", "sd15_materials"}:
+            raise ValueError(f"Unknown completion strategy: {completion_strategy}")
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
 
@@ -494,6 +500,10 @@ class LayerComposer:
         h, w = img_arr.shape[:2]
 
         source_names = {str(name) for name in part_masks}
+        brow_pair = None
+        if recovered_brows and {"face", "eyebrow_L", "eyebrow_R"} <= source_names:
+            brow_pair = part_masks["eyebrow_L"] | part_masks["eyebrow_R"]
+            brow_skin = part_masks["face"].copy()
         spine_domains = {name: np.asarray(mask, dtype=bool).copy()
                          for name, mask in part_masks.items()} if spine_postprocess else None
         soft_masks = {
@@ -513,7 +523,7 @@ class LayerComposer:
             part_masks["waist"] = part_masks.get("waist", False) | part_masks.pop("clothes_bottom")
         derived_parts = []
         if detail == "high":
-            part_masks, derived_parts = split_garment_details(part_masks, (w, h))
+            part_masks, derived_parts = split_garment_details(part_masks, (w, h), img_arr)
         # 几何细化（刘海分束 / 后侧发再分束 / 手臂分段 / 裙内层）必须排在
         # split_garment_details 之后：裙摆、腰带、袖口已经切走，剩余面积才是
         # 细化阈值的真实分母。深度前后拆分仍排在最后，作用于细化后的外层。
@@ -640,6 +650,8 @@ class LayerComposer:
                 continue
             part_masks[_name] = self._close(
                 np.asarray(part_masks[_name], dtype=bool), radius) & silhouette
+            if brow_pair is not None and head in self.EYE_DETAIL_PARTS:
+                part_masks[_name] &= ~brow_pair
 
         layers: Dict[str, Dict] = {}
         for part, mask in part_masks.items():
@@ -683,6 +695,15 @@ class LayerComposer:
                     front = np.asarray(part_masks[other], dtype=bool)
                     occluded_mask |= front & completion_domain
             occluded_mask &= ~mask
+            domain_evidence = None
+            if part in {"clothes_top", "topwear"}:
+                from .garment_completion import crossing_limb_fill
+                crossing_limbs = np.zeros_like(mask)
+                for name, limb_mask in part_masks.items():
+                    if name.startswith(("arm_", "hand_")) or name in {"hands", "handwear"}:
+                        crossing_limbs |= np.asarray(limb_mask, dtype=bool)
+                limb_fill, domain_evidence = crossing_limb_fill(mask, crossing_limbs, img_arr[..., 3])
+                occluded_mask |= limb_fill
             if part in ("hair_back", "hair_back_left", "hair_back_right"):
                 occluded_mask = self._limit_lock_fill(mask, occluded_mask, enclosed)
                 if portrait and {"neck", "face", "clothes_top"} <= part_masks.keys():
@@ -738,6 +759,11 @@ class LayerComposer:
                 occluded_mask = spine_fills[part]
                 occluded_by = list(dict.fromkeys(
                     list(occluded_by) + spine_evidence[part]["occluders"]))
+            elif domain_evidence is not None and occluded_mask.any():
+                from .garment_completion import supported_garment_fill
+                supported = supported_garment_fill(mask, occluded_mask, img_arr[..., 3])
+                domain_evidence["unsupported_pixels_excluded"] = int((occluded_mask & ~supported).sum())
+                occluded_mask = supported
 
             # 膨胀比守卫：见 AMODAL_MAX_EXPANSION 的说明。
             visible_px = int(mask.sum())
@@ -762,6 +788,9 @@ class LayerComposer:
                     f"{self.AMODAL_MAX_EXPANSION:g} 倍，补画不可信")
                 occluded_mask = np.zeros((h, w), dtype=bool)
 
+            part_strategy = completion_strategy
+            if completion_strategy == "sd15_materials":
+                part_strategy = "sd15" if part.startswith(("hair", "clothes", "topwear", "bottomwear", "legwear", "neckwear")) else "auto"
             completed = False
             completed_pixels = 0
             completion_method: Optional[str] = None
@@ -773,12 +802,16 @@ class LayerComposer:
                         original_image,
                         visible_mask=mask,
                         occluded_mask=occluded_mask,
+                        **({"strategy": part_strategy}
+                           if part_strategy != "auto" else {}),
                         **({"waistband": part_masks["waistband"]}
                            if part == "clothes_top" and "waistband" in part_masks
                            and type(self.amodal) is AmodalCompleter else {}),
-                        **({"part": "hair_back"} if part in ("hair_back", "hair_back_left", "hair_back_right")
-                           and type(self.amodal) is AmodalCompleter else {}),
-                        **({"part": "face"} if portrait and part in self.FACE_PARTS else {}),
+                        **({"part": (part if part_strategy == "sd15" else "hair_back")}
+                           if type(self.amodal) is AmodalCompleter
+                           and (part_strategy == "sd15" or part in
+                                ("hair_back", "hair_back_left", "hair_back_right"))
+                           else {"part": "face"} if portrait and part in self.FACE_PARTS else {}),
                     )
                     completed_arr = np.array(completed_layer)
                     layer_arr = self._extract_layer(img_arr, soft_masks.get(part, mask))
@@ -791,6 +824,8 @@ class LayerComposer:
                     completion_info = dict(raw_info) if isinstance(raw_info, dict) else None
                     completion_evidence = getattr(self.amodal, "last_evidence", None)
                 except Exception as exc:
+                    if part_strategy in {"sd15", "lama"}:
+                        raise RuntimeError(f"{part} 自动补画失败，未生成完整分层结果: {exc}") from exc
                     log.warning(f"Amodal completion failed for '{part}': {exc}")
                     completion_rejected = f"amodal 补画失败: {exc}"
                     layer_arr = self._extract_layer(img_arr, mask)
@@ -814,6 +849,10 @@ class LayerComposer:
                 Image.fromarray(occluded_mask if completed else np.zeros_like(mask)).save(out/'masks'/f'{part}.fill.png')
             if part in self.FACE_PARTS and face_features.any() and not (portrait and completed):
                 layer_arr = self._erase_features(layer_arr, mask, face_features)
+                if part == "face" and brow_pair is not None:
+                    from .brow_recovery import restore_brow_base
+                    restore_brow_base(layer_arr, img_arr, brow_skin, brow_pair,
+                                      recovered_brows, self.FEATURE_ERASE_MARGIN)
 
             if spine_postprocess:
                 layer_arr[mask] = locked[mask]
@@ -849,6 +888,9 @@ class LayerComposer:
                     if completion_method else None
                 ),
                 **({"completion_info": completion_info} if completion_info is not None else {}),
+                "completion_strategy": part_strategy,
+                **({"completion_domain_evidence": domain_evidence} if domain_evidence is not None else {}),
+                **({"completion_evidence": completion_evidence} if completion_evidence is not None else {}),
                 # 内容证据与上面的方法先验分开：先验是「这个方法一般多可信」，
                 # 这里记录「这一块补得怎么样」（边界连续性 + 调色板一致性）。
                 "completion_content_score": (
@@ -915,6 +957,10 @@ class LayerComposer:
                 # 收到顶层 joints，避免上下两层各复制一份逐角度诊断。
                 layers[part]["joint_id"] = joint.get("joint_id")
                 layers[part]["joint"] = joint
+                if joint.get("folded_material"):
+                    layers[part]["split_warnings"].append("折臂按腕部接触和材质边界拆分，需复核被遮挡的上臂")
+                    layers[part]["review_required"] = True
+                    layers[part]["provenance"] = "folded_cuff_material_edge"
             log.debug(
                 f"  layer {part:14s} pixels={layers[part]['pixel_count']:>7d} "
                 f"bbox={bbox} completed={completed}"
@@ -922,7 +968,11 @@ class LayerComposer:
 
         self._complete_occluded_irises(layers, img_arr, h, w)
 
-        synthesized = self.synthesize_face_geometry(layers, h, w, out)
+        if brow_pair is not None:
+            synthesized = self.synthesize_face_geometry(
+                layers, h, w, out, brow_context=(brow_skin, recovered_brows))
+        else:
+            synthesized = self.synthesize_face_geometry(layers, h, w, out)
         if synthesized:
             log.info(f"合成表情图层（眼睑/口内）：{synthesized}")
 
@@ -979,6 +1029,9 @@ class LayerComposer:
         } for name, info in layers.items()}
         claimed = np.zeros((h, w), dtype=bool)
         for name, info in layers.items():
+            material = (info.get("joint") or {}).get("folded_material")
+            if material:
+                provenance[name]["folded_material"] = material
             with Image.open(info["path"]) as image:
                 final = np.asarray(image.convert("RGBA"))
             occupied = final[..., 3] > 0
@@ -1292,7 +1345,10 @@ class LayerComposer:
                     # A verified elbow overlap already contains real pixels.
                     # Do not paint a second synthetic disk over its seam.
                     seam = layers[u_name].get("joint") or layers.get(l_name, {}).get("joint") or {}
-                    if l_arr is not None and seam.get("status") != "passed":
+                    # The top edge of a raised forearm is its wrist. The
+                    # measured shared elbow disk already exists at the bend.
+                    if (l_arr is not None and seam.get("status") != "passed"
+                            and not seam.get("folded_material")):
                         l_mask = l_arr[..., 3] > 16
                         if l_mask.any():
                             l_ys, _ = np.nonzero(l_mask)
@@ -1408,6 +1464,8 @@ class LayerComposer:
         h: int,
         w: int,
         out: Optional[Path] = None,
+        *,
+        brow_context=None,
     ) -> List[str]:
         """合成「闭眼图」「口内」「腮红」「眼泪」四类层，返回新增的层名。
 
@@ -1433,24 +1491,27 @@ class LayerComposer:
         # 调用方各合成一遍，缓存后只算一次。生命周期与 _array_cache 一致。
         self._eye_cache: Dict[tuple, tuple] = {}
         try:
-            return self._synthesize_layers(layers, h, w, dest, made)
+            return self._synthesize_layers(layers, h, w, dest, made, brow_context)
         finally:
             self._array_cache = None
             self._eye_cache = None
 
     def _synthesize_layers(self, layers: Dict[str, Dict], h: int, w: int,
-                           dest: Path, made: List[str]) -> List[str]:
+                           dest: Path, made: List[str], brow_context=None) -> List[str]:
         for name, sources in self.EYELID_SOURCES:
             if name in layers:
                 continue
             present = self._draw_order([s for s in sources if s in layers])
             if not present:
                 continue
-            lid = self._synthesize_eyelid(name, present, layers, h, w)
+            lid = self._synthesize_eyelid(name, present, layers, h, w, brow_context)
             if lid is None:
                 log.debug(f"跳过眼睑合成 '{name}': 眼睛层不可用")
                 continue
-            self._store_layer(layers, dest, name, lid)
+            # A corrected lid can cover near-opaque eye pixels and the skin
+            # margin. The professional bridge hides the entire lid at rest.
+            self._store_layer(layers, dest, name, lid,
+                              rest_opacity=0.0 if brow_context is not None else 1.0)
             made.append(name)
 
         if self.MOUTH_CAVITY_NAME not in layers:
@@ -1684,15 +1745,20 @@ class LayerComposer:
 
     def _synthesize_eyelid(self, name: str, sources: List[str],
                            layers: Dict[str, Dict], h: int,
-                           w: int) -> Optional[np.ndarray]:
+                           w: int, brow_context=None) -> Optional[np.ndarray]:
         """合成「闭眼图」，画在眼球**下面**（见 ``STANDARD_LAYER_ORDER``）。
 
         眼球收拢至眼高 62% 附近，露出下方的合成眼睑。肤色取自眼周，
         不可靠的区域回退到脸颊中位色。
         睫毛色取自眼区上半部的深色像素。仅在原眼区完全不透明的位置
-        补画，睁眼时由原图覆盖。分离的小块保留肤色，不参与主弧线拟合。
+        补画，睁眼时由原图覆盖。精细模式确认眉对后，闭眼层在静止时隐藏，
+        可覆盖近不透明眼区及已知皮肤边缘。分离的小块不参与主弧线拟合。
         """
         eye, solid = self._eye_solid(layers, h, w, sources)
+        if brow_context is not None and eye is not None:
+            # Keep the shared cache and eye anchors unchanged. A resampled
+            # opaque eye can have alpha 253 across most of the iris.
+            solid = eye[..., 3] >= 250
         if eye is None or solid is None or not solid.any():
             return None
 
@@ -1729,7 +1795,8 @@ class LayerComposer:
                 return None
 
         # Match the local underpainting without copying iris residue or lash ink.
-        skin = self._skin_color_below(face, y1)
+        skin = (np.asarray(brow_context[1]["skin_rgb"], dtype=np.uint8)
+                if brow_context is not None else self._skin_color_below(face, y1))
         if skin is None:
             return None
         body = self._lid_skin(face[y0:y1 + 1, x0:x1 + 1], skin)
@@ -1750,6 +1817,11 @@ class LayerComposer:
         coverage = self._closed_lash_coverage(local_solid)
         rgb = region[..., :3]
         rgb[:] = np.rint(rgb + (lash_color.astype(float) - rgb) * coverage[..., None])
+        if brow_context is not None:
+            from .brow_recovery import clean_lid_margin
+            skin_mask, report = brow_context
+            report.setdefault("hidden_lids", {})[name] = clean_lid_margin(
+                lid, face, skin_mask, skin, solid, eye[..., 3])
         return lid
 
     @staticmethod
@@ -2575,7 +2647,7 @@ class LayerComposer:
         # 局部导入与 part_split 的延迟导入同理，避免包初始化环。
         from core.segment_engine.joint_seam import evaluate_elbow
 
-        diagnostic_keys = ("delta_max_px", "last_attempt", "overlap_exhausted")
+        diagnostic_keys = ("delta_max_px", "last_attempt", "overlap_exhausted", "folded_material")
         for source_name, record in joint_records.items():
             upper_name = record.get("upper_layer")
             lower_name = record.get("lower_layer")
@@ -2607,10 +2679,15 @@ class LayerComposer:
                 key: record[key] for key in diagnostic_keys if key in record
             }
             overlap_px = int(record.get("overlap_px") or 0)
-            reviewed = evaluate_elbow(
-                source_name, upper, lower, pivot, source,
-                overlap_px=overlap_px,
-            )
+            if record.get("folded_material"):
+                from core.segment_engine.folded_arm import evaluate_folded_elbow
+                reviewed = evaluate_folded_elbow(
+                    source_name, upper, lower, source, record["folded_material"])
+            else:
+                reviewed = evaluate_elbow(
+                    source_name, upper, lower, pivot, source,
+                    overlap_px=overlap_px,
+                )
             reviewed.update(previous_diagnostics)
             record.clear()
             record.update(reviewed)

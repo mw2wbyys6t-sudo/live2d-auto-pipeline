@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 MODEL_HASHES = {
     "face_detection_yunet_2023mar.onnx": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     "face_landmarker.task": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+    "pose_landmarker.task": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
     "rembg/isnet-anime.onnx": "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
     "schp.onnx": "871c9e209dc67d6be61c73dcc79cb49e638fcf5bbc35a19b4c7429eba0bfc046",
     "lama.onnx": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
@@ -42,9 +43,16 @@ _sd15 = json.loads((Path(__file__).resolve().parent.parent /
                     "core/segment_engine/sd15_manifest.json").read_text(encoding="utf-8"))
 SD15_RESOURCE_HASHES = {_sd15["name"] + "/" + item["file"]: item["sha256"] for item in _sd15["files"]}
 OPTIONAL_MODEL_HASHES.update(SD15_RESOURCE_HASHES)
+_anime_body = json.loads((Path(__file__).resolve().parent.parent /
+                          "core/segment_engine/anime_body_manifest.json").read_text(encoding="utf-8"))
+ANIME_BODY_RESOURCE_HASHES = {
+    _anime_body["name"] + "/" + item["file"]: item["sha256"] for item in _anime_body["files"]
+}
+OPTIONAL_MODEL_HASHES.update(ANIME_BODY_RESOURCE_HASHES)
 ROOT_FILES = {
     ".gitkeep", "LICENSE", "NOTICE", "BUILD-INFO.json", "release-manifest.json",
     "live2d-api.exe", "face_tracker.exe", "onnxruntime.dll",
+    "pygmalion-studio.exe",
 }
 APP_DIRS = {"core", "drivers", "live2d_builder", "llm_bridge", "prompts", "templates"}
 APP_FILES = {
@@ -53,7 +61,9 @@ APP_FILES = {
     "requirements.desktop.txt",
     "scripts/studio_voice.py",
     "scripts/studio_segment_52.py",
+    "scripts/studio_cloth_lining.py",
     "scripts/studio_video_retarget.py",
+    "scripts/face_video_tracker.py",
     "scripts/download_models.py",
     "scripts/windows/hashes.json",
 }
@@ -64,6 +74,7 @@ FORBIDDEN_DIRS = {
 }
 APP_RESOURCES = {
     "core/segment_engine/sd15_manifest.json",
+    "core/segment_engine/anime_body_manifest.json",
     "prompts/image_generation.md", "prompts/naming.md", "prompts/physics.md",
     "prompts/qa.md", "prompts/rigging.md", "prompts/split.md",
     "templates/cubism_params.md", "templates/export_rules.md", "templates/psd_structure.md",
@@ -146,7 +157,8 @@ def audit_release(root: Path, *, model_hashes: dict[str, str] | None = None,
             inventory.append({"path": name, "size": path.stat().st_size, "sha256": digest(path)})
     if require_models:
         errors.extend(f"missing runtime model: models/{n}" for n in sorted(set(expected) - seen_models))
-    for group in (ANIME_HEAD_RESOURCE_HASHES, FACE_MESH_RESOURCE_HASHES, SD15_RESOURCE_HASHES):
+    for group in (ANIME_HEAD_RESOURCE_HASHES, FACE_MESH_RESOURCE_HASHES,
+                  SD15_RESOURCE_HASHES, ANIME_BODY_RESOURCE_HASHES):
         if set(group) & seen_models:
             errors.extend(f"incomplete optional model bundle: models/{name}"
                           for name in sorted(set(group) - seen_models))

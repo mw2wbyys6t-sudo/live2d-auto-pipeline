@@ -1,0 +1,33 @@
+{
+  "name": "anime-body",
+  "repository": "24yearsold/l2d_sam_iter2",
+  "revision": "0b0608310fb7a89e32ecd7397147a249540cf1e7",
+  "license": "Apache-2.0",
+  "license_url": "https://huggingface.co/24yearsold/l2d_sam_iter2/blob/0b0608310fb7a89e32ecd7397147a249540cf1e7/LICENSE",
+  "files": [
+    {
+      "file": "checkpoint-18000.pt",
+      "size": 1294766917,
+      "sha256": "dda82b916f6c340bc5a6c3a077ff1214f9906906abe3707b1076d55b508f253f",
+      "url": "https://huggingface.co/24yearsold/l2d_sam_iter2/resolve/0b0608310fb7a89e32ecd7397147a249540cf1e7/checkpoint-18000.pt"
+    },
+    {
+      "file": "LICENSE",
+      "size": 11357,
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "url": "https://huggingface.co/24yearsold/l2d_sam_iter2/resolve/0b0608310fb7a89e32ecd7397147a249540cf1e7/LICENSE"
+    },
+    {
+      "file": "NOTICE",
+      "size": 1672,
+      "sha256": "c2e51848bc8f4eaa3a55f433664bc92d9aee8655458fcea69d482219f2e135ed",
+      "url": "https://huggingface.co/24yearsold/l2d_sam_iter2/resolve/0b0608310fb7a89e32ecd7397147a249540cf1e7/NOTICE"
+    },
+    {
+      "file": "README.md",
+      "size": 1691,
+      "sha256": "50a32a759bd261ce297820767caede4fa07447450a5eaca044b66f7132f5b0c1",
+      "url": "https://huggingface.co/24yearsold/l2d_sam_iter2/resolve/0b0608310fb7a89e32ecd7397147a249540cf1e7/README.md"
+    }
+  ]
+}

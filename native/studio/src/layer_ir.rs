@@ -249,14 +249,18 @@ pub fn build_layer_ir(seg: &Segmentation) -> LayerIrDocument {
             let is_hidden_part = slot.is_some_and(|s| s.is_hidden_part);
             let rgba = seg.layer_image(idx);
             LayerIrLayer {
-                layer_id: format!("layer_{idx:03}"),
+                layer_id: layer.id.clone(),
                 name: layer.name.clone(),
                 slot_id: slot.map(|s| s.id),
-                group: slot.map_or("custom", |s| s.group).to_owned(),
+                group: if layer.groups.is_empty() {
+                    slot.map_or("custom", |s| s.group).to_owned()
+                } else {
+                    layer.group_path()
+                },
                 bindable: slot.is_some_and(|s| s.bindable),
-                draw_order: slot.map_or(idx as u16 * 2, |s| s.draw_order),
-                visible: layer.visible,
-                opacity: f32::from(layer.opacity) / 255.0,
+                draw_order: idx as u16 * 2,
+                visible: layer.visible && layer.group_visible(),
+                opacity: f32::from(layer.preview_opacity()) / 255.0,
                 is_hidden_part,
                 amodal_status: if is_hidden_part {
                     "unknown".into()

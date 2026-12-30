@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,11 +20,18 @@ type productionFingerprintFile struct {
 	Hash     string
 }
 
+// Professional analysis chooses the work canvas. An older manual snapshot
+// can have the original resolution, so the worker and its cache must agree.
+func (job *ProductionJob) usesManualInput(stage string) bool {
+	return job.ManualInput != "" && (stage == "layers" ||
+		(stage == "analysis" && job.Options.Tier == "professional"))
+}
+
 // stageFingerprint describes the actual local inputs used by a checkpoint.
 // Legacy checkpoints remain on disk and are rebuilt when their provenance is
 // missing. The cache avoids rereading unchanged model weights at every stage.
-// Calls are serialized by the queue's state lock.
-func (q *ProductionQueue) stageFingerprint(job *ProductionJob, stage string) (string, error) {
+// Hash the worker's private job snapshot without blocking queue controls.
+func (q *ProductionQueue) stageFingerprint(ctx context.Context, job *ProductionJob, stage string) (string, error) {
 	dependencies := map[string][]string{
 		"analysis":   {"core/production", "core/utils/image_utils.py"},
 		"layers":     {"core/production", "core/segment_engine", "core/psd", "core/workflow.py", "core/utils", "core/custom_model"},
@@ -35,6 +43,12 @@ func (q *ProductionQueue) stageFingerprint(job *ProductionJob, stage string) (st
 	if !ok {
 		return "", fmt.Errorf("未知阶段")
 	}
+	// The professional segmenter uses the same entry points and part profiles
+	// as single-image Studio. Manual snapshots never re-run that segmenter.
+	if stage == "layers" && job.Options.Tier == "professional" && job.ManualInput == "" {
+		paths = append(paths, "scripts/studio_segment_52.py", "scripts/studio_cloth_lining.py",
+			"core/character", "live2d_builder")
+	}
 	records := map[string]string{}
 	root := q.cfg.Python.ScriptsDir
 	for _, relative := range paths {
@@ -42,13 +56,13 @@ func (q *ProductionQueue) stageFingerprint(job *ProductionJob, stage string) (st
 			continue
 		}
 		path := filepath.Join(root, filepath.FromSlash(relative))
-		if err := q.fingerprintTree(path, "code/"+relative, records, true); err != nil {
+		if err := q.fingerprintTree(ctx, path, "code/"+relative, records, true); err != nil {
 			return "", err
 		}
 	}
 	if stage == "layers" {
 		for i, directory := range q.productionModelDirectories() {
-			if err := q.fingerprintTree(directory, fmt.Sprintf("models/%d", i), records, false); err != nil {
+			if err := q.fingerprintTree(ctx, directory, fmt.Sprintf("models/%d", i), records, false); err != nil {
 				return "", err
 			}
 		}
@@ -70,7 +84,7 @@ func (q *ProductionQueue) stageFingerprint(job *ProductionJob, stage string) (st
 	input := map[string]interface{}{"version": 2, "stage": stage, "tier": job.Options.Tier,
 		"python_path":   q.cfg.Python.PythonPath,
 		"source_sha256": job.SourceSHA256, "files": records, "upstream": upstream}
-	if stage == "layers" && job.ManualInput != "" {
+	if job.usesManualInput(stage) {
 		input["manual_artifacts"] = job.ManualArtifacts
 	}
 	data, err := json.Marshal(input)
@@ -121,7 +135,10 @@ func (q *ProductionQueue) productionModelDirectories() []string {
 	return result
 }
 
-func (q *ProductionQueue) fingerprintTree(path, label string, records map[string]string, code bool) error {
+func (q *ProductionQueue) fingerprintTree(ctx context.Context, path, label string, records map[string]string, code bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		records[label] = "missing"
@@ -136,6 +153,9 @@ func (q *ProductionQueue) fingerprintTree(path, label string, records map[string
 	files := []string{}
 	if info.IsDir() {
 		err = filepath.WalkDir(path, func(name string, entry fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if walkErr != nil {
 				return walkErr
 			}
@@ -153,8 +173,14 @@ func (q *ProductionQueue) fingerprintTree(path, label string, records map[string
 			if code && (ext != ".py" && ext != ".json" || strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.py")) {
 				return nil
 			}
-			if !code && ext != ".onnx" && ext != ".onnx_data" && ext != ".safetensors" && ext != ".json" {
-				return nil
+			if !code {
+				switch ext {
+				case ".onnx", ".onnx_data", ".safetensors", ".json", ".pt", ".pth", ".task", ".tflite", ".bin", ".ckpt":
+				default:
+					if base != "merges.txt" {
+						return nil
+					}
+				}
 			}
 			files = append(files, name)
 			return nil
@@ -168,10 +194,15 @@ func (q *ProductionQueue) fingerprintTree(path, label string, records map[string
 		return fmt.Errorf("资源必须是普通文件")
 	}
 	sort.Strings(files)
+	q.fingerprintMu.Lock()
+	defer q.fingerprintMu.Unlock()
 	if q.fingerprintFiles == nil {
 		q.fingerprintFiles = map[string]productionFingerprintFile{}
 	}
 	for _, name := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		stat, err := os.Stat(name)
 		if err != nil {
 			return err
@@ -180,7 +211,7 @@ func (q *ProductionQueue) fingerprintTree(path, label string, records map[string
 		// Source files are small and always rehashed. Large weights are cached
 		// by size and modification time, and independently checked by loaders.
 		if code || !exists || cached.Size != stat.Size() || !cached.Modified.Equal(stat.ModTime()) {
-			hash, err := productionHash(name)
+			hash, err := productionHashContext(ctx, name)
 			if err != nil {
 				return err
 			}

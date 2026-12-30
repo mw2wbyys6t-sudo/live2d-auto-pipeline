@@ -13,7 +13,7 @@
 ``feather``        半透明羽化边：逐像素并入 6px 内最近的层，超距归多数宿主
 ``thin``           细而不透明的描边/缝线：整块并入多数宿主
 ``merged``         较厚的实心块：只交给接触它且颜色相容（比例 >= 0.8）的层，
-                   逐像素并入其中最近的一层
+                   逐像素按距离及边缘色差分配
 ``review``         其余：不并入，进复核清单
 =================  =====================================================
 
@@ -183,10 +183,24 @@ def _assign(
         best = max(scores) if scores else None
         eligible = [s[2] for s in scores if s[0] >= MERGE_FRAC]
         if eligible:
-            # 逐像素并入「接触且颜色相容」的候选层里最近的一层。整块只给一个
-            # 宿主会让没拆出来的大件（整条袖子）跟着只擦到一点边的层（手）走。
+            # 在「接触且整体颜色相容」的候选层中，逐像素同时考虑几何距离
+            # 和边界颜色。旧逻辑只按距离，交叉手臂/衣袖、靴筒/腿和领口/
+            # 衣身的同一孤儿块会把靠近的颜色边缘并到错误宿主。
+            # 颜色只作有限权重，避免抗锯齿边因单个像素色差跳层。
             sel_idx = np.flatnonzero(sel)
-            pick = dist[eligible][:, sel_idx].argmin(axis=0)
+            geometry = dist[eligible][:, sel_idx] / MAX_D
+            pixel_colors = px_rgb[sel]
+            color_cost = []
+            for k in eligible:
+                i = cand[k]
+                ring_rgb = crop_rgb[ring & masks[i][y0:y1, x0:x1]]
+                # Median is robust to highlights and line art in a collar or cuff.
+                center = np.median(ring_rgb, axis=0)
+                color_cost.append(
+                    np.linalg.norm(pixel_colors - center, axis=1) / COLOR_TOL)
+            combined = geometry + 0.25 * np.minimum(
+                np.stack(color_cost), 2.0)
+            pick = combined.argmin(axis=0)
             take[sel] = True
             host[sel] = cand_arr[np.asarray(eligible, dtype=int)[pick]]
             note("merged", sel)

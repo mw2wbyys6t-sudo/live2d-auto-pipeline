@@ -19,6 +19,15 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions};
 use image::{Rgba, RgbaImage};
 
+mod mesh_document;
+mod eye_blink;
+mod mouth_fit;
+mod pose_fit;
+mod hair_attachment;
+mod subdivision;
+#[cfg(test)]
+mod mesh_document_tests;
+
 use crate::{
     gaze::GazeController,
     inference::Segmentation,
@@ -29,7 +38,7 @@ use crate::{
 /// Backward-compatible alias for existing callers (`rig.rs`, `face_capture.rs`).
 pub type Live2DParams = RigParams;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PartGroup {
     Tail,
     HairBack,
@@ -64,6 +73,12 @@ pub enum PartGroup {
     HandL,
     HandR,
     Legs,
+    LegUpperL,
+    LegUpperR,
+    LegLowerL,
+    LegLowerR,
+    FootL,
+    FootR,
     Accessory,
 }
 
@@ -102,7 +117,8 @@ impl PartGroup {
             Self::HairBack => -0.82,
             Self::EarL | Self::EarR => -0.28,
             Self::Neck => -0.18,
-            Self::Legs => -0.05,
+            Self::Legs | Self::LegUpperL | Self::LegUpperR | Self::LegLowerL | Self::LegLowerR
+            | Self::FootL | Self::FootR => -0.05,
             Self::Torso => 0.0,
             Self::ArmUpperL | Self::ArmUpperR => 0.10,
             Self::SkirtCloth => 0.12,
@@ -148,7 +164,7 @@ pub fn classify_part_with_pos(name: &str, bbox_cx: Option<f32>, face_cx: f32) ->
         if is_left { PartGroup::HairSideL } else { PartGroup::HairSideR }
     } else if n.contains("hair") || n.contains("ahoge") || n.contains("bang") || name.contains("前发") || name.contains("刘海") || name.contains("呆毛") {
         PartGroup::HairFront
-    } else if n.contains("ear") || name.contains('耳') {
+    } else if (n.contains("ear") && !n.contains("tear") && !n.contains("wear") && !n.contains("forearm")) || name.contains('耳') {
         if is_left { PartGroup::EarL } else { PartGroup::EarR }
     } else if n.contains("irides") || n.contains("iris") || n.contains("pupil") || n.contains("highlight") || name.contains("虹膜") || name.contains('瞳') || name.contains("高光") {
         if is_left { PartGroup::IrisL } else { PartGroup::IrisR }
@@ -176,21 +192,18 @@ pub fn classify_part_with_pos(name: &str, bbox_cx: Option<f32>, face_cx: f32) ->
         PartGroup::Collar
     } else if n.contains("skirt") || n.contains("hem") || n.contains("cape") || n.contains("ribbon") || n.contains("clothes_bottom") || n.contains("bottomwear") || name.contains('裙') || name.contains("飘带") {
         PartGroup::SkirtCloth
-    } else if n.contains("thigh")
-        || n.contains("calf")
-        || n.contains("sock")
-        || n.contains("boot")
-        || n.contains("leg")
-        || n.contains("shoe")
-        || name.contains('腿')
-        || name.contains('袜')
-        || name.contains('鞋')
-        || name.contains('靴')
-    {
+    } else if n.contains("boot") || n.contains("shoe") || n.contains("foot") || name.contains(['脚','鞋','靴']) {
+        if is_left { PartGroup::FootL } else { PartGroup::FootR }
+    } else if n.contains("calf") || n.contains("shin") || n.contains("sock") || n.contains("leg_lower")
+        || n.contains("lower_leg") || name.contains("小腿") || name.contains('袜') {
+        if is_left { PartGroup::LegLowerL } else { PartGroup::LegLowerR }
+    } else if n.contains("legs") || name.contains("双腿") {
         PartGroup::Legs
+    } else if n.contains("thigh") || n.contains("leg") || name.contains('腿') {
+        if is_left { PartGroup::LegUpperL } else { PartGroup::LegUpperR }
     } else if n.contains("hand") || n.contains("wrist") || name.contains('手') {
         if is_left { PartGroup::HandL } else { PartGroup::HandR }
-    } else if n.contains("arm_lower") || n.contains("forearm") || n.contains("cuff") || name.contains("前臂") || name.contains("袖口") {
+    } else if n.contains("arm_lower") || n.contains("lower_arm") || n.contains("forearm") || n.contains("cuff") || name.contains("前臂") || name.contains("小臂") || name.contains("袖口") {
         if is_left { PartGroup::ArmLowerL } else { PartGroup::ArmLowerR }
     } else if n.contains("arm") || n.contains("sleeve") || name.contains('臂') || name.contains('袖') {
         if is_left { PartGroup::ArmUpperL } else { PartGroup::ArmUpperR }
@@ -204,6 +217,8 @@ pub fn classify_part_with_pos(name: &str, bbox_cx: Option<f32>, face_cx: f32) ->
 /// Anatomical anchors derived from actual segmented layer alpha bounds in normalized `[0..1]` canvas coords.
 #[derive(Clone, Copy, Debug)]
 pub struct FaceMetrics {
+    blinks: [Option<eye_blink::Blink>; 2],
+    pose_fit: pose_fit::PoseFit,
     pub center_x: f32,
     pub center_y: f32,
     pub width: f32,
@@ -216,6 +231,13 @@ pub struct FaceMetrics {
     pub shoulder_r: (f32, f32),
     pub elbow_l: (f32, f32),
     pub elbow_r: (f32, f32),
+    pub wrists: [(f32, f32); 2],
+    pub aspect: f32,
+    pub hips: [(f32, f32); 2],
+    pub knees: [(f32, f32); 2],
+    pub ankles: [(f32, f32); 2],
+    pub merged_legs: [bool; 2],
+    pub merged_arms: [bool; 2],
     pub waist_y: f32,
     pub hip_y: f32,
 }
@@ -223,6 +245,8 @@ pub struct FaceMetrics {
 impl Default for FaceMetrics {
     fn default() -> Self {
         Self {
+            blinks: [None; 2],
+            pose_fit: Default::default(),
             center_x: 0.5,
             center_y: 0.17,
             width: 0.16,
@@ -235,10 +259,310 @@ impl Default for FaceMetrics {
             shoulder_r: (0.42, 0.28),
             elbow_l: (0.64, 0.42),
             elbow_r: (0.36, 0.42),
+            wrists: [(0.67, 0.56), (0.33, 0.56)],
+            aspect: 1.0,
+            hips: [(0.56, 0.58), (0.44, 0.58)],
+            knees: [(0.57, 0.76), (0.43, 0.76)],
+            ankles: [(0.58, 0.96), (0.42, 0.96)],
+            merged_legs: [false; 2],
+            merged_arms: [false; 2],
             waist_y: 0.48,
             hip_y: 0.58,
         }
     }
+}
+
+impl FaceMetrics {
+    fn torso_length(&self) -> f32 {
+        (self.hip_y - (self.shoulder_l.1 + self.shoulder_r.1) * 0.5).clamp(0.12, 0.36)
+    }
+
+    fn bind_limbs(&mut self, layers: &[CachedLayer]) {
+        use PartGroup::*;
+        let largest = |group| layers.iter()
+            .filter(|layer| layer.visible && layer.group == group)
+            .max_by_key(|layer| layer.crop_rgba.width() as u64 * layer.crop_rgba.height() as u64);
+        // Estimate pivots from the local alpha centroid. The whole bounding box
+        // center is particularly inaccurate for an angled limb or a flared cuff.
+        let joint = |layer: &CachedLayer, fraction: f32| {
+            let image = &layer.crop_rgba;
+            let row = fraction * image.height() as f32;
+            let radius = 2.0_f32.max(image.height() as f32 * 0.035);
+            let mut sum = 0.0;
+            let mut weight = 0.0;
+            for y in (row - radius).max(0.0) as u32..((row + radius).ceil() as u32).min(image.height()) {
+                for x in 0..image.width() {
+                    let a = image.get_pixel(x, y)[3] as f32;
+                    sum += (x as f32 + 0.5) * a;
+                    weight += a;
+                }
+            }
+            let column = if weight > 0.0 { sum / weight / image.width() as f32 } else { 0.5 };
+            (layer.nx0 + (layer.nx1 - layer.nx0) * column, layer.ny0 + (layer.ny1 - layer.ny0) * fraction)
+        };
+        let mut pelvis = 0.0;
+        let mut count = 0;
+        for side in 0..2 {
+            let thigh = largest([LegUpperL, LegUpperR][side]);
+            let calf = largest([LegLowerL, LegLowerR][side]);
+            let foot = largest([FootL, FootR][side]);
+            if let Some(upper) = thigh {
+                self.hips[side] = joint(upper, 0.08);
+                self.merged_legs[side] = calf.is_none() && upper.ny1 - upper.ny0 > 0.29;
+                self.knees[side] = joint(upper, if self.merged_legs[side] { 0.53 } else { 0.94 });
+                self.ankles[side] = joint(upper, 0.97);
+                pelvis += self.hips[side].1;
+                count += 1;
+            }
+            if let Some(lower) = calf {
+                self.knees[side] = joint(lower, 0.07);
+                self.ankles[side] = joint(lower, 0.95);
+            }
+            if let Some(shoe) = foot {
+                self.ankles[side] = joint(shoe, 0.12);
+            }
+        }
+        if count > 0 {
+            self.hip_y = pelvis / count as f32;
+        }
+        for side in 0..2 {
+            if let Some(upper) = largest([ArmUpperL, ArmUpperR][side]) {
+                let lower = largest([ArmLowerL, ArmLowerR][side]);
+                let hand = largest([HandL, HandR][side]);
+                let shoulder = shoulder_socket(upper, largest(Torso), joint(upper, 0.1), self.aspect);
+                self.merged_arms[side] = lower.is_none() && upper.ny1 - upper.ny0 > self.torso_length() * 1.15;
+                let fallback = lower.map_or_else(
+                    || joint(upper, if self.merged_arms[side] { 0.53 } else { 0.92 }),
+                    |forearm| joint(forearm, 0.08),
+                );
+                let mut parts: Vec<_> = [Some(upper), lower, hand].into_iter().flatten().collect();
+                let groups = [[ArmUpperL, ArmLowerL, HandL], [ArmUpperR, ArmLowerR, HandR]][side];
+                for part in layers.iter().filter(|part| part.visible && groups.contains(&part.group)) {
+                    if !parts.iter().any(|existing| existing.id == part.id) { parts.push(part); }
+                }
+                let (elbow, wrist) = limb_joints(&parts, shoulder, fallback, self.aspect)
+                    .unwrap_or((fallback, hand.or(lower).map_or_else(|| joint(upper, 0.98), |part| joint(part, 0.96))));
+                self.wrists[side] = wrist;
+                if side == 0 {
+                    (self.shoulder_l, self.elbow_l) = (shoulder, elbow);
+                } else {
+                    (self.shoulder_r, self.elbow_r) = (shoulder, elbow);
+                }
+            }
+        }
+    }
+}
+
+/// A folded forearm can share an upper-arm layer. Select the alpha run next
+/// to the torso instead of averaging it with a disconnected foreground glove.
+fn shoulder_socket(upper: &CachedLayer, torso: Option<&CachedLayer>, fallback: (f32, f32), aspect: f32) -> (f32, f32) {
+    let Some(torso) = torso else { return fallback };
+    let image = &upper.crop_rgba;
+    let mut best = (f32::INFINITY, fallback);
+    let target = image.height() as f32 * 0.15;
+    for y in 0..((image.height() as f32 * 0.38).ceil() as u32).min(image.height()) {
+        let ny = upper.ny0 + (y as f32 + 0.5) / image.height() as f32 * (upper.ny1 - upper.ny0);
+        let ty = ((ny - torso.ny0) / (torso.ny1 - torso.ny0) * torso.crop_rgba.height() as f32) as i32;
+        if ty < 0 || ty >= torso.crop_rgba.height() as i32 { continue; }
+        let mut body = None;
+        for x in 0..torso.crop_rgba.width() {
+            if torso.crop_rgba.get_pixel(x, ty as u32)[3] >= 32 {
+                let nx = torso.nx0 + (x as f32 + 0.5) / torso.crop_rgba.width() as f32 * (torso.nx1 - torso.nx0);
+                body = Some(body.map_or((nx, nx), |(a, _)| (a, nx)));
+            }
+        }
+        let Some((left, right)) = body else { continue };
+        let mut x = 0;
+        while x < image.width() {
+            if image.get_pixel(x, y)[3] < 32 { x += 1; continue; }
+            let start = x;
+            while x < image.width() && image.get_pixel(x, y)[3] >= 32 { x += 1; }
+            let end = x;
+            let nx = |pixel: f32| upper.nx0 + pixel / image.width() as f32 * (upper.nx1 - upper.nx0);
+            let gap = (left - nx(end as f32)).max(nx(start as f32) - right).max(0.0) * aspect;
+            let vertical = (y as f32 - target).abs() / image.height() as f32 * (upper.ny1 - upper.ny0);
+            let score = gap + vertical * 0.12;
+            if score < best.0 {
+                best = (score, (nx((start + end) as f32 * 0.5), ny));
+            }
+        }
+    }
+    best.1
+}
+
+/// Fit a two-segment centerline to the actual alpha path. This recovers the
+/// elbow of an already bent illustration, including U-shaped raised arms.
+/// Straight limbs retain their segmentation seam as the elbow reference.
+fn limb_joints(parts: &[&CachedLayer], root: (f32, f32), fallback: (f32, f32), aspect: f32) -> Option<((f32, f32), (f32, f32))> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let first = *parts.first()?;
+    let h = first.crop_rgba.height() as f32 / (first.ny1 - first.ny0);
+    let x0 = parts.iter().map(|p| p.nx0).fold(1.0_f32, f32::min);
+    let y0 = parts.iter().map(|p| p.ny0).fold(1.0_f32, f32::min);
+    let x1 = parts.iter().map(|p| p.nx1).fold(0.0_f32, f32::max);
+    let y1 = parts.iter().map(|p| p.ny1).fold(0.0_f32, f32::max);
+    let step = (((x1 - x0) * aspect).max(y1 - y0) / 160.0).max(1.0 / h);
+    let w = (((x1 - x0) * aspect / step).ceil() as usize + 5).min(168);
+    let height = (((y1 - y0) / step).ceil() as usize + 5).min(168);
+    let n = w * height;
+    let grid = |x: f32, y: f32| {
+        let gx = (((x - x0) * aspect / step).round() as i32 + 2).clamp(0, w as i32 - 1) as usize;
+        let gy = (((y - y0) / step).round() as i32 + 2).clamp(0, height as i32 - 1) as usize;
+        gy * w + gx
+    };
+    let position = |i: usize| (x0 + (i % w) as f32 * step / aspect - 2.0 * step / aspect,
+                               y0 + (i / w) as f32 * step - 2.0 * step);
+    let mut alpha = vec![false; n];
+    for part in parts {
+        for (x, y, px) in part.crop_rgba.enumerate_pixels() {
+            if px[3] >= 32 {
+                let nx = part.nx0 + (x as f32 + 0.5) / part.crop_rgba.width() as f32 * (part.nx1 - part.nx0);
+                let ny = part.ny0 + (y as f32 + 0.5) / part.crop_rgba.height() as f32 * (part.ny1 - part.ny0);
+                alpha[grid(nx, ny)] = true;
+            }
+        }
+    }
+    let start = (0..n).filter(|&i| alpha[i]).min_by(|&a, &b| {
+        let distance = |i| { let p = position(i); ((p.0 - root.0) * aspect).powi(2) + (p.1 - root.1).powi(2) };
+        distance(a).total_cmp(&distance(b))
+    })?;
+    let mut allowed = alpha.clone();
+    // Close only tiny mask cracks, bounded to two downsampled pixels.
+    for i in 0..n {
+        if !alpha[i] { continue; }
+        for dy in -2_i32..=2 {
+            for dx in -2_i32..=2 {
+                let (x, y) = ((i % w) as i32 + dx, (i / w) as i32 + dy);
+                if x >= 0 && y >= 0 && x < w as i32 && y < height as i32 {
+                    allowed[y as usize * w + x as usize] = true;
+                }
+            }
+        }
+    }
+    let mut radius = vec![0_u32; n];
+    for i in 0..n { if alpha[i] { radius[i] = 10000; } }
+    for i in 0..n {
+        if i % w > 0 { radius[i] = radius[i].min(radius[i - 1] + 3); }
+        if i >= w { radius[i] = radius[i].min(radius[i - w] + 3); }
+    }
+    for i in (0..n).rev() {
+        if i % w + 1 < w { radius[i] = radius[i].min(radius[i + 1] + 3); }
+        if i + w < n { radius[i] = radius[i].min(radius[i + w] + 3); }
+    }
+    let neighbors = |i: usize| {
+        (-1_i32..=1).flat_map(move |dy| (-1_i32..=1).filter_map(move |dx| {
+            let (x, y) = ((i % w) as i32 + dx, (i / w) as i32 + dy);
+            ((dx != 0 || dy != 0) && x >= 0 && y >= 0 && x < w as i32 && y < height as i32)
+                .then_some((y.max(0) as usize * w + x.max(0) as usize, if dx == 0 || dy == 0 { 10 } else { 14 }))
+        }))
+    };
+    let mut distance = vec![u64::MAX; n];
+    distance[start] = 0;
+    let mut queue = BinaryHeap::from([Reverse((0_u64, start))]);
+    while let Some(Reverse((cost, i))) = queue.pop() {
+        if cost != distance[i] { continue; }
+        for (j, length) in neighbors(i) {
+            if allowed[j] && cost + length < distance[j] {
+                distance[j] = cost + length;
+                queue.push(Reverse((distance[j], j)));
+            }
+        }
+    }
+    let hand = parts.iter().find(|part| matches!(part.group, PartGroup::HandL | PartGroup::HandR));
+    let on_hand = |i: usize| {
+        let Some(hand) = hand else { return true };
+        let p = position(i);
+        let u = (p.0-hand.nx0)/(hand.nx1-hand.nx0);
+        let v = (p.1-hand.ny0)/(hand.ny1-hand.ny0);
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { return false; }
+        hand.crop_rgba.get_pixel((u*hand.crop_rgba.width() as f32) as u32,
+            (v*hand.crop_rgba.height() as f32) as u32)[3] >= 32
+    };
+    // A flared sleeve cap can be farther away along the mask than a raised
+    // fingertip. A separately identified hand supplies the distal reference.
+    let distal = (0..n).filter(|&i| alpha[i] && distance[i] != u64::MAX && on_hand(i))
+        .max_by_key(|&i| distance[i]).or_else(|| (0..n).filter(|&i| alpha[i] && distance[i] != u64::MAX)
+        .max_by_key(|&i| distance[i]))?;
+    // Use the full arm path for the bend fit. A raised hand can touch the
+    // shoulder in the artwork and make the direct root-to-hand path a shortcut.
+    let end = (0..n).filter(|&i| alpha[i] && distance[i] != u64::MAX).max_by_key(|&i| distance[i])?;
+    if distance[end] < 100 { return None; }
+    distance.fill(u64::MAX);
+    distance[start] = 0;
+    let mut parent = vec![usize::MAX; n];
+    queue.push(Reverse((0, start)));
+    while let Some(Reverse((cost, i))) = queue.pop() {
+        if cost != distance[i] { continue; }
+        if i == end { break; }
+        for (j, length) in neighbors(i) {
+            if !allowed[j] { continue; }
+            let penalty = 100 + 2000 / (radius[j] as u64 + 3) + if alpha[j] { 0 } else { 2000 };
+            let next = cost + length * penalty;
+            if next < distance[j] {
+                distance[j] = next;
+                parent[j] = i;
+                queue.push(Reverse((next, j)));
+            }
+        }
+    }
+    let mut path = vec![end];
+    while *path.last()? != start {
+        let previous = parent[*path.last()?];
+        if previous == usize::MAX || path.len() > n { return None; }
+        path.push(previous);
+    }
+    path.reverse();
+    let path: Vec<_> = path.iter().step_by((path.len() / 80).max(1)).map(|&i| {
+        let p = position(i); (p.0 * aspect, p.1)
+    }).chain(std::iter::once({ let p = position(end); (p.0 * aspect, p.1) })).collect();
+    let a = (root.0 * aspect, root.1);
+    let b = *path.last()?;
+    let error = |p: (f32, f32), u: (f32, f32), v: (f32, f32)| {
+        let (dx, dy) = (v.0 - u.0, v.1 - u.1);
+        let t = (((p.0 - u.0) * dx + (p.1 - u.1) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+        (p.0 - u.0 - t * dx).powi(2) + (p.1 - u.1 - t * dy).powi(2)
+    };
+    let straight: f32 = path.iter().map(|&p| error(p, a, b)).sum();
+    let mut best = (f32::INFINITY, (fallback.0 * aspect, fallback.1), path.len()/2);
+    for i in path.len() / 5..path.len() * 4 / 5 {
+        let mid = path[i];
+        let sum = path[..i].iter().map(|&p| error(p, a, mid)).sum::<f32>()
+            + path[i..].iter().map(|&p| error(p, mid, b)).sum::<f32>();
+        if sum < best.0 { best = (sum, mid, i); }
+    }
+    let elbow = if straight > 1e-6 && best.0 < straight * 0.40 {
+        // The shortest alpha path cuts the inside of a broad elbow. Fit the
+        // two straight centerline sections and intersect them to recover the
+        // hinge, instead of placing it on that rounded inside corner.
+        let line = |samples: &[(f32,f32)]| {
+            let n=samples.len() as f32;
+            let mean=samples.iter().fold((0.0,0.0),|(x,y),p|(x+p.0/n,y+p.1/n));
+            let (mut xx,mut xy,mut yy)=(0.0,0.0,0.0);
+            for p in samples { let (x,y)=(p.0-mean.0,p.1-mean.1);xx+=x*x;xy+=x*y;yy+=y*y; }
+            let angle=0.5*(2.0*xy).atan2(xx-yy);
+            (mean,(angle.cos(),angle.sin()))
+        };
+        let margin=(path.len()/12).max(1);
+        let (u,du)=line(&path[..best.2.saturating_sub(margin).max(2)]);
+        let (v,dv)=line(&path[(best.2+margin).min(path.len()-2)..]);
+        let cross=du.0*dv.1-du.1*dv.0;
+        let mut hinge=best.1;
+        if cross.abs()>0.08 {
+            let t=((v.0-u.0)*dv.1-(v.1-u.1)*dv.0)/cross;
+            let intersection=(u.0+du.0*t,u.1+du.1*t);
+            let limit=((a.0-b.0).hypot(a.1-b.1)*0.5).max(step*8.0);
+            if (intersection.0-best.1.0).hypot(intersection.1-best.1.1)<limit { hinge=intersection; }
+        }
+        let distal=position(distal);
+        let (ux,uy)=(hinge.0-a.0,hinge.1-a.1);
+        let (vx,vy)=(distal.0*aspect-hinge.0,distal.1-hinge.1);
+        let cosine=(ux*vx+uy*vy)/(ux.hypot(uy)*vx.hypot(vy)).max(1e-9);
+        // Sleeve contours can have a better two-line fit despite an almost
+        // straight anatomical arm. Keep the semantic seam in that case.
+        if cosine < 0.5 { (hinge.0 / aspect, hinge.1) } else { fallback }
+    } else { fallback };
+    Some((elbow, position(distal)))
 }
 
 /// Editable 3x3 Warp Deformer lattice across 9-direction (`AngleX × AngleY`) keyforms.
@@ -334,8 +658,10 @@ pub struct FrameAuditStats {
 }
 
 struct CachedLayer {
+    id: String,
     _name: String,
     group: PartGroup,
+    base_group: PartGroup,
     visible: bool,
     opacity: u8,
     texture: Option<TextureHandle>,
@@ -348,6 +674,8 @@ struct CachedLayer {
     ny1: f32,
     /// Active-compacted, silhouette-conforming adaptive vertex coordinates `(u, v) in [0..1]`
     vertices_uv: Vec<[f32; 2]>,
+    texture_uv: Vec<[f32; 2]>,
+    keyforms: Option<mesh_document::Keyforms>,
     /// Active triangle indices `(a, b, c)` referencing `vertices_uv`
     triangles: Vec<[usize; 3]>,
 }
@@ -589,7 +917,10 @@ pub struct LivePreview {
     canvas_w: f32,
     canvas_h: f32,
     metrics: FaceMetrics,
+    pre_bind_metrics: FaceMetrics,
+    pub fit_video_pose: bool,
     layers: Vec<CachedLayer>,
+    native_document: Option<serde_json::Value>,
     /// Base/manual parameters (edited by 9-dir pad, sliders, or showcase)
     pub params: RigParams,
     /// Resolved output parameters after mixing Timeline + FaceCapture + Gaze + Expression + LipSync + Idle
@@ -616,7 +947,10 @@ impl Default for LivePreview {
             canvas_w: 1.0,
             canvas_h: 1.0,
             metrics: FaceMetrics::default(),
+            pre_bind_metrics: FaceMetrics::default(),
+            fit_video_pose: false,
             layers: Vec::new(),
+            native_document: None,
             params: RigParams::default(),
             resolved: RigParams::default(),
             mixer: ParamMixer::default(),
@@ -642,7 +976,7 @@ fn layer_signature(seg: &Segmentation) -> u64 {
             hash ^= *b as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        hash ^= (l.visible as u64) << 8 | l.opacity as u64;
+        hash ^= (l.visible as u64) << 9 | (l.group_visible() as u64) << 8 | l.preview_opacity() as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
@@ -702,6 +1036,7 @@ impl LivePreview {
     }
 
     pub fn set_timeline_frame(&mut self, frame: Vec<(&str, f64)>) {
+        self.metrics.pose_fit.update(self.fit_video_pose, &frame);
         if frame.is_empty() {
             self.mixer.clear_timeline();
         } else {
@@ -722,10 +1057,8 @@ impl LivePreview {
         let sig = layer_signature(seg) ^ self.cache_generation;
         let key = (Arc::as_ptr(seg) as usize, seg.layers.len(), sig);
         if self.cache_key == key && !self.layers.is_empty() {
-            for (cached, src) in self.layers.iter_mut().zip(&seg.layers) {
-                cached.visible = src.visible;
-                cached.opacity = src.opacity;
-            }
+            // Rebuild can omit empty layers or change draw order. The signature
+            // already covers visibility and opacity, so a positional zip is unsafe.
             return;
         }
         self.rebuild_layers(Some(ctx), seg);
@@ -739,6 +1072,7 @@ impl LivePreview {
 
     fn rebuild_layers(&mut self, ctx: Option<&egui::Context>, seg: &Segmentation) {
         self.layers.clear();
+        self.metrics = FaceMetrics::default();
         let cw = seg.image.width().max(1);
         let ch = seg.image.height().max(1);
         self.canvas_w = cw as f32;
@@ -751,7 +1085,7 @@ impl LivePreview {
 
         for (idx, layer) in seg.layers.iter().enumerate() {
             let rgba = seg.layer_image(idx);
-            let bb = non_empty_bbox(&rgba);
+            let bb = if layer.group_visible() { non_empty_bbox(&rgba) } else { None };
             if let Some((x0, y0, x1, y1)) = bb {
                 let low = layer.name.to_ascii_lowercase();
                 if low == "face" || low.contains("face_base") || layer.name.contains("脸_基础") || layer.name.contains("脸部") {
@@ -767,6 +1101,7 @@ impl LivePreview {
             raw_images.push(rgba);
         }
         let face_cx = face_bbox.map_or(0.5, |(fx0, _, fx1, _)| 0.5 * (fx0 + fx1));
+        let blinks = eye_blink::prepare(seg, &mut raw_images, &mut raw_bboxes);
 
         let mut eye_l_rect: Option<[f32; 4]> = None;
         let mut eye_r_rect: Option<[f32; 4]> = None;
@@ -867,23 +1202,35 @@ impl LivePreview {
                 PartGroup::Torso | PartGroup::Collar | PartGroup::Neck => (10, 10, false),
                 _ => (8, 10, false),
             };
-            let (vertices_uv, triangles) = build_adaptive_mesh(&crop, gx, gy, cluster);
+            let (mut vertices_uv, mut triangles) = build_adaptive_mesh(&crop, gx, gy, cluster);
+            if matches!(group, PartGroup::ArmUpperL | PartGroup::ArmUpperR
+                | PartGroup::ArmLowerL | PartGroup::ArmLowerR | PartGroup::HandL | PartGroup::HandR
+                | PartGroup::LegUpperL | PartGroup::LegUpperR | PartGroup::LegLowerL | PartGroup::LegLowerR) {
+                subdivision::subdivide(&mut vertices_uv, &mut triangles, 3);
+            }
 
             self.layers.push(CachedLayer {
+                id: layer.id.clone(),
                 _name: layer.name.clone(),
                 group,
+                base_group: group,
                 visible: layer.visible,
-                opacity: layer.opacity,
+                opacity: layer.preview_opacity(),
                 texture,
                 crop_rgba: crop,
                 nx0,
                 ny0,
                 nx1,
                 ny1,
+                texture_uv: vertices_uv.clone(),
                 vertices_uv,
+                keyforms: None,
                 triangles,
             });
         }
+
+        self.fit_new_cavity(seg);
+        self.reapply_native_meshes();
 
         // Ensure hidden closed-eyelid overlays draw right AFTER iris/sclera (never buried behind open eye white!)
         if let Some(last_eye_idx) = self
@@ -939,6 +1286,7 @@ impl LivePreview {
                 .unwrap_or((shoulder_r.0 - fw * 0.32, shoulder_r.1 + fh * 1.1));
 
             self.metrics = FaceMetrics {
+                blinks,
                 center_x: fcx,
                 center_y: fcy,
                 width: fw,
@@ -953,9 +1301,14 @@ impl LivePreview {
                 elbow_r,
                 waist_y,
                 hip_y: (waist_y + 0.08).min(0.75),
+                ..FaceMetrics::default()
             };
             self.physics.configure_for_anchors([fcx, fcy], [fw.min(0.24), fh.min(0.24)], waist_y);
         }
+        self.metrics.aspect = self.canvas_w / self.canvas_h;
+        self.pre_bind_metrics = self.metrics;
+        self.metrics.bind_limbs(&self.layers);
+        self.bind_pose_fit();
     }
 
     /// Advance animation clock, multi-input mixer, gaze, and XPBD physics.
@@ -1060,50 +1413,28 @@ impl LivePreview {
         let mut inverted_tris = 0_usize;
 
         for layer in &self.layers {
+            let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
+            let layer = recovered.as_ref().unwrap_or(layer);
             let Some(tex) = &layer.texture else {
                 continue;
             };
             let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.05;
-            let show_eyelid = matches!(layer.group, PartGroup::EyelidL | PartGroup::EyelidR) && {
-                let open = if layer.group == PartGroup::EyelidL {
-                    self.resolved.eye_l_open
-                } else {
-                    self.resolved.eye_r_open
-                };
-                open < 0.54
-            };
+            let eye_alpha = eye_blink::alpha(layer.group, layer.visible, layer.opacity, &self.resolved, self.metrics.blinks);
             let show_cheek = layer.group == PartGroup::Cheek && self.resolved.cheek_blush > 0.05;
             let show_tear = matches!(layer.group, PartGroup::TearL | PartGroup::TearR)
                 && self.mixer.expression == ExpressionPreset::Sad;
 
-            if !layer.visible && !show_cavity && !show_eyelid && !show_cheek && !show_tear {
+            if !layer.visible && !show_cavity && eye_alpha.is_none() && !show_cheek && !show_tear {
                 continue;
             }
             let alpha = if show_cavity {
                 (((self.resolved.mouth_open - 0.05) / 0.28 * 255.0).clamp(0.0, 255.0)) as u8
-            } else if show_eyelid && !layer.visible {
-                let open = if layer.group == PartGroup::EyelidL {
-                    self.resolved.eye_l_open
-                } else {
-                    self.resolved.eye_r_open
-                };
-                (((0.54 - open) / 0.34 * 255.0).clamp(0.0, 255.0)) as u8
+            } else if let Some(alpha) = eye_alpha {
+                (alpha * 255.0).round() as u8
             } else if show_cheek && !layer.visible {
                 ((self.resolved.cheek_blush * 220.0).clamp(0.0, 220.0)) as u8
             } else if show_tear && !layer.visible {
                 180
-            } else if matches!(
-                layer.group,
-                PartGroup::IrisL | PartGroup::IrisR | PartGroup::EyeWhiteL | PartGroup::EyeWhiteR
-            ) {
-                let open = if matches!(layer.group, PartGroup::IrisL | PartGroup::EyeWhiteL) {
-                    self.resolved.eye_l_open
-                } else {
-                    self.resolved.eye_r_open
-                };
-                // Smoothly fade open eye out completely before closed eyelid reaches full opacity
-                let vis_mul = ((open - 0.18) / 0.28).clamp(0.0, 1.0);
-                ((layer.opacity as f32) * vis_mul) as u8
             } else {
                 layer.opacity
             };
@@ -1119,21 +1450,12 @@ impl LivePreview {
 
             let mut mesh = Mesh::with_texture(tex.id());
             let mut screen_pts = Vec::with_capacity(layer.vertices_uv.len());
+            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
 
-            for &[u, v] in &layer.vertices_uv {
+            for (i, [u, v]) in layer.positions(&self.resolved).into_iter().enumerate() {
                 let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
                 let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
-                let (dx, dy) = deform_vertex_25d(
-                    cx,
-                    cy,
-                    u,
-                    v,
-                    layer.group,
-                    &self.metrics,
-                    &self.resolved,
-                    &self.physics,
-                    &warp_handles,
-                );
+                let (dx, dy) = self.deform_layer_vertex(layer, hair_root, [cx, cy], [u, v], &warp_handles);
                 let pos = Pos2::new(origin.x + dx * draw_w, origin.y + dy * draw_h);
                 screen_pts.push(pos);
                 let v_color = if opts.show_skeleton_weights {
@@ -1146,7 +1468,7 @@ impl LivePreview {
                 };
                 mesh.vertices.push(egui::epaint::Vertex {
                     pos,
-                    uv: Pos2::new(u, v),
+                    uv: Pos2::new(layer.texture_uv[i][0], layer.texture_uv[i][1]),
                     color: v_color,
                 });
             }
@@ -1270,16 +1592,22 @@ impl LivePreview {
 
         // Overlay 3: Anatomical Skeleton Hierarchy & Pivots
         if opts.show_skeleton_weights {
-            let to_screen = |nx: f32, ny: f32| Pos2::new(origin.x + nx * draw_w, origin.y + ny * draw_h);
-            let hip = to_screen(self.metrics.center_x, self.metrics.hip_y);
-            let waist = to_screen(self.metrics.center_x, self.metrics.waist_y);
-            let neck = to_screen(self.metrics.neck_pivot.0, self.metrics.neck_pivot.1);
-            let head = to_screen(self.metrics.center_x, self.metrics.center_y);
-            let sh_l = to_screen(self.metrics.shoulder_l.0, self.metrics.shoulder_l.1);
-            let sh_r = to_screen(self.metrics.shoulder_r.0, self.metrics.shoulder_r.1);
-            let el_l = to_screen(self.metrics.elbow_l.0, self.metrics.elbow_l.1);
-            let el_r = to_screen(self.metrics.elbow_r.0, self.metrics.elbow_r.1);
-
+            let joint = |point: (f32, f32), group| {
+                let (x, y) = deform_vertex_25d(
+                    point.0, point.1, 0.5, 0.5, group, &self.metrics, &self.resolved,
+                    &self.physics, &warp_handles,
+                );
+                Pos2::new(origin.x + x * draw_w, origin.y + y * draw_h)
+            };
+            let m = &self.metrics;
+            let hip = joint((m.center_x, m.hip_y), PartGroup::Legs);
+            let waist = joint((m.center_x, m.waist_y), PartGroup::Torso);
+            let neck = joint(m.neck_pivot, PartGroup::Neck);
+            let head = joint((m.center_x, m.center_y), PartGroup::HeadBase);
+            let sh_l = joint(m.shoulder_l, PartGroup::ArmUpperL);
+            let sh_r = joint(m.shoulder_r, PartGroup::ArmUpperR);
+            let el_l = joint(m.elbow_l, PartGroup::ArmLowerL);
+            let el_r = joint(m.elbow_r, PartGroup::ArmLowerR);
             let bone_stroke = Stroke::new(2.0_f32, Color32::from_rgb(52, 211, 153));
             for [a, b] in [
                 [hip, waist],
@@ -1295,6 +1623,23 @@ impl LivePreview {
             for j in [hip, waist, neck, head, sh_l, sh_r, el_l, el_r] {
                 painter.circle_filled(j, 4.0, Color32::from_rgb(250, 204, 21));
                 painter.circle_stroke(j, 5.5, Stroke::new(1.2_f32, Color32::from_rgb(16, 15, 30)));
+            }
+            for (side, upper, lower) in [
+                (0, PartGroup::LegUpperL, PartGroup::LegLowerL),
+                (1, PartGroup::LegUpperR, PartGroup::LegLowerR),
+            ] {
+                if !self.layers.iter().any(|l| l.group == upper && l.visible) {
+                    continue;
+                }
+                let root = joint(m.hips[side], upper);
+                let knee = joint(m.knees[side], lower);
+                let ankle = joint(m.ankles[side], lower);
+                for segment in [[hip, root], [root, knee], [knee, ankle]] {
+                    painter.line_segment(segment, bone_stroke);
+                }
+                for point in [root, knee, ankle] {
+                    painter.circle_filled(point, 4.0, Color32::from_rgb(250, 204, 21));
+                }
             }
         }
 
@@ -1353,16 +1698,55 @@ impl LivePreview {
 
     /// Headless software 2.5D textured triangle rasterizer (for deterministic `--audit-25d` visual checks).
     pub fn render_software_frame(&mut self, out_w: u32, out_h: u32, bg: [u8; 4]) -> (RgbaImage, FrameAuditStats) {
+        self.render_software_view(out_w, out_h, bg, [0.0, 0.0, 1.0, 1.0])
+    }
+
+    /// Conservative normalized mesh envelope, including intermittent expression
+    /// pieces. One camera can then cover a whole dance without tracking the root.
+    pub(crate) fn mesh_envelope(&self) -> Result<[f32; 4], String> {
+        let handles = self.warp_lattice.sample_handles(
+            (self.resolved.angle_x / 30.0).clamp(-1.0, 1.0),
+            (self.resolved.angle_y / 30.0).clamp(-1.0, 1.0),
+        );
+        let mut rect = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for layer in &self.layers {
+            let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
+            let layer = recovered.as_ref().unwrap_or(layer);
+            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
+            for [u, v] in layer.positions(&self.resolved) {
+                let x = layer.nx0 + (layer.nx1 - layer.nx0) * u;
+                let y = layer.ny0 + (layer.ny1 - layer.ny0) * v;
+                let (x, y) = self.deform_layer_vertex(layer, hair_root, [x, y], [u, v], &handles);
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(format!("{} 的网格坐标无效", layer._name));
+                }
+                rect = [rect[0].min(x), rect[1].min(y), rect[2].max(x), rect[3].max(y)];
+            }
+        }
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return Err("未找到可渲染的图层网格".into());
+        }
+        Ok(rect)
+    }
+
+    pub(crate) fn mesh_bindings(&self) -> Vec<(&str, PartGroup)> {
+        self.layers.iter().map(|l| (l._name.as_str(), l.group)).collect()
+    }
+
+    pub(crate) fn render_software_view(
+        &mut self, out_w: u32, out_h: u32, bg: [u8; 4], [left, top, right, bottom]: [f32; 4],
+    ) -> (RgbaImage, FrameAuditStats) {
         let t0 = std::time::Instant::now();
         let mut fb = RgbaImage::from_pixel(out_w, out_h, Rgba(bg));
         if self.layers.is_empty() {
             return (fb, FrameAuditStats::default());
         }
-        let scale = (out_w as f32 / self.canvas_w).min(out_h as f32 / self.canvas_h) * 0.96;
+        let scale = (out_w as f32 / (self.canvas_w * (right - left)))
+            .min(out_h as f32 / (self.canvas_h * (bottom - top))) * 0.96;
         let draw_w = self.canvas_w * scale;
         let draw_h = self.canvas_h * scale;
-        let ox = (out_w as f32 - draw_w) * 0.5;
-        let oy = (out_h as f32 - draw_h) * 0.5;
+        let ox = (out_w as f32 - draw_w * (left + right)) * 0.5;
+        let oy = (out_h as f32 - draw_h * (top + bottom)) * 0.5;
 
         let ax = (self.resolved.angle_x / 30.0).clamp(-1.0, 1.0);
         let ay = (self.resolved.angle_y / 30.0).clamp(-1.0, 1.0);
@@ -1373,44 +1757,24 @@ impl LivePreview {
         let mut inverted_tris = 0_usize;
 
         for layer in &self.layers {
+            let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
+            let layer = recovered.as_ref().unwrap_or(layer);
             let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.05;
-            let show_eyelid = matches!(layer.group, PartGroup::EyelidL | PartGroup::EyelidR) && {
-                let open = if layer.group == PartGroup::EyelidL {
-                    self.resolved.eye_l_open
-                } else {
-                    self.resolved.eye_r_open
-                };
-                open < 0.54
-            };
+            let eye_alpha = eye_blink::alpha(layer.group, layer.visible, layer.opacity, &self.resolved, self.metrics.blinks);
             let show_cheek = layer.group == PartGroup::Cheek && self.resolved.cheek_blush > 0.05;
             let show_tear = matches!(layer.group, PartGroup::TearL | PartGroup::TearR)
                 && self.mixer.expression == ExpressionPreset::Sad;
-            if !layer.visible && !show_cavity && !show_eyelid && !show_cheek && !show_tear {
+            if !layer.visible && !show_cavity && eye_alpha.is_none() && !show_cheek && !show_tear {
                 continue;
             }
             let alpha_mul = if show_cavity {
                 ((self.resolved.mouth_open - 0.05) / 0.28).clamp(0.0, 1.0)
-            } else if show_eyelid && !layer.visible {
-                let open = if layer.group == PartGroup::EyelidL {
-                    self.resolved.eye_l_open
-                } else {
-                    self.resolved.eye_r_open
-                };
-                ((0.54 - open) / 0.34).clamp(0.0, 1.0)
+            } else if let Some(alpha) = eye_alpha {
+                alpha
             } else if show_cheek && !layer.visible {
                 (self.resolved.cheek_blush * 0.85).clamp(0.0, 1.0)
             } else if show_tear && !layer.visible {
                 0.70
-            } else if matches!(
-                layer.group,
-                PartGroup::IrisL | PartGroup::IrisR | PartGroup::EyeWhiteL | PartGroup::EyeWhiteR
-            ) {
-                let open = if matches!(layer.group, PartGroup::IrisL | PartGroup::EyeWhiteL) {
-                    self.resolved.eye_l_open
-                } else {
-                    self.resolved.eye_r_open
-                };
-                (layer.opacity as f32 / 255.0) * ((open - 0.18) / 0.28).clamp(0.0, 1.0)
             } else {
                 layer.opacity as f32 / 255.0
             };
@@ -1419,21 +1783,12 @@ impl LivePreview {
             }
 
             let mut pts: Vec<[f32; 4]> = Vec::with_capacity(layer.vertices_uv.len()); // sx, sy, u, v
-            for &[u, v] in &layer.vertices_uv {
+            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
+            for (i, [u, v]) in layer.positions(&self.resolved).into_iter().enumerate() {
                 let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
                 let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
-                let (dx, dy) = deform_vertex_25d(
-                    cx,
-                    cy,
-                    u,
-                    v,
-                    layer.group,
-                    &self.metrics,
-                    &self.resolved,
-                    &self.physics,
-                    &warp_handles,
-                );
-                pts.push([ox + dx * draw_w, oy + dy * draw_h, u, v]);
+                let (dx, dy) = self.deform_layer_vertex(layer, hair_root, [cx, cy], [u, v], &warp_handles);
+                pts.push([ox + dx * draw_w, oy + dy * draw_h, layer.texture_uv[i][0], layer.texture_uv[i][1]]);
             }
             total_verts += pts.len();
             for &[a, b, c] in &layer.triangles {
@@ -1547,6 +1902,38 @@ fn smoothstep01(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Shared weights are evaluated in canvas coordinates, so adjoining textures
+/// cannot choose different transforms for the same point on a joint collar.
+fn limb_child_weight(point: (f32, f32), root: (f32, f32), middle: (f32, f32), end: (f32, f32), aspect: f32, branch: Option<bool>) -> f32 {
+    let physical = |p: (f32, f32)| (p.0 * aspect, p.1);
+    let point = physical(point);
+    let distance = |a: (f32, f32), b: (f32, f32)| {
+        let a = physical(a);
+        let b = physical(b);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((point.0 - a.0) * dx + (point.1 - a.1) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+        (point.0 - a.0 - t * dx).hypot(point.1 - a.1 - t * dy)
+    };
+    let parent = distance(root, middle);
+    let child = distance(middle, end);
+    let length = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0) * aspect).hypot(a.1 - b.1);
+    let radius = (length(root, middle).min(length(middle, end)) * 0.40).max(0.008);
+    let radial = (point.0 - middle.0 * aspect).hypot(point.1 - middle.1);
+    // Inside the shared collar both textures have the same half-angle.
+    // Outside it, each connected bone region uses a radial twist. A radial
+    // twist preserves signed area, unlike a pointwise angular weight gradient.
+    let transition = smoothstep01((radial - radius) / radius);
+    let branch = if branch.unwrap_or(child < parent) { 1.0 } else { 0.0 };
+    0.5 + (branch - 0.5) * transition
+}
+
+fn shoulder_skin_weight(point: (f32, f32), root: (f32, f32), middle: (f32, f32), aspect: f32) -> f32 {
+    let length = ((middle.0 - root.0) * aspect).hypot(middle.1 - root.1).max(0.025);
+    let distance = ((point.0 - root.0) * aspect).hypot(point.1 - root.1);
+    let radius = length * 0.15;
+    smoothstep01((distance - radius) / (radius * 1.5))
+}
+
 /// Real anatomical per-vertex skinning weight relative to measured `FaceMetrics` joint pivots.
 fn anatomical_skin_weight(
     group: PartGroup,
@@ -1597,14 +1984,10 @@ fn anatomical_skin_weight(
         | PartGroup::EarR => 0.96,
         // Upper arms: proximal shoulder socket blends smoothly with torso
         PartGroup::ArmUpperL => {
-            let d = (cx - m.shoulder_l.0).hypot(cy - m.shoulder_l.1);
-            let seg = (m.elbow_l.0 - m.shoulder_l.0).hypot(m.elbow_l.1 - m.shoulder_l.1).max(0.06);
-            0.35 + 0.65 * smoothstep01(d / (seg * 0.45))
+            shoulder_skin_weight((cx, cy), m.shoulder_l, m.elbow_l, m.aspect)
         }
         PartGroup::ArmUpperR => {
-            let d = (cx - m.shoulder_r.0).hypot(cy - m.shoulder_r.1);
-            let seg = (m.elbow_r.0 - m.shoulder_r.0).hypot(m.elbow_r.1 - m.shoulder_r.1).max(0.06);
-            0.35 + 0.65 * smoothstep01(d / (seg * 0.45))
+            shoulder_skin_weight((cx, cy), m.shoulder_r, m.elbow_r, m.aspect)
         }
         // Forearms & hands: proximal elbow ring blends smoothly with upper arm
         PartGroup::ArmLowerL | PartGroup::HandL => {
@@ -1622,6 +2005,14 @@ fn anatomical_skin_weight(
             0.22 + 0.48 * smoothstep01(upper)
         }
         PartGroup::Legs => 0.15,
+        PartGroup::LegUpperL | PartGroup::LegUpperR => {
+            let i = usize::from(group == PartGroup::LegUpperR);
+            ((cy - m.hips[i].1) / (m.knees[i].1 - m.hips[i].1).max(0.04)).clamp(0.0, 1.0)
+        }
+        PartGroup::LegLowerL | PartGroup::LegLowerR | PartGroup::FootL | PartGroup::FootR => {
+            let i = usize::from(matches!(group, PartGroup::LegLowerR | PartGroup::FootR));
+            ((cy - m.knees[i].1) / (m.ankles[i].1 - m.knees[i].1).max(0.04)).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -1656,15 +2047,65 @@ pub fn deform_vertex_25d(
     let bz_rad = p.body_angle_z.to_radians() * 0.42;
     let breath = p.breath.clamp(0.0, 1.0);
 
+    use PartGroup::*;
     let mut ox = x;
     let mut oy = y;
+    let aspect = m.aspect.max(0.01);
+    let rotate = |point: (f32, f32), joint: (f32, f32), angle: f32| {
+        // Rotate in pixel space. Applying rotation to raw normalized UV coordinates
+        // used to stretch a vertical limb when it became horizontal on tall canvases.
+        let (sn, cs) = angle.to_radians().sin_cos();
+        let dx = (point.0 - joint.0) * aspect;
+        let dy = point.1 - joint.1;
+        (joint.0 + (dx * cs - dy * sn) / aspect, joint.1 + dx * sn + dy * cs)
+    };
+    let translated = |px: f32, py: f32| {
+        (px + p.move_x * m.torso_length() / aspect, py + p.move_y * m.torso_length())
+    };
+    let limb = |root: (f32, f32), middle: (f32, f32), end: (f32, f32), angles: (f32, f32), branch: Option<bool>, channel:usize| {
+        let [root, middle] = m.pose_fit.pivots(channel, root, middle);
+        let angles = m.pose_fit.corrected(channel, angles);
+        // An inverse bind can be close to a full turn for folded source arms.
+        // Keep the two original material patches rigid around their shared pivot
+        // in absolute mode. This avoids winding a narrow cuff around the elbow.
+        let blend = if m.pose_fit.active[channel] && let Some(child) = branch {
+            if child { 1.0 } else { 0.0 }
+        } else { limb_child_weight((x, y), root, middle, end, aspect, branch) };
+        let child = rotate((x, y), middle, angles.1 * blend);
+        // Keep the parent transform rigid. A distance-dependent shoulder turn
+        // distorted narrow shoulder triangles and accidentally pinned a raised
+        // forearm when it passed close to the shoulder. The shared root pivot
+        // and the subsequent full torso transform provide the attachment.
+        rotate(child, root, angles.0)
+    };
 
-    // ------------------------------------------------------------------
-    // 1. Body-level 3D posture, breath, limb FK, and cloth/tail XPBD
-    // ------------------------------------------------------------------
-    if group != PartGroup::Legs {
-        let upper_w = ((m.hip_y - y) / m.hip_y.max(0.1)).clamp(0.0, 1.15);
-        // 3D body yaw: shoulders foreshorten slightly and shift horizontally
+    if matches!(group, LegUpperL | LegUpperR | LegLowerL | LegLowerR | FootL | FootR) {
+        let side = usize::from(matches!(group, LegUpperR | LegLowerR | FootR));
+        let angles = if side == 0 {
+            (p.thigh_l_angle, p.calf_l_angle)
+        } else {
+            (-p.thigh_r_angle, -p.calf_r_angle)
+        };
+        let branch = if m.merged_legs[side] { None } else { Some(!matches!(group, LegUpperL | LegUpperR)) };
+        (ox, oy) = limb(m.hips[side], m.knees[side], m.ankles[side], angles, branch, 2+side);
+    } else if group != Legs {
+        // Transform each arm as a rigid two-bone chain, attaching the shoulder
+        // to the same torso transform used for the clothing at that point.
+        let arm = match group {
+            ArmUpperL | ArmLowerL | HandL => Some((m.shoulder_l, m.elbow_l,
+                m.wrists[0], (p.arm_l_angle, p.forearm_l_angle))),
+            ArmUpperR | ArmLowerR | HandR => Some((m.shoulder_r, m.elbow_r,
+                m.wrists[1], (-p.arm_r_angle, -p.forearm_r_angle))),
+            _ => None,
+        };
+        if let Some((root, middle, end, angles)) = arm {
+            let side=usize::from(matches!(group, ArmUpperR | ArmLowerR | HandR));
+            let branch=if matches!(group, HandL | HandR) { Some(true) }
+                else if m.merged_arms[side] { None }
+                else { Some(!matches!(group, ArmUpperL | ArmUpperR)) };
+            (ox, oy) = limb(root, middle, end, angles, branch, side);
+        }
+        let upper_w = ((m.hip_y - oy) / m.hip_y.max(0.1)).clamp(0.0, 1.15);
         let dx_body = ox - m.center_x;
         let body_yaw = (bx * 12.0).to_radians();
         let body_z = -dx_body * body_yaw.sin();
@@ -1673,51 +2114,9 @@ pub fn deform_vertex_25d(
         oy -= by * m.height * 0.04 * upper_w;
         oy -= breath * 0.0045 * upper_w;
 
-        if matches!(group, PartGroup::Torso | PartGroup::Collar) {
+        if matches!(group, Torso | Collar) || arm.is_some() {
             ox += (ox - m.center_x) * breath * 0.015 * upper_w;
         }
-
-        // Hierarchical FK arm/forearm rotation around anatomical shoulder/elbow pivots
-        if matches!(group, PartGroup::ArmUpperL | PartGroup::ArmLowerL | PartGroup::HandL) {
-            let rad = p.arm_l_angle.to_radians();
-            let (s, c) = rad.sin_cos();
-            let rx = ox - m.shoulder_l.0;
-            let ry = oy - m.shoulder_l.1;
-            ox = m.shoulder_l.0 + rx * c - ry * s;
-            oy = m.shoulder_l.1 + rx * s + ry * c;
-            if matches!(group, PartGroup::ArmLowerL | PartGroup::HandL) {
-                let frad = p.forearm_l_angle.to_radians();
-                let (fs, fc) = frad.sin_cos();
-                let erx = m.elbow_l.0 - m.shoulder_l.0;
-                let ery = m.elbow_l.1 - m.shoulder_l.1;
-                let elx = m.shoulder_l.0 + erx * c - ery * s;
-                let ely = m.shoulder_l.1 + erx * s + ery * c;
-                let fx = ox - elx;
-                let fy = oy - ely;
-                ox = elx + fx * fc - fy * fs;
-                oy = ely + fx * fs + fy * fc;
-            }
-        } else if matches!(group, PartGroup::ArmUpperR | PartGroup::ArmLowerR | PartGroup::HandR) {
-            let rad = -p.arm_r_angle.to_radians();
-            let (s, c) = rad.sin_cos();
-            let rx = ox - m.shoulder_r.0;
-            let ry = oy - m.shoulder_r.1;
-            ox = m.shoulder_r.0 + rx * c - ry * s;
-            oy = m.shoulder_r.1 + rx * s + ry * c;
-            if matches!(group, PartGroup::ArmLowerR | PartGroup::HandR) {
-                let frad = -p.forearm_r_angle.to_radians();
-                let (fs, fc) = frad.sin_cos();
-                let erx = m.elbow_r.0 - m.shoulder_r.0;
-                let ery = m.elbow_r.1 - m.shoulder_r.1;
-                let elx = m.shoulder_r.0 + erx * c - ery * s;
-                let ely = m.shoulder_r.1 + erx * s + ery * c;
-                let fx = ox - elx;
-                let fy = oy - ely;
-                ox = elx + fx * fc - fy * fs;
-                oy = ely + fx * fs + fy * fc;
-            }
-        }
-
         // Skirt / Cape / Ribbon XPBD flexible chain
         if group == PartGroup::SkirtCloth {
             let t_cloth = ((v - 0.12) / 0.88).clamp(0.0, 1.0);
@@ -1752,7 +2151,7 @@ pub fn deform_vertex_25d(
         let (s, c) = (az_rad * 0.45 * follow).sin_cos();
         ox = m.neck_pivot.0 + rx * c - ry * s;
         oy = m.neck_pivot.1 + rx * s + ry * c;
-        return (ox, oy);
+        return translated(ox, oy);
     }
 
     // ------------------------------------------------------------------
@@ -1786,7 +2185,8 @@ pub fn deform_vertex_25d(
                 let close_y = ecy + ery * (0.20 - 0.10 * (1.0 - eu * eu).max(0.0));
                 let open_scale = 0.14 + 0.86 * open.clamp(0.0, 1.0);
                 let smile_lift = smile * ery * 0.24 * (1.0 - 0.65 * eu * eu).max(0.0);
-                ly = close_y + (ly - close_y) * open_scale - smile_lift;
+                let fit = m.blinks[usize::from(group == PartGroup::EyeWhiteR)];
+                ly = fit.map_or(close_y + (ly - close_y) * open_scale, |b| b.compress(ly, open)) - smile_lift;
             }
             PartGroup::IrisL | PartGroup::IrisR => {
                 let (rect, open, gaze_x, smile) = if group == PartGroup::IrisL {
@@ -1800,16 +2200,23 @@ pub fn deform_vertex_25d(
                 let ery = (0.5 * (rect[3] - rect[1])).max(0.005);
 
                 let open_clamped = open.clamp(0.0, 1.0);
-                let motion = (gaze_x.abs() + p.eyeball_y.abs() + (1.0 - open_clamped) + smile).clamp(0.0, 1.0);
+                let fit = m.blinks[usize::from(group == PartGroup::IrisR)];
+                let blink = if fit.is_some() { 0.0 } else { 1.0 - open_clamped };
+                let motion = (gaze_x.abs() + p.eyeball_y.abs() + blink + smile).clamp(0.0, 1.0);
+                if let Some(b) = fit {
+                    ly = b.compress(ly, open_clamped);
+                }
                 if motion > 1e-4 {
                     // Expressive gaze travel scaled safely inside sclera bounds
                     lx += gaze_x.clamp(-1.0, 1.0) * erx * 0.34;
-                    ly -= p.eyeball_y.clamp(-1.0, 1.0) * ery * 0.28;
+                    ly -= p.eyeball_y.clamp(-1.0, 1.0) * ery * 0.28 * if fit.is_some() { open_clamped } else { 1.0 };
 
                     // Monotonic blink compression
                     let close_y = ecy + ery * 0.18;
                     let open_scale = 0.18 + 0.82 * open_clamped;
-                    ly = close_y + (ly - close_y) * open_scale;
+                    if fit.is_none() {
+                        ly = close_y + (ly - close_y) * open_scale;
+                    }
 
                     // C^1 DIFFEOMORPHIC SCLERA CONTAINMENT: f(n) = n / (1 + n^4)^(1/4)
                     // Strictly monotonic (f'(n) > 0 everywhere => ZERO inverted triangles!) AND |f(n)| < 1 strictly!
@@ -2041,7 +2448,7 @@ pub fn deform_vertex_25d(
         oy = py + rx * s + ry * c;
     }
 
-    (ox, oy)
+    translated(ox, oy)
 }
 
 fn non_empty_bbox(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
@@ -2076,6 +2483,239 @@ fn non_empty_bbox(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_layer(group: PartGroup, image: RgbaImage) -> CachedLayer {
+        CachedLayer { id: format!("{group:?}"), _name: format!("{group:?}"), group, base_group: group,
+            visible: true, opacity: 255, texture: None, crop_rgba: image,
+            nx0:0.0, ny0:0.0, nx1:1.0, ny1:1.0, vertices_uv:Vec::new(),
+            texture_uv:Vec::new(), keyforms:None, triangles:Vec::new() }
+    }
+
+    #[test]
+    fn folded_alpha_path_finds_bend_across_horizontal_layer_split() {
+        let (root, elbow, tip) = ((0.70,0.15),(0.70,0.74),(0.39,0.29));
+        let distance=|p:(f32,f32),a:(f32,f32),b:(f32,f32)| {
+            let (dx,dy)=(b.0-a.0,b.1-a.1);
+            let t=(((p.0-a.0)*dx+(p.1-a.1)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0);
+            (p.0-a.0-t*dx).hypot(p.1-a.1-t*dy)
+        };
+        let mut upper=RgbaImage::new(240,240);
+        let mut lower=upper.clone();
+        let mut hand=upper.clone();
+        for y in 0..240 { for x in 0..240 {
+            let p=((x as f32+0.5)/240.0,(y as f32+0.5)/240.0);
+            if distance(p,root,elbow).min(distance(p,elbow,tip)) < 0.035 {
+                if y<136 { upper.put_pixel(x,y,Rgba([220,200,180,255])); }
+                if y>=126 { lower.put_pixel(x,y,Rgba([220,200,180,255])); }
+            }
+            if (p.0-tip.0).hypot(p.1-tip.1)<0.035 { hand.put_pixel(x,y,Rgba([220,200,180,255])); }
+        }}
+        let (upper,lower,hand)=(test_layer(PartGroup::ArmUpperL,upper),
+            test_layer(PartGroup::ArmLowerL,lower),test_layer(PartGroup::HandL,hand));
+        let (bend,end)=limb_joints(&[&upper,&lower,&hand],root,(0.55,0.54),1.0).unwrap();
+        assert!((bend.0-elbow.0).hypot(bend.1-elbow.1)<0.085,"bend {bend:?}");
+        assert!((end.0-tip.0).hypot(end.1-tip.1)<0.055,"distal {end:?}");
+    }
+
+    #[test]
+    fn curved_sleeve_keeps_semantic_elbow_for_nearly_straight_anatomy() {
+        let (root,corner,tip,fallback)=((0.30,0.16),(0.28,0.40),(0.60,0.86),(0.45,0.60));
+        let mut upper=RgbaImage::new(200,200);
+        let mut lower=upper.clone();
+        let distance=|p:(f32,f32),a:(f32,f32),b:(f32,f32)| {
+            let (dx,dy)=(b.0-a.0,b.1-a.1);
+            let t=(((p.0-a.0)*dx+(p.1-a.1)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0);
+            (p.0-a.0-t*dx).hypot(p.1-a.1-t*dy)
+        };
+        for y in 0..200 { for x in 0..200 {
+            let p=((x as f32+0.5)/200.0,(y as f32+0.5)/200.0);
+            if distance(p,root,corner).min(distance(p,corner,tip))<0.035 {
+                if y<126 {upper.put_pixel(x,y,Rgba([1,1,1,255]));}
+                if y>=116 {lower.put_pixel(x,y,Rgba([1,1,1,255]));}
+            }
+        }}
+        let (upper,lower)=(test_layer(PartGroup::ArmUpperL,upper),test_layer(PartGroup::ArmLowerL,lower));
+        let (elbow,_)=limb_joints(&[&upper,&lower],root,fallback,1.0).unwrap();
+        assert_eq!(elbow,fallback,"contour kink was mistaken for anatomical hinge");
+    }
+
+    #[test]
+    fn joint_collar_coordinates_match_on_adjoining_textures() {
+        let mut m=FaceMetrics::default();
+        m.aspect=0.7;
+        let phys=PygmalionPhysicsEngine::default();
+        for angle in [-120.0,-65.0,0.0,75.0,120.0] {
+            let mut p=RigParams::default();
+            p.forearm_l_angle=angle;p.forearm_r_angle=angle;
+            p.calf_l_angle=angle;p.calf_r_angle=angle;
+            p.arm_l_angle=65.0;p.arm_r_angle=-55.0;
+            p.body_angle_x=8.0;p.body_angle_y=-6.0;p.body_angle_z=10.0;p.breath=0.7;
+            for (joint,groups) in [(m.elbow_l,[PartGroup::ArmUpperL,PartGroup::ArmLowerL,PartGroup::HandL]),
+                (m.elbow_r,[PartGroup::ArmUpperR,PartGroup::ArmLowerR,PartGroup::HandR]),
+                (m.knees[0],[PartGroup::LegUpperL,PartGroup::LegLowerL,PartGroup::FootL]),
+                (m.knees[1],[PartGroup::LegUpperR,PartGroup::LegLowerR,PartGroup::FootR])] {
+                for i in 0..16 {
+                    let a=i as f32*std::f32::consts::TAU/16.0;
+                    let (x,y)=(joint.0+a.cos()*0.004/m.aspect,joint.1+a.sin()*0.004);
+                    let transform=|group|deform_vertex_25d(x,y,0.2,0.8,group,&m,&p,&phys,&[[0.0;2];9]);
+                    let a=transform(groups[0]);
+                    for group in &groups[1..] {
+                        let b=transform(*group);
+                        assert!((a.0-b.0).hypot(a.1-b.1)<1e-6,"{group:?} {a:?} {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shoulder_pivot_uses_exact_torso_transform() {
+        let m=FaceMetrics::default();
+        let phys=PygmalionPhysicsEngine::default();
+        let mut p=RigParams::default();
+        p.arm_l_angle=110.0;p.forearm_l_angle=90.0;
+        p.arm_r_angle=-105.0;p.forearm_r_angle=-110.0;
+        p.body_angle_x=9.0;p.body_angle_y=8.0;p.body_angle_z=-12.0;p.breath=0.9;
+        p.move_x=0.3;p.move_y=-0.1;
+        for (root,group) in [(m.shoulder_l,PartGroup::ArmUpperL),(m.shoulder_r,PartGroup::ArmUpperR)] {
+            {
+                let (x,y)=root;
+                let transform=|g|deform_vertex_25d(x,y,0.5,0.5,g,&m,&p,&phys,&[[0.0;2];9]);
+                let (a,b)=(transform(group),transform(PartGroup::Torso));
+                assert!((a.0-b.0).hypot(a.1-b.1)<1e-6,"{group:?} socket {a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shoulder_socket_selects_torso_adjacent_run_in_folded_alpha() {
+        let mut upper=RgbaImage::new(200,200);
+        let mut torso=upper.clone();
+        for y in 50..160 { for x in 105..150 { torso.put_pixel(x,y,Rgba([1,1,1,255])); } }
+        for y in 50..120 {
+            for x in 50..65 { upper.put_pixel(x,y,Rgba([1,1,1,255])); }
+            for x in 90..105 { upper.put_pixel(x,y,Rgba([1,1,1,255])); }
+        }
+        let upper=test_layer(PartGroup::ArmUpperR,upper);
+        let torso=test_layer(PartGroup::Torso,torso);
+        let socket=shoulder_socket(&upper,Some(&torso),(0.39,0.25),1.0);
+        assert!(socket.0>0.46 && socket.0<0.53,"averaged separate forearm into socket {socket:?}");
+        assert!(socket.1>=0.25 && socket.1<0.39);
+    }
+
+    #[test]
+    fn distal_bone_keeps_complete_requested_rotation() {
+        let mut m=FaceMetrics::default();
+        m.shoulder_l=(0.7,0.3);m.elbow_l=(0.7,0.55);m.wrists[0]=(0.6,0.32);
+        let phys=PygmalionPhysicsEngine::default();
+        let rotate=|p:(f32,f32),root:(f32,f32),angle:f32| {
+            let (s,c)=angle.to_radians().sin_cos();
+            let (dx,dy)=((p.0-root.0)*m.aspect,p.1-root.1);
+            (root.0+(dx*c-dy*s)/m.aspect,root.1+dx*s+dy*c)
+        };
+        for angle in [-120.0,-45.0,20.0,90.0,120.0] {
+            let mut p=RigParams::default();
+            p.thigh_l_angle=35.0;p.calf_l_angle=angle;
+            let sample=m.ankles[0];
+            let expected=rotate(rotate(sample,m.knees[0],angle),m.hips[0],35.0);
+            let actual=deform_vertex_25d(sample.0,sample.1,0.5,1.0,PartGroup::FootL,&m,&p,&phys,&[[0.0;2];9]);
+            assert!((actual.0-expected.0).hypot(actual.1-expected.1)<1e-6,"angle {angle} {actual:?} {expected:?}");
+            p.arm_l_angle=35.0;p.forearm_l_angle=angle;
+            let sample=m.wrists[0];
+            let expected=rotate(rotate(sample,m.elbow_l,angle),m.shoulder_l,35.0);
+            let actual=deform_vertex_25d(sample.0,sample.1,0.5,1.0,PartGroup::HandL,&m,&p,&phys,&[[0.0;2];9]);
+            assert!((actual.0-expected.0).hypot(actual.1-expected.1)<1e-6,"arm angle {angle} {actual:?} {expected:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires explicit local character layers and motion render report"]
+    fn local_limb_fixture_diagnostic() {
+        let layers = std::env::var("STUDIO_LIMB_FIXTURE").expect("STUDIO_LIMB_FIXTURE");
+        let report = std::env::var("STUDIO_LIMB_REPORT").expect("STUDIO_LIMB_REPORT");
+        let seg = Segmentation::reopen(std::path::Path::new(&layers)).unwrap();
+        let mut preview = LivePreview::default();
+        preview.load_segmentation_headless(&seg);
+        if std::env::var("STUDIO_LIMB_ALTERNATE").as_deref()==Ok("merged") {
+            preview.metrics.merged_arms=[true;2];
+        }
+        let source: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+        let phys = PygmalionPhysicsEngine::default();
+        let mut counts = std::collections::BTreeMap::<String, [usize; 2]>::new();
+        let mut overlaps=Vec::new();
+        for (upper,lower) in [(PartGroup::ArmUpperL,PartGroup::ArmLowerL),(PartGroup::ArmUpperR,PartGroup::ArmLowerR),
+            (PartGroup::LegUpperL,PartGroup::LegLowerL),(PartGroup::LegUpperR,PartGroup::LegLowerR)] {
+            let a=preview.layers.iter().find(|l|l.group==upper);
+            let b=preview.layers.iter().find(|l|l.group==lower);
+            if let (Some(a),Some(b))=(a,b) {
+                let mut points=Vec::new();
+                for (x,y,px) in a.crop_rgba.enumerate_pixels() {
+                    if px[3]<32 || (x+y)%4!=0 { continue; }
+                    let nx=a.nx0+(x as f32+0.5)/a.crop_rgba.width() as f32*(a.nx1-a.nx0);
+                    let ny=a.ny0+(y as f32+0.5)/a.crop_rgba.height() as f32*(a.ny1-a.ny0);
+                    let u=(nx-b.nx0)/(b.nx1-b.nx0);let v=(ny-b.ny0)/(b.ny1-b.ny0);
+                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
+                    if b.crop_rgba.get_pixel((u*b.crop_rgba.width() as f32) as u32,(v*b.crop_rgba.height() as f32) as u32)[3]>=32 {
+                        points.push((nx,ny));
+                    }
+                }
+                overlaps.push((upper,lower,points,Vec::new()));
+            }
+        }
+        for frame in source["frames"].as_array().unwrap() {
+            let p: RigParams = serde_json::from_value(frame["resolved"].clone()).unwrap();
+            for (upper,lower,points,gaps) in &mut overlaps {
+                for &(x,y) in points.iter() {
+                    let transform=|g|deform_vertex_25d(x,y,0.5,0.5,g,&preview.metrics,&p,&phys,&[[0.0;2];9]);
+                    let (a,b)=(transform(*upper),transform(*lower));
+                    gaps.push(((a.0-b.0)*preview.metrics.aspect).hypot(a.1-b.1)*preview.canvas_h);
+                }
+            }
+            for layer in &preview.layers {
+                if !layer.visible { continue; }
+                let mut points = Vec::new();
+                for [u,v] in layer.positions(&p) {
+                    points.push(deform_vertex_25d(layer.nx0+(layer.nx1-layer.nx0)*u,
+                        layer.ny0+(layer.ny1-layer.ny0)*v,u,v,layer.group,&preview.metrics,&p,&phys,&[[0.0;2];9]));
+                }
+                for &[a,b,c] in &layer.triangles {
+                    let (pa,pb,pc) = (points[a],points[b],points[c]);
+                    if (pb.0-pa.0)*(pc.1-pa.1)-(pb.1-pa.1)*(pc.0-pa.0)>0.0 { continue; }
+                    let record=counts.entry(format!("{:?}/{}",layer.group,layer._name)).or_default();
+                    record[0]+=1;
+                    let uv=|i:usize| layer.texture_uv[i];
+                    let sample=[(uv(a)[0]+uv(b)[0]+uv(c)[0])/3.0,(uv(a)[1]+uv(b)[1]+uv(c)[1])/3.0];
+                    let px=(sample[0]*layer.crop_rgba.width() as f32).clamp(0.0,layer.crop_rgba.width() as f32-1.0) as u32;
+                    let py=(sample[1]*layer.crop_rgba.height() as f32).clamp(0.0,layer.crop_rgba.height() as f32-1.0) as u32;
+                    record[1]+=usize::from(layer.crop_rgba.get_pixel(px,py)[3]>=32);
+                }
+            }
+        }
+        println!("metrics {:?}",preview.metrics);
+        println!("inversions {:?}",counts);
+        for (upper,lower,points,mut gaps) in overlaps {
+            gaps.sort_by(f32::total_cmp);
+            println!("actual alpha overlap {upper:?}/{lower:?}: source_samples={} pose_samples={} max_gap_px={} p95_gap_px={} exact_samples={}",
+                points.len(),gaps.len(),gaps.last().copied().unwrap_or(0.0),gaps.get(gaps.len()*95/100).copied().unwrap_or(0.0),
+                gaps.iter().filter(|&&g|g<0.001).count());
+        }
+    }
+
+    #[test]
+    fn limb_classifier_and_fk_are_side_specific() {
+        assert_eq!(classify_part_with_pos("thigh_L", Some(0.6), 0.5), PartGroup::LegUpperL);
+        assert_eq!(classify_part_with_pos("calf_R", Some(0.4), 0.5), PartGroup::LegLowerR);
+        assert_eq!(classify_part_with_pos("boot_L", Some(0.6), 0.5), PartGroup::FootL);
+        let mut p = RigParams::default();
+        p.thigh_l_angle = 45.0;
+        let m = FaceMetrics::default();
+        let phys = PygmalionPhysicsEngine::default();
+        let (x, y) = deform_vertex_25d(
+            m.hips[0].0, m.hips[0].1 + 0.1, 0.5, 0.5,
+            PartGroup::LegUpperL, &m, &p, &phys, &[[0.0; 2]; 9],
+        );
+        assert!((x - m.hips[0].0).abs() > 0.02 && (y - m.hips[0].1).abs() > 0.02);
+    }
 
     #[test]
     fn neutral_pose_is_identity() {
