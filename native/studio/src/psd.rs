@@ -145,8 +145,14 @@ pub fn export(document: &Segmentation, folder: &Path) -> io::Result<PathBuf> {
             records.extend(channel_id.to_be_bytes());
             records.extend(len_u32.to_be_bytes());
         }
-        records.extend(b"8BIMnorm");
-        records.extend([layer.opacity, 0, if layer.visible { 0 } else { 2 }, 0]);
+        records.extend(b"8BIM");
+        records.extend(layer.blend_mode.psd_key());
+        records.extend([
+            layer.opacity,
+            u8::from(layer.clipping_mask),
+            if layer.visible { 0 } else { 2 },
+            0,
+        ]);
 
         let ascii: Vec<u8> = layer
             .name

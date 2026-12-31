@@ -25,6 +25,8 @@ NEW_P0_MODULES = (
     "settings_center.rs",
     "splash.rs",
     "command_palette.rs",
+    "pipeline_bridge.rs",
+    "floating_pet.rs",
 )
 
 FORBIDDEN_BINARIES = (".moc3", ".cmo3", ".dll", ".pyd", "live2dcubismcore")

@@ -50,12 +50,112 @@ enum OutputKind {
     LabelMap,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+}
+
+impl BlendMode {
+    pub const ALL: [Self; 5] = [
+        Self::Normal,
+        Self::Multiply,
+        Self::Screen,
+        Self::Overlay,
+        Self::Add,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "正常 Normal",
+            Self::Multiply => "正片叠底 Multiply",
+            Self::Screen => "滤色 Screen",
+            Self::Overlay => "叠加 Overlay",
+            Self::Add => "发光 Add",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            Self::Multiply => "正片",
+            Self::Screen => "滤色",
+            Self::Overlay => "叠加",
+            Self::Add => "发光",
+        }
+    }
+
+    pub fn psd_key(self) -> &'static [u8; 4] {
+        match self {
+            Self::Normal => b"norm",
+            Self::Multiply => b"mul ",
+            Self::Screen => b"scrn",
+            Self::Overlay => b"over",
+            Self::Add => b"lddg",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Layer {
     pub name: String,
     pixels: std::sync::Arc<LayerPixels>,
     pub visible: bool,
     pub opacity: u8,
+    pub blend_mode: BlendMode,
+    pub clipping_mask: bool,
+    pub locked: bool,
+    pub hue_shift: f32,
+    pub sat_scale: f32,
+    pub val_scale: f32,
+    pub draw_order_offset: i16,
+    pub multiply_color: [f32; 3],
+    pub screen_color: [f32; 3],
+}
+
+impl Layer {
+    fn from_pixels(name: String, pixels: LayerPixels, visible: bool, opacity: u8) -> Self {
+        Self {
+            name,
+            pixels: std::sync::Arc::new(pixels),
+            visible,
+            opacity,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            locked: false,
+            hue_shift: 0.0,
+            sat_scale: 1.0,
+            val_scale: 1.0,
+            draw_order_offset: 0,
+            multiply_color: [1.0, 1.0, 1.0],
+            screen_color: [0.0, 0.0, 0.0],
+        }
+    }
+
+    pub fn has_color_grade(&self) -> bool {
+        self.hue_shift.abs() > 0.25
+            || (self.sat_scale - 1.0).abs() > 0.005
+            || (self.val_scale - 1.0).abs() > 0.005
+            || (self.multiply_color[0] - 1.0).abs() > 0.005
+            || (self.multiply_color[1] - 1.0).abs() > 0.005
+            || (self.multiply_color[2] - 1.0).abs() > 0.005
+            || self.screen_color[0].abs() > 0.005
+            || self.screen_color[1].abs() > 0.005
+            || self.screen_color[2].abs() > 0.005
+    }
+
+    pub fn reset_color_grade(&mut self) {
+        self.hue_shift = 0.0;
+        self.sat_scale = 1.0;
+        self.val_scale = 1.0;
+        self.multiply_color = [1.0, 1.0, 1.0];
+        self.screen_color = [0.0, 0.0, 0.0];
+    }
 }
 
 enum LayerPixels {
@@ -334,12 +434,12 @@ fn add_layer(
         ));
     }
     if mask.contains(&1) {
-        layers.push(Layer {
-            name: name.to_owned(),
-            pixels: std::sync::Arc::new(LayerPixels::Mask(mask)),
-            visible: true,
-            opacity: 255,
-        });
+        layers.push(Layer::from_pixels(
+            name.to_owned(),
+            LayerPixels::Mask(mask),
+            true,
+            255,
+        ));
     }
 }
 
@@ -358,6 +458,24 @@ struct ExportLayer {
     visible: bool,
     #[serde(default = "opacity_default")]
     opacity: u8,
+    #[serde(default)]
+    blend_mode: BlendMode,
+    #[serde(default)]
+    clipping_mask: bool,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    hue_shift: f32,
+    #[serde(default = "one_f32")]
+    sat_scale: f32,
+    #[serde(default = "one_f32")]
+    val_scale: f32,
+    #[serde(default)]
+    draw_order_offset: i16,
+    #[serde(default = "white_rgb")]
+    multiply_color: [f32; 3],
+    #[serde(default)]
+    screen_color: [f32; 3],
 }
 
 fn visible_default() -> bool {
@@ -366,24 +484,193 @@ fn visible_default() -> bool {
 fn opacity_default() -> u8 {
     255
 }
+fn one_f32() -> f32 {
+    1.0
+}
+fn white_rgb() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
 
 fn scale_alpha(alpha: u8, opacity: u8) -> u8 {
     ((u16::from(alpha) * u16::from(opacity) + 127) / 255) as u8
 }
 
-impl Segmentation {
-    pub fn layer_image(&self, index: usize) -> RgbaImage {
-        let mask = match self.layers[index].pixels.as_ref() {
-            LayerPixels::Mask(mask) => mask,
-            LayerPixels::Rgba(image) => return image.clone(),
-        };
-        let mut image = self.image.clone();
-        for (pixel, &included) in image.pixels_mut().zip(mask) {
-            if included == 0 {
-                *pixel = image::Rgba([0, 0, 0, 0]);
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-6 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    let s = if max < 1e-6 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    (
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    )
+}
+
+fn apply_layer_color_grade(layer: &Layer, img: &mut RgbaImage) {
+    if !layer.has_color_grade() {
+        return;
+    }
+    let do_hsv = layer.hue_shift.abs() > 0.25
+        || (layer.sat_scale - 1.0).abs() > 0.005
+        || (layer.val_scale - 1.0).abs() > 0.005;
+    let [mr, mg, mb] = layer.multiply_color;
+    let [sr, sg, sb] = layer.screen_color;
+    for px in img.pixels_mut() {
+        if px.0[3] == 0 {
+            continue;
+        }
+        let mut r = f32::from(px.0[0]) / 255.0;
+        let mut g = f32::from(px.0[1]) / 255.0;
+        let mut b = f32::from(px.0[2]) / 255.0;
+        if do_hsv {
+            let (h, s, v) = rgb_to_hsv(r, g, b);
+            let (nr, ng, nb) = hsv_to_rgb(
+                h + layer.hue_shift,
+                (s * layer.sat_scale).clamp(0.0, 1.0),
+                (v * layer.val_scale).clamp(0.0, 1.0),
+            );
+            r = nr;
+            g = ng;
+            b = nb;
+        }
+        // Cubism 5.0+ Multiply Color then Screen Color: out = 1 - (1 - c*m)*(1 - s)
+        r = (1.0 - (1.0 - (r * mr).clamp(0.0, 1.0)) * (1.0 - sr.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        g = (1.0 - (1.0 - (g * mg).clamp(0.0, 1.0)) * (1.0 - sg.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        b = (1.0 - (1.0 - (b * mb).clamp(0.0, 1.0)) * (1.0 - sb.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        px.0[0] = (r * 255.0).round() as u8;
+        px.0[1] = (g * 255.0).round() as u8;
+        px.0[2] = (b * 255.0).round() as u8;
+    }
+}
+
+#[inline]
+fn blend_channel(cb: f32, cs: f32, mode: BlendMode) -> f32 {
+    match mode {
+        BlendMode::Normal => cs,
+        BlendMode::Multiply => cb * cs,
+        BlendMode::Screen => 1.0 - (1.0 - cb) * (1.0 - cs),
+        BlendMode::Overlay => {
+            if cb < 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
             }
         }
+        BlendMode::Add => (cb + cs).min(1.0),
+    }
+}
+
+fn blend_rgba_pixel(base: &mut image::Rgba<u8>, top: image::Rgba<u8>, mode: BlendMode) {
+    if mode == BlendMode::Normal {
+        use image::Pixel;
+        base.blend(&top);
+        return;
+    }
+    let sa = f32::from(top.0[3]) / 255.0;
+    if sa <= 0.0 {
+        return;
+    }
+    let da = f32::from(base.0[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-6 {
+        *base = image::Rgba([0, 0, 0, 0]);
+        return;
+    }
+    for ch in 0..3 {
+        let cb = f32::from(base.0[ch]) / 255.0;
+        let cs = f32::from(top.0[ch]) / 255.0;
+        let blended = blend_channel(cb, cs, mode);
+        // Standard W3C Compositing & Blending Level 1 formula
+        let premul = (1.0 - sa) * da * cb + (1.0 - da) * sa * cs + sa * da * blended;
+        base.0[ch] = ((premul / out_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    base.0[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+impl Segmentation {
+    pub fn layer_image(&self, index: usize) -> RgbaImage {
+        let mut image = match self.layers[index].pixels.as_ref() {
+            LayerPixels::Mask(mask) => {
+                let mut img = self.image.clone();
+                for (pixel, &included) in img.pixels_mut().zip(mask) {
+                    if included == 0 {
+                        *pixel = image::Rgba([0, 0, 0, 0]);
+                    }
+                }
+                img
+            }
+            LayerPixels::Rgba(image) => image.clone(),
+        };
+        apply_layer_color_grade(&self.layers[index], &mut image);
         image
+    }
+
+    /// Build a tight-cropped miniature artwork thumbnail (padded square RGBA) for the layer stack.
+    pub fn layer_thumbnail(&self, index: usize, thumb_size: u32) -> RgbaImage {
+        let full = self.layer_image(index);
+        let (w, h) = full.dimensions();
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+        let step = ((w.max(h)) / 256).max(1);
+        let mut y = 0;
+        while y < h {
+            let mut x = 0;
+            while x < w {
+                if full.get_pixel(x, y).0[3] > 10 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                x += step;
+            }
+            y += step;
+        }
+        if x1 < x0 || y1 < y0 {
+            return RgbaImage::new(thumb_size, thumb_size);
+        }
+        let pad = (step * 3).max(4);
+        let cx0 = x0.saturating_sub(pad);
+        let cy0 = y0.saturating_sub(pad);
+        let cw = (x1.saturating_add(pad).min(w - 1) - cx0 + 1).max(1);
+        let ch = (y1.saturating_add(pad).min(h - 1) - cy0 + 1).max(1);
+        let cropped = image::imageops::crop_imm(&full, cx0, cy0, cw, ch).to_image();
+        let side = cw.max(ch);
+        let mut square = RgbaImage::new(side, side);
+        let ox = (side - cw) / 2;
+        let oy = (side - ch) / 2;
+        image::imageops::overlay(&mut square, &cropped, i64::from(ox), i64::from(oy));
+        image::imageops::resize(&square, thumb_size, thumb_size, FilterType::Triangle)
     }
 
     pub fn replace_layer_image(&mut self, index: usize, image: RgbaImage) -> bool {
@@ -404,18 +691,12 @@ impl Segmentation {
         let index = index.min(self.layers.len());
         self.layers.insert(
             index,
-            Layer {
-                name,
-                pixels: std::sync::Arc::new(LayerPixels::Rgba(image)),
-                visible: true,
-                opacity: 255,
-            },
+            Layer::from_pixels(name, LayerPixels::Rgba(image), true, 255),
         );
         true
     }
 
     pub fn merge_visible_pair(&self, top: usize) -> Option<Layer> {
-        use image::Pixel;
         let lower = top.checked_sub(1)?;
         let top_layer = self.layers.get(top)?;
         let lower_layer = &self.layers[lower];
@@ -424,32 +705,119 @@ impl Segmentation {
         }
         let mut base = self.layer_image(lower);
         let foreground = self.layer_image(top);
-        for (bottom, mut top) in base.pixels_mut().zip(foreground.pixels().copied()) {
+        for (bottom, mut top_px) in base.pixels_mut().zip(foreground.pixels().copied()) {
             bottom.0[3] = scale_alpha(bottom.0[3], lower_layer.opacity);
-            top.0[3] = scale_alpha(top.0[3], top_layer.opacity);
-            bottom.blend(&top);
+            top_px.0[3] = scale_alpha(top_px.0[3], top_layer.opacity);
+            if top_layer.clipping_mask {
+                top_px.0[3] = scale_alpha(top_px.0[3], bottom.0[3]);
+            }
+            blend_rgba_pixel(bottom, top_px, top_layer.blend_mode);
         }
-        Some(Layer {
-            name: format!("{} + {}", lower_layer.name, top_layer.name),
-            pixels: std::sync::Arc::new(LayerPixels::Rgba(base)),
-            visible: true,
-            opacity: 255,
-        })
+        Some(Layer::from_pixels(
+            format!("{} + {}", lower_layer.name, top_layer.name),
+            LayerPixels::Rgba(base),
+            true,
+            255,
+        ))
     }
 
     pub fn composite(&self) -> RgbaImage {
-        use image::Pixel;
-        let mut composite = RgbaImage::new(self.image.width(), self.image.height());
-        for (index, layer) in self
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|(_, layer)| layer.visible)
-        {
+        self.composite_with_peel(None, 0.0, false)
+    }
+
+    /// Composite all visible layers respecting PS BlendMode, Clipping Masks, HSV/Cubism tint,
+    /// and optional interactive Peel-Test / 2.5D depth explode offsets.
+    pub fn composite_with_peel(
+        &self,
+        selected_layer: Option<usize>,
+        peel_px: f32,
+        explode_25d: bool,
+    ) -> RgbaImage {
+        let (w, h) = self.image.dimensions();
+        let mut composite = RgbaImage::new(w, h);
+        let mut clip_base_alpha: Option<Vec<u8>> = None;
+        let total_layers = self.layers.len().max(1);
+
+        // Respect Cubism draw_order_offset stably when rendering
+        let mut order: Vec<usize> = (0..self.layers.len()).collect();
+        if self.layers.iter().any(|l| l.draw_order_offset != 0) {
+            order.sort_by_key(|&i| (i as i32) * 10 + i32::from(self.layers[i].draw_order_offset));
+        }
+
+        for index in order {
+            let layer = &self.layers[index];
+            if !layer.visible {
+                if !layer.clipping_mask {
+                    clip_base_alpha = Some(vec![0; (w as usize).saturating_mul(h as usize)]);
+                }
+                continue;
+            }
             let pixels = self.layer_image(index);
-            for (base, mut top) in composite.pixels_mut().zip(pixels.pixels().copied()) {
-                top.0[3] = scale_alpha(top.0[3], layer.opacity);
-                base.blend(&top);
+            if !layer.clipping_mask {
+                let mut alpha_buf = Vec::with_capacity((w as usize).saturating_mul(h as usize));
+                for px in pixels.pixels() {
+                    alpha_buf.push(scale_alpha(px.0[3], layer.opacity));
+                }
+                clip_base_alpha = Some(alpha_buf);
+            }
+
+            // Compute interactive peel / 2.5D depth explode shift
+            let (dx, dy) = if explode_25d && peel_px.abs() > 0.25 {
+                let centered = (index as f32 / total_layers as f32) - 0.5;
+                ((centered * peel_px * 2.4).round() as i32, (-centered * peel_px * 0.65).round() as i32)
+            } else if selected_layer == Some(index) && peel_px.abs() > 0.25 {
+                (peel_px.round() as i32, (-peel_px * 0.25).round() as i32)
+            } else {
+                (0, 0)
+            };
+
+            if dx == 0 && dy == 0 {
+                let clip_ref = if layer.clipping_mask {
+                    clip_base_alpha.as_deref()
+                } else {
+                    None
+                };
+                for (i, (base, mut top)) in composite
+                    .pixels_mut()
+                    .zip(pixels.pixels().copied())
+                    .enumerate()
+                {
+                    top.0[3] = scale_alpha(top.0[3], layer.opacity);
+                    if let Some(mask) = clip_ref {
+                        top.0[3] = scale_alpha(top.0[3], mask[i]);
+                    }
+                    blend_rgba_pixel(base, top, layer.blend_mode);
+                }
+            } else {
+                let clip_ref = if layer.clipping_mask {
+                    clip_base_alpha.as_deref()
+                } else {
+                    None
+                };
+                for y in 0..h {
+                    let ny = y as i32 + dy;
+                    if ny < 0 || ny >= h as i32 {
+                        continue;
+                    }
+                    for x in 0..w {
+                        let nx = x as i32 + dx;
+                        if nx < 0 || nx >= w as i32 {
+                            continue;
+                        }
+                        let mut top = *pixels.get_pixel(x, y);
+                        top.0[3] = scale_alpha(top.0[3], layer.opacity);
+                        if let Some(mask) = clip_ref {
+                            let idx = (ny as usize) * (w as usize) + (nx as usize);
+                            if let Some(&m) = mask.get(idx) {
+                                top.0[3] = scale_alpha(top.0[3], m);
+                            }
+                        }
+                        if top.0[3] > 0 {
+                            let base = composite.get_pixel_mut(nx as u32, ny as u32);
+                            blend_rgba_pixel(base, top, layer.blend_mode);
+                        }
+                    }
+                }
             }
         }
         composite
@@ -490,26 +858,29 @@ impl Segmentation {
             {
                 return Err("PSD 没有可导入图层或图层超出预算".into());
             }
-            if !psd.groups().is_empty()
-                || psd
-                    .layers()
-                    .iter()
-                    .any(|layer| layer.blend_mode() as u32 != 1)
-            {
-                return Err("目前支持普通混合的平铺 PSD 图层，请先展开图层组".into());
+            if !psd.groups().is_empty() {
+                return Err("目前直读支持展开后的平铺 PSD 图层；含分组 PSD 请用菜单「导入分组 PSD」".into());
             }
             let mut layers = Vec::with_capacity(count);
             // psd 0.3.5 reverses file records (bottom-to-top) into top-to-bottom order.
             for layer in psd.layers().iter().rev() {
                 let image =
                     RgbaImage::from_raw(width, height, layer.rgba()).ok_or("PSD 图层像素不完整")?;
-                layers.push(Layer {
-                    name: layer.name().to_owned(),
-                    pixels: std::sync::Arc::new(LayerPixels::Rgba(image)),
+                let mut l = Layer::from_pixels(
+                    layer.name().to_owned(),
+                    LayerPixels::Rgba(image),
                     // psd 0.3.5 exposes the raw hidden bit as visible().
-                    visible: !layer.visible(),
-                    opacity: layer.opacity(),
-                });
+                    !layer.visible(),
+                    layer.opacity(),
+                );
+                l.blend_mode = match format!("{:?}", layer.blend_mode()).as_str() {
+                    "Multiply" => BlendMode::Multiply,
+                    "Screen" => BlendMode::Screen,
+                    "Overlay" => BlendMode::Overlay,
+                    "LinearDodge" | "ColorDodge" => BlendMode::Add,
+                    _ => BlendMode::Normal,
+                };
+                layers.push(l);
             }
             Ok(Self {
                 image: RgbaImage::new(width, height),
@@ -556,16 +927,15 @@ impl Segmentation {
             if *dimensions.get_or_insert((width, height)) != (width, height) {
                 return Err("批量导入需要画布尺寸一致的 PNG".into());
             }
-            layers.push(Layer {
-                name: file
-                    .file_stem()
+            layers.push(Layer::from_pixels(
+                file.file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
-                pixels: std::sync::Arc::new(LayerPixels::Rgba(image)),
-                visible: true,
-                opacity: 255,
-            });
+                LayerPixels::Rgba(image),
+                true,
+                255,
+            ));
         }
         let (width, height) = dimensions.ok_or("目录中没有 PNG 图层")?;
         Ok(Self {
@@ -617,12 +987,22 @@ impl Segmentation {
             for (base, top) in image.pixels_mut().zip(rgba.pixels()) {
                 base.blend(top);
             }
-            layers.push(Layer {
-                name: layer.name,
-                pixels: std::sync::Arc::new(LayerPixels::Rgba(rgba)),
-                visible: layer.visible,
-                opacity: layer.opacity,
-            });
+            let mut l = Layer::from_pixels(
+                layer.name,
+                LayerPixels::Rgba(rgba),
+                layer.visible,
+                layer.opacity,
+            );
+            l.blend_mode = layer.blend_mode;
+            l.clipping_mask = layer.clipping_mask;
+            l.locked = layer.locked;
+            l.hue_shift = layer.hue_shift;
+            l.sat_scale = layer.sat_scale;
+            l.val_scale = layer.val_scale;
+            l.draw_order_offset = layer.draw_order_offset;
+            l.multiply_color = layer.multiply_color;
+            l.screen_color = layer.screen_color;
+            layers.push(l);
         }
         Ok(Self {
             image,
@@ -704,6 +1084,15 @@ impl Segmentation {
                 file,
                 visible: layer.visible,
                 opacity: layer.opacity,
+                blend_mode: layer.blend_mode,
+                clipping_mask: layer.clipping_mask,
+                locked: layer.locked,
+                hue_shift: 0.0, // baked into saved PNG
+                sat_scale: 1.0,
+                val_scale: 1.0,
+                draw_order_offset: layer.draw_order_offset,
+                multiply_color: [1.0, 1.0, 1.0],
+                screen_color: [0.0, 0.0, 0.0],
             });
         }
         serde_json::to_writer_pretty(
@@ -769,18 +1158,8 @@ mod tests {
             image: RgbaImage::from_pixel(2, 1, image::Rgba([50, 100, 150, 200])),
             model_name: "fixture".into(),
             layers: vec![
-                Layer {
-                    name: "左".into(),
-                    pixels: std::sync::Arc::new(LayerPixels::Mask(vec![1, 0])),
-                    visible: true,
-                    opacity: 255,
-                },
-                Layer {
-                    name: "右".into(),
-                    pixels: std::sync::Arc::new(LayerPixels::Mask(vec![0, 1])),
-                    visible: true,
-                    opacity: 255,
-                },
+                Layer::from_pixels("左".into(), LayerPixels::Mask(vec![1, 0]), true, 255),
+                Layer::from_pixels("右".into(), LayerPixels::Mask(vec![0, 1]), true, 255),
             ],
         };
         let first = original.export(folder.path())?;
@@ -801,6 +1180,40 @@ mod tests {
             r#"{"model":"fixture","canvas":[2,1],"layers":[{"name":"外部","file":"../outside.png"}]}"#,
         )?;
         assert!(Segmentation::reopen(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ps_blend_modes_clipping_mask_and_hsv_recolor_work() -> Result<()> {
+        let mut base = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        base.put_pixel(1, 1, image::Rgba([200, 100, 50, 255]));
+        let top = RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]));
+        let mut doc = Segmentation {
+            image: RgbaImage::new(4, 4),
+            model_name: "ps-test".into(),
+            layers: vec![
+                Layer::from_pixels("base".into(), LayerPixels::Rgba(base), true, 255),
+                Layer::from_pixels("top".into(), LayerPixels::Rgba(top), true, 255),
+            ],
+        };
+        // Clipping mask restricts top layer strictly to base alpha
+        doc.layers[1].clipping_mask = true;
+        doc.layers[1].blend_mode = BlendMode::Multiply;
+        let comp = doc.composite();
+        assert_eq!(comp.get_pixel(0, 0).0[3], 0, "outside base alpha must stay transparent");
+        let p = comp.get_pixel(1, 1).0;
+        assert_eq!(p[3], 255);
+        assert!(p[0] < 110 && p[0] > 90, "200 * 128 / 255 ~= 100, got {}", p[0]);
+
+        // HSV hue shift +120 turns red toward green
+        doc.layers[0].hue_shift = 120.0;
+        let shifted = doc.layer_image(0);
+        let sp = shifted.get_pixel(1, 1).0;
+        assert!(sp[1] > sp[0], "hue +120 should shift reddish pixel toward green: {:?}", sp);
+
+        // Tight-cropped thumbnail returns exact target square
+        let thumb = doc.layer_thumbnail(0, 32);
+        assert_eq!(thumb.dimensions(), (32, 32));
         Ok(())
     }
 }

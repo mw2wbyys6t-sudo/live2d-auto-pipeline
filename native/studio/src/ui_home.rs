@@ -88,15 +88,15 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                     ui.horizontal(|ui| {
                         theme::badge(
                             ui,
-                            "NATIVE WORKBENCH",
-                            theme::accent_coral(),
-                            theme::badge_coral_bg(),
+                            "SPATIAL ATELIER",
+                            theme::accent_cyan(),
+                            theme::accent_cyan_bg(),
                         );
                         theme::badge(
                             ui,
-                            "LIVE2D",
-                            theme::accent_lavender(),
-                            theme::accent_lavender_bg(),
+                            "PS · CUBISM 5.3 · SPINE",
+                            theme::accent_gold(),
+                            theme::accent_gold_bg(),
                         );
                     });
                     ui.add_space(10.0);
@@ -108,7 +108,7 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("立绘编辑、本地 ONNX 分层、绑定、动画与无损 RLE PSD 交付")
+                        RichText::new("AI 语义分层 · PS 图层精修 · Cubism 9 轴变形 · Spine 曲线 IK · 直出透明桌宠")
                             .size(13.0)
                             .color(theme::text_secondary()),
                     );

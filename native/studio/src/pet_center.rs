@@ -1000,6 +1000,41 @@ impl PetCenterPanel {
         }
     }
 
+    /// Automatically register or update a compiled Live2D model in the Pet Center roster
+    /// so the user never has to hunt for model3.json paths manually after compiling.
+    pub fn register_compiled_model(&mut self, name: &str, model3_path: &str) {
+        let display = if name.trim().is_empty() {
+            "自建角色".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        if let Some(idx) = self
+            .instances
+            .iter()
+            .position(|p| p.display_name == display || p.id == "pet_default")
+        {
+            self.instances[idx].display_name = display;
+            self.instances[idx].model_path = model3_path.to_string();
+            self.instances[idx].active = true;
+            self.selected = idx;
+        } else {
+            let id = self.next_unique_id();
+            self.instances.push(PetInstance {
+                id,
+                display_name: display,
+                model_path: model3_path.to_string(),
+                active: true,
+                state: "walk".into(),
+                topmost: true,
+                click_through: false,
+            });
+            self.selected = self.instances.len().saturating_sub(1);
+        }
+        if let Some(path) = &self.roster_path {
+            let _ = self.save_roster_to(path);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_embedded(
         &mut self,
@@ -1019,6 +1054,8 @@ impl PetCenterPanel {
         segmentation: Option<&Arc<Segmentation>>,
         live_preview: &mut LivePreview,
         companion_chat: &mut crate::companion_chat::CompanionChat,
+        pipeline: &mut crate::pipeline_bridge::PipelineBridge,
+        floating_pet: &mut crate::floating_pet::FloatingPetHost,
     ) {
         let mut roster_dirty = false;
         if !self.voices_bootstrapped {
@@ -1038,6 +1075,7 @@ impl PetCenterPanel {
         if self.lip_sync.active
             || self.voice_job_busy
             || live_preview.has_layers()
+            || floating_pet.open
             || self
                 .instances
                 .get(self.selected)
@@ -1046,10 +1084,8 @@ impl PetCenterPanel {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
-        let panel_frame = egui::Frame::new()
-            .fill(theme::bg_surface())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .inner_margin(Margin::same(10));
+        let panel_frame = theme::floating_island_frame()
+            .outer_margin(Margin::symmetric(8, 6));
 
         let active_count = self.instances.iter().filter(|p| p.active).count();
 
@@ -1058,6 +1094,9 @@ impl PetCenterPanel {
                 .default_width(276.0)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("pet-left-scroll")
+                        .show(ui, |ui| {
                     theme::card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1131,6 +1170,120 @@ impl PetCenterPanel {
                         }
                     });
 
+                    // Viewer-Grade Runtime QA & Compiled Live2D Deploy Verification Card
+                    ui.add_space(8.0);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick("运行时验收与交付状态", "Runtime QA & Deploy"))
+                                    .size(12.5)
+                                    .strong(),
+                            );
+                            if let Some(rep) = &pipeline.last_build {
+                                theme::badge(
+                                    ui,
+                                    if rep.validation_valid { "QA 通过" } else { "待复核" },
+                                    if rep.validation_valid {
+                                        theme::status_ok()
+                                    } else {
+                                        theme::status_warn()
+                                    },
+                                    theme::bg_elevated(),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if let Some(rep) = &pipeline.last_build {
+                            ui.label(
+                                RichText::new(format!(
+                                    "✓ {} · {} 层 / {} 顶 / {} 面 · 漏覆盖 {} px",
+                                    rep.character_name,
+                                    rep.layer_count,
+                                    rep.total_vertices,
+                                    rep.total_triangles,
+                                    rep.uncovered_pixels_total
+                                ))
+                                .size(10.5)
+                                .color(theme::text_secondary()),
+                            );
+                            let m3_ok = rep.motion3_audit.as_ref().is_some_and(|m| m.all_valid);
+                            let uv_ok = rep.uv_mask_probe.as_ref().is_some_and(|u| u.passed);
+                            ui.label(
+                                RichText::new(format!(
+                                    "moc3 {:.1} KB · 表情 {} · 物理 {} · motion3 {} · UV/遮罩探针 {}",
+                                    rep.moc3_bytes as f64 / 1024.0,
+                                    rep.expression_count,
+                                    rep.physics_settings_count,
+                                    if m3_ok { "✓" } else { "!" },
+                                    if uv_ok { "✓" } else { "!" }
+                                ))
+                                .size(10.5)
+                                .color(theme::text_secondary()),
+                            );
+                            ui.label(
+                                RichText::new(if rep.cubism_runtime_ready {
+                                    "官方 Cubism Core：已验证通过"
+                                } else {
+                                    "原生 2.5D 透明浮窗：已就绪（官方 Core 待本机验证）"
+                                })
+                                .size(10.0)
+                                .color(if rep.cubism_runtime_ready {
+                                    theme::status_ok()
+                                } else {
+                                    theme::text_muted()
+                                }),
+                            );
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    theme::outline_btn(
+                                        lang.pick("运行模型 Diff 比对", "Run Model Diff"),
+                                        true,
+                                    )
+                                    .min_size(egui::vec2(ui.available_width(), 24.0)),
+                                )
+                                .clicked()
+                            {
+                                let py = tools.python_executable().to_string();
+                                let root = tools.repo_root();
+                                if let Err(err) = pipeline.start_model_diff(ctx, py, root) {
+                                    self.status = err;
+                                }
+                            }
+                            if let Some(diff) = &pipeline.last_diff {
+                                ui.label(
+                                    RichText::new(if diff.identical {
+                                        format!(
+                                            "Diff 结果：0 回归差异（网格 {} · 贴图 {}）",
+                                            diff.summary_b.mesh_count, diff.summary_b.textures
+                                        )
+                                    } else {
+                                        format!(
+                                            "Diff 检出变化：部件 -{} / +{}",
+                                            diff.parts_only_in_a.len(),
+                                            diff.parts_only_in_b.len()
+                                        )
+                                    })
+                                    .size(10.0)
+                                    .color(if diff.identical {
+                                        theme::status_ok()
+                                    } else {
+                                        theme::status_warn()
+                                    }),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(lang.pick(
+                                    "尚未编译模型包；可先在「2 绑定与变形」一键编译，或直接点击右侧「直出系统桌面」运行当前 2.5D 角色。",
+                                    "No compiled pack yet; build in Rig or launch 2.5D floating pet directly.",
+                                ))
+                                .size(10.5)
+                                .color(theme::text_muted()),
+                            );
+                        }
+                    });
+
                     ui.add_space(8.0);
                     theme::card_frame().show(ui, |ui| {
                         ui.label(
@@ -1160,13 +1313,14 @@ impl PetCenterPanel {
                         }
                         ui.label(
                             RichText::new(lang.pick(
-                                "名单自动持久化至 workspace/pets/roster.json；开机自启与多屏吸附需 Windows 桌面宿主验收。",
-                                "Roster persists to workspace/pets/roster.json; autostart & edge snap require Windows host.",
+                                "名单自动持久化至 workspace/pets/roster.json；支持原生透明浮窗与 Windows 宿主双轨运行。",
+                                "Roster persists to workspace/pets/roster.json; native floating pet + Windows host.",
                             ))
                             .size(10.5)
                             .color(theme::text_muted()),
                         );
                     });
+                        });
                 });
         }
 
@@ -1281,19 +1435,92 @@ impl PetCenterPanel {
                                     );
                                 }
 
-                                ui.add_space(3.0);
-                                // Active selected voice summary pill
+                                ui.add_space(4.0);
+                                // Sculptural Animated 3D Audio Waveform Orb + Active Voice Summary
                                 let active_label = self.current_voice_display_label();
-                                ui.horizontal_wrapped(|ui| {
-                                    theme::badge(
-                                        ui,
-                                        "当前音色",
-                                        theme::accent_cyan(),
-                                        theme::accent_lavender_bg(),
+                                let preset_opt = find_builtin_preset(&self.voice_name);
+                                ui.horizontal(|ui| {
+                                    let orb_d = 66.0_f32;
+                                    let (o_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(orb_d, orb_d),
+                                        egui::Sense::hover(),
                                     );
-                                    ui.label(RichText::new(active_label).size(11.5).strong());
+                                    let op = ui.painter_at(o_rect);
+                                    let c = o_rect.center();
+                                    let energy = if self.lip_sync.active {
+                                        self.lip_sync.mouth_open.clamp(0.08, 1.0)
+                                    } else {
+                                        0.16 + 0.06 * (self.stage_elapsed * 2.2).sin().abs()
+                                    };
+                                    let base_r = 18.0_f32 + energy * 4.0;
+                                    // Ambient outer halo
+                                    op.circle_filled(c, base_r + 11.0, theme::accent_cyan_bg());
+                                    op.circle_filled(c, base_r + 3.0, theme::viewport_bg());
+                                    // Radial harmonic waveform ring (36 radial spokes)
+                                    let spokes = 36_usize;
+                                    let mut ring_pts = Vec::with_capacity(spokes + 1);
+                                    for i in 0..=spokes {
+                                        let idx = i % spokes;
+                                        let ang = (idx as f32 / spokes as f32) * std::f32::consts::TAU;
+                                        let wave = (ang * 5.0 + self.stage_elapsed * 5.5).sin() * 0.55
+                                            + (ang * 3.0 - self.stage_elapsed * 3.2).cos() * 0.45;
+                                        let rr = base_r + (2.0 + energy * 8.5) * (0.45 + 0.55 * wave.abs());
+                                        ring_pts.push(egui::pos2(c.x + ang.cos() * rr, c.y + ang.sin() * rr));
+                                    }
+                                    op.add(egui::Shape::line(
+                                        ring_pts,
+                                        Stroke::new(1.8_f32, theme::accent_cyan()),
+                                    ));
+                                    // Inner Champagne-Gold resonance ring
+                                    op.circle_stroke(
+                                        c,
+                                        (base_r * 0.72).max(10.0),
+                                        Stroke::new(1.3_f32, theme::accent_gold()),
+                                    );
+                                    let viseme_txt = self
+                                        .lip_sync
+                                        .current_viseme
+                                        .and_then(|vi| VISEMES.get(vi).copied())
+                                        .unwrap_or(if self.voice_job_busy { "…" } else { "♪" });
+                                    op.text(
+                                        c,
+                                        egui::Align2::CENTER_CENTER,
+                                        viseme_txt,
+                                        egui::FontId::monospace(14.0),
+                                        theme::text_primary(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            theme::badge(
+                                                ui,
+                                                "当前音色",
+                                                theme::accent_cyan(),
+                                                theme::accent_cyan_bg(),
+                                            );
+                                            if self.lip_sync.active {
+                                                theme::badge(
+                                                    ui,
+                                                    "口型同步中",
+                                                    theme::accent_gold(),
+                                                    theme::accent_gold_bg(),
+                                                );
+                                            }
+                                        });
+                                        ui.label(RichText::new(active_label).size(11.5).strong());
+                                        if let Some(preset) = preset_opt {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · ~{}Hz",
+                                                    preset.tag, preset.approx_f0_hz
+                                                ))
+                                                .size(10.0)
+                                                .color(theme::text_muted()),
+                                            );
+                                        }
+                                    });
                                 });
-                                if let Some(preset) = find_builtin_preset(&self.voice_name) {
+                                if let Some(preset) = preset_opt {
                                     ui.label(
                                         RichText::new(preset.desc)
                                             .size(10.0)
@@ -1329,8 +1556,8 @@ impl PetCenterPanel {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.voice_search)
                                         .hint_text(lang.pick(
-                                            "搜索 50 种音色：萝莉 / 御姐 / 正太 / 霸总 / AI…",
-                                            "Search 50 voices: loli / yujie / shota / AI...",
+                                            "搜索 50 音色：萝莉 / 御姐 / 正太 / AI…",
+                                            "Search 50 voices: loli / yujie / AI...",
                                         ))
                                         .desired_width(f32::INFINITY),
                                 );
@@ -1939,16 +2166,63 @@ impl PetCenterPanel {
                                 theme::accent_coral(),
                                 theme::status_err_bg(),
                             );
-                            if host_running {
-                                theme::status_pill(ui, Some(true), lang.pick("原生宿主运行中", "Host Running"));
+                            if host_running || floating_pet.open {
+                                theme::status_pill(
+                                    ui,
+                                    Some(true),
+                                    if floating_pet.open {
+                                        lang.pick("桌面透明浮窗运行中", "Floating On Desktop")
+                                    } else {
+                                        lang.pick("原生宿主运行中", "Host Running")
+                                    },
+                                );
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let float_lbl = if floating_pet.open {
+                                    lang.pick("收回桌面浮窗", "Close Desktop Pet")
+                                } else {
+                                    lang.pick("↗ 直出系统桌面", "↗ Pop Out to Desktop")
+                                };
+                                let can_float = floating_pet.open || live_preview.has_layers();
+                                if ui
+                                    .add_enabled(can_float, theme::primary_btn(float_lbl, can_float))
+                                    .on_hover_text(lang.pick(
+                                        "无边框像素级透明置顶浮窗，直接出现在用户桌面上 60 FPS 自由漫步、拖拽抛落、摸头互动",
+                                        "Borderless transparent floating OS window directly on desktop with 60 FPS free roaming & drag physics",
+                                    ))
+                                    .clicked()
+                                {
+                                    if floating_pet.open {
+                                        floating_pet.close();
+                                        pet.active = false;
+                                        roster_dirty = true;
+                                        self.status = "已收回系统桌面透明浮窗".into();
+                                    } else if !can_activate && !pet.active {
+                                        self.status = lang
+                                            .pick("已达并发宠物上限，请在左侧调整配额", "Max concurrent pet limit reached")
+                                            .into();
+                                    } else {
+                                        floating_pet.launch(&pet.display_name, pet.topmost, pet.click_through);
+                                        pet.active = true;
+                                        pet.state = "walk".into();
+                                        roster_dirty = true;
+                                        self.status = format!(
+                                            "已将「{}」直出到系统桌面（60 FPS 自由移动 / 拖拽抛落 / 鼠标穿透）",
+                                            pet.display_name
+                                        );
+                                        log.push(
+                                            LogLevel::Info,
+                                            "PET",
+                                            format!("Floating desktop pet launched: {}", pet.display_name),
+                                        );
+                                    }
+                                }
                                 let label = if pet.active {
                                     lang.pick("停止实例", "Stop")
                                 } else {
                                     lang.pick("启用实例", "Activate")
                                 };
-                                if ui.add(theme::primary_button(label)).clicked() {
+                                if ui.add(theme::outline_btn(label, true)).clicked() {
                                     if !pet.active && !can_activate {
                                         self.status = lang
                                             .pick("已达并发宠物上限，请在左侧调整配额", "Max concurrent pet limit reached")
@@ -1970,18 +2244,32 @@ impl PetCenterPanel {
                                                     pet.click_through,
                                                     settings.max_concurrent_pets,
                                                 ) {
-                                                    self.status = format!("原生宿主启动失败，已回退内置舞台：{err}");
+                                                    if live_preview.has_layers() {
+                                                        floating_pet.launch(&pet.display_name, pet.topmost, pet.click_through);
+                                                        self.status = format!("已切换为原生 2.5D 透明浮窗直出桌面（外部宿主提示：{err}）");
+                                                    } else {
+                                                        self.status = format!("原生宿主启动失败，已回退内置舞台：{err}");
+                                                    }
                                                 }
+                                            } else if live_preview.has_layers() {
+                                                floating_pet.launch(&pet.display_name, pet.topmost, pet.click_through);
+                                                self.status = lang
+                                                    .pick(
+                                                        "实例已启用：原生透明浮窗已直出系统桌面（支持自由漫步、拖拽抛落与鼠标穿透）",
+                                                        "Instance active: native transparent floating pet launched on desktop",
+                                                    )
+                                                    .into();
                                             } else {
                                                 self.status = lang
                                                     .pick(
-                                                        "实例已启用（内置 2.5D 10 态预览舞台运行中；原生透明穿透窗口需 Windows + model3.json）",
-                                                        "Instance active (built-in 2.5D 10-state stage; native transparent host requires Windows + model3.json)",
+                                                        "实例已启用（内置 2.5D 10 态预览舞台运行中；请先分层或一键生成以直出桌面）",
+                                                        "Instance active (built-in 2.5D stage; run layering/auto-build to pop out on desktop)",
                                                     )
                                                     .into();
                                             }
                                         } else {
                                             tools.stop_pet();
+                                            floating_pet.close();
                                             self.status = format!("已停止实例 {}", pet.display_name);
                                         }
                                         log.push(
@@ -1996,10 +2284,27 @@ impl PetCenterPanel {
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui.checkbox(&mut pet.topmost, lang.pick("窗口置顶", "Always on top")).changed() {
+                                floating_pet.topmost = pet.topmost;
                                 roster_dirty = true;
                             }
                             if ui.checkbox(&mut pet.click_through, lang.pick("鼠标穿透", "Click-through")).changed() {
+                                floating_pet.click_through = pet.click_through;
                                 roster_dirty = true;
+                            }
+                            if ui.checkbox(&mut floating_pet.auto_roam, lang.pick("桌面自由漫步", "Auto Roam")).changed() {
+                                self.status = if floating_pet.auto_roam {
+                                    "已开启桌面自由巡航漫步".into()
+                                } else {
+                                    "已暂停自主漫步（仍可自由拖拽）".into()
+                                };
+                            }
+                            if floating_pet.open {
+                                if ui.small_button(lang.pick("跳一下", "Jump")).clicked() {
+                                    floating_pet.trigger_jump();
+                                }
+                                if ui.small_button(lang.pick("边缘探头", "Peek")).clicked() {
+                                    floating_pet.trigger_peek_edge();
+                                }
                             }
                             let model_for_pkg = if pet.model_path.trim().is_empty() {
                                 tools.model.clone()
@@ -2103,18 +2408,12 @@ impl PetCenterPanel {
                             egui::Sense::click_and_drag(),
                         );
                         let painter = ui.painter_at(rect);
-                        painter.rect(
-                            rect,
-                            CornerRadius::same(10),
-                            theme::viewport_bg(),
-                            Stroke::new(1.0_f32, theme::border_subtle()),
-                            egui::StrokeKind::Inside,
-                        );
+                        theme::draw_atelier_stage_bg(&painter, rect, true);
                         // Window-top perch bar ("可坐前台窗口上沿")
                         let perch_y = rect.bottom() - 28.0;
                         painter.line_segment(
                             [egui::pos2(rect.left() + 16.0, perch_y), egui::pos2(rect.right() - 16.0, perch_y)],
-                            Stroke::new(2.0_f32, theme::border_strong()),
+                            Stroke::new(2.0_f32, theme::accent_gold().linear_multiply(0.75)),
                         );
 
                         if response.dragged()

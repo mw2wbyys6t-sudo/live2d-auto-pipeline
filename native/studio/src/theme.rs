@@ -45,9 +45,12 @@ pub struct Palette {
     pub bg_hover: Color32,
     pub bg_active: Color32,
     pub bg_disabled: Color32,
+    #[allow(dead_code)]
     pub top_bar_bg: Color32,
     pub status_bar_bg: Color32,
     pub viewport_bg: Color32,
+    pub stage_glow: Color32,
+    pub glass_fill: Color32,
     pub border_subtle: Color32,
     pub border_strong: Color32,
     pub accent_coral: Color32,
@@ -55,6 +58,8 @@ pub struct Palette {
     pub accent_lavender: Color32,
     pub accent_lavender_bg: Color32,
     pub accent_cyan: Color32,
+    pub accent_gold: Color32,
+    pub accent_gold_bg: Color32,
     pub badge_coral_bg: Color32,
     pub badge_cyan_bg: Color32,
     pub text_primary: Color32,
@@ -74,77 +79,90 @@ pub struct Palette {
 }
 
 const DARK: Palette = Palette {
-    // Deep Indigo matched exactly to mascot.png backdrop ([19, 18, 40]).
-    bg_canvas: Color32::from_rgb(19, 18, 40),
-    bg_surface: Color32::from_rgb(25, 23, 48),
-    bg_card: Color32::from_rgb(31, 28, 58),
-    bg_elevated: Color32::from_rgb(40, 36, 72),
-    bg_hover: Color32::from_rgb(54, 48, 94),
-    bg_active: Color32::from_rgb(74, 61, 128),
-    bg_disabled: Color32::from_rgb(37, 34, 61),
-    top_bar_bg: Color32::from_rgb(22, 20, 43),
-    status_bar_bg: Color32::from_rgb(18, 16, 36),
-    viewport_bg: Color32::from_rgb(16, 15, 32),
-    border_subtle: Color32::from_rgb(52, 46, 86),
-    border_strong: Color32::from_rgb(83, 71, 133),
-    accent_coral: Color32::from_rgb(244, 136, 173),
-    accent_coral_ink: Color32::from_rgb(33, 22, 50),
-    accent_lavender: Color32::from_rgb(165, 143, 248),
-    accent_lavender_bg: Color32::from_rgb(52, 42, 96),
-    accent_cyan: Color32::from_rgb(58, 213, 228),
-    badge_coral_bg: Color32::from_rgb(59, 30, 52),
-    badge_cyan_bg: Color32::from_rgb(18, 49, 59),
-    text_primary: Color32::from_rgb(241, 238, 250),
-    text_secondary: Color32::from_rgb(193, 185, 219),
-    text_muted: Color32::from_rgb(142, 134, 176),
-    text_disabled: Color32::from_rgb(100, 94, 128),
-    status_ok: Color32::from_rgb(84, 214, 168),
-    status_ok_bg: Color32::from_rgb(21, 54, 43),
-    status_warn: Color32::from_rgb(245, 194, 107),
-    status_warn_bg: Color32::from_rgb(61, 46, 24),
-    status_err: Color32::from_rgb(246, 132, 156),
-    status_err_bg: Color32::from_rgb(68, 28, 44),
-    checker_a: Color32::from_rgb(28, 26, 46),
-    checker_b: Color32::from_rgb(38, 35, 61),
-    grid_line: Color32::from_rgb(33, 29, 58),
-    grid_axis: Color32::from_rgb(66, 58, 102),
+    // Brightened Spatial Floating Atelier: luminous fog-slate studio cyclorama
+    // (lifted ~1.5 stops above deep obsidian for effortless visibility of dark hair & outlines)
+    // with mint-celadon precision accents & warm champagne-gold AI/deformer highlights.
+    bg_canvas: Color32::from_rgb(28, 33, 42),
+    bg_surface: Color32::from_rgb(38, 44, 56),
+    bg_card: Color32::from_rgb(45, 52, 66),
+    bg_elevated: Color32::from_rgb(54, 62, 78),
+    bg_hover: Color32::from_rgb(65, 74, 93),
+    bg_active: Color32::from_rgb(52, 82, 88),
+    bg_disabled: Color32::from_rgb(41, 46, 58),
+    top_bar_bg: Color32::from_rgb(32, 37, 48),
+    status_bar_bg: Color32::from_rgb(26, 30, 39),
+    viewport_bg: Color32::from_rgb(31, 37, 48),
+    stage_glow: Color32::from_rgb(52, 62, 80),
+    glass_fill: Color32::from_rgba_premultiplied(36, 42, 54, 236),
+    border_subtle: Color32::from_rgb(64, 74, 94),
+    border_strong: Color32::from_rgb(94, 108, 134),
+    // Luminous Mint-Celadon primary studio CTA (with crisp dark slate ink)
+    accent_coral: Color32::from_rgb(94, 234, 212),
+    accent_coral_ink: Color32::from_rgb(16, 24, 30),
+    // Refined Mint-Teal active accent (replaces harsh gamer purple)
+    accent_lavender: Color32::from_rgb(76, 214, 196),
+    accent_lavender_bg: Color32::from_rgb(35, 68, 72),
+    accent_cyan: Color32::from_rgb(103, 232, 249),
+    // Warm Champagne-Gold for AI magic, Warp Deformer & One-Click Auto
+    accent_gold: Color32::from_rgb(245, 185, 113),
+    accent_gold_bg: Color32::from_rgb(72, 56, 36),
+    badge_coral_bg: Color32::from_rgb(34, 68, 66),
+    badge_cyan_bg: Color32::from_rgb(28, 62, 76),
+    text_primary: Color32::from_rgb(242, 246, 252),
+    text_secondary: Color32::from_rgb(196, 206, 224),
+    text_muted: Color32::from_rgb(146, 158, 180),
+    text_disabled: Color32::from_rgb(104, 114, 134),
+    status_ok: Color32::from_rgb(74, 222, 168),
+    status_ok_bg: Color32::from_rgb(28, 66, 56),
+    status_warn: Color32::from_rgb(245, 185, 113),
+    status_warn_bg: Color32::from_rgb(70, 54, 30),
+    status_err: Color32::from_rgb(251, 113, 133),
+    status_err_bg: Color32::from_rgb(78, 34, 44),
+    checker_a: Color32::from_rgb(38, 44, 56),
+    checker_b: Color32::from_rgb(47, 54, 68),
+    grid_line: Color32::from_rgb(46, 53, 68),
+    grid_axis: Color32::from_rgb(80, 94, 118),
 };
 
 const LIGHT: Palette = Palette {
-    // Crisp Pearl Lavender studio palette with WCAG AA ink contrast.
-    bg_canvas: Color32::from_rgb(238, 235, 245),
-    bg_surface: Color32::from_rgb(246, 244, 251),
+    // Daylight Atelier: clean architectural warm-alabaster & porcelain glass
+    bg_canvas: Color32::from_rgb(236, 240, 246),
+    bg_surface: Color32::from_rgb(246, 248, 252),
     bg_card: Color32::from_rgb(255, 255, 255),
-    bg_elevated: Color32::from_rgb(236, 232, 246),
-    bg_hover: Color32::from_rgb(226, 220, 242),
-    bg_active: Color32::from_rgb(212, 202, 236),
-    bg_disabled: Color32::from_rgb(228, 225, 236),
-    top_bar_bg: Color32::from_rgb(251, 249, 254),
-    status_bar_bg: Color32::from_rgb(233, 229, 242),
-    viewport_bg: Color32::from_rgb(227, 223, 240),
-    border_subtle: Color32::from_rgb(213, 206, 230),
-    border_strong: Color32::from_rgb(178, 167, 210),
-    accent_coral: Color32::from_rgb(214, 66, 120),
+    bg_elevated: Color32::from_rgb(238, 242, 248),
+    bg_hover: Color32::from_rgb(226, 232, 242),
+    bg_active: Color32::from_rgb(209, 238, 234),
+    bg_disabled: Color32::from_rgb(230, 234, 240),
+    top_bar_bg: Color32::from_rgb(248, 250, 253),
+    status_bar_bg: Color32::from_rgb(234, 238, 245),
+    viewport_bg: Color32::from_rgb(228, 233, 241),
+    stage_glow: Color32::from_rgb(246, 249, 254),
+    glass_fill: Color32::from_rgba_premultiplied(244, 247, 252, 242),
+    border_subtle: Color32::from_rgb(206, 214, 226),
+    border_strong: Color32::from_rgb(164, 177, 198),
+    accent_coral: Color32::from_rgb(15, 148, 136),
     accent_coral_ink: Color32::from_rgb(255, 255, 255),
-    accent_lavender: Color32::from_rgb(94, 66, 201),
-    accent_lavender_bg: Color32::from_rgb(234, 228, 252),
+    accent_lavender: Color32::from_rgb(17, 138, 128),
+    accent_lavender_bg: Color32::from_rgb(220, 246, 242),
     accent_cyan: Color32::from_rgb(14, 124, 148),
-    badge_coral_bg: Color32::from_rgb(252, 229, 238),
+    accent_gold: Color32::from_rgb(184, 118, 24),
+    accent_gold_bg: Color32::from_rgb(252, 241, 220),
+    badge_coral_bg: Color32::from_rgb(218, 245, 240),
     badge_cyan_bg: Color32::from_rgb(220, 242, 247),
-    text_primary: Color32::from_rgb(30, 26, 54),
-    text_secondary: Color32::from_rgb(76, 69, 108),
-    text_muted: Color32::from_rgb(110, 103, 142),
-    text_disabled: Color32::from_rgb(155, 148, 180),
+    text_primary: Color32::from_rgb(24, 31, 44),
+    text_secondary: Color32::from_rgb(66, 77, 98),
+    text_muted: Color32::from_rgb(104, 116, 138),
+    text_disabled: Color32::from_rgb(152, 162, 180),
     status_ok: Color32::from_rgb(19, 130, 92),
     status_ok_bg: Color32::from_rgb(220, 245, 234),
-    status_warn: Color32::from_rgb(168, 104, 11),
-    status_warn_bg: Color32::from_rgb(251, 240, 217),
-    status_err: Color32::from_rgb(194, 45, 78),
+    status_warn: Color32::from_rgb(176, 108, 14),
+    status_warn_bg: Color32::from_rgb(252, 241, 218),
+    status_err: Color32::from_rgb(196, 46, 78),
     status_err_bg: Color32::from_rgb(253, 228, 234),
-    checker_a: Color32::from_rgb(236, 233, 244),
-    checker_b: Color32::from_rgb(222, 217, 235),
-    grid_line: Color32::from_rgb(218, 212, 234),
-    grid_axis: Color32::from_rgb(170, 160, 202),
+    checker_a: Color32::from_rgb(236, 240, 246),
+    checker_b: Color32::from_rgb(222, 228, 238),
+    grid_line: Color32::from_rgb(212, 219, 230),
+    grid_axis: Color32::from_rgb(162, 174, 194),
 };
 
 #[inline]
@@ -161,11 +179,16 @@ pub fn bg_card() -> Color32 { palette().bg_card }
 #[inline]
 pub fn bg_elevated() -> Color32 { palette().bg_elevated }
 #[inline]
+#[allow(dead_code)]
 pub fn top_bar_bg() -> Color32 { palette().top_bar_bg }
 #[inline]
 pub fn status_bar_bg() -> Color32 { palette().status_bar_bg }
 #[inline]
 pub fn viewport_bg() -> Color32 { palette().viewport_bg }
+#[inline]
+pub fn stage_glow() -> Color32 { palette().stage_glow }
+#[inline]
+pub fn glass_fill() -> Color32 { palette().glass_fill }
 #[inline]
 pub fn border_subtle() -> Color32 { palette().border_subtle }
 #[inline]
@@ -178,6 +201,20 @@ pub fn accent_lavender() -> Color32 { palette().accent_lavender }
 pub fn accent_lavender_bg() -> Color32 { palette().accent_lavender_bg }
 #[inline]
 pub fn accent_cyan() -> Color32 { palette().accent_cyan }
+#[inline]
+pub fn accent_cyan_bg() -> Color32 { palette().badge_cyan_bg }
+#[inline]
+pub fn on_accent() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(15, 22, 26)
+    } else {
+        Color32::WHITE
+    }
+}
+#[inline]
+pub fn accent_gold() -> Color32 { palette().accent_gold }
+#[inline]
+pub fn accent_gold_bg() -> Color32 { palette().accent_gold_bg }
 #[inline]
 pub fn badge_coral_bg() -> Color32 { palette().badge_coral_bg }
 #[inline]
@@ -351,8 +388,47 @@ pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(10))
+}
+
+pub fn floating_island_frame() -> egui::Frame {
+    let p = palette();
+    egui::Frame::new()
+        .fill(p.glass_fill)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(10))
+        .outer_margin(Margin::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: if is_dark() {
+                Color32::from_black_alpha(95)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 31, 44, 28)
+            },
+        })
+}
+
+pub fn floating_pill_frame() -> egui::Frame {
+    let p = palette();
+    egui::Frame::new()
+        .fill(p.glass_fill)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(10, 5))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: if is_dark() {
+                Color32::from_black_alpha(80)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 31, 44, 22)
+            },
+        })
 }
 
 pub fn elevated_card_frame(bg: Color32) -> egui::Frame {
@@ -361,7 +437,7 @@ pub fn elevated_card_frame(bg: Color32) -> egui::Frame {
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(12))
 }
 
 pub fn modal_window_frame() -> egui::Frame {
@@ -369,16 +445,16 @@ pub fn modal_window_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(p.bg_surface)
         .stroke(Stroke::new(1.0_f32, p.border_strong))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(12))
         .shadow(egui::Shadow {
             offset: [0, 10],
             blur: 28,
             spread: 0,
             color: if is_dark() {
-                Color32::from_black_alpha(170)
+                Color32::from_black_alpha(150)
             } else {
-                Color32::from_rgba_unmultiplied(30, 26, 54, 62)
+                Color32::from_rgba_unmultiplied(24, 31, 44, 52)
             },
         })
 }
@@ -386,9 +462,9 @@ pub fn modal_window_frame() -> egui::Frame {
 pub fn draw_modal_scrim(ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let scrim = if is_dark() {
-        Color32::from_rgba_unmultiplied(10, 9, 24, 168)
+        Color32::from_rgba_unmultiplied(12, 16, 22, 152)
     } else {
-        Color32::from_rgba_unmultiplied(30, 26, 54, 108)
+        Color32::from_rgba_unmultiplied(24, 31, 44, 96)
     };
     egui::Area::new(egui::Id::new("modal-backdrop-scrim"))
         .order(egui::Order::Middle)
@@ -409,12 +485,32 @@ pub fn primary_btn(label: &str, enabled: bool) -> egui::Button<'_> {
         egui::Button::new(RichText::new(label).strong().color(p.accent_coral_ink))
             .fill(p.accent_coral)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(9))
     } else {
         egui::Button::new(RichText::new(label).color(p.text_disabled))
             .fill(p.bg_disabled)
             .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(9))
+    }
+}
+
+pub fn gold_btn(label: &str, enabled: bool) -> egui::Button<'_> {
+    let p = palette();
+    if enabled {
+        let ink = if is_dark() {
+            Color32::from_rgb(24, 18, 12)
+        } else {
+            Color32::WHITE
+        };
+        egui::Button::new(RichText::new(label).strong().color(ink))
+            .fill(p.accent_gold)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(9))
+    } else {
+        egui::Button::new(RichText::new(label).color(p.text_disabled))
+            .fill(p.bg_disabled)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(CornerRadius::same(9))
     }
 }
 
@@ -428,13 +524,101 @@ pub fn outline_btn(label: &str, enabled: bool) -> egui::Button<'_> {
         egui::Button::new(RichText::new(label).strong().color(p.text_primary))
             .fill(p.accent_lavender_bg)
             .stroke(Stroke::new(1.0_f32, p.accent_lavender))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(9))
     } else {
         egui::Button::new(RichText::new(label).color(p.text_disabled))
             .fill(p.bg_disabled)
             .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(9))
     }
+}
+
+pub fn draw_prism_logo(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let c = rect.center();
+    let r = size * 0.48;
+    let top = egui::pos2(c.x, c.y - r);
+    let left = egui::pos2(c.x - r * 0.92, c.y + r * 0.58);
+    let right = egui::pos2(c.x + r * 0.92, c.y + r * 0.58);
+    let mid = egui::pos2(c.x, c.y + r * 0.12);
+    let p = palette();
+    let painter = ui.painter();
+    painter.add(egui::Shape::convex_polygon(
+        vec![top, mid, left],
+        p.accent_coral,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![top, right, mid],
+        p.accent_gold,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![left, mid, right],
+        p.accent_cyan,
+        Stroke::NONE,
+    ));
+    painter.line_segment([top, left], Stroke::new(0.8_f32, Color32::from_white_alpha(120)));
+    painter.line_segment([top, right], Stroke::new(0.8_f32, Color32::from_white_alpha(120)));
+}
+
+/// Draw the brightened Spatial Floating Atelier studio cyclorama spotlight + micro-dot drafting grid.
+pub fn draw_atelier_stage_bg(painter: &egui::Painter, rect: egui::Rect, show_dots: bool) {
+    let p = palette();
+    painter.rect_filled(rect, CornerRadius::same(12), p.viewport_bg);
+    // Soft radial studio spotlight behind the character (layered concentric translucent discs)
+    let center = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.44);
+    let max_r = rect.width().max(rect.height()) * 0.58;
+    let glow = p.stage_glow;
+    for &(frac, alpha) in &[
+        (1.00_f32, 22_u8),
+        (0.76, 36),
+        (0.54, 48),
+        (0.35, 56),
+        (0.20, 44),
+    ] {
+        painter.circle_filled(
+            center,
+            max_r * frac,
+            Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), alpha),
+        );
+    }
+    // Subtle studio floor horizon curve
+    let floor_y = rect.top() + rect.height() * 0.80;
+    painter.line_segment(
+        [
+            egui::pos2(rect.left() + 18.0, floor_y),
+            egui::pos2(rect.right() - 18.0, floor_y),
+        ],
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(p.border_subtle.r(), p.border_subtle.g(), p.border_subtle.b(), 85),
+        ),
+    );
+    if show_dots {
+        let step = 32.0_f32;
+        let dot_color = Color32::from_rgba_unmultiplied(
+            p.border_strong.r(),
+            p.border_strong.g(),
+            p.border_strong.b(),
+            if is_dark() { 68 } else { 85 },
+        );
+        let mut y = rect.top() + 18.0;
+        while y < rect.bottom() - 14.0 {
+            let mut x = rect.left() + 18.0;
+            while x < rect.right() - 14.0 {
+                painter.circle_filled(egui::pos2(x, y), 1.0, dot_color);
+                x += step;
+            }
+            y += step;
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
 }
 
 pub fn segmented_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
@@ -458,12 +642,12 @@ pub fn segmented_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Re
         egui::Button::new(RichText::new(label).size(12.0).color(fg))
             .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(6)),
+            .corner_radius(CornerRadius::same(10)),
     );
     if selected {
         let bar = egui::Rect::from_center_size(
             egui::pos2(resp.rect.center().x, resp.rect.bottom() - 1.5),
-            egui::vec2((resp.rect.width() - 14.0).max(12.0), 2.0),
+            egui::vec2((resp.rect.width() - 16.0).max(12.0), 2.0),
         );
         ui.painter().rect_filled(bar, 1.0, p.accent_coral);
     }
@@ -473,11 +657,11 @@ pub fn segmented_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Re
 pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(5))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new(text).size(11.0).strong().color(fg))
+                egui::Label::new(RichText::new(text).size(10.5).strong().color(fg))
                     .wrap_mode(egui::TextWrapMode::Extend),
             );
         });

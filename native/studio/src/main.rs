@@ -9,6 +9,7 @@ mod compliance;
 mod desktop_probe;
 mod diagnostics;
 mod face_capture;
+mod floating_pet;
 mod gaze;
 mod generation;
 mod i18n;
@@ -22,6 +23,7 @@ mod paint;
 mod param_mixer;
 mod pet_center;
 mod physics_engine;
+mod pipeline_bridge;
 mod production;
 mod project;
 mod psd;
@@ -488,6 +490,16 @@ pub(crate) enum LayerFilter {
     HiddenPartsOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum LayerViewMode {
+    #[default]
+    Composite,
+    Source,
+    SelectedOnly,
+    PeelShift,
+    Explode25D,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) enum Stage {
     Create,
@@ -547,6 +559,8 @@ pub(crate) struct Studio {
     pub(crate) checkerboard: bool,
     pub(crate) layer_search: String,
     pub(crate) layer_filter: LayerFilter,
+    pub(crate) layer_view_mode: LayerViewMode,
+    pub(crate) peel_px: f32,
     pub(crate) solo_snapshot: Option<(usize, Vec<bool>)>,
     pub(crate) has_unsaved_edits: bool,
     pub(crate) recent: Vec<recent::Entry>,
@@ -562,6 +576,8 @@ pub(crate) struct Studio {
     pub(crate) face_capture: face_capture::FaceCapturePanel,
     pub(crate) live_preview: live_preview::LivePreview,
     pub(crate) pet_center: pet_center::PetCenterPanel,
+    pub(crate) pipeline: pipeline_bridge::PipelineBridge,
+    pub(crate) floating_pet: floating_pet::FloatingPetHost,
     pub(crate) production: production::Panel,
     pub(crate) production_work: Option<production::WorkContext>,
     production_source: Option<tempfile::NamedTempFile>,
@@ -584,6 +600,7 @@ pub(crate) struct Studio {
     pub(crate) segmentation: Option<Arc<Segmentation>>,
     pub(crate) original_preview: Option<egui::TextureHandle>,
     layer_preview: Option<egui::TextureHandle>,
+    layer_thumbs: std::collections::HashMap<usize, egui::TextureHandle>,
     pub(crate) selected_layer: Option<usize>,
     composite_preview: Option<egui::TextureHandle>,
     pub(crate) show_source: bool,
@@ -627,6 +644,8 @@ impl Studio {
             checkerboard: true,
             layer_search: String::new(),
             layer_filter: LayerFilter::All,
+            layer_view_mode: LayerViewMode::Composite,
+            peel_px: 12.0,
             solo_snapshot: None,
             has_unsaved_edits: false,
             recent: recent::load(),
@@ -642,6 +661,8 @@ impl Studio {
             face_capture: face_capture::FaceCapturePanel::default(),
             live_preview: live_preview::LivePreview::default(),
             pet_center: pet_center::PetCenterPanel::default(),
+            pipeline: pipeline_bridge::PipelineBridge::default(),
+            floating_pet: floating_pet::FloatingPetHost::default(),
             production: production::Panel::default(),
             production_work: None,
             production_source: None,
@@ -664,6 +685,7 @@ impl Studio {
             segmentation: None,
             original_preview: None,
             layer_preview: None,
+            layer_thumbs: std::collections::HashMap::new(),
             selected_layer: None,
             composite_preview: None,
             show_source: true,
@@ -702,9 +724,11 @@ impl Studio {
         self.production_source = None;
         self.layer_search.clear();
         self.layer_filter = LayerFilter::All;
+        self.layer_view_mode = LayerViewMode::Composite;
         self.solo_snapshot = None;
         self.has_unsaved_edits = false;
         self.layer_preview = None;
+        self.layer_thumbs.clear();
         self.selected_layer = None;
         self.composite_preview = None;
         self.show_source = true;
@@ -719,6 +743,8 @@ impl Studio {
         match inference::open_image(&path) {
             Ok(image) => {
                 self.reset_work();
+                let rgba = image.to_rgba8();
+                self.pipeline.update_preflight_fast(&path, &rgba);
                 let preview = image.thumbnail(800, 800).into_rgba8();
                 self.original_preview = Some(load_texture(ctx, "source", &preview));
                 self.stage = Stage::Create;
@@ -736,7 +762,134 @@ impl Studio {
         }
     }
 
+    pub(crate) fn active_character_name(&self) -> String {
+        if let Some(seg) = &self.segmentation
+            && !seg.model_name.trim().is_empty()
+            && seg.model_name != "self_split_52"
+        {
+            return seg.model_name.clone();
+        }
+        if let Some(path) = &self.image
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && !stem.trim().is_empty()
+        {
+            return stem.trim().to_string();
+        }
+        if !self.companion_chat.character_name.trim().is_empty() {
+            return self.companion_chat.character_name.clone();
+        }
+        "PygmalionChar".into()
+    }
+
+    /// One-click end-to-end automated Live2D production:
+    /// Source Portrait -> Pre-Flight -> 52-Slot Layering -> LayerIR/Peel QA ->
+    /// Auto-Mesh/Deformer/60fps Physics/.moc3 Compile -> Deploy Ready.
+    pub(crate) fn start_full_auto_pipeline(&mut self, ctx: &egui::Context, jump_to_deploy: bool) {
+        let name = self.active_character_name();
+        let python = self.tools.python_executable().to_string();
+        let repo_root = self.tools.repo_root();
+        let result = if let Some(img_path) = self.image.clone() {
+            self.pipeline.start_full_auto_from_image(
+                ctx,
+                img_path,
+                name.clone(),
+                python,
+                repo_root,
+                jump_to_deploy,
+            )
+        } else if let Some(seg) = self.segmentation.clone() {
+            self.pipeline.start_build_from_segmentation(
+                ctx,
+                seg,
+                name.clone(),
+                python,
+                repo_root,
+                jump_to_deploy,
+            )
+        } else {
+            Err("请先导入立绘图片或生成角色素材".into())
+        };
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.status = format!("正在全自动生产可部署 Live2D 模型：{name}…");
+                self.event_log.push(
+                    compliance::LogLevel::Info,
+                    "PIPELINE",
+                    format!("启动全自动 Live2D 生产管线 ({name})"),
+                );
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+    }
+
+    /// Compile currently edited layers directly into deployable Live2D model3/moc3/physics3/vtube pack.
+    pub(crate) fn start_compile_current_layers(&mut self, ctx: &egui::Context, jump_to_deploy: bool) {
+        let Some(seg) = self.segmentation.clone() else {
+            if self.image.is_some() {
+                self.start_full_auto_pipeline(ctx, jump_to_deploy);
+            } else {
+                self.error = Some("请先载入或分层角色图层后再编译模型".into());
+            }
+            return;
+        };
+        let name = self.active_character_name();
+        let python = self.tools.python_executable().to_string();
+        let repo_root = self.tools.repo_root();
+        match self.pipeline.start_build_from_segmentation(
+            ctx,
+            seg,
+            name.clone(),
+            python,
+            repo_root,
+            jump_to_deploy,
+        ) {
+            Ok(()) => {
+                self.error = None;
+                self.status = format!("正在将当前精修图层编译为可部署 Live2D 模型：{name}…");
+                self.event_log.push(
+                    compliance::LogLevel::Info,
+                    "BUILD",
+                    format!("开始编译当前图层包 → Live2D 模型 ({name})"),
+                );
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    /// Launch or close the native borderless transparent floating desktop pet window directly on the OS desktop.
+    pub(crate) fn toggle_floating_desktop_pet(&mut self, ctx: &egui::Context) {
+        if self.floating_pet.open {
+            self.floating_pet.close();
+            self.status = "已关闭系统桌面透明浮窗桌宠".into();
+            return;
+        }
+        if let Some(seg) = &self.segmentation {
+            self.live_preview.sync_segmentation(ctx, seg);
+        }
+        if !self.live_preview.has_layers() {
+            self.error = Some("请先完成角色分层或一键全自动生成，再直出系统桌面桌宠".into());
+            return;
+        }
+        let name = self.active_character_name();
+        self.floating_pet.launch(&name, true, false);
+        self.status = format!("已直出系统桌面透明浮窗桌宠：{name}（60 FPS 自由漫步 / 拖拽抛落 / 鼠标穿透）");
+        self.event_log.push(
+            compliance::LogLevel::Info,
+            "DESKTOP_PET",
+            format!("Launched native transparent floating desktop pet for {name}"),
+        );
+    }
+
     pub(crate) fn start_paint(&mut self) {
+        if let Some(idx) = self.selected_layer
+            && self.segmentation.is_some()
+        {
+            self.start_paint_layer(idx);
+            return;
+        }
         if let Some(path) = &self.image {
             match paint::Editor::new(path) {
                 Ok(editor) => self.paint = Some(editor),
@@ -745,14 +898,54 @@ impl Studio {
         }
     }
 
+    pub(crate) fn start_paint_layer(&mut self, index: usize) {
+        let Some(doc) = &self.segmentation else {
+            return;
+        };
+        let Some(layer) = doc.layers.get(index) else {
+            return;
+        };
+        if layer.locked {
+            self.status = format!("图层「{}」已锁定，请先解锁再手绘精修", layer.name);
+            return;
+        }
+        let img = doc.layer_image(index);
+        self.paint = Some(paint::Editor::from_rgba(
+            img,
+            Some((index, layer.name.clone())),
+        ));
+    }
+
     pub(crate) fn apply_paint(&mut self, ctx: &egui::Context) -> Result<(), Box<dyn std::error::Error>> {
         let Some(editor) = &self.paint else {
             return Ok(());
         };
+        if let Some(layer_idx) = editor.target_layer_index() {
+            let painted = editor.png().clone();
+            if let Some(doc) = self.segmentation.as_mut().and_then(Arc::get_mut)
+                && layer_idx < doc.layers.len()
+            {
+                self.undo.push(doc.layers.clone());
+                self.redo.clear();
+                doc.replace_layer_image(layer_idx, painted);
+                // Reset baked color grade so we don't double-apply on top of painted pixels
+                if let Some(l) = doc.layers.get_mut(layer_idx) {
+                    l.reset_color_grade();
+                }
+                self.has_unsaved_edits = true;
+                self.pipeline.bump_layer_revision();
+                self.invalidate_preview();
+                self.status = "已将单层 PS 精修写回当前图层 · 可按 Ctrl+Z 撤销".into();
+            }
+            self.paint = None;
+            return Ok(());
+        }
         let mut file = tempfile::Builder::new().suffix(".png").tempfile()?;
         editor.png().write_to(&mut file, image::ImageFormat::Png)?;
         let preview = image::imageops::thumbnail(editor.png(), 800, 800);
+        let preflight = pipeline_bridge::compute_preflight_fast(file.path(), editor.png());
         self.reset_work();
+        self.pipeline.preflight = Some(preflight);
         self.original_preview = Some(load_texture(ctx, "edited-source", &preview));
         self.image = Some(file.path().to_owned());
         self.painted_source = Some(file);
@@ -785,6 +978,9 @@ impl Studio {
                 &image.thumbnail(800, 800).into_rgba8(),
             )
         });
+        if let Some(layers) = &project.layers {
+            self.pipeline.mark_layers_updated(layers, None);
+        }
         self.segmentation = project.layers.map(Arc::new);
         self.show_source = self.segmentation.is_none();
         self.stage = project.stage;
@@ -800,6 +996,8 @@ impl Studio {
         match inference::open_image(product.image.path()) {
             Ok(image) => {
                 self.reset_work();
+                let rgba = image.to_rgba8();
+                self.pipeline.update_preflight_fast(product.image.path(), &rgba);
                 self.paint = None;
                 self.original_preview = Some(load_texture(
                     ctx,
@@ -1173,6 +1371,7 @@ impl Studio {
         match message {
             JobResult::Segmented(Ok(result)) => {
                 self.status = format!("分层完成 · {} · {} 个部件", result.model_name, result.layers.len());
+                self.pipeline.mark_layers_updated(&result, None);
                 self.segmentation = Some(Arc::new(result));
                 self.show_source = false;
             }
@@ -1187,6 +1386,7 @@ impl Studio {
                 self.stage = Stage::Layers;
                 self.home = false;
                 self.remember(entry);
+                self.pipeline.mark_layers_updated(&result, None);
                 self.segmentation = Some(Arc::new(result));
                 self.show_source = false;
             }
@@ -1198,6 +1398,9 @@ impl Studio {
                 self.original_preview = source_preview
                     .as_ref()
                     .map(|preview| load_texture(ctx, "project-source", preview));
+                if let Some(layers) = &project.layers {
+                    self.pipeline.mark_layers_updated(layers, None);
+                }
                 self.segmentation = project.layers.map(Arc::new);
                 self.stage = project.settings.stage;
                 self.zoom = project.settings.zoom.clamp(0.25, 4.0);
@@ -1238,6 +1441,7 @@ impl Studio {
                 self.production_source = source;
                 let preview = image::imageops::thumbnail(&result.composite(), 800, 800);
                 self.original_preview = Some(load_texture(ctx, "composite", &preview));
+                self.pipeline.mark_layers_updated(&result, None);
                 self.segmentation = Some(Arc::new(result));
                 self.show_source = false;
                 self.stage = Stage::Layers;
@@ -1256,6 +1460,7 @@ impl Studio {
                 self.production_work = None;
                 let preview = image::imageops::thumbnail(&result.composite(), 800, 800);
                 self.original_preview = Some(load_texture(ctx, "composite", &preview));
+                self.pipeline.mark_layers_updated(&result, None);
                 self.segmentation = Some(Arc::new(result));
                 self.layer_evidence = evidence;
                 self.show_source = false;
@@ -1423,6 +1628,9 @@ impl Studio {
             self.layer_preview = None;
             self.composite_preview = None;
             self.live_preview.invalidate();
+            if let Some(doc) = self.segmentation.as_deref() {
+                self.pipeline.mark_layers_updated(doc, None);
+            }
             self.select_layer(ctx, Some(selected));
             self.status = format!("已应用：{note}（可撤销）");
         } else {
@@ -1980,6 +2188,7 @@ impl Studio {
         self.redo.clear();
         edit(&mut document.layers);
         self.has_unsaved_edits = true;
+        self.pipeline.bump_layer_revision();
         self.invalidate_preview();
     }
 
@@ -2001,41 +2210,100 @@ impl Studio {
                 .selected_layer
                 .filter(|&i| i < document.layers.len())
                 .or_else(|| (!document.layers.is_empty()).then_some(document.layers.len() - 1));
+            self.pipeline.bump_layer_revision();
             self.invalidate_preview();
         }
     }
 
-    fn invalidate_preview(&mut self) {
+    pub(crate) fn invalidate_preview(&mut self) {
         self.composite_preview = None;
         self.layer_preview = None;
+        self.layer_thumbs.clear();
         self.live_preview.invalidate();
         self.show_source = false;
+    }
+
+    pub(crate) fn set_layer_view_mode(&mut self, mode: LayerViewMode) {
+        if self.layer_view_mode != mode {
+            self.layer_view_mode = mode;
+            self.show_source = matches!(mode, LayerViewMode::Source);
+            self.composite_preview = None;
+            self.layer_preview = None;
+        }
+    }
+
+    pub(crate) fn invalidate_composite_only(&mut self) {
+        self.composite_preview = None;
+        self.layer_preview = None;
+    }
+
+    pub(crate) fn layer_thumb_id(&mut self, ctx: &egui::Context, index: usize) -> Option<egui::TextureId> {
+        let doc = self.segmentation.as_ref()?;
+        if index >= doc.layers.len() {
+            return None;
+        }
+        let handle = self.layer_thumbs.entry(index).or_insert_with(|| {
+            let thumb = doc.layer_thumbnail(index, 36);
+            load_texture(ctx, &format!("layer-thumb-{index}"), &thumb)
+        });
+        Some(handle.id())
     }
 
     pub(crate) fn select_layer(&mut self, ctx: &egui::Context, index: Option<usize>) {
         let _ = ctx;
         self.selected_layer = index;
         self.layer_preview = None;
-        self.show_source = false;
+        if matches!(self.layer_view_mode, LayerViewMode::PeelShift | LayerViewMode::SelectedOnly) {
+            self.composite_preview = None;
+        }
+        if index.is_none() && self.layer_view_mode == LayerViewMode::SelectedOnly {
+            self.layer_view_mode = LayerViewMode::Composite;
+        }
+        self.show_source = matches!(self.layer_view_mode, LayerViewMode::Source);
     }
 
     pub(crate) fn preview(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if self.show_source || self.segmentation.is_none() {
+        if self.show_source
+            || self.layer_view_mode == LayerViewMode::Source
+            || self.segmentation.is_none()
+        {
             return self.original_preview.as_ref();
         }
         let document = self.segmentation.as_ref()?;
-        let (cache, image) = if let Some(index) = self.selected_layer {
-            (&mut self.layer_preview, Some(index))
-        } else {
-            (&mut self.composite_preview, None)
-        };
-        Some(cache.get_or_insert_with(|| {
-            let image =
-                image.map_or_else(|| document.composite(), |index| document.layer_image(index));
+        let mode = self.layer_view_mode;
+        let sel = self.selected_layer;
+        let peel = self.peel_px;
+        if mode == LayerViewMode::SelectedOnly
+            && let Some(index) = sel
+            && index < document.layers.len()
+        {
+            return Some(self.layer_preview.get_or_insert_with(|| {
+                let image = document.layer_image(index);
+                let preview = image::DynamicImage::ImageRgba8(image)
+                    .thumbnail(900, 900)
+                    .into_rgba8();
+                load_texture(ctx, "layer-preview", &preview)
+            }));
+        }
+        Some(self.composite_preview.get_or_insert_with(|| {
+            let image = match mode {
+                LayerViewMode::PeelShift => {
+                    let target = sel.or_else(|| {
+                        document
+                            .layers
+                            .iter()
+                            .position(|l| l.name.to_ascii_lowercase().contains("hair_front"))
+                            .or_else(|| document.layers.len().checked_sub(1))
+                    });
+                    document.composite_with_peel(target, peel, false)
+                }
+                LayerViewMode::Explode25D => document.composite_with_peel(sel, peel, true),
+                _ => document.composite(),
+            };
             let preview = image::DynamicImage::ImageRgba8(image)
-                .thumbnail(800, 800)
+                .thumbnail(900, 900)
                 .into_rgba8();
-            load_texture(ctx, "layer-preview", &preview)
+            load_texture(ctx, "layer-composite", &preview)
         }))
     }
 
@@ -2111,7 +2379,21 @@ fn load_texture(ctx: &egui::Context, name: &str, image: &RgbaImage) -> egui::Tex
 }
 
 impl eframe::App for Studio {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Required so the secondary borderless floating desktop pet viewport clears
+        // its GL framebuffer to alpha=0.0 on Windows DWM / macOS / Wayland compositors,
+        // while the main opaque window fills 100% of its surface with egui panels.
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Fill the main window canvas backdrop cleanly behind floating island gutters
+        // while keeping clear_color() transparent for the secondary OS desktop pet viewport.
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            ctx.content_rect(),
+            0.0,
+            theme::bg_canvas(),
+        );
         if let Some(startup) = &self.startup {
             match startup.try_recv() {
                 Ok(result) => {
@@ -2166,6 +2448,44 @@ impl eframe::App for Studio {
         }
 
         self.receive_result(ctx);
+        if let Some(completed) = self.pipeline.poll() {
+            if let Some(seg) = completed.reopened_layers {
+                let preview = image::imageops::thumbnail(&seg.composite(), 800, 800);
+                self.original_preview = Some(load_texture(ctx, "pipeline-composite", &preview));
+                let arc = Arc::new(seg);
+                self.live_preview.sync_segmentation(ctx, &arc);
+                self.segmentation = Some(arc);
+                self.show_source = false;
+            }
+            let r = &completed.report;
+            if !r.model3_json.trim().is_empty() {
+                self.tools.model = r.model3_json.clone();
+                self.pet_center
+                    .register_compiled_model(&r.character_name, &r.model3_json);
+            }
+            let msg = format!(
+                "全流程 Live2D 模型编译完成：{} · {}层 / {}顶点 / {}三角 / .moc3 {} B ({:.1}s)",
+                r.character_name,
+                r.layer_count,
+                r.total_vertices,
+                r.total_triangles,
+                r.moc3_bytes,
+                r.elapsed_seconds
+            );
+            self.status = msg.clone();
+            self.error = None;
+            self.event_log
+                .push(compliance::LogLevel::Info, "PIPELINE", msg);
+            if completed.jump_to_deploy {
+                self.home = false;
+                self.stage = Stage::Pet;
+            }
+        }
+        if let Some(err) = self.pipeline.last_error.take() {
+            self.event_log
+                .push(compliance::LogLevel::Error, "PIPELINE", err.clone());
+            self.error = Some(err);
+        }
         let port = self.compatibility.port();
         self.env_probe.poll(ctx, port);
         if self.job.is_none()
@@ -2223,7 +2543,7 @@ impl eframe::App for Studio {
             }
         }
 
-        let busy = self.job.is_some();
+        let busy = self.job.is_some() || self.pipeline.is_building();
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -2249,6 +2569,8 @@ impl eframe::App for Studio {
         let mut settings_dirty = false;
         let mut jump_stage: Option<Stage> = None;
         let mut trigger_action: Option<PathAction> = None;
+        let mut compile_now = false;
+        let mut compile_and_deploy = false;
         if self.home {
             ui_home::draw(self, ctx, busy);
         } else {
@@ -2268,6 +2590,9 @@ impl eframe::App for Studio {
                     &mut jump_stage,
                     self.segmentation.as_ref(),
                     &mut self.live_preview,
+                    &mut self.pipeline,
+                    &mut compile_now,
+                    &mut compile_and_deploy,
                 ),
                 Stage::Motion => self.motion.draw_embedded(
                     ctx,
@@ -2275,6 +2600,8 @@ impl eframe::App for Studio {
                     self.settings.show_left_panel,
                     self.settings.show_right_panel,
                     self.settings.expert_mode,
+                    self.face_capture.tracking_active,
+                    &mut jump_stage,
                     &mut trigger_action,
                     self.segmentation.as_ref(),
                     &mut self.live_preview,
@@ -2326,6 +2653,8 @@ impl eframe::App for Studio {
                         self.segmentation.as_ref(),
                         &mut self.live_preview,
                         &mut self.companion_chat,
+                        &mut self.pipeline,
+                        &mut self.floating_pet,
                     );
                     self.settings.consent = consent_copy;
                 }
@@ -2351,6 +2680,12 @@ impl eframe::App for Studio {
                     }
                 }
             }
+        }
+
+        if compile_now {
+            self.start_compile_current_layers(ctx, false);
+        } else if compile_and_deploy {
+            self.start_compile_current_layers(ctx, true);
         }
 
         let retouch_outcome = self.retouch.as_mut().map(|panel| {
@@ -2407,6 +2742,12 @@ impl eframe::App for Studio {
 
         self.show_path_dialog(ctx);
         self.handle_file_drops(ctx, busy);
+
+        self.floating_pet.show(ctx, &mut self.live_preview);
+        if self.floating_pet.request_focus_studio {
+            self.floating_pet.request_focus_studio = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
 
         if self.splash.is_leaving() {
             let _ = self.splash.show(

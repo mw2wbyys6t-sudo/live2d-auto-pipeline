@@ -515,10 +515,8 @@ impl FaceCapturePanel {
                 live_preview.tick(ctx, false);
             }
         }
-        let panel_frame = egui::Frame::new()
-            .fill(theme::bg_surface())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .inner_margin(Margin::same(10));
+        let panel_frame = theme::floating_island_frame()
+            .outer_margin(Margin::symmetric(8, 6));
 
         if show_left {
             egui::SidePanel::left("face-left")
@@ -975,7 +973,7 @@ impl FaceCapturePanel {
                                 egui::Sense::hover(),
                             );
                             let painter = ui.painter_at(prev_rect);
-                            painter.rect_filled(prev_rect, 8.0, theme::viewport_bg());
+                            theme::draw_atelier_stage_bg(&painter, prev_rect, true);
                             live_preview.paint(&painter, prev_rect, 1.0, false, false);
                             ui.add_space(6.0);
                         }
