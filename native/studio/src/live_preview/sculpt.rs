@@ -11,6 +11,8 @@ pub struct Adjustment {
     pub bend: f32,
     pub pin: f32,
     pub density: Option<MeshDensity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,6 +60,9 @@ impl Bindings {
                 x.turn.abs() <= 90.
                     && x.bend.abs() <= 0.5
                     && (0.0..=1.0).contains(&x.pin)
+                    && x.binding
+                        .as_deref()
+                        .is_none_or(|b| PartGroup::from_binding_name(b).is_some())
                     && x.lattice
                         .keyform_deltas
                         .iter()
@@ -324,4 +329,48 @@ fn point_drag_uses_saved_lattice_and_undo_groups_one_gesture(){
     assert_eq!(p.undo_bindings.len(),1);
     p.restore_binding_step(true);assert_eq!(read(&p),(0.,0.));
     p.restore_binding_step(false);assert_eq!(read(&p),(x,y));assert!(p.bindings.valid());
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_material_binding_persists_across_reopen_and_rejects_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let rgba = RgbaImage::from_pixel(32, 64, Rgba([210, 170, 140, 255]));
+    rgba.save(root.path().join("arm_upper_R.png")).unwrap();
+    let seg = Segmentation::import_png_folder(root.path()).unwrap();
+    let dir = seg.export(root.path()).unwrap();
+
+    // Explicit ArmLowerR override on a layer whose name would otherwise classify as ArmUpperR
+    let mut view = LivePreview::default();
+    view.select_scope(Some("arm_upper_R".into()));
+    view.edit_binding().binding = Some("ArmLowerR".into());
+    assert!(view.bindings.valid());
+    view.bindings.save_for(&dir, &seg).unwrap();
+
+    let reloaded = Bindings::load_for(&dir).unwrap();
+    assert_eq!(
+        reloaded.parts["arm_upper_R"].binding.as_deref(),
+        Some("ArmLowerR")
+    );
+    assert_eq!(
+        PartGroup::from_binding_name(reloaded.parts["arm_upper_R"].binding.as_deref().unwrap()),
+        Some(PartGroup::ArmLowerR)
+    );
+
+    // Unknown binding name must fail validation on reopen
+    std::fs::write(
+        dir.join("studio-bindings.json"),
+        r#"{"parts":{"arm_upper_R":{"binding":"NonExistentBone"}}}"#,
+    )
+    .unwrap();
+    assert!(Bindings::load_for(&dir).is_err());
+
+    // Legacy files without the optional `binding` field continue loading cleanly
+    std::fs::write(
+        dir.join("studio-bindings.json"),
+        r#"{"parts":{"arm_upper_R":{"pin":0.5}}}"#,
+    )
+    .unwrap();
+    let legacy = Bindings::load_for(&dir).unwrap();
+    assert_eq!(legacy.parts["arm_upper_R"].binding, None);
 }

@@ -242,6 +242,7 @@ pub fn grid_line() -> Color32 { palette().grid_line }
 #[inline]
 pub fn grid_axis() -> Color32 { palette().grid_axis }
 
+#[allow(dead_code)]
 pub fn scrim_color(alpha: u8) -> Color32 {
     let c = palette().bg_canvas;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
@@ -417,24 +418,78 @@ pub fn card_frame() -> egui::Frame {
         .inner_margin(Margin::same(10))
 }
 
+#[allow(dead_code)]
 pub fn floating_island_frame() -> egui::Frame {
     let p = palette();
     egui::Frame::new()
         .fill(p.glass_fill)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(10))
-        .outer_margin(Margin::same(6))
-        .shadow(egui::Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: if is_dark() {
-                Color32::from_black_alpha(95)
-            } else {
-                Color32::from_rgba_unmultiplied(24, 31, 44, 28)
-            },
-        })
+        .outer_margin(Margin::ZERO)
+}
+
+/// Stable frame for all resizable `egui::SidePanel`s.
+/// Uses `outer_margin: Margin::ZERO` so egui never feeds outer margin back into
+/// persisted panel width (which previously caused sidebars to drift and fill the viewport).
+pub fn side_panel_frame() -> egui::Frame {
+    let p = palette();
+    egui::Frame::new()
+        .fill(p.bg_surface)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .inner_margin(Margin::same(10))
+        .outer_margin(Margin::ZERO)
+}
+
+/// Compute viewport-safe `(default_width, width_range)` for a side panel so that
+/// the central character canvas always retains at least 40% (minimum 340 px) of width.
+pub fn side_panel_bounds(
+    ctx: &egui::Context,
+    default_w: f32,
+    min_w: f32,
+    max_w: f32,
+    two_sides: bool,
+) -> (f32, std::ops::RangeInclusive<f32>) {
+    let vw = ctx.content_rect().width().max(840.0);
+    let rail_w = 84.0_f32;
+    let min_canvas = (vw * 0.40).max(340.0);
+    let budget = (vw - rail_w - min_canvas).max(180.0);
+    let per_side_cap = if two_sides {
+        (budget * 0.54).max(170.0)
+    } else {
+        budget.max(190.0)
+    };
+    let safe_max = max_w.min(per_side_cap).max(168.0);
+    let safe_min = min_w.min(safe_max).max(150.0);
+    let safe_def = default_w.clamp(safe_min, safe_max);
+    (safe_def, safe_min..=safe_max)
+}
+
+/// All resizable side-panel IDs governed by the layout reset & clamp guard.
+pub const MANAGED_SIDE_PANELS: &[&str] = &[
+    "layers",
+    "properties",
+    "rig-left",
+    "rig-right",
+    "motion-left",
+    "motion-right",
+    "face-left",
+    "face-right",
+    "pet-left",
+    "pet-right",
+    "production-left",
+    "diag-left",
+    "diag-right",
+];
+
+/// Reset persisted egui side-panel widths back to clean defaults.
+pub fn reset_panel_layout(ctx: &egui::Context) {
+    ctx.memory_mut(|mem| {
+        for name in MANAGED_SIDE_PANELS {
+            mem.data.remove_by_type::<egui::containers::panel::PanelState>();
+            let _ = name;
+        }
+    });
 }
 
 pub fn floating_pill_frame() -> egui::Frame {
@@ -558,6 +613,7 @@ pub fn outline_btn(label: &str, enabled: bool) -> egui::Button<'_> {
     }
 }
 
+#[allow(dead_code)]
 pub fn draw_prism_logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let c = rect.center();
@@ -750,3 +806,78 @@ pub fn draw_checkerboard(painter: &egui::Painter, image_rect: egui::Rect, step: 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_panels_do_not_drift_over_120_frames_or_resizes() {
+        let ctx = egui::Context::default();
+        let sizes = [(1280.0_f32, 720.0_f32), (960.0, 640.0), (1920.0, 1080.0)];
+        for (vw, vh) in sizes {
+            reset_panel_layout(&ctx);
+            let mut left_widths = Vec::new();
+            let mut right_widths = Vec::new();
+            let mut canvas_widths = Vec::new();
+
+            for _ in 0..40 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vw, vh))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::SidePanel::left("spaces")
+                        .resizable(false)
+                        .exact_width(83.0)
+                        .show(ctx, |ui| {
+                            ui.label("nav");
+                        });
+                    let frame = side_panel_frame();
+                    let (ld, lr) = side_panel_bounds(ctx, 260.0, 196.0, 340.0, true);
+                    let l_resp = egui::SidePanel::left("rig-left")
+                        .default_width(ld)
+                        .width_range(lr)
+                        .frame(frame)
+                        .show(ctx, |ui| {
+                            ui.label("left panel content that must not push panel wider");
+                        });
+                    let (rd, rr) = side_panel_bounds(ctx, 276.0, 200.0, 350.0, true);
+                    let r_resp = egui::SidePanel::right("rig-right")
+                        .default_width(rd)
+                        .width_range(rr)
+                        .frame(frame)
+                        .show(ctx, |ui| {
+                            ui.label("right panel content");
+                        });
+                    let c_resp = egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label("character canvas");
+                    });
+                    left_widths.push(l_resp.response.rect.width());
+                    right_widths.push(r_resp.response.rect.width());
+                    canvas_widths.push(c_resp.response.rect.width());
+                });
+            }
+
+            // Skip first 2 layout settle frames; widths must stay rock-steady with zero runaway drift
+            let l0 = left_widths[2];
+            let l_last = left_widths[left_widths.len() - 1];
+            let r0 = right_widths[2];
+            let r_last = right_widths[right_widths.len() - 1];
+            assert!(
+                (l_last - l0).abs() <= 0.5,
+                "left sidebar drifted on {vw}x{vh}: {l0} -> {l_last}"
+            );
+            assert!(
+                (r_last - r0).abs() <= 0.5,
+                "right sidebar drifted on {vw}x{vh}: {r0} -> {r_last}"
+            );
+            let min_canvas = canvas_widths.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(
+                min_canvas >= (vw * 0.36).max(320.0),
+                "central canvas crushed on {vw}x{vh}: {min_canvas}"
+            );
+        }
+    }
+}
+

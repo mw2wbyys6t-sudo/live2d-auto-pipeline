@@ -335,12 +335,13 @@ impl Panel {
         let mut command: Option<Command> = None;
         let mut request: Option<Request> = self.pending_open.take();
         let pending = self.pending.is_some();
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
+        let (left_def, left_range) = theme::side_panel_bounds(ctx, 300.0, 220.0, 380.0, false);
 
         if show_left {
             egui::SidePanel::left("production-left")
-                .default_width(324.0)
+                .default_width(left_def)
+                .width_range(left_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {

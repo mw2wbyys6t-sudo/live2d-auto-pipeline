@@ -80,7 +80,7 @@
 
 | 模块 | 技术 | 原因 |
 |------|------|------|
-| 图像生成 | Pollinations/Seedream/SenseNova | 免费+高质量双保险 |
+| 图像生成 | MOSS（内置）/Seedream/SenseNova/OpenAI 兼容 | 本地优先 + 内置云端 |
 | 语义分割 | ISNet（`isnet`，默认）/ 仓库自有 `self_split` / rembg / `custom[:name]`；遮挡补全走 Laplace 扩散 + Telea + 最近邻 | 二次元专用前景模型 + 自有颜色/语义/边缘拆分；**不再有 SAM/SAM2+GroundingDINO 与 pix2gestalt**：旧后端名（`sam2_gd` / `sam` / `l2d_sam` / `l2d_sam_iter2`）会抛 `ValueError("已移除")`，不会被静默换算法；缺权重时同一条 ISNet 路径降级为颜色启发式 `semantic_hsv_fallback` |
 | 网格生成 | OpenCV 轮廓 + SciPy Delaunay | 自动化三角剖分 |
 | 骨骼/变形器 | 程序化标准层级 | 无需手动绑定 |

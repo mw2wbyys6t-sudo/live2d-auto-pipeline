@@ -12,7 +12,7 @@
 ## 第一个角色
 
 ```bash
-# 免费生成（Pollinations，无需 Key）
+# 生成角色（内置 MOSS，需配置 MOSS_API_KEY）
 python -m core.cli generate "蓝发猫耳少女，白色背景" --deploy-desktop
 
 # 运行桌宠

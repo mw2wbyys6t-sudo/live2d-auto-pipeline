@@ -566,7 +566,7 @@ def create_env_file():
         env_file.write_text("""# Pygmalion Studio Configuration
 # Copy this to .env and edit
 
-# API Keys (optional - Pollinations is free, no key needed)
+# API Keys (MOSS is the built-in cloud provider; set MOSS_API_KEY to enable)
 # ARK_API_KEY=your-volcengine-key
 # SENSENOVA_API_KEY=your-sensenova-key
 

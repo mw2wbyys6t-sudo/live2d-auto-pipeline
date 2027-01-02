@@ -209,10 +209,7 @@ func (s *SettingsService) validate(settings *config.ImageSettings) error {
 	if gen.Candidates < 1 || gen.Candidates > 4 {
 		return fmt.Errorf("%w: 候选数应在 1–4 之间", ErrInvalidSettings)
 	}
-	if !pollinationsModelPattern.MatchString(strings.TrimSpace(gen.PollinationsModel)) {
-		return fmt.Errorf("%w: pollinations 模型名只能包含字母、数字、点、下划线与短横线", ErrInvalidSettings)
-	}
-	if gen.PollinationsSeed < 0 {
+	if gen.MossSeed < 0 {
 		return fmt.Errorf("%w: 随机种子不能为负数", ErrInvalidSettings)
 	}
 	return nil

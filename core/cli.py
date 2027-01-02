@@ -281,7 +281,7 @@ def main():
                      # 与 ProviderRouter.PRIORITY 对齐：本地引擎（comfyui /
                      # sd_webui）必须能被显式选中，否则用户装了 ComfyUI 却只能
                      # 靠 auto 命中；local_placeholder 是离线兜底。
-                     choices=["comfyui", "sd_webui", "pollinations", "sensenova",
+                     choices=["comfyui", "sd_webui", "moss", "sensenova",
                               "seedream", "openai", "local_placeholder", "auto"])
     gen.add_argument("--deploy-desktop", action="store_true")
     gen.add_argument("--no-semantic", action="store_true")

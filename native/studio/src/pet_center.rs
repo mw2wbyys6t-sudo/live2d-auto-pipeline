@@ -25,6 +25,7 @@ use crate::{
 mod session;
 mod playback;
 mod speech;
+#[allow(unused_imports)]
 pub(crate) use session::stop_all as stop_all_hosts;
 pub const PET_STATES: [&str; 10] = [
     "idle", "walk", "sit", "pick", "drag", "fall", "stroke", "jump", "hide", "alarm",
@@ -1001,22 +1002,29 @@ impl PetCenterPanel {
                     self.status = format!("语音失败，未驱动口型 · {err}");
                     log.push(LogLevel::Warn, "VOICE", format!("语音合成失败：{err}"));
                 } else if let Some(mut sum) = summary {
-                    #[cfg(windows)]
-                    {
-                        self.stop_voice();
-                        sum.playback_note=if let Some(tl)=lip_sync {
-                            let volume=if self.muted {0.} else {self.volume};
-                            match self.transport.start(&mut self.lip_sync,&text,Path::new(&sum.wav_path),tl,volume) {
-                                Ok(()) if self.muted => "静音播放，嘴部闭合".into(),
-                                Ok(()) => "设备时钟同步".into(),
-                                Err(e) => format!("播放失败 · {e}"),
+                    self.stop_voice();
+                    sum.playback_note = if let Some(tl) = lip_sync {
+                        let volume = if self.muted { 0. } else { self.volume };
+                        match self.transport.start(
+                            &mut self.lip_sync,
+                            &text,
+                            Path::new(&sum.wav_path),
+                            tl,
+                            volume,
+                        ) {
+                            Ok(()) if self.muted => "静音播放，嘴部闭合".into(),
+                            Ok(()) => {
+                                if cfg!(windows) {
+                                    "设备时钟同步".into()
+                                } else {
+                                    "音频时钟口型同步".into()
+                                }
                             }
-                        } else {
-                            "缺少有效口型数据，已保留 WAV，未播放".into()
-                        };
-                    }
-                    #[cfg(not(windows))]
-                    {self.lip_sync.stop();}
+                            Err(e) => format!("播放失败 · {e}"),
+                        }
+                    } else {
+                        "缺少有效口型数据，已保留 WAV，未播放".into()
+                    };
                     let sim_str = match (sum.src_cosine, sum.cloned_cosine) {
                         (Some(s), Some(c)) => format!(" · 声纹相似度 {s:.2}→{c:.2}"),
                         _ => String::new(),
@@ -1258,15 +1266,16 @@ impl PetCenterPanel {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
 
         let active_count = self.instances.iter().filter(|p| p.active).count();
 
         let narrow=ctx.available_rect().width()<1000.0;
+        let (left_def, left_range) = theme::side_panel_bounds(ctx, 256.0, 200.0, 330.0, show_right);
         if show_left && !(narrow && show_right && self.compact_tools) {
             egui::SidePanel::left("pet-left")
-                .default_width(276.0)
+                .default_width(left_def)
+                .width_range(left_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
@@ -1524,9 +1533,10 @@ impl PetCenterPanel {
             companion_chat.select_pet(&pet.id,&pet.display_name);
         }
         if show_right && !(narrow && show_left && !self.compact_tools) {
+            let (right_def, right_range) = theme::side_panel_bounds(ctx, 304.0, 244.0, 380.0, show_left);
             egui::SidePanel::right("pet-right")
-                .default_width(322.0)
-                .min_width(284.0)
+                .default_width(right_def)
+                .width_range(right_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -1534,7 +1544,7 @@ impl PetCenterPanel {
                         if theme::segmented_tab(
                             ui,
                             self.right_tab == PetRightTab::Voice,
-                            lang.pick("语音与口型", "Voice & lip sync"),
+                            lang.pick("角色语音", "Character Voice"),
                         )
                         .clicked()
                         {
@@ -1543,7 +1553,7 @@ impl PetCenterPanel {
                         if theme::segmented_tab(
                             ui,
                             self.right_tab == PetRightTab::Chat,
-                            lang.pick("AI 伴侣对话", "AI Companion Chat"),
+                            lang.pick("角色对话", "Character Chat"),
                         )
                         .clicked()
                         {

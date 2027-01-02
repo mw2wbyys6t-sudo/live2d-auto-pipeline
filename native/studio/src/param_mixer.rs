@@ -643,4 +643,37 @@ mod tests {
         assert!(out.eye_l_open < 0.1, "left eye should close on wink");
         assert!(out.eye_r_open > 0.95, "right eye should stay open on wink");
     }
+
+    #[test]
+    fn speech_owns_mouth_while_face_capture_keeps_head_and_eyes_then_restores() {
+        let mut mixer = ParamMixer::default();
+        mixer.speech_share = 1.0;
+        mixer.speech_envelope = 1.0;
+        mixer.face_confidence = Some(0.95);
+        mixer.set_face_capture_frame(Some(vec![
+            ("ParamAngleX".into(), 18.0),
+            ("ParamAngleY".into(), -9.0),
+            ("ParamEyeLOpen".into(), 0.25),
+            ("ParamEyeROpen".into(), 0.90),
+            ("ParamMouthOpenY".into(), 0.05),
+        ]));
+        mixer.set_lip_sync(LipSyncInput {
+            active: true,
+            mouth_open: 0.78,
+            vowel: None,
+            vowels: Some([0.85, 0.05, 0.0, 0.1, 0.0]),
+        });
+
+        let during = mixer.resolve(&RigParams::default(), None, 1.0, false);
+        assert!((during.angle_x - 18.0).abs() < 0.01);
+        assert!((during.angle_y - (-9.0)).abs() < 0.01);
+        assert!((during.eye_l_open - 0.25).abs() < 0.01);
+        assert!((during.mouth_open - 0.78).abs() < 0.01);
+        assert!(during.vowel_a > 0.80);
+
+        mixer.set_lip_sync(LipSyncInput::default());
+        let after = mixer.resolve(&RigParams::default(), None, 1.1, false);
+        assert!((after.mouth_open - 0.05).abs() < 0.01);
+        assert!(after.vowel_a < 0.01);
+    }
 }

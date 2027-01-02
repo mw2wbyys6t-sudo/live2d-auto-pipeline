@@ -712,13 +712,14 @@ impl Editor {
             self.start_models(ctx, port);
         }
         let idle = self.pending.is_none();
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
+        let (left_def, left_range) = theme::side_panel_bounds(ctx, 260.0, 200.0, 340.0, show_right);
 
         // Left Panel: Live 2.5D Rig + One-Click Live2D Compile/QA + Deformer Hierarchy Tree
         if show_left {
             egui::SidePanel::left("rig-left")
-                .default_width(276.0)
+                .default_width(left_def)
+                .width_range(left_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
@@ -1176,8 +1177,10 @@ impl Editor {
 
         // Right Panel: 9-Dir Pad + Vertex / Keyform / Deformer Inspector + Collapsible Cubism Preview
         if show_right {
+            let (right_def, right_range) = theme::side_panel_bounds(ctx, 268.0, 210.0, 350.0, show_left);
             egui::SidePanel::right("rig-right")
-                .default_width(276.0)
+                .default_width(right_def)
+                .width_range(right_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {

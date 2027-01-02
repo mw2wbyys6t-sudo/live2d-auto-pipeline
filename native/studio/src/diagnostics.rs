@@ -1,6 +1,6 @@
 use std::{io::Read, sync::mpsc, time::Duration};
 
-use eframe::egui::{self, Margin, RichText, Stroke};
+use eframe::egui::{self, Margin, RichText};
 
 use crate::{compatibility, desktop_probe::EnvProbe, runtime_tools::Tools, theme};
 
@@ -155,14 +155,14 @@ impl Diagnostics {
             self.auto_probed = true;
             self.fetch(ctx, port, "服务健康", "/api/health");
         }
-        let panel_frame = egui::Frame::new()
-            .fill(theme::bg_surface())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .inner_margin(Margin::same(10));
+        let panel_frame = theme::side_panel_frame();
+        let (left_def, left_range) = theme::side_panel_bounds(ctx, 260.0, 200.0, 340.0, true);
+        let (right_def, right_range) = theme::side_panel_bounds(ctx, 260.0, 200.0, 340.0, true);
 
         // Left: Live Service & Environment Probes
         egui::SidePanel::left("diag-left")
-            .default_width(276.0)
+            .default_width(left_def)
+            .width_range(left_range)
             .frame(panel_frame)
             .show(ctx, |ui| {
                 theme::card_frame().show(ui, |ui| {
@@ -225,7 +225,8 @@ impl Diagnostics {
 
         // Right: Face Tracking & Compatibility API shortcuts
         egui::SidePanel::right("diag-right")
-            .default_width(268.0)
+            .default_width(right_def)
+            .width_range(right_range)
             .frame(panel_frame)
             .show(ctx, |ui| {
                 theme::card_frame().show(ui, |ui| {

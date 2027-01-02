@@ -11,50 +11,29 @@ pub fn draw_top_bar(studio:&mut Studio,ctx:&egui::Context,busy:bool){
   ui.horizontal(|ui|{
    ui.label(RichText::new("Pygmalion Studio").strong().size(15.));
    ui.separator();
-   ui.menu_button(lang.pick("文件","File"),|ui|{
-     if ui.button("进入创想工作区").clicked(){crate::ui_home::enter(studio);ui.close();}
-     if ui.button("项目库").clicked(){studio.local_library=true;ui.close();}
-     if ui.button("返回待机").clicked(){studio.home=true;ui.close();}
+   ui.menu_button(lang.pick3("文件","File","ファイル"),|ui|{
+     if ui.button(lang.pick3("新建角色   Ctrl+N","New Character   Ctrl+N","新規キャラ   Ctrl+N")).clicked(){studio.characters.open_new_dialog(crate::character_store::CreationSource::Prompt);ui.close();}
+     if ui.button(lang.pick3("进入创想工作区","Open Atelier","制作スタジオを開く")).clicked(){crate::ui_home::enter(studio);ui.close();}
+     if ui.button(lang.pick3("角色与项目库","Character Library","キャラ・ライブラリ")).clicked(){studio.local_library=true;ui.close();}
+     if ui.button(lang.pick3("返回待机","Back to Home","ホームへ戻る")).clicked(){studio.home=true;ui.close();}
      ui.separator();
      ui.add_enabled_ui(!studio.home,|ui|{
-                                 for &(zh, en, action) in &[
-                                ("打开本地项目", "Open Project", PathAction::OpenProject),
-                                ("打开立绘 (Ctrl+O)", "Open Illustration (Ctrl+O)", PathAction::Image),
-                                ("导入 PSD", "Import PSD", PathAction::ImportPsd),
-                                (
-                                    "导入分组 PSD（兼容服务）",
-                                    "Import Grouped PSD",
-                                    PathAction::ImportComplexPsd,
-                                ),
-                                ("导入 PNG 图层目录", "Import PNG Folder", PathAction::ImportPng),
-                                ("打开已保存图层", "Reopen Layers", PathAction::Reopen),
-                                (
-                                    "导入外部模型包（.model3/.iki）",
-                                    "Import External Model Pack",
-                                    PathAction::ImportModelPack,
-                                ),
-                                (
-                                    "选择分层模型（model.json）",
-                                    "Select ONNX Model",
-                                    PathAction::Manifest,
-                                ),
-                                (
-                                    "选择 ONNX Runtime",
-                                    "Select ONNX Runtime",
-                                    PathAction::Runtime,
-                                ),
-                                (
-                                    "另存项目快照 (Ctrl+S)",
-                                    "Save Snapshot (Ctrl+S)",
-                                    PathAction::SaveProject,
-                                ),
+                                 for &(zh, en, ja, action) in &[
+                                ("打开本地项目", "Open Project", "プロジェクトを開く", PathAction::OpenProject),
+                                ("添加图片 (Ctrl+O)", "Add Image (Ctrl+O)", "画像を追加 (Ctrl+O)", PathAction::Image),
+                                ("导入 PSD", "Import PSD", "PSD を読込", PathAction::ImportPsd),
+                                ("导入分组 PSD", "Import Grouped PSD", "グループ PSD 読込", PathAction::ImportComplexPsd),
+                                ("导入图层目录", "Import Layer Folder", "レイヤーフォルダ読込", PathAction::ImportPng),
+                                ("打开已保存图层", "Reopen Layers", "保存済みレイヤーを開く", PathAction::Reopen),
+                                ("导入外部模型包", "Import Model Pack", "外部モデル読込", PathAction::ImportModelPack),
+                                ("另存项目快照 (Ctrl+S)", "Save Snapshot (Ctrl+S)", "スナップショット保存 (Ctrl+S)", PathAction::SaveProject),
                             ] {
                                 let enabled = !busy
                                     && (!matches!(action, PathAction::SaveProject)
                                         || studio.image.is_some()
                                         || studio.segmentation.is_some());
                                 if ui
-                                    .add_enabled(enabled, egui::Button::new(lang.pick(zh, en)))
+                                    .add_enabled(enabled, egui::Button::new(lang.pick3(zh, en, ja)))
                                     .clicked()
                                 {
                                     ui.close();
@@ -62,43 +41,71 @@ pub fn draw_top_bar(studio:&mut Studio,ctx:&egui::Context,busy:bool){
                                     studio.choose_path(ctx, action);
                                 }
                             }
-     if ui.add_enabled(!busy,egui::Button::new("导出…   Ctrl+E")).clicked(){studio.export_open=true;ui.close();}
+     if ui.add_enabled(!busy,egui::Button::new(lang.pick3("输出模型…   Ctrl+E","Export Model…   Ctrl+E","モデル書き出し…   Ctrl+E"))).clicked(){studio.export_open=true;ui.close();}
      });
    });
-   ui.menu_button(lang.pick("编辑","Edit"),|ui|{
-    if ui.add_enabled(!studio.home&&!busy&&studio.can_undo_active().0,egui::Button::new("撤销    Ctrl+Z")).clicked(){studio.perform_undo();ui.close();}
-    if ui.add_enabled(!studio.home&&!busy&&studio.can_redo_active().0,egui::Button::new("重做    Ctrl+Y")).clicked(){studio.perform_redo();ui.close();}
-    if ui.button("快捷命令   Ctrl+K").clicked(){studio.command_palette.open();ui.close();}
+   ui.menu_button(lang.pick3("编辑","Edit","編集"),|ui|{
+    if ui.add_enabled(!studio.home&&!busy&&studio.can_undo_active().0,egui::Button::new(lang.pick3("撤销    Ctrl+Z","Undo    Ctrl+Z","元に戻す    Ctrl+Z"))).clicked(){studio.perform_undo();ui.close();}
+    if ui.add_enabled(!studio.home&&!busy&&studio.can_redo_active().0,egui::Button::new(lang.pick3("重做    Ctrl+Y","Redo    Ctrl+Y","やり直し    Ctrl+Y"))).clicked(){studio.perform_redo();ui.close();}
+    if ui.button(lang.pick3("快捷命令   Ctrl+K","Command Palette   Ctrl+K","コマンド   Ctrl+K")).clicked(){studio.command_palette.open();ui.close();}
    });
-   ui.menu_button(lang.pick("查看","View"),|ui|{
-     let mut changed=ui.checkbox(&mut studio.settings.show_left_panel,"左侧工具").changed();
-     changed|=ui.checkbox(&mut studio.settings.show_right_panel,"右侧工具").changed();
-     changed|=ui.checkbox(&mut studio.settings.expert_mode,"显示更多选项").changed();
-     changed|=ui.checkbox(&mut studio.settings.show_log_drawer,"查看日志").changed();
-     if ui.button(if theme::is_dark(){"切换浅色"}else{"切换深色"}).clicked(){studio.settings.theme.toggle();theme::install_theme_mode(ctx,studio.settings.theme);changed=true;}
+   ui.menu_button(lang.pick3("查看","View","表示"),|ui|{
+     let mut changed=ui.checkbox(&mut studio.settings.show_left_panel,lang.pick3("左侧工具","Left Panel","左パネル")).changed();
+     changed|=ui.checkbox(&mut studio.settings.show_right_panel,lang.pick3("右侧工具","Right Panel","右パネル")).changed();
+     changed|=ui.checkbox(&mut studio.settings.expert_mode,lang.pick3("显示更多选项","Advanced Options","詳細オプション")).changed();
+     changed|=ui.checkbox(&mut studio.settings.show_log_drawer,lang.pick3("查看日志","Log Drawer","ログ表示")).changed();
+     if ui.button(lang.pick3("恢复默认布局","Reset Layout","レイアウト初期化")).on_hover_text(lang.pick3("重置所有左右栏宽度并保护中央画布空间","Reset sidebar widths and protect canvas","サイドバー幅を初期化")).clicked(){
+        theme::reset_panel_layout(ctx);
+        studio.settings.show_left_panel=true;
+        studio.settings.show_right_panel=true;
+        changed=true;
+        ui.close();
+     }
+     if ui.button(if theme::is_dark(){lang.pick3("切换浅色","Light Theme","ライトテーマ")}else{lang.pick3("切换深色","Dark Theme","ダークテーマ")}).clicked(){studio.settings.theme.toggle();theme::install_theme_mode(ctx,studio.settings.theme);changed=true;}
      if changed{studio.persist_settings();}
-     if ui.button("全屏    F11").clicked(){studio.atelier.fullscreen=!studio.atelier.fullscreen;ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(studio.atelier.fullscreen));ui.close();}
-     if ui.button("专注模式    Ctrl+\\").clicked(){studio.toggle_focus_mode();ui.close();}
+     if ui.button(lang.pick3("全屏    F11","Fullscreen    F11","全画面    F11")).clicked(){studio.atelier.fullscreen=!studio.atelier.fullscreen;ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(studio.atelier.fullscreen));ui.close();}
+     if ui.button(lang.pick3("专注模式    Ctrl+\\","Focus Mode    Ctrl+\\","集中モード    Ctrl+\\")).clicked(){studio.toggle_focus_mode();ui.close();}
      if let Some(r)=&studio.pipeline.last_build&&crate::motion_review::button(ui,&mut studio.atelier.review,r){ui.close();}
-     if ui.button("检查成品网格与绑定…").on_hover_text("只读查看本软件导出的 .model3.json 及对应绑定数据").clicked(){studio.inspection.pick(ctx);ui.close();}
-     if ui.button("旧版项目").clicked(){studio.project_library.open=true;ui.close();}
+     if ui.button(lang.pick3("检查成品网格与绑定…","Inspect Exported Model…","書き出しモデル検査…")).on_hover_text(lang.pick3("只读查看本软件导出的 .model3.json 及对应绑定数据","Read-only inspection of exported model data","書き出し済みモデルの読み取り専用検査")).clicked(){studio.inspection.pick(ctx);ui.close();}
+     if ui.button(lang.pick3("旧版项目","Legacy Projects","旧プロジェクト")).clicked(){studio.project_library.open=true;ui.close();}
      #[cfg(windows)]
-     if let Some(tray)=&mut studio.tray{ui.menu_button("托盘",|ui|tray.options(ui));}
+     if let Some(tray)=&mut studio.tray{ui.menu_button(lang.pick3("托盘","Tray","トレイ"),|ui|tray.options(ui));}
    });
-   ui.menu_button(lang.pick("帮助","Help"),|ui|{
-     if ui.button("使用说明").clicked(){studio.compliance_open=true;studio.settings_tab=SettingsTab::Help;ui.close();}
-     if ui.button("运行检查").clicked(){studio.compliance_open=true;studio.settings_tab=SettingsTab::Diagnostics;ui.close();}
+   ui.menu_button(lang.pick3("帮助","Help","ヘルプ"),|ui|{
+     if ui.button(lang.pick3("使用说明","User Guide","使い方")).clicked(){studio.compliance_open=true;studio.settings_tab=SettingsTab::Help;ui.close();}
+     if ui.button(lang.pick3("运行检查","Diagnostics","動作診断")).clicked(){studio.compliance_open=true;studio.settings_tab=SettingsTab::Diagnostics;ui.close();}
      ui.separator();
      crate::updates::controls(ui);
    });
+   ui.separator();
+   if ui.add_enabled(!busy, theme::outline_btn(lang.pick3("＋ 新建角色","＋ New Character","＋ 新規キャラ"), !busy)).on_hover_text(lang.pick3("创建独立隔离的新角色工程 (Ctrl+N)","Create an isolated character project (Ctrl+N)","独立したキャラプロジェクトを作成 (Ctrl+N)")).clicked() {
+     studio.characters.open_new_dialog(crate::character_store::CreationSource::Prompt);
+   }
    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
      ui.label(RichText::new(concat!("v",env!("CARGO_PKG_VERSION"))).size(11.).color(theme::text_muted()));
+     // Compact 3-way language switcher (ZH / EN / JA)
+     ui.separator();
+     for opt in crate::i18n::Lang::ALL.into_iter().rev() {
+       let selected = studio.settings.lang == opt;
+       if ui.selectable_label(selected, RichText::new(opt.code()).size(11.0))
+           .on_hover_text(opt.label())
+           .clicked()
+       {
+         studio.settings.lang = opt;
+         studio.persist_settings();
+       }
+     }
      if !studio.home{crate::atelier::menu(studio,ui);}
      if studio.has_unsaved_edits{
-        let label=if studio.recovery.saved==Some(studio.edit_revision()){"草稿已保存"}else{"有更改"};
-        if ui.small_button(label).on_hover_text(format!("{}  ·  Ctrl+S 另存项目",studio.recovery.notice)).clicked()&&!busy{studio.choose_path(ctx,PathAction::SaveProject);}
+        let label=if studio.recovery.saved==Some(studio.edit_revision()){lang.pick3("草稿已保存","Draft Saved","下書き保存済")}else{lang.pick3("有更改","Unsaved","未保存")};
+        if ui.small_button(label).on_hover_text(format!("{}  ·  Ctrl+S",studio.recovery.notice)).clicked()&&!busy{studio.choose_path(ctx,PathAction::SaveProject);}
      }
-     if !studio.home && (studio.segmentation.is_some()||studio.image.is_some()){ui.add(egui::Label::new(studio.active_character_name()).truncate());}
+     if !studio.home && (studio.segmentation.is_some()||studio.image.is_some()||studio.characters.active_id.is_some()){
+        let prefix = lang.pick3("角色：","Char: ","キャラ：");
+        if ui.small_button(format!("{prefix}{} ▾", studio.active_character_name())).on_hover_text(lang.pick3("切换或管理角色","Switch or manage characters","キャラ切替・管理")).clicked() {
+            studio.local_library = true;
+        }
+     }
    });
   });
  });
@@ -106,21 +113,27 @@ pub fn draw_top_bar(studio:&mut Studio,ctx:&egui::Context,busy:bool){
  if !studio.home && !matches!(studio.stage,Stage::Pet|Stage::Preview){
   egui::TopBottomPanel::top("creative_path").frame(egui::Frame::new().fill(theme::bg_surface()).inner_margin(Margin::symmetric(12,9))).show(ctx,|ui|{
    ui.horizontal_wrapped(|ui|{
-    ui.label(RichText::new("创想工作区").strong());ui.separator();
+    ui.label(RichText::new(lang.pick3("创想工作区","Atelier","制作スタジオ")).strong());ui.separator();
     let create=studio.stage.normalized()==Stage::Create;
     let making=create && studio.show_generator;
-    for (i,(title,stage)) in [("素材",Stage::Create),("分层",Stage::Create),("绑定",Stage::Rig),("动画",Stage::Motion),("面捕",Stage::FaceCapture)].iter().enumerate(){
+    for (i,(zh,en,ja,stage)) in [
+        ("创作角色","Create","キャラ作成",Stage::Create),
+        ("拆分部件","Split Parts","パーツ分割",Stage::Create),
+        ("制作模型","Build Model","モデル制作",Stage::Rig),
+        ("调整动作","Motion","モーション",Stage::Motion),
+        ("表情跟随","Face Track","顔トラッキング",Stage::FaceCapture),
+    ].iter().enumerate(){
        let active=match i{0=>making,1=>create&&!making,_=>*stage==studio.stage};
-       if theme::segmented_tab(ui,active,&format!("{}  {title}",i+1)).clicked(){
+       if theme::segmented_tab(ui,active,&format!("{}  {}",i+1,lang.pick3(zh,en,ja))).clicked(){
          studio.stage=*stage;
          if i<=1{studio.show_generator=i==0;studio.settings.show_right_panel=true;}
        }
     }
-    if ui.add_enabled(!busy,theme::primary_button("6  输出")).clicked(){studio.export_open=true;}
+    if ui.add_enabled(!busy,theme::primary_button(lang.pick3("6  输出","6  Export","6  書き出し"))).clicked(){studio.export_open=true;}
     if ui.available_width()>155.{
        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-        if ui.add_enabled(!busy&&(studio.image.is_some()||studio.segmentation.is_some()),theme::gold_btn("自动制作",true)).on_hover_text("按当前进度完成分层、绑定并生成模型").clicked(){run=true;}
-        if ui.add_enabled(!busy&&studio.can_undo_active().0,egui::Button::new("撤销")).clicked(){studio.perform_undo();}
+        if ui.add_enabled(!busy&&(studio.image.is_some()||studio.segmentation.is_some()),theme::gold_btn(lang.pick3("一键制作模型","Auto Build Model","自動モデル制作"),true)).on_hover_text(lang.pick3("按当前进度自动完成拆分、绑定并生成模型","Auto-split, rig, and build model","分割・リグ・モデル化を自動実行")).clicked(){run=true;}
+        if ui.add_enabled(!busy&&studio.can_undo_active().0,egui::Button::new(lang.pick3("撤销","Undo","戻す"))).clicked(){studio.perform_undo();}
        });
     }
    });
@@ -129,6 +142,7 @@ pub fn draw_top_bar(studio:&mut Studio,ctx:&egui::Context,busy:bool){
  if run{if studio.segmentation.is_some(){studio.start_compile_current_layers(ctx,false);}else{studio.start_full_auto_pipeline(ctx,false);}}
  if ctx.input(|i|i.key_pressed(egui::Key::Escape))&&!studio.command_palette.open{
     studio.export_open=false;studio.compliance_open=false;studio.local_library=false;
+    studio.characters.new_dialog_open=false;
     studio.split_mode=false;studio.split_drag=None;
  }
 }
@@ -334,11 +348,11 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
     let lang = studio.settings.lang;
     let port = studio.compatibility.port();
     let expert_mode = studio.settings.expert_mode||studio.settings.atelier.mode==crate::atelier::Mode::Professional;
-    let mut remote_start: Option<String> = None;
+    let mut run_split_parts = false;
     let mut run_image_check = false;
     let mut open_retouch = false;
     let mut open_paint_layer: Option<usize> = None;
-    let panel_frame = theme::floating_island_frame();
+    let panel_frame = theme::side_panel_frame();
 
     enum LayerCtxAction {
         ToggleVis(usize),
@@ -355,13 +369,17 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
     }
     let mut ctx_action: Option<LayerCtxAction> = None;
 
-    // Left Floating Glass Island: Asset & Model + Real Thumbnail Layer Stack
+    // Left Panel: Asset & Real Thumbnail Layer Stack
     let auto=studio.settings.atelier.mode==crate::atelier::Mode::Automatic;
     let compact=ctx.content_rect().width()<1150.;
     let in_retouch=studio.retouch.is_some();
-    if !in_retouch && !auto && studio.settings.show_left_panel && (studio.segmentation.is_some()||studio.image.is_some()||!studio.show_generator) {
+    let show_left_pane = !in_retouch && !auto && studio.settings.show_left_panel && (studio.segmentation.is_some()||studio.image.is_some()||!studio.show_generator);
+    let show_right_pane = !in_retouch && studio.settings.show_right_panel;
+    let (left_def, left_range) = theme::side_panel_bounds(ctx, 240.0, 178.0, 340.0, show_right_pane);
+    if show_left_pane {
         egui::SidePanel::left("layers")
-            .default_width(if compact{191.}else{248.}).width_range(170.0..=if compact{225.}else{420.})
+            .default_width(left_def)
+            .width_range(left_range)
             .frame(panel_frame)
             .show(ctx, |ui| {
                 theme::card_frame().show(ui, |ui| {
@@ -370,10 +388,10 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "未选择立绘".into());
-                    ui.horizontal(|ui|{ui.strong("图层管理"); ui.add(egui::Label::new(img_label).truncate());});
+                        .unwrap_or_else(|| "未添加图片".into());
+                    ui.horizontal(|ui|{ui.strong("角色部件"); ui.add(egui::Label::new(img_label).truncate());});
                     ui.horizontal_wrapped(|ui|{
-                        for (label,act) in [("导入图片",PathAction::Image),("导入 PSD",PathAction::ImportPsd),("图层目录",PathAction::ImportPng)]{
+                        for (label,act) in [("添加图片",PathAction::Image),("导入 PSD",PathAction::ImportPsd),("图层目录",PathAction::ImportPng)]{
                             if ui.add_enabled(!busy,egui::Button::new(label).small()).clicked(){studio.choose_path(ctx,act);}
                         }
                         if ui.add_enabled(!busy&&studio.image.is_some(),egui::Button::new("检查").small()).clicked(){run_image_check=true;}
@@ -392,50 +410,26 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                 .color(theme::text_muted()),
                         );
                     }
-                    ui.add_space(2.0);
-                    egui::CollapsingHeader::new(
-                        RichText::new(lang.pick(
-                            "更多分层方式",
-                            "AI Layering Options",
-                        ))
-                        .size(11.0)
-                        .color(theme::text_secondary()),
-                    )
-                    .id_salt("ai-layering-collapse")
-                    .default_open(expert_mode)
-                    .show(ui, |ui| {
-                        egui::ComboBox::from_id_salt("ai-layering-method")
-                            .width(ui.available_width())
-                            .selected_text(crate::remote_layers::method_label(&studio.remote_method))
-                            .show_ui(ui, |ui| {
-                                for (id, label, _) in crate::remote_layers::METHODS {
-                                    ui.selectable_value(&mut studio.remote_method, id.to_owned(), label);
-                                }
-                            });
-                        ui.label(
-                            RichText::new(crate::remote_layers::method_description(&studio.remote_method))
-                                .size(10.5)
-                                .color(theme::text_muted()),
-                        );
-                        let can_remote = !busy && studio.image.is_some();
-                        if ui
-                            .add_enabled(
-                                can_remote,
-                                theme::outline_btn(
-                                    lang.pick("运行 AI 分层", "Run AI Layering"),
-                                    can_remote,
-                                )
-                                .min_size(egui::vec2(ui.available_width(), 26.0)),
+                    ui.add_space(4.0);
+                    let can_split = !busy && studio.image.is_some();
+                    if ui
+                        .add_enabled(
+                            can_split,
+                            theme::primary_btn(
+                                lang.pick("拆分部件", "Split Parts"),
+                                can_split,
                             )
-                            .on_disabled_hover_text(lang.pick(
-                                "请先打开一张立绘",
-                                "Open an illustration first",
-                            ))
-                            .clicked()
-                        {
-                            remote_start = Some(studio.remote_method.clone());
-                        }
-                    });
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        )
+                        .on_hover_text("自动理解人物画风、构图与结构，统一拆分为可绑定透明部件")
+                        .on_disabled_hover_text(lang.pick(
+                            "请先添加或创作人物图片",
+                            "Add or create a character image first",
+                        ))
+                        .clicked()
+                    {
+                        run_split_parts = true;
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -821,7 +815,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                                             ui.close();
                                                         }
                                                         if ui
-                                                            .add_enabled(!busy, egui::Button::new("★ AI 选区 / 局部补画"))
+                                                            .add_enabled(!busy, egui::Button::new("★ 精细选区 / 局部补画"))
                                                             .clicked()
                                                         {
                                                             ctx_action = Some(LayerCtxAction::Retouch(index));
@@ -942,7 +936,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                 } else {
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new("尚未加载图层。点击画布上方「自动分层」或直接将 PNG / PSD 拖入窗口。")
+                        RichText::new("尚未拆分部件。点击「拆分部件」或直接将图片 / PSD 拖入窗口。")
                             .size(12.0)
                             .color(theme::text_muted()),
                     );
@@ -1041,22 +1035,28 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
 
     // Right Panel: Contextual Layer Inspector / Canvas Summary + Workflow Handoff
     let mut save_production = false;
-    if !in_retouch && studio.settings.show_right_panel {
+    if show_right_pane {
+        let (right_def, right_range) = theme::side_panel_bounds(ctx, 300.0, 224.0, 390.0, show_left_pane);
         egui::SidePanel::right("properties")
-            .default_width(if compact{252.}else{320.}).width_range(230.0..=if compact{293.}else{490.})
+            .default_width(right_def)
+            .width_range(right_range)
             .frame(panel_frame)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let inner_w = (ui.available_width() - 4.0).max(180.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                    ui.set_max_width(inner_w);
                     ui.horizontal_wrapped(|ui|{
-                        if ui.selectable_label(studio.show_generator,"生成素材").clicked(){studio.show_generator=true;}
-                        if ui.selectable_label(!studio.show_generator,"分层与属性").clicked(){studio.show_generator=false;}
+                        if ui.selectable_label(studio.show_generator,"创作角色").clicked(){studio.show_generator=true;}
+                        if ui.selectable_label(!studio.show_generator,"部件与属性").clicked(){studio.show_generator=false;}
                     });
                     ui.separator();
                     if studio.confirm_layers{
                         theme::card_frame().show(ui,|ui|{
-                            ui.strong("素材已放到画布，开始分层吗？");
+                            ui.strong("图片已放到画布，开始拆分部件吗？");
                             ui.horizontal_wrapped(|ui|{
-                                if ui.add_enabled(!busy,theme::primary_button("开始分层")).clicked(){studio.start_segmentation(ctx);}
+                                if ui.add_enabled(!busy,theme::primary_button("拆分部件")).clicked(){studio.start_segmentation(ctx);}
                                 if ui.button("稍后").clicked(){studio.confirm_layers=false;}
                             });
                         });
@@ -1072,8 +1072,8 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                     if auto&&(studio.image.is_some()||studio.segmentation.is_some()){
                         ui.heading("自动制作");
                         if let Some(doc)=&studio.segmentation {
-                            ui.label(format!("沿用已有的 {} 个图层和手动调整",doc.layers.len()));
-                        }else{ui.label("自动分层、补画、布点和绑定，完成后检查交付文件。");}
+                            ui.label(format!("沿用已有的 {} 个部件和手动调整",doc.layers.len()));
+                        }else{ui.label("自动拆分部件、补全遮挡并制作可动模型。");}
                         if let Some(pre)=&studio.pipeline.preflight{
                             ui.weak(format!("{} × {}",pre.width,pre.height));
                             for w in pre.warnings.iter().take(2){ui.colored_label(theme::status_warn(),w);}
@@ -1086,10 +1086,10 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                         return;
                     }
                     if studio.image.is_some() && studio.segmentation.is_none(){
-                        ui.strong("准备分层");
+                        ui.strong("准备拆分");
                         if let Some(p)=&studio.pipeline.preflight&&let Some(w)=p.warnings.first(){ui.colored_label(theme::status_warn(),w);}
-                        ui.label("按画面中的实际部件拆分，完成后可以继续细分。");
-                        if ui.add_enabled(!busy,theme::primary_button("开始自动分层")).clicked(){studio.start_segmentation(ctx);}
+                        ui.label("按画面中的实际部件自动识别并拆分，完成后可继续精修。");
+                        if ui.add_enabled(!busy,theme::primary_button("拆分部件")).clicked(){studio.start_segmentation(ctx);}
                     }
                     if studio.selected_layer.is_some() && studio.segmentation.is_some(){
                         ui.horizontal_wrapped(|ui|{
@@ -1373,10 +1373,10 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                     if ui
                                         .add_enabled(
                                             !busy,
-                                            theme::outline_btn("★ AI 选区补画", !busy)
+                                            theme::outline_btn("★ 精细选区补画", !busy)
                                                 .min_size(egui::vec2(half, 26.0)),
                                         )
-                                        .on_hover_text("点选/框选 AI 精细选区或局部补画")
+                                        .on_hover_text("点选或框选部件边缘，或局部补画缺失区域")
                                         .clicked()
                                     {
                                         open_retouch = true;
@@ -1527,7 +1527,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                 );
                             } else if studio.image.is_some() {
                                 ui.label(
-                                    RichText::new("立绘已就绪，自动分层会根据画面拆出部件。你也可以继续拆分单层。")
+                                    RichText::new("图片已就绪，点击「拆分部件」自动识别并拆出部件。完成后可继续精修。")
                                         .size(11.5)
                                         .color(theme::text_secondary()),
                                 );
@@ -1535,7 +1535,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                 if ui
                                     .add_enabled(
                                         !busy,
-                                        theme::primary_btn("立即自动分层", !busy)
+                                        theme::primary_btn("拆分部件", !busy)
                                             .min_size(egui::vec2(ui.available_width(), 28.0)),
                                     )
                                     .clicked()
@@ -1880,9 +1880,9 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                     let seg_label = if studio.manifest.is_some()
                         && EnvProbe::runtime_found(&studio.runtime)
                     {
-                        lang.pick("自动分层", "Auto-Segment (ONNX)")
+                        lang.pick("拆分部件", "Split Parts")
                     } else {
-                        lang.pick("自动分层", "Separate parts")
+                        lang.pick("拆分部件", "Split Parts")
                     };
                     if ui
                         .add_enabled(can_segment, theme::outline_btn(seg_label, can_segment).small())
@@ -2101,8 +2101,8 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
     if run_image_check {
         studio.run_image_check();
     }
-    if let Some(method) = remote_start {
-        studio.start_remote_segmentation(ctx, &method);
+    if run_split_parts {
+        studio.start_segmentation(ctx);
     }
 }
 

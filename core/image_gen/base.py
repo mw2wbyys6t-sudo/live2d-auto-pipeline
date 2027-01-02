@@ -74,12 +74,43 @@ _dns_local = threading.local()
 _original_getaddrinfo = socket.getaddrinfo
 
 
-def _pinned_getaddrinfo(host, port, *args, **kwargs):
-    """DNS 解调解器：若当前线程对 host 设置了 pin，返回 pin 的缓存结果。"""
+def _pinned_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    """DNS 调解器：若当前线程对 host 设置了 pin，按请求端口与协议过滤并返回缓存结果。"""
     pins = getattr(_dns_local, "pins", None)
-    if pins and host in pins:
-        return pins[host]
-    return _original_getaddrinfo(host, port, *args, **kwargs)
+    key = host.lower() if isinstance(host, str) else host
+    if pins and key in pins:
+        resolved_port = 0
+        if isinstance(port, int):
+            resolved_port = port
+        elif isinstance(port, str) and port:
+            resolved_port = int(port) if port.isdigit() else socket.getservbyname(port)
+        matched = []
+        for af, socktype, sproto, canonname, sockaddr in pins[key]:
+            if family and af != family:
+                continue
+            if type and socktype != type:
+                continue
+            if proto and sproto != proto:
+                continue
+            if resolved_port and len(sockaddr) >= 2:
+                sockaddr = (sockaddr[0], resolved_port, *sockaddr[2:])
+            matched.append((af, socktype, sproto, canonname, sockaddr))
+        if matched:
+            return matched
+        seen = set()
+        for af, socktype, sproto, canonname, sockaddr in pins[key]:
+            if family and af != family:
+                continue
+            ip = sockaddr[0]
+            if (af, ip) in seen:
+                continue
+            seen.add((af, ip))
+            st = type or socktype or socket.SOCK_STREAM
+            sp = proto or (socket.IPPROTO_TCP if st == socket.SOCK_STREAM else sproto)
+            sa = (ip, resolved_port, *sockaddr[2:]) if len(sockaddr) >= 2 else sockaddr
+            matched.append((af, st, sp, canonname, sa))
+        return matched
+    return _original_getaddrinfo(host, port, family, type, proto, flags)
 
 
 # 安装调解器（进程级替换，但对未 pin 的线程完全透明）
@@ -97,7 +128,7 @@ class DNSPin:
     __slots__ = ("_host", "_addr_infos")
 
     def __init__(self, host: str, addr_infos: list):
-        self._host = host
+        self._host = host.lower() if isinstance(host, str) else host
         self._addr_infos = addr_infos
 
     def __enter__(self):

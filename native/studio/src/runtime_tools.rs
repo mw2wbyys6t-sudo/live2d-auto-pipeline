@@ -147,12 +147,14 @@ impl Tools {
         &self.python
     }
 
+    #[allow(dead_code)]
     pub fn is_pet_running(&self) -> bool {
         self.children
             .iter()
             .any(|p| p.kind == Run::Pet && p.stop_requested.is_none())
     }
 
+    #[allow(dead_code)]
     pub fn launch_pet_with_options(
         &mut self,
         model: &str,
@@ -189,6 +191,7 @@ impl Tools {
         }
     }
 
+    #[allow(dead_code)]
     pub fn stop_pet(&mut self) {
         for process in &mut self.children {
             if process.kind == Run::Pet && process.stop_requested.is_none() {

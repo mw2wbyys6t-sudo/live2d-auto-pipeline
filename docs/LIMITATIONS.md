@@ -21,7 +21,7 @@
 - **中文提示词效果通常弱于英文**。
 - 多 Provider 会自动降级，降级只保证「有结果」，不保证质量。v0.10.1 起路由为
   seedream > sensenova > **openai（OpenAI Images API 兼容端点，需 `OPENAI_API_KEY`，
-  可接 one-api/本地网关）** > pollinations；`GET /api/providers` 可查各上游配置状态。
+  可接 one-api/本地网关）** > moss（内置，需 `MOSS_API_KEY`）；`GET /api/providers` 可查各上游配置状态。
 - 所有上游均不可用时回退 `local_image_generator.py` 占位图（带 LOCAL-PLACEHOLDER 水印），
   保证链路可走通，但**它不是 AI 生成结果**。
 

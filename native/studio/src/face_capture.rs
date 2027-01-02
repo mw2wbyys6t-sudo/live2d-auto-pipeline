@@ -592,13 +592,14 @@ impl FaceCapturePanel {
         // Motion curves remain in the editor. An old frame must not masquerade as tracking input.
         live_preview.set_timeline_frame(Vec::new());
         let has_signal = self.update_capture(ctx, live_preview, consent.camera_local_consent, true);
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
+        let (left_def, left_range) = theme::side_panel_bounds(ctx, 244.0, 196.0, 330.0, show_right);
 
         if !live_preview.has_layers(){self.view.focus=false;}
         if show_left && !self.view.focus {
             egui::SidePanel::left("face-left")
-                .default_width(252.0).width_range(210.0..=390.0)
+                .default_width(left_def)
+                .width_range(left_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().id_salt("face_inputs").show(ui,|ui|{
@@ -771,8 +772,10 @@ impl FaceCapturePanel {
         }
 
         if show_right && !self.view.focus {
+            let (right_def, right_range) = theme::side_panel_bounds(ctx, 252.0, 204.0, 340.0, show_left);
             egui::SidePanel::right("face-right")
-                .default_width(258.0).width_range(220.0..=405.0)
+                .default_width(right_def)
+                .width_range(right_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().id_salt("face_actions").show(ui,|ui|{

@@ -2,6 +2,7 @@
 
 mod api;
 mod atelier;
+mod character_store;
 mod checks;
 mod command_palette;
 mod companion_chat;
@@ -432,6 +433,7 @@ pub(crate) enum JobResult {
         >,
     ),
     ProductionAdopted(Result<(String, production::Job), String>),
+    #[allow(dead_code)]
     RemoteSegmented(Result<(Segmentation, Option<serde_json::Value>), String>),
     ModelImported(Result<legacy_projects::ImportedModel, String>),
 }
@@ -480,6 +482,7 @@ impl PathAction {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn short_tag(self) -> &'static str {
         match self {
             Self::OpenProject | Self::SaveProject => "项目",
@@ -549,6 +552,7 @@ pub(crate) enum SettingsTab {
 
 pub(crate) struct Studio {
     pub(crate) atelier: atelier::Atelier,
+    pub(crate) characters: character_store::CharacterStore,
     pub(crate) recovery:project::Recovery,
     pub(crate) confirm_layers: bool,
     pub(crate) split_drag: Option<egui::Pos2>,
@@ -655,6 +659,7 @@ impl Studio {
             generation: generation::Panel::default(),
             inspection: inspection::Inspector::default(),
             atelier:Default::default(),
+            characters: character_store::CharacterStore::open_default(),
             recovery:Default::default(),
             painted_source: None,
             stage: Stage::Create,
@@ -794,9 +799,15 @@ impl Studio {
     }
 
     pub(crate) fn active_character_name(&self) -> String {
+        if let Some(name) = self.characters.active_name()
+            && !name.trim().is_empty()
+        {
+            return name.trim().to_string();
+        }
         if let Some(seg) = &self.segmentation
             && !seg.model_name.trim().is_empty()
             && seg.model_name != "self_split_52"
+            && seg.model_name != "universal_vlm_52"
         {
             return seg.model_name.clone();
         }
@@ -809,7 +820,155 @@ impl Studio {
         if !self.companion_chat.character_name.trim().is_empty() {
             return self.companion_chat.character_name.clone();
         }
-        "PygmalionChar".into()
+        "未命名角色".into()
+    }
+
+    /// Persist the active character snapshot into its isolated folder before switching or creating.
+    pub(crate) fn persist_active_character(&mut self) {
+        let Some(active_id) = self.characters.active_id.clone() else {
+            return;
+        };
+        if self.image.is_none() && self.segmentation.is_none() {
+            return;
+        }
+        let settings = self.snapshot_settings();
+        let has_model = !self.tools.model.trim().is_empty();
+        if let Err(err) = self.characters.save_snapshot_for(
+            &active_id,
+            self.image.as_deref(),
+            self.segmentation.clone(),
+            settings,
+            has_model,
+        ) {
+            self.event_log.push(
+                compliance::LogLevel::Warn,
+                "CHARACTER",
+                format!("自动保存当前角色失败：{err}"),
+            );
+        }
+    }
+
+    /// Create a brand-new isolated character and cleanly reset workspace state so zero data leaks.
+    pub(crate) fn create_new_character(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        description: &str,
+        source: character_store::CreationSource,
+        duplicate_from: Option<String>,
+    ) {
+        self.persist_active_character();
+        let created = match source {
+            character_store::CreationSource::Duplicate => {
+                if let Some(src_id) = duplicate_from.as_deref() {
+                    self.characters.duplicate_character(src_id, Some(name))
+                } else {
+                    self.characters.create_character(name, description, source)
+                }
+            }
+            _ => self.characters.create_character(name, description, source),
+        };
+        let record = match created {
+            Ok(rec) => rec,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
+
+        // Strictly isolate workspace state from previous character
+        self.reset_work();
+        self.image = None;
+        self.original_preview = None;
+        self.painted_source = None;
+        self.paint = None;
+        self.tools.model.clear();
+        self.confirm_layers = false;
+        self.has_unsaved_edits = false;
+        self.home = false;
+        self.local_library = false;
+        self.characters.new_dialog_open = false;
+        self.generation.set_character(record.id.clone(), record.name.clone());
+        self.companion_chat.character_id = record.id.clone();
+        self.companion_chat.character_name = record.name.clone();
+        self.stage = Stage::Create;
+        self.settings.show_left_panel = true;
+        self.settings.show_right_panel = true;
+        self.status = format!("已新建独立角色：{}", record.name);
+        self.event_log.push(
+            compliance::LogLevel::Info,
+            "CHARACTER",
+            format!("Created isolated character {} ({})", record.name, record.id),
+        );
+
+        match source {
+            character_store::CreationSource::Prompt => {
+                self.show_generator = true;
+                if !record.description.is_empty() {
+                    self.generation.set_prompt(record.description.clone());
+                }
+            }
+            character_store::CreationSource::LocalImage => {
+                self.show_generator = false;
+                self.choose_path(ctx, PathAction::Image);
+            }
+            character_store::CreationSource::AssetLibrary => {
+                self.show_generator = true;
+                self.local_library = true;
+            }
+            character_store::CreationSource::Duplicate => {
+                self.show_generator = false;
+                if let Ok(proj) = self.characters.project_path(&record.id)
+                    && proj.is_file()
+                {
+                    self.apply_path(ctx, PathAction::OpenProject, proj);
+                }
+            }
+            character_store::CreationSource::Blank => {
+                self.show_generator = false;
+            }
+            character_store::CreationSource::ImportModel => {
+                self.show_generator = false;
+                self.choose_path(ctx, PathAction::ImportModelPack);
+            }
+        }
+    }
+
+    /// Switch cleanly to another isolated character, saving the current character first.
+    pub(crate) fn switch_to_character(&mut self, ctx: &egui::Context, id: &str) {
+        if self.characters.active_id.as_deref() == Some(id) {
+            self.home = false;
+            self.local_library = false;
+            return;
+        }
+        self.persist_active_character();
+        let Some(rec) = self.characters.characters.iter().find(|c| c.id == id).cloned() else {
+            self.error = Some("找不到要切换的角色".into());
+            return;
+        };
+        self.characters.active_id = Some(rec.id.clone());
+        self.characters.generation = self.characters.generation.wrapping_add(1);
+        self.reset_work();
+        self.image = None;
+        self.original_preview = None;
+        self.painted_source = None;
+        self.paint = None;
+        self.tools.model.clear();
+        self.home = false;
+        self.local_library = false;
+        self.generation.set_character(rec.id.clone(), rec.name.clone());
+        self.companion_chat.character_id = rec.id.clone();
+        self.companion_chat.character_name = rec.name.clone();
+        if let Ok(proj) = self.characters.project_path(&rec.id)
+            && proj.is_file()
+        {
+            self.apply_path(ctx, PathAction::OpenProject, proj);
+            self.status = format!("已切换到角色：{}", rec.name);
+        } else {
+            self.stage = Stage::Create;
+            self.show_generator = true;
+            self.status = format!("已切换到空白角色：{} · 请添加图片或创作角色", rec.name);
+        }
     }
 
     /// One-click end-to-end automated Live2D production:
@@ -1540,7 +1699,7 @@ impl Studio {
                 self.home = false;
                 let count = self.segmentation.as_ref().map_or(0, |doc| doc.layers.len());
                 self.status = format!(
-                    "AI 分层完成（{}）· {count} 个图层",
+                    "部件拆分完成（{}）· {count} 个部件",
                     remote_layers::method_label(&self.remote_method)
                 );
             }
@@ -1716,6 +1875,7 @@ impl Studio {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start_remote_segmentation(&mut self, ctx: &egui::Context, method: &str) {
         let Some(image) = self.image.clone() else {
             self.error = Some("请先打开一张立绘".into());
@@ -1725,7 +1885,7 @@ impl Studio {
         let method = method.to_owned();
         self.remote_method = method.clone();
         self.status = format!(
-            "正在通过本机 AI 分层（{}），首次加载模型可能需要较长时间…",
+            "正在识别画面并拆分部件（{}），首次加载模型可能需要较长时间…",
             remote_layers::method_label(&method)
         );
         self.error = None;
@@ -2843,7 +3003,12 @@ impl eframe::App for Studio {
             self.start_compile_current_layers(ctx, true);
         }
 
-        ui_home::library(self,ctx,busy);
+        if !busy && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
+            self.characters
+                .open_new_dialog(character_store::CreationSource::Prompt);
+        }
+        ui_home::library(self, ctx, busy);
+        ui_home::new_character_dialog(self, ctx, busy);
         if let Some(lib_action) = self.library_hub.draw_modal(ctx, port, self.settings.lang) {
             match lib_action {
                 library_hub::LibraryAction::OpenModelInRig(model_url) => {

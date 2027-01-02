@@ -753,13 +753,8 @@ class WorkflowEngine:
     def _local_engine_options(self) -> Dict[str, Any]:
         """按 provider 过滤 `model` / `lora`。
 
-        为什么按 provider 过滤而不是无条件透传：`model` 在不同上游语义不同
-        （本地引擎是底模文件名，pollinations 是模型档位，云端付费端点则是
-        设置页里固定的模型名）。这里只放行两类：
-
-        * 本地引擎：``model`` + ``lora``；
-        * pollinations：仅 ``model``（flux / turbo / kontext），且必须是
-          安全字符，避免把用户输入原样拼进上游 URL。
+        本地引擎（comfyui / sd_webui）允许透传 ``model`` + ``lora``，
+        其余云端端点使用各自模块/设置中固定的模型名。
         """
         options: Dict[str, Any] = {}
         local = {"comfyui", "sd_webui"}
@@ -769,11 +764,6 @@ class WorkflowEngine:
             if self.lora:
                 options["lora"] = self.lora
             return options
-        if self.provider_name == "pollinations" and self.image_model:
-            import re
-
-            if re.fullmatch(r"[A-Za-z0-9._-]{1,40}", self.image_model):
-                options["model"] = self.image_model
         return options
 
     def run(

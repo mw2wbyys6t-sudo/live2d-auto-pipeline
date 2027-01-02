@@ -229,7 +229,7 @@ class GenerateRequest(BaseModel):
     width: int = 1024
     height: int = 1024
     seed: int = 0
-    provider: str = "pollinations"
+    provider: str = "moss"
 
 
 class GenerateCharacterRequest(BaseModel):
@@ -966,7 +966,7 @@ async def get_models():
     providers = _PROBES.get("providers", _PROBE_TTL, _probe_providers)
     detail = {d.get("name"): d for d in providers.get("detail", []) if d.get("name")}
     display = {
-        "pollinations": "Pollinations (免费)",
+        "moss": "MOSS (内置)",
         "seedream": "Seedream 4.0",
         "sensenova": "商汤日日新",
         "openai": "OpenAI 兼容端点",
@@ -1769,7 +1769,7 @@ def _run_generate_character(req: "GenerateCharacterRequest") -> Dict[str, Any]:
     from core.workflow import WorkflowEngine
     engine = WorkflowEngine(
         output_dir=str(OUTPUT_DIR),
-        # 空 = 自动选择 (seedream → sensenova → pollinations)；非空则只用它
+        # 空 = 自动选择 (comfyui → sd_webui → moss → seedream → sensenova → openai)；非空则只用它
         provider=(req.provider or None),
         width=req.width,
         height=req.height,

@@ -257,26 +257,91 @@ def _ensure_hair_front_split(part_masks: Dict[str, np.ndarray]) -> Dict[str, np.
     return out
 
 
-def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> Dict:
+def run_segment_52(
+    image_path: Path,
+    output_dir: Path,
+    max_side: int = 1536,
+    *,
+    mode: str = "universal",
+    vlm_backend: str = "auto",
+    vlm_model: str | None = None,
+    vlm_url: str | None = None,
+) -> Dict:
     t0 = time.monotonic()
     image_path = image_path.resolve(strict=True)
     if not image_path.is_file():
         raise FileNotFoundError(f"Input image not found: {image_path}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    foreground = {}
-    img, bg_pockets_removed = _ensure_transparent_foreground(Image.open(image_path), evidence=foreground)
-    orig_w, orig_h = img.size
+    source_img = Image.open(image_path)
+    orig_w, orig_h = source_img.size
+    work_source = source_img
     if max(orig_w, orig_h) > max_side > 0:
         scale = max_side / float(max(orig_w, orig_h))
         new_size = (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale))))
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
-    width, height = img.size
+        work_source = source_img.resize(new_size, Image.Resampling.LANCZOS)
 
-    segmenter = SelfSplitSegmenter()
-    raw_masks = segmenter.segment(img)
-    from core.segment_engine.figure_fusion import fuse
-    raw_masks, fusion = fuse(img, raw_masks, segmenter.last_report or {})
+    foreground: Dict = {}
+    understanding_dict: Dict | None = None
+    understanding_path: Path | None = None
+    universal_report: Dict | None = None
+    bg_pockets_removed = 0
+
+    if mode == "universal":
+        from core.segment_engine.universal_layering import UniversalLayerSegmenter
+
+        u_seg = UniversalLayerSegmenter(
+            vlm_backend=vlm_backend,
+            vlm_model=vlm_model,
+            vlm_url=vlm_url,
+        )
+        raw_masks, understanding, cut_img, universal_report = u_seg.segment_with_understanding(work_source)
+        # Preserve pocket cleanup on flat-background cutouts for crisp alpha
+        if understanding.foreground.background_type == "flat_solid":
+            cut_img, bg_pockets_removed = _remove_enclosed_bg_pockets(cut_img)
+        img = cut_img
+        width, height = img.size
+        foreground = {
+            "method": understanding.foreground.method,
+            "background_type": understanding.foreground.background_type,
+            "border_spread": understanding.foreground.border_spread,
+            "clipped_edges": understanding.foreground.clipped_edges,
+            "confidence": understanding.foreground.confidence,
+            "review_required": understanding.foreground.confidence < 0.60,
+            "reason": "; ".join(understanding.warnings) if understanding.warnings else "",
+        }
+        understanding_path = understanding.write_json(output_dir / "understanding.json")
+        understanding_dict = {
+            "backend": understanding.backend,
+            "vlm_model": understanding.vlm_model,
+            "vlm_grounded": understanding.vlm_grounded,
+            "fallback_reason": understanding.fallback_reason,
+            "art_style": understanding.style.art_style,
+            "style_confidence": understanding.style.confidence,
+            "framing": understanding.framing.framing,
+            "lighting_mood": understanding.lighting.lighting_mood,
+            "skin_type": understanding.palette.skin_type,
+            "foreground_method": understanding.foreground.method,
+            "background_type": understanding.foreground.background_type,
+            "strategy": understanding.layering_plan.get("strategy", ""),
+            "special_features": [str(s.get("kind", "")) for s in understanding.special_features],
+            "audit": (universal_report or {}).get("audit", {}),
+        }
+        segmenter_report = (universal_report or {}).get("self_split_report") or {
+            "face_source": understanding.anchors.get("source", "unknown"),
+            "anchors": understanding.anchors,
+        }
+        from core.segment_engine.figure_fusion import fuse
+        raw_masks, fusion = fuse(img, raw_masks, segmenter_report)
+    else:
+        img, bg_pockets_removed = _ensure_transparent_foreground(work_source, evidence=foreground)
+        width, height = img.size
+        segmenter = SelfSplitSegmenter()
+        raw_masks = segmenter.segment(img)
+        segmenter_report = segmenter.last_report or {}
+        from core.segment_engine.figure_fusion import fuse
+        raw_masks, fusion = fuse(img, raw_masks, segmenter_report)
+
     raw_masks = _ensure_hair_front_split(raw_masks)
     from core.segment_engine.scene_foreground import recover_truncated_clothing
 
@@ -391,8 +456,9 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     )
 
     manifest = {
-        "model": "self_split_52",
+        "model": "universal_vlm_52" if mode == "universal" else "self_split_52",
         "foreground": foreground,
+        "understanding": understanding_dict,
         "ownership": ownership,
         "fusion": fusion,
         "standard_profile": hierarchy["standard_profile"],
@@ -417,7 +483,7 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     write_character_graph(graph_path, graph)
 
     elapsed = round(time.monotonic() - t0, 3)
-    face_source = str((segmenter.last_report or {}).get("face_source", "unknown"))
+    face_source = str((segmenter_report or {}).get("face_source", "unknown"))
     summary = {
         "fusion": fusion,
         "input": str(image_path),
@@ -425,8 +491,10 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         "canvas": [width, height],
         "face_source": face_source,
         "foreground": foreground,
+        "understanding": understanding_dict,
+        "understanding_json": str(understanding_path) if understanding_path else None,
         "ownership": ownership,
-        "eye_recovery": (segmenter.last_report or {}).get("anchors", {}).get("eye_recovery"),
+        "eye_recovery": (segmenter_report or {}).get("anchors", {}).get("eye_recovery"),
         "layer_count": len(layers_entries),
         "group_count": hierarchy["group_count"],
         "parameter_group_count": len(cdi3["ParameterGroups"]),
@@ -445,7 +513,7 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         "character_graph_json": str(graph_path),
         "commercial_pack": runtime_pack,
         "elapsed_sec": elapsed,
-        "engine": "self_split_52",
+        "engine": "universal_vlm_52" if mode == "universal" else "self_split_52",
     }
     (output_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2),
@@ -459,9 +527,31 @@ def main() -> int:
     parser.add_argument("--image", required=True, help="Input portrait PNG/JPG path")
     parser.add_argument("--output", required=True, help="Output directory for layers + layers.json")
     parser.add_argument("--max-side", type=int, default=1536, help="Max canvas side in pixels")
+    parser.add_argument(
+        "--mode",
+        choices=("universal", "legacy"),
+        default="universal",
+        help="Segmentation mode: universal (understand-first) or legacy (direct self_split)",
+    )
+    parser.add_argument(
+        "--vlm-backend",
+        choices=("auto", "local", "ollama", "openai_compat"),
+        default="auto",
+        help="Visual understanding backend (auto probes local loopback Ollama VLM, else local multi-cue)",
+    )
+    parser.add_argument("--vlm-model", default=None, help="Optional VLM model name (e.g. qwen2.5vl:7b)")
+    parser.add_argument("--vlm-url", default=None, help="Optional VLM endpoint URL")
     args = parser.parse_args()
     try:
-        summary = run_segment_52(Path(args.image), Path(args.output), max_side=args.max_side)
+        summary = run_segment_52(
+            Path(args.image),
+            Path(args.output),
+            max_side=args.max_side,
+            mode=args.mode,
+            vlm_backend=args.vlm_backend,
+            vlm_model=args.vlm_model,
+            vlm_url=args.vlm_url,
+        )
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     except Exception as exc:

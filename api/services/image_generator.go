@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -122,7 +121,7 @@ var ErrLayeringQualityGate = errors.New("分层质量门禁未通过")
 // Go 是把这些值原样拼进 CLI 参数的，多一个少一个都会让 Python 侧 argparse
 // 直接退出（退出码 2、没有 JSON），最终表现为"生成成功但拿到占位图"。
 var knownImageProviders = map[string]struct{}{
-	"auto": {}, "comfyui": {}, "sd_webui": {}, "pollinations": {},
+	"auto": {}, "comfyui": {}, "sd_webui": {}, "moss": {},
 	"sensenova": {}, "seedream": {}, "openai": {}, "local_placeholder": {},
 }
 
@@ -146,7 +145,6 @@ func validateEngineSelection(req models.GenerateRequest) error {
 		}
 	}
 	local := provider == "comfyui" || provider == "sd_webui"
-	pollinations := provider == "pollinations"
 	if lora != "" {
 		if provider == "" {
 			return fmt.Errorf("%w：指定 LoRA 时必须同时指定引擎（comfyui 或 sd_webui），"+
@@ -162,25 +160,16 @@ func validateEngineSelection(req models.GenerateRequest) error {
 		switch {
 		case local:
 			// 本地底模文件名，原样透传。
-		case pollinations:
-			if !pollinationsModelPattern.MatchString(model) {
-				return fmt.Errorf("%w：pollinations 模型名只能包含字母、数字、点、下划线与短横线",
-					ErrInvalidEngineSelection)
-			}
 		case provider == "":
 			return fmt.Errorf("%w：指定模型时必须同时指定引擎，否则无法确定由谁加载",
 				ErrInvalidEngineSelection)
 		default:
-			return fmt.Errorf("%w：引擎 %q 不支持指定模型；只有 comfyui / sd_webui 用本地底模，"+
-				"pollinations 可用 flux / turbo / kontext",
+			return fmt.Errorf("%w：引擎 %q 不支持指定模型；只有 comfyui / sd_webui 使用本地底模",
 				ErrInvalidEngineSelection, provider)
 		}
 	}
 	return nil
 }
-
-// pollinationsModelPattern 限制透传到上游 URL 的模型名，避免任意字符串。
-var pollinationsModelPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,40}$`)
 
 // pythonWorkflowResult 对应 Python WorkflowEngine.run() 返回的 JSON 结构
 type pythonWorkflowResult struct {

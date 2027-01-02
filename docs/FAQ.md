@@ -29,7 +29,7 @@ Pygmalion Studio是一款AI辅助Live2D制作工具。它可以帮助你：
 
 **A**: 
 **完全免费！** 
-- 使用 Pollinations.ai 服务，无需任何费用
+- 内置云端生图已切换为 MOSS（moss-image-sft-1.0），需配置 `MOSS_API_KEY`；也可连接本地 ComfyUI / SD WebUI
 - 无需注册账号
 - 无需API密钥（可选配置）
 
@@ -50,7 +50,7 @@ Pygmalion Studio是一款AI辅助Live2D制作工具。它可以帮助你：
 ### Q5: 生成的图片可以商用吗？
 
 **A**:
-- 请查看 Pollinations.ai 的使用条款
+- 请查看 MOSS 及所选图像服务商的使用条款
 - 建议商用前咨询法律专业人士
 - 付费API可能有不同的使用限制
 

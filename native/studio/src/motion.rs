@@ -152,6 +152,7 @@ impl Editor {
         self.set_ok(notice);
     }
 
+    #[allow(dead_code)]
     pub fn timeline_summary(&self) -> String {
         self.document.as_ref().map_or_else(||"导入动作或从视频提取曲线".into(), |doc|
             format!("{} 条轨道 · {:.2} / {:.2} s",doc["Curves"].as_array().map_or(0,Vec::len),
@@ -338,16 +339,15 @@ impl Editor {
         if let Some(seg) = segmentation {
             live_preview.sync_segmentation(ctx, seg);
         }
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
+        let (left_def, left_range) = theme::side_panel_bounds(ctx, 240.0, 196.0, 330.0, show_right);
 
         // Left Panel: Motion File + Collapsible Video Retarget + Built-in Presets + Track Selector
         if !live_preview.has_layers(){self.view.focus=false;}
         if show_left && !self.view.focus {
             egui::SidePanel::left("motion-left")
-                .default_width(244.0)
-                .min_width(216.0)
-                .max_width(410.0)
+                .default_width(left_def)
+                .width_range(left_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().id_salt("motion_tools_scroll").show(ui,|ui|{
@@ -577,10 +577,10 @@ impl Editor {
 
         // Right Panel: Live 2.5D Animated Preview + Clickable Parameter Readout + Collapsible Cubism Preview
         if show_right && !self.view.focus {
+            let (right_def, right_range) = theme::side_panel_bounds(ctx, 250.0, 200.0, 340.0, show_left);
             egui::SidePanel::right("motion-right")
-                .default_width(256.0)
-                .min_width(220.0)
-                .max_width(420.0)
+                .default_width(right_def)
+                .width_range(right_range)
                 .frame(panel_frame)
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1247,8 +1247,7 @@ impl Editor {
         if !*open {
             return;
         }
-        let frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6))
+        let frame = theme::side_panel_frame()
             .inner_margin(Margin::symmetric(12, 8));
         egui::TopBottomPanel::bottom("motion-timeline-drawer")
             .resizable(true)

@@ -88,16 +88,13 @@ func TestDiagnosticsReportsLogDir(t *testing.T) {
 
 // 图像上游那一行的三种状态。
 //
-// 关键是"只有免密通道"必须判不通过：实测装机版九项全绿、页面写着
-// 「环境就绪，可以开始生成」，而唯一可用的 pollinations 每次 402，
-// 用户拿到的是一张几何占位图。绿灯的承诺兑现不了，比红灯更糟。
+// 关键是"只有占位图"必须判不通过；配置了 moss / seedream 等真实引擎后才算就绪。
 func TestImageProviderCheckStates(t *testing.T) {
 	freeOnly := []map[string]interface{}{
-		{"name": "pollinations", "requires_key": false},
 		{"name": "local_placeholder", "requires_key": false},
 	}
 	withKey := []map[string]interface{}{
-		{"name": "pollinations", "requires_key": false},
+		{"name": "moss", "requires_key": true},
 		{"name": "seedream", "requires_key": true},
 	}
 
@@ -108,8 +105,8 @@ func TestImageProviderCheckStates(t *testing.T) {
 		wantOK    bool
 		wantIn    string
 	}{
-		{"只有免密通道", freeOnly, nil, false, "免密"},
-		{"已配置密钥上游", withKey, nil, true, "1 个已配置"},
+		{"只有占位图", freeOnly, nil, false, "免密"},
+		{"已配置密钥上游", withKey, nil, true, "2 个已配置"},
 		{"查询失败", nil, errors.New("python down"), false, "查不到"},
 		{"空列表", []map[string]interface{}{}, nil, false, "查不到"},
 	}

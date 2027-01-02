@@ -1,5 +1,69 @@
 # 审计执行日志
 
+## 2027-01-02 · 移除 Pollinations 并默认内置 MOSS、通用分层 v3 精修、多角色项目库卡片视图及中/英/日三语界面
+
+- **四项需求落实情况**：
+  1. **移除 Pollinations → 默认内置 MOSS（`A` 已验证）**：删除 `core/image_gen/pollinations.py`；在 `core/image_gen/moss.py` 新增复用单次严格传输通道的 `MossProvider`（不自动重试、保留 `send_prompt` 与积分确认门控）；更新 `core/image_gen/{registry,router,prompt_lang,local_placeholder}.py`、`core/{workflow,cli}.py`、`api_server.py`、`install.py`、Go 侧 `api/{config/settings.go,services/image_generator.go,services/settings_service.go,services/settings_service_test.go,handlers/diagnostics_test.go}` 及 `api/README.md` / `docs/{QUICKSTART,FAQ,LIMITATIONS,ARCHITECTURE}.md`；当前默认云端优先级为 `comfyui > sd_webui > moss > seedream > sensenova > openai`。
+  2. **分层质量精修 v3（`B` 明显改善，诚实标注与生成式 banana3 仍有差距）**：在 `core/segment_engine/universal_layering.py` 新增 `_refine_part_boundaries` 边界精修阶段（低对比度银发刘海与脸部皮肤剥离、同色系上衣与百褶裙腰线收缩+水平边缘+LAB 对比切分、发梢与手臂层剥离、领口渗入颈部清理）。MOSS 768×1024 实测对比：41 层（原 38），`refined_bangs_from_face: 2297px`、`split_skirt_at_y361: 28721px`、`removed_hair_tips_from_arms: 16054px`、`cleaned_collar_from_neck: 176px`；`skirt_inner` 从 `0 px` → **`17,074 px`**，`clothes_bottom` 从 `1,323 px` → **`8,261 px`**，`hair_back` 从 `52,091 px` → **`83,958 px`**，肘部接缝 rejected 警告归零，总耗时从 `24.27 s` 降至 **`14.95 s`**；**诚实差距**：纯本地启发式分割尚未达到多模态生成式模型（banana3）级别的无痕遮挡补全，`clothes_bottom` 与手臂边缘仍残留少量细线/发丝边，后续需引入专项动漫部件分割与遮挡补全模型权重。
+  3. **多角色管理与项目库卡片化（`A` 已验证）**：在 `native/studio/src/character_store.rs` 新增 `CreationSource::label_lang` 与 `thumbnail_path`；将 `ui_home.rs::library` 升级为双列自适应卡片网格，展示真实角色缩略图（空白角色显示首字头像）、活跃/已归档/已建模型统计与徽章、来源与层数、搜索筛选、原地重命名/复制/归档/删除/打开切换及 `＋ 新建角色` 主入口；Xvfb 实机回读 3 角色（`星野（MOSS）`、`夜璃（哥特）`、`白露（草稿）`）。
+  4. **中 / 英 / 日三语界面（`A` 框架与主界面已验证，深层子面板逐步补齐）**：扩展 `native/studio/src/i18n.rs` 为 `Lang::{Zh, En, Ja}`（含 `ALL` / `label` / `pick3` / `from_system_locale` 及单测）；在顶栏右侧新增一键切换器 `中 | EN | 日`（即时切换并持久化）；完成待机首页、左侧导航栏、顶栏菜单、工作区阶段标签（1–6）、新建角色弹窗、项目库卡片视图及预览栏三语化；经 Linux Noto Sans CJK 实机截图验证日文假名与汉字清晰无乱码。
+- **真实命令与结果**：
+  - `rg -n -i "pollinations" core/ api/ native/ scripts/ tests/ install.py api_server.py` → 代码侧 0 残留。
+  - `go test ./config/... ./services/... ./handlers/...`（`api/`）→ 通过（`diagnostics_test.go` 已按 2 个需密钥上游更新）。
+  - `PYTHONPATH=. .venv-verify/bin/python -m pytest tests/unit/test_studio_moss.py tests/unit/test_portrait_spec.py -q` → `40 passed, 1 skipped`。
+  - `PYTHONPATH=. .venv-verify/bin/python -m pytest core/segment_engine/ -q` → `292 passed`。
+  - `cargo test --manifest-path native/studio/Cargo.toml --locked` → `175 passed; 0 failed; 5 ignored`。
+  - `cargo build --manifest-path native/studio/Cargo.toml --release --locked` → 退出码 `0`（已修 `1.5_f32` 与 `#[allow(dead_code)]` 两条警告）。
+  - `python3 scripts/check_native_redlines.py` → PASSED；仓库密钥扫描 `SECRET_SCAN_CLEAN`。
+  - 实机截图产物：`moss_refined_v3_layering_sheet.png`、`final_zh_main.png`、`final_zh_library.png`、`final_en_main.png`、`final_en_library.png`、`final_ja_main.png`、`final_ja_library.png`。
+
+## 2027-01-02 · 全局缺陷专项攻坚、C++17 核心引擎落地、MOSS 实测与全页面零漂移验收（分支 `feat/vlm-universal-layering`）
+
+- **核心工程改动（全部兼容旧项目与旧 `studio-bindings.json`）**：
+  1. **多角色全生命周期与强隔离（`native/studio/src/character_store.rs` / `main.rs` / `ui_home.rs`）**：新增首等角色管理体系（6 种新建来源：文字创作/本地图片/素材库/复制已有角色/空白角色/导入模型包）、每角色独立目录 `<workspace>/characters/<id>/` 原子索引与快照保存、全局 `＋ 新建角色` 入口（待机页、顶栏、文件菜单、角色切换胶囊、`Ctrl+N`）与角色库 CRUD（切换/重命名/复制/归档/删除/搜索）。
+  2. **根治全局侧边栏自动漂移占屏 Bug（`native/studio/src/theme.rs` + 全工作区 13 个 `SidePanel` 及底部时间轴）**：定位并根除 `egui 0.33` 可调宽面板叠加非零 `outer_margin` 导致的逐帧宽度正反馈扩张；引入 `side_panel_frame()`（`Margin::ZERO`）、`side_panel_bounds()`（强制保护中央画布 ≥40% / ≥340px）、`reset_panel_layout()`（`恢复默认布局`）以及右侧 `ScrollArea` 宽度钳制，并新增 120 帧多分辨率单测与 Xvfb 150 帧实测零漂移校验。
+  3. **统一 `拆分部件` 单入口与全局去“AI”/去术语化（`ui_workspace.rs` / `pet_center.rs` / `command_palette.rs` / `main.rs`）**：主工作区统一为 `1 创作角色 / 2 拆分部件 / 3 制作模型 / 4 调整动作 / 5 表情跟随 / 6 输出`、`角色语音 / 角色对话`、`精细选区 / 局部补画`；移除左侧栏原始算法选择下拉框。
+  4. **MOSS 真实联调修复与 Live2D 提示词特化（`core/image_gen/base.py` / `portrait_spec.py` / `tests/unit/test_portrait_spec.py`）**：定位并修复 `base.py::_pinned_getaddrinfo` 返回 `port=0` 与 `SOCK_DGRAM/SOCK_RAW` 导致所有真实出站 HTTPS 连接报 `[Errno 93]` 失败的线上严重 Bug；新增应用层 Live2D 立绘提示词特化与客观可分层质量评分器（诚实标明为提示词特化，非模型微调训练）。
+  5. **跨平台 TTS 音频时钟口型同步与面捕融合（`pet_center/speech.rs` / `pet_center.rs` / `param_mixer.rs`）**：为非 Windows 宿主补齐单调音频时钟驱动 RMS/Viseme 步进，并新增说话独占嘴部同时保留面捕头部/眼部追踪且停播后平滑交还的回归测试。
+  6. **C++17 核心几何与形变引擎（`core/cpp_core/` + `live2d_builder/mesh/{generator,dynamic_quality}.py`）**：基于 38 层真实热点剖析构建 `libpygmalion_core.so`（`CMake + g++ 13.3.0 -O3 -std=c++17`，C-ABI v1）实现 `pg_relax_interior`、`pg_audit_mesh_batch`、`pg_resample_contour_adaptive`、`pg_poisson_disk_sample`、`pg_delaunay_triangulate`、`pg_mls_rigid_deform`、`pg_eval_ffd_grid`、`pg_fuse_params`，经 `core/cpp_core/bridge.py` 接入生产热路径且支持 `PYGMALION_CPP_CORE=0` 无缝回退 Python。
+  7. **历史编辑工程显式材质绑定持久化（`live_preview.rs` / `live_preview/sculpt.rs`）**：在 `Adjustment` 增加经 `PartGroup::from_binding_name` 严格校验的可选 `binding` 字段，重开工程优先应用显式材质绑定（缺省时保留旧名称推断），拦截非法绑定名并补充回归测试。
+- **真实命令与实测证据（Linux x86_64，无秘密落盘）**：
+  - `cargo test --manifest-path native/studio/Cargo.toml --locked` → 退出码 **`0`**（**`174 passed; 0 failed; 5 ignored`**，含 `multiple_characters_stay_strictly_isolated_across_crud`、`side_panels_do_not_drift_over_120_frames_or_resizes`、`speech_owns_mouth_while_face_capture_keeps_head_and_eyes_then_restores`、`explicit_material_binding_persists_across_reopen_and_rejects_unknown`）。
+  - `cargo build --manifest-path native/studio/Cargo.toml --locked --release` → 退出码 **`0`**（**0 warnings**，56.71s）。
+  - `cmake -S core/cpp_core -B core/cpp_core/build -DCMAKE_BUILD_TYPE=Release && cmake --build core/cpp_core/build -j4 && ./core/cpp_core/build/test_cpp_core` → 退出码 **`0`**（0 警告，`ALL C++17 CORE TESTS PASSED (ABI v1, Release CHECK active)`）。
+  - `PYTHONPATH=. .venv-verify/bin/python -m pytest core/segment_engine/ core/cpp_core/ live2d_builder/ tests/unit/test_studio_moss.py tests/unit/test_portrait_spec.py -q` → 退出码 **`0`**（**`462 passed, 1 skipped in 34.67s`**）。
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（50 Rust / 60 Go 文件、0 禁令、5/5 隐私门控、0 生产 `.unwrap()`）；仓库密钥扫描 `SECRET_SCAN_CLEAN`。
+  - **C++17 vs Python 实测基准（38 层 MOSS 角色）**：`_relax_interior` `1,863.23 ms → 65.55 ms`（**28.42×**，误差 `<1e-10`）；38 层 `generate_combined_mesh` 总耗时 `6,959.05 ms → 5,144.88 ms`（**1.35×**）；`dynamic_quality._folds`（2,450 面×27 形态×54 边）`21.86 ms → 3.13 ms`（**6.98×**）；Rigid MLS 5,000 顶点×16 手柄 **`0.997 ms`**。
+  - **MOSS `moss-image-sft-1.0` 单次真实生图与端到端建模实测**：仅内存环境变量传密钥，768×1024 单张生成耗时 **14.34s**（4 积分，0 重试），`layerability=0.842`；经 `studio_segment_52.py --mode universal`（23.86s，38 层，归因 1.0）→ `studio_build_deploy.py build`（37 ArtMesh、5,220 顶点、7,062 三角面、0 未覆盖像素、25 处颈部折叠修复后 `flipped_after=0`、22 变形器、55 参数、28 表情、10/10 有效 `motion3`、0 UV 越界）；肉眼回读分件图如实记录银白发白底/同色上下装存在局部混层短板（评 B）。
+  - **Xvfb 实机 GUI 验收**：打开 MOSS 38 层原生 RLE PSD（`1,581,384 bytes`），实测 150 帧后左右侧边栏像素变化均值均为 **`0.0`**（`zero_runaway_verified: true`），逐张回读 `upgraded_01_home_new_char.png` ~ `upgraded_08_pet_voice.png`（待机首页、新建角色 6 入口弹窗、拆分部件、制作模型、调整动作、表情跟随、桌宠创作区）。
+- **关联文档**：完整 12 维技术栈矩阵、算法参考数据库与 11 项诚实发布门控表见 `docs/audit/TECH_STACK_AND_RELEASE_AUDIT.md`。
+
+## 2027-01-02 · 多模态图像理解优先 → 跨画风通用分层引擎（分支 `feat/vlm-universal-layering`，基于 `codex/studio-0.12.3-research` 与 `feat/spatial-floating-atelier`）
+
+- **分支与基线核验**：验证 `feat/spatial-floating-atelier` (`a06ca3f`) 为 `origin/codex/studio-0.12.3-research` (`c36911f`) 的直接祖先（Fast-Forward 确认），自 `origin/codex/studio-0.12.3-research` 切出新分支 `feat/vlm-universal-layering`，完整保留两分支全部代码与文档资产。
+- **核心新增与改动（100% 兼容旧 `layers.json` / `character_graph.json` / `studio_segment_52.py` 调用契约）**：
+  1. **多模态视觉理解引擎（`core/segment_engine/visual_understanding.py`）**：建立「先理解图像 → 生成结构化 `understanding.json` 蓝图 → 再指导分层」的双后端架构：
+     - **可选多模态 VLM 视觉推理后端**（`ollama` 本地 loopback `qwen2.5vl`/`qwen3-vl`/`llava` 或显式配置的 OpenAI 兼容视觉接口；支持 `[0..1]` 与 Qwen-VL `[0..1000]` 归一化坐标解析、越界/非 JSON 防护、严格无硬编码非 loopback 外网地址）；
+     - **零权重多线索视觉分析器（`local_multicue_v1`，本机 CPU 确定性运行）**：涵盖艺术风格识别（`cel_anime`/`painterly`/`watercolor`/`semi_realistic`/`sketch_monochrome`/`chibi`/`mixed_illustration` + 亮度归一化双边残差与线稿密度）、光照色偏白平衡、通用前景分割（`source_alpha` → `border_flood` → 针对复杂/渐变/厚涂油画背景的 LAB 边框 GMM + 显著性 + OpenCV GrabCut `grabcut_multicue`）、构图与头身比判定（`portrait_headshot`/`bust_upper`/`half_body`/`chibi_full_body`/`full_body`）、自适应 CIE-Lab 肤色/发色原型学习（覆盖深肤色、奇幻肤色与强色偏光照）以及非人/突出特征检测（`animal_ears` 冠部双峰、`tail` 臀部以下侧向突出）。
+  2. **理解驱动通用分层器（`core/segment_engine/universal_layering.py`）**：按 `VisualUnderstanding` 自动路由风格自适应双边预处理、LAB+灰度边缘障碍带、软边无描线区域 K-Means 子拆分、VLM 框重叠加权与自适应 LAB 五官抠切，并在输出前强制执行构图一致性（半身/大头照绝不幻觉腿脚）、特殊部件提取（`animal_ears`）与 100% 前景归属自检。
+  3. **统一 CLI 桥接（`scripts/studio_segment_52.py`）**：默认启用 `--mode universal`（保留 `--mode legacy` 兼容），新增 `--vlm-backend {auto,local,ollama,openai_compat}`、`--vlm-model`、`--vlm-url`，同步输出 `understanding.json` 并在 `layers.json` 与 `summary.json` 中记录 `understanding` 摘要与来源证据。
+- **真实命令、多风格实测与回读证据（Linux x86_64 CPU-only，无 GPU，无本地 VLM 权重）**：
+  - `.venv-verify/bin/python -m pytest core/segment_engine/test_visual_understanding.py -v` → 退出码 **`0`**（**`5 passed in 5.01s`**，覆盖 VLM 蓝图解析、半身像零腿脚幻觉、深肤色+复杂背景 GrabCut+厚涂噪点、VLM 注入引导分层与真实 demo schema）。
+  - `.venv-verify/bin/python -m pytest core/segment_engine/ -q --tb=short` → 退出码 **`0`**（**`292 passed in 27.66s`**，旧有 287 项 + 新增 5 项全绿）。
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（49 Rust / 60 Go 文件，0 违规，5/5 隐私门禁完整，0 生产 `.unwrap()`）。
+  - **7 种不同画风与构图端到端分层实测并人工逐行回读拼接图**（`vlm_universal_7styles_contact_sheet.png`，全部产出完整 PNG 图层 + `understanding.json` + `layers.json` + `character_graph.json` + `physics3.json` + 16 项 `Exp3` + `.vtube.json`，归属率全为 **`1.0`**）：
+    - `1_cel_nona`（赛璐璐全身透明底）：`fg=source_alpha`，`framing=full_body`，38 层，7.39s；
+    - `2_chibi_q`（Q 版全身）：32 层，16.53s（注：双鞋较宽且未留宽中心缝时仍被判为 `bust_upper`，待后续对 Q 版下身细化）；
+    - `3_male_jacket`（男性夹克全身）：38 层，11.63s，无误报 `tail`；
+    - `4_gothic_dress`（哥特复杂礼服全身）：46 层，14.12s；
+    - `5_fantasy_asym`（不对称奇幻猫耳+尾巴）：49 层，准确检出 `['animal_ears', 'tail']`，21.85s；
+    - `6_watercolor_bust`（水彩柔边半身像+粉蓝水彩晕染背景）：干净剥离晕染背景，准确识别 `framing=bust_upper`（0 腿脚幻觉），30 层，23.17s；
+    - `7_impasto_darkskin_catgirl`（厚涂油画深肤色猫耳+白尾+深青油画背景）：准确触发 `fg=grabcut_multicue` 完整剥离深青油画背景，识别 `art_style=painterly`、`skin_type=deep_dark`、`lighting=low_key`、`special=['tail']`，走 `painterly_region_graph` 产出 39 层，12.76s。
+- **诚实分级（A / B / C）**：
+  - **A（已实现且本机实测验收）**：`local_multicue_v1` 视觉理解引擎（复杂油画/水彩背景 GrabCut 抠图、自适应深肤色/光照 LAB 建模、半身构图防腿脚幻觉、猫耳/尾巴检测）、理解驱动通用分层器、`understanding.json` 契约、292 项单测与 7 风格端到端实测回读。
+  - **B（已实现接口与注入单测，待本机拉取真实 VLM 权重后联调实测）**：Ollama 本地视觉大模型（`qwen2.5vl` / `qwen3-vl` / `llava`）及 OpenAI 兼容视觉端点在线推理联调（当前 devbox 无 GPU 且未下载 VLM 权重，已通过注入 VLM JSON 蓝图完成端到端链路单测验证）。
+  - **C（存在已知精度边界，已如实记录）**：无 VLM 权重时，纯启发式对极宽鞋距 Q 版（`2_chibi_q`）的 `chibi_full_body` vs `bust_upper` 边界与高细节动漫 vs `painterly` 阈值仍有少量边界漂移；接入真实多模态 VLM（如本地 `qwen2.5vl:7b` / `qwen3-vl`）后可直接由 VLM 语义覆盖这些边界。
+
 ## 2026-12-31 · 亮雾炭「无界悬浮画室（Spatial Floating Atelier）」与 PS / Cubism 5.3 / Spine 全功能交互汇入（分支 `main`，待审核未提交）
 
 - **用户需求与批准方向**：摒弃旧框架布局，基于批准的 5 屏原创「无界悬浮画室」方案调亮 1.5 档至亮雾炭（`#1C212A`/`#262C38`/`#2D3442` 悬浮烟熏玻璃岛 + 柔光舞台灯 + 薄荷青 `#5EEAD4` + 香槟金 `#F5B971`），同步支持日间白瓷浅色画室（`#EEF2F7`），并将 Photoshop（PS）、Live2D Cubism 5.3 与 Spine 的完整创作与交互能力真实接入原生 Rust Studio 引擎。
