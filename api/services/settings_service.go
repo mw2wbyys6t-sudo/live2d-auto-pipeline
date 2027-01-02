@@ -54,9 +54,9 @@ type SettingsService struct {
 
 	// 上游状态查询要起 Python（实测 ~6s）；设置页首屏/保存都会读它，
 	// 短缓存避免每次刷新都等一遍。保存 Key / 探针后立即失效。
-	detailMu   sync.Mutex
-	detail     []map[string]interface{}
-	detailAt   time.Time
+	detailMu    sync.Mutex
+	detail      []map[string]interface{}
+	detailAt    time.Time
 	detailVault bool
 }
 
@@ -123,7 +123,7 @@ func (s *SettingsService) Update(req SettingsUpdate) (config.ImageSettings, []st
 
 func (s *SettingsService) applySecret(provider, value string) error {
 	switch provider {
-	case "ark", "seedream", "sensenova", "openai":
+	case "ark", "seedream", "sensenova", "openai", "moss":
 	default:
 		return fmt.Errorf("%w: 未知的 Key 名称 %q", ErrInvalidSettings, provider)
 	}
@@ -195,6 +195,16 @@ func (s *SettingsService) validate(settings *config.ImageSettings) error {
 			return fmt.Errorf("%w: 自定义上游 %s 地址 %v", ErrInvalidSettings, name, err)
 		}
 	}
+	if settings.Providers.Moss.BaseURL != "" {
+		if err := validateMossBaseURL(settings.Providers.Moss.BaseURL); err != nil {
+			return fmt.Errorf("%w: MOSS 接口地址 %v", ErrInvalidSettings, err)
+		}
+	}
+	if settings.Providers.Moss.Model != "" {
+		if err := validateMossModel(settings.Providers.Moss.Model); err != nil {
+			return fmt.Errorf("%w: MOSS 模型 %v", ErrInvalidSettings, err)
+		}
+	}
 	if strings.TrimSpace(settings.Providers.OpenAI.Model) == "" {
 		return fmt.Errorf("%w: OpenAI 兼容端点必须填写模型名", ErrInvalidSettings)
 	}
@@ -239,6 +249,53 @@ func validateHTTPURL(raw string, mustLocal bool) error {
 	}
 	if mustLocal && !isLocalHostname(u.Hostname()) {
 		return fmt.Errorf("只允许本机或局域网地址")
+	}
+	return nil
+}
+
+// validateMossBaseURL 与 Python moss.resolve_endpoint 同一口径：空字符串由调用方跳过，
+// 非空时拒绝内嵌凭据（userinfo）、非 http(s)、非回环 http、空白/反斜杠/控制字符与 query/fragment。
+func validateMossBaseURL(raw string) error {
+	if raw == "" || len(raw) > 300 {
+		return fmt.Errorf("不能为空或过长")
+	}
+	if raw != strings.TrimSpace(raw) || strings.ContainsAny(raw, " \\") {
+		return fmt.Errorf("不能包含空白或反斜杠")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("含控制字符")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("不是合法地址")
+	}
+	if u.User != nil {
+		return fmt.Errorf("不允许在地址中包含用户名或密码")
+	}
+	host := strings.ToLower(u.Hostname())
+	loopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+		return fmt.Errorf("外部地址只支持 https（仅本机回环允许 http）")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("不能包含查询参数或片段")
+	}
+	return nil
+}
+
+func validateMossModel(model string) error {
+	if model != strings.TrimSpace(model) {
+		return fmt.Errorf("不能包含首尾空白")
+	}
+	if len(model) > 120 {
+		return fmt.Errorf("模型名过长（不超过 120 字符）")
+	}
+	for _, r := range model {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("含控制字符")
+		}
 	}
 	return nil
 }
@@ -302,9 +359,10 @@ func (s *SettingsService) ProviderDetail(ctx context.Context) ([]map[string]inte
 	return detail, vault, nil
 }
 
-// TestProvider 执行一次真实出图测试。全局串行 + 每个上游 5 秒最小间隔，
-// 避免用户连点把额度刷光。
-func (s *SettingsService) TestProvider(ctx context.Context, provider string) (map[string]interface{}, error) {
+// TestProvider 执行一次上游测试。confirmPaid 仅对 MOSS 有意义：false（默认）只做本地
+// 配置检查（不发图、不扣积分），true 才真实出图；其他上游保持原有真实出图行为。
+// 全局串行 + 每个上游 5 秒最小间隔对免费/付费探针统一生效，避免连点反复拉起子进程。
+func (s *SettingsService) TestProvider(ctx context.Context, provider string, confirmPaid bool) (map[string]interface{}, error) {
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
 		return nil, fmt.Errorf("%w: 缺少 provider", ErrInvalidSettings)
@@ -331,7 +389,7 @@ func (s *SettingsService) TestProvider(ctx context.Context, provider string) (ma
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建测试目录失败: %w", err)
 	}
-	result, err := s.bridge.ProbeProvider(ctx, provider, outDir)
+	result, err := s.bridge.ProbeProvider(ctx, provider, outDir, confirmPaid)
 	if err != nil {
 		return nil, err
 	}

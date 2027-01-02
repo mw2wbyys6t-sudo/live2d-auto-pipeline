@@ -921,23 +921,37 @@ func (pb *PythonBridge) DeleteProviderKey(ctx context.Context, provider string) 
 	return err
 }
 
-// bridgeProbeScript 常量任务脚本：真实出图测试（直接调 provider，不走 workflow）。
+// bridgeProbeScript 常量任务脚本：MOSS 默认免费本地检查，confirm_paid=true 或其他上游走真实出图。
 const bridgeProbeScript = `
 import sys, json
 from core.image_gen.probe import probe
 params = json.loads(open(sys.argv[1], encoding="utf-8").read())
-print(json.dumps(probe(params["provider"], params["out_dir"]), ensure_ascii=False))
+print(json.dumps(probe(
+    params["provider"], params["out_dir"],
+    confirm_paid=bool(params.get("confirm_paid", False)),
+    base_url=params.get("base_url") or None,
+    model=params.get("model") or None,
+), ensure_ascii=False))
 `
 
-// ProbeProvider 对单个上游做一次最小尺寸真实出图，返回脱敏后的结论。
-func (pb *PythonBridge) ProbeProvider(ctx context.Context, provider, outDir string) (map[string]interface{}, error) {
+// ProbeProvider 对单个上游做连接测试（MOSS 在 confirmPaid=false 时只做本地配置检查），返回脱敏后的结论。
+func (pb *PythonBridge) ProbeProvider(ctx context.Context, provider, outDir string, confirmPaid bool) (map[string]interface{}, error) {
 	if err := validateWithinBase(outDir, pb.cfg.Output.BaseDir, "测试输出目录"); err != nil {
 		return nil, err
 	}
-	res, err := pb.runBridgeTask(ctx, bridgeProbeScript, map[string]interface{}{
-		"provider": provider,
-		"out_dir":  outDir,
-	}, 120*time.Second)
+	params := map[string]interface{}{
+		"provider":     provider,
+		"out_dir":      outDir,
+		"confirm_paid": confirmPaid,
+	}
+	if provider == "moss" {
+		// 非敏感自定义接口地址/模型从 settings.json 读取传给探针（缺省为 ""，Python 侧用默认）。
+		if loaded, err := config.LoadImageSettings(config.SettingsPath(pb.cfg)); err == nil {
+			params["base_url"] = loaded.Providers.Moss.BaseURL
+			params["model"] = loaded.Providers.Moss.Model
+		}
+	}
+	res, err := pb.runBridgeTask(ctx, bridgeProbeScript, params, 120*time.Second)
 	if err != nil {
 		return nil, err
 	}

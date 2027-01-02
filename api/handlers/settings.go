@@ -19,7 +19,7 @@ func (h *Handler) settingsPayload(ctx context.Context) gin.H {
 	if err != nil {
 		detail = []map[string]interface{}{}
 	}
-	keys := map[string]bool{"ark": false, "seedream": false, "sensenova": false, "openai": false}
+	keys := map[string]bool{"ark": false, "seedream": false, "sensenova": false, "openai": false, "moss": false}
 	for _, item := range detail {
 		name, _ := item["name"].(string)
 		available, _ := item["available"].(bool)
@@ -36,6 +36,8 @@ func (h *Handler) settingsPayload(ctx context.Context) gin.H {
 			keys["sensenova"] = available
 		case "openai":
 			keys["openai"] = available
+		case "moss":
+			keys["moss"] = available
 		}
 	}
 	return gin.H{
@@ -93,16 +95,18 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	})
 }
 
-// TestProvider 对单个上游做一次真实出图测试（会消耗一次额度）。
+// TestProvider 对单个上游做连接测试。MOSS 在 confirm_paid=false（默认）时只做本地配置检查不扣费，
+// 显式传 confirm_paid=true 才真实出图（约消耗 4 积分）；其他上游保持原有真实出图测试行为。
 func (h *Handler) TestProvider(c *gin.Context) {
 	var req struct {
-		Provider string `json:"provider"`
+		Provider    string `json:"provider"`
+		ConfirmPaid bool   `json:"confirm_paid"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.Response{Success: false, Error: "参数错误: " + err.Error()})
 		return
 	}
-	result, err := h.settings.TestProvider(c.Request.Context(), req.Provider)
+	result, err := h.settings.TestProvider(c.Request.Context(), req.Provider, req.ConfirmPaid)
 	switch {
 	case err == nil:
 		c.JSON(http.StatusOK, models.Response{Success: true, Data: result})

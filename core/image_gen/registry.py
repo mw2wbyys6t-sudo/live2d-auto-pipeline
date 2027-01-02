@@ -59,7 +59,7 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         requires_key=True,
         key_env="MOSS_API_KEY",
         probe_size=(512, 512),
-        probe_note="测试会真实调用一次 MOSS（512×512），约消耗 4 积分",
+        probe_note="默认仅做本地配置检查（不发起生图、不消耗积分）；勾选付费测试后才会真实调用一次 MOSS（512×512），约消耗 4 积分",
     ),
     ProviderSpec(
         name="seedream",

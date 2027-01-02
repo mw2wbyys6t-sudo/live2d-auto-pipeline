@@ -37,7 +37,9 @@ def test_contract_never_includes_credentials_or_client_fields(tmp_path):
     {"steps": 101}, {"reference": "never-read.png"}, {"rect": [0, 0, 1, 1]},
     {"mode": "patch"}, {"inputs": []}, {"send_image": True}, {"send_prompt": False},
     {"approved_credits": 6}, {"prompt_enhance": True}, {"negative_prompt": "x"*4001},
-    {"model": "other"}, {"endpoint": "https://example.invalid"}, {"n": 2},
+    {"model": "bad\nmodel"}, {"model": "   "}, {"model": "m" * 121}, {"model": 123},
+    {"endpoint": "http://evil.example.invalid"}, {"endpoint": "https://user:pass@api.moss.cn"},
+    {"endpoint": "ftp://api.moss.cn"}, {"endpoint": "https://api.moss.cn/a b"}, {"n": 2},
     {"prompt": " "}, {"token": "line\nbreak"}, {"request_tag": "../another"},
 ])
 def test_reject_before_network(tmp_path, override, monkeypatch):
@@ -49,7 +51,7 @@ def test_reject_before_network(tmp_path, override, monkeypatch):
 
 def test_timeout_does_not_resubmit_or_echo_private_strings(tmp_path, monkeypatch):
     calls = []
-    def timeout(payload, token):
+    def timeout(payload, token, *args, **kwargs):
         calls.append(1)
         raise TimeoutError(token)
     monkeypatch.setattr(moss, "_post", timeout)

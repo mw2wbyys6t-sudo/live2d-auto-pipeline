@@ -29,9 +29,16 @@ type ProviderSettings struct {
 	OpenAI    OpenAISettings    `json:"openai"`
 	Seedream  SeedreamSettings  `json:"seedream"`
 	SenseNova SenseNovaSettings `json:"sensenova"`
+	Moss      MossSettings      `json:"moss"`
 }
 
 type OpenAISettings struct {
+	BaseURL string `json:"base_url"`
+	Model   string `json:"model"`
+}
+
+// MossSettings 是 MOSS 的非敏感自定义参数；空字符串表示使用内置默认地址与模型。
+type MossSettings struct {
 	BaseURL string `json:"base_url"`
 	Model   string `json:"model"`
 }
@@ -76,6 +83,7 @@ func DefaultImageSettings() ImageSettings {
 			OpenAI:    OpenAISettings{BaseURL: "https://api.openai.com/v1", Model: "gpt-image-1"},
 			Seedream:  SeedreamSettings{Version: "seedream-4.0", Size: "1024x1024"},
 			SenseNova: SenseNovaSettings{BaseURL: "https://api.sensenova.cn/v1"},
+			Moss:      MossSettings{BaseURL: "", Model: ""},
 		},
 		Generation: GenerationSettings{
 			Width:      1024,

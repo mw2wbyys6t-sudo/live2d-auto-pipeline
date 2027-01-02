@@ -38,7 +38,7 @@ class SecureConfig:
         'ARK_API_KEY', 'SENSENOVA_API_KEY', 'API_KEY',
         'SECRET_KEY', 'PASSWORD', 'TOKEN',
         'SEEDREAM_API_KEY', 'OPENAI_API_KEY',
-        'ANTHROPIC_API_KEY', 'JWT_SECRET',
+        'ANTHROPIC_API_KEY', 'JWT_SECRET', 'MOSS_API_KEY',
     }
 
     def __new__(cls):
@@ -124,7 +124,7 @@ class SecureConfig:
         """Load keys from encrypted storage if available."""
         if self._encrypted_config is None:
             return
-        for provider_env in ('SENSENOVA_API_KEY', 'ARK_API_KEY', 'SEEDREAM_API_KEY', 'OPENAI_API_KEY'):
+        for provider_env in ('SENSENOVA_API_KEY', 'ARK_API_KEY', 'SEEDREAM_API_KEY', 'OPENAI_API_KEY', 'MOSS_API_KEY'):
             provider = provider_env.replace('_API_KEY', '').lower()
             try:
                 key = self._encrypted_config.get_api_key(provider)
@@ -212,6 +212,7 @@ class SecureConfig:
                 'ARK_API_KEY': 'ark',
                 'SEEDREAM_API_KEY': 'seedream',
                 'OPENAI_API_KEY': 'openai',
+                'MOSS_API_KEY': 'moss',
             }
             if key in provider_map:
                 try:
@@ -243,6 +244,7 @@ class SecureConfig:
                     'ARK_API_KEY': 'ark',
                     'SEEDREAM_API_KEY': 'seedream',
                     'OPENAI_API_KEY': 'openai',
+                    'MOSS_API_KEY': 'moss',
                 }
                 if key in provider_map:
                     self._encrypted_config.store_api_key(provider_map[key], value)

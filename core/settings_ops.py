@@ -17,6 +17,7 @@ KEY_ENV: Dict[str, str] = {
     "seedream": "ARK_API_KEY",
     "sensenova": "SENSENOVA_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "moss": "MOSS_API_KEY",
 }
 
 #: 设置页 provider 名 -> 保险库里的条目名（alias 必须落到同一项）。
@@ -25,6 +26,7 @@ VAULT_PROVIDER: Dict[str, str] = {
     "seedream": "ark",
     "sensenova": "sensenova",
     "openai": "openai",
+    "moss": "moss",
 }
 
 

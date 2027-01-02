@@ -22,6 +22,126 @@ from core.image_gen.studio_edit import ArtError
 
 ENDPOINT = "https://api.moss.cn/v1/images/generations"
 MODEL = "moss-image-sft-1.0"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _checked_target(url: str):
+    from core.image_gen.base import CheckedURL, GenerationError
+
+    host = (urlsplit(url).hostname or "").lower()
+    loopback = host in _LOOPBACK_HOSTS
+    try:
+        # 回环主机显式加入 trusted_hosts（CheckedURL 默认拒绝非公网字面量 IP）；
+        # 公网主机 trusted_hosts 为空，强制要求解析结果为公网 IP（防 SSRF / DNS rebinding）。
+        return CheckedURL.parse(url, frozenset({host}) if loopback else frozenset())
+    except (GenerationError, ValueError):
+        raise ArtError("MOSS 接口地址未通过安全校验（需为公网 HTTPS 地址或本机回环地址）。") from None
+
+
+def resolve_endpoint(base_or_endpoint: str | None) -> str:
+    """把用户填写的 MOSS 接口地址规范化为完整 images/generations URL 并做安全校验。
+
+    规则：
+    - None、空字符串或纯空白 -> 官方默认 ``ENDPOINT``；
+    - 非空时拒绝反斜杠、任何空白/控制字符、用户名密码（userinfo）、query/fragment；
+    - 公网仅允许 https，回环（127.0.0.1 / localhost / ::1）额外允许 http；
+    - 去掉末尾 ``/``；若以 ``/images/generations`` 结尾原样返回，否则拼接 ``/v1/images/generations``；
+    - 最后经 ``CheckedURL.parse`` 做 SSRF 校验（公网要求解析结果为公网 IP）。
+    """
+    if base_or_endpoint is None:
+        return ENDPOINT
+    if not isinstance(base_or_endpoint, str):
+        raise ArtError("MOSS 接口地址格式不正确。")
+    if not base_or_endpoint.strip():
+        return ENDPOINT
+    raw = base_or_endpoint
+    if (len(raw) > 2048 or "\\" in raw
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw)):
+        raise ArtError("MOSS 接口地址不能包含空格或反斜杠。")
+    try:
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        _ = parsed.port
+    except ValueError:
+        raise ArtError("MOSS 接口地址不是合法的 URL。") from None
+    loopback = host in _LOOPBACK_HOSTS
+    scheme = (parsed.scheme or "").lower()
+    if not host or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ArtError("MOSS 接口地址缺少主机名或包含内嵌用户名密码。")
+    if parsed.query or parsed.fragment:
+        raise ArtError("MOSS 接口地址请勿携带查询参数或片段（#）。")
+    if scheme != "https" and not (scheme == "http" and loopback):
+        raise ArtError("MOSS 外部接口地址必须使用 HTTPS（仅本机回环地址可用 http）。")
+    base = raw.rstrip("/")
+    result = base if base.endswith("/images/generations") else base + "/v1/images/generations"
+    _checked_target(result)
+    return result
+
+
+def _valid_model_text(text) -> bool:
+    return (isinstance(text, str) and 1 <= len(text) <= 120
+            and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text))
+
+
+def resolve_model(model: str | None) -> str:
+    """None 或空字符串返回默认模型；否则 strip 后须为 1..120 字符、无空白/控制字符。"""
+    if model is None or model == "":
+        return MODEL
+    if not isinstance(model, str):
+        raise ArtError("MOSS 模型名格式不正确。")
+    text = model.strip()
+    if not _valid_model_text(text):
+        raise ArtError("MOSS 模型名须为 1 至 120 个字符，且不能包含空白或控制字符。")
+    return text
+
+
+def _moss_settings_defaults() -> tuple[str, str]:
+    """读取设置页保存的 providers.moss.base_url / model（缺省再看非敏感环境变量）。"""
+    base, model = "", ""
+    try:
+        from core.settings_file import settings_path
+
+        path = settings_path()
+        if path is not None and path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            providers = data.get("providers") if isinstance(data, dict) else None
+            section = providers.get("moss") if isinstance(providers, dict) else None
+            if isinstance(section, dict):
+                raw_base, raw_model = section.get("base_url"), section.get("model")
+                base = raw_base.strip() if isinstance(raw_base, str) else ""
+                model = raw_model.strip() if isinstance(raw_model, str) else ""
+    except Exception:
+        base, model = "", ""
+    if not base:
+        base = (os.environ.get("MOSS_BASE_URL") or "").strip()
+    if not model:
+        model = (os.environ.get("MOSS_MODEL") or "").strip()
+    return base, model
+
+
+def resolve_token(explicit: str | None = None) -> str:
+    """MOSS 密钥解析顺序：显式传入 -> 环境变量 MOSS_API_KEY -> 加密保险库/内存配置。"""
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    env_token = (os.environ.get("MOSS_API_KEY") or "").strip()
+    if env_token:
+        return env_token
+    try:
+        from core.config import config as global_cfg
+
+        stored = global_cfg._get_secret("MOSS_API_KEY")
+        if isinstance(stored, str) and stored.strip():
+            return stored.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _validate_token(token) -> str:
+    value = (token or "").strip() if isinstance(token, str) else ""
+    if not value or len(value) > 2048 or not value.isascii() or not value.isprintable() or " " in value:
+        raise ArtError("请填写有效的 MOSS 密钥，或在设置页配置 MOSS 密钥。")
+    return value
 
 
 def quote(width: int, height: int) -> int:
@@ -35,8 +155,8 @@ def body_for(data, seed):
     if (data.get("engine") != "moss" or data.get("send_prompt") is not True
             or data.get("prompt_enhance", False) is not False or data.get("n", 1) != 1):
         raise ArtError("请确认仅发送本次文字，单张生成且关闭额外计费的提示改写。")
-    if (data.get("endpoint", ENDPOINT) != ENDPOINT or data.get("model", MODEL) != MODEL):
-        raise ArtError("MOSS 服务和模型不匹配，请重新选择服务。")
+    model = resolve_model(data.get("model"))
+    resolve_endpoint(data.get("endpoint"))
     if data.get("mode", "new") != "new" or any(k in data for k in (
             "reference", "image", "inputs", "rect", "mask", "send_image", "sync")):
         raise ArtError("MOSS Image SFT 仅支持文生图。参考与局部重绘请使用支持编辑的来源。")
@@ -53,7 +173,7 @@ def body_for(data, seed):
     cfg = data.get("guidance", 3)
     if type(cfg) not in (float, int) or not 0 <= cfg <= 10:
         raise ArtError("MOSS 引导系数应为 0 至 10。")
-    payload = dict(model=MODEL, prompt=prompt, n=1, response_format="url",
+    payload = dict(model=model, prompt=prompt, n=1, response_format="url",
                    size=f"{width}x{height}", seed=seed, guidance_scale=cfg, prompt_enhance=False)
     if negative.strip():
         if cfg <= 1:
@@ -121,11 +241,11 @@ def _validate_link(url):
     return url
 
 
-def _post(payload, token):
+def _post(payload, token, endpoint=None):
     import requests
-    from core.image_gen.base import CheckedURL, DNSPin, read_bounded
+    from core.image_gen.base import DNSPin, read_bounded
 
-    target = CheckedURL.parse(ENDPOINT, frozenset())
+    target = _checked_target(resolve_endpoint(endpoint))
     pin = DNSPin(target.host, target.addr_infos) if target.addr_infos else contextlib.nullcontext()
     headers = {"Authorization": "Bearer " + token}
     with requests.Session() as session, pin:
@@ -203,7 +323,7 @@ class Ticket:
         if self.target.exists() or self.link.exists():
             raise ArtError("已有同编号结果，请在素材库查看。")
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        self.data = dict(version=1, tag=self.tag, model=MODEL, seed=payload["seed"],
+        self.data = dict(version=1, tag=self.tag, model=payload.get("model") or MODEL, seed=payload["seed"],
                          width=data["width"], height=data["height"],
                          estimated_credits=data["approved_credits"], fingerprint=fingerprint,
                          created=int(time.time()), state="submitting")
@@ -221,7 +341,11 @@ class Ticket:
             raise ArtError("本地任务记录损坏。")
         self.data = json.loads(self.receipt.read_bytes())
         d = self.data
-        if (d.get("tag") != self.tag or d.get("model") != MODEL
+        # 自定义模型任务按 receipt 中实际记录的 model 恢复（默认模型仍是 MODEL）；
+        # 不在此处恢复模型名不合法的损坏记录，也绝不重发生图。
+        model = d.get("model")
+        valid_model = (isinstance(model, str) and model == model.strip() and _valid_model_text(model))
+        if (d.get("tag") != self.tag or not valid_model
                 or d.get("state") not in ("downloading", "retry_download")
                 or quote(d["width"], d["height"]) != d["estimated_credits"]):
             raise ArtError("没有可以重新下载的图片。")
@@ -247,19 +371,18 @@ class Ticket:
             note = "可在历史中仅重试下载。" if recoverable else "请前往平台核对结果。"
             raise ArtError("MOSS 已返回结果，下载或图片验证失败。" + note + "未重新生图。") from None
         return image, dict(estimated_credits=self.data["estimated_credits"],
-                           request_tag=self.tag, model=MODEL)
+                           request_tag=self.tag, model=self.data.get("model", MODEL))
 
 
 def generate(data, seed, publish):
     payload = body_for(data, seed)
-    token = (data.get("token") or os.environ.get("MOSS_API_KEY", "")).strip()
-    if not token or len(token) > 2048 or not token.isascii() or not token.isprintable() or " " in token:
-        raise ArtError("请填写有效的 MOSS 密钥，或在本机配置 MOSS_API_KEY。")
+    endpoint = resolve_endpoint(data.get("endpoint"))
+    token = _validate_token(resolve_token(data.get("token")))
     ticket = Ticket(data)
     ticket.claim(payload, data)
     publish("wait")
     try:
-        result = _post(payload, token)
+        result = _post(payload, token, endpoint)
         url = _result(result, data["width"], data["height"])
     except Exception as exc:
         ticket.update("verify_usage")
@@ -312,13 +435,13 @@ class MossProvider:
             self._on_progress(phase, min(max(percent, 0), 100))
 
     def _token(self) -> str:
-        return (os.environ.get("MOSS_API_KEY") or "").strip()
+        return resolve_token()
 
     def is_available(self) -> bool:
         return bool(self._token())
 
     def get_setup_guide(self) -> str:
-        return "设置环境变量 MOSS_API_KEY（或在本机凭据管理中填写 MOSS 密钥）即可启用内置 MOSS 图像生成。"
+        return "在设置中心填写 MOSS API Key 保存到加密保险库，或设置环境变量 MOSS_API_KEY 即可启用内置 MOSS 图像生成。"
 
     def generate(
         self,
@@ -334,7 +457,7 @@ class MossProvider:
         from core.image_gen.base import GenerationError, GenerationResult
 
         start = time.time()
-        token = self._token()
+        token = resolve_token(kwargs.get("token"))
         if not token:
             raise GenerationError(
                 "尚未配置 MOSS_API_KEY，请在设置中填写 MOSS 密钥后重试。",
@@ -342,6 +465,17 @@ class MossProvider:
                 retryable=False,
                 code="missing_api_key",
             )
+        settings_base, settings_model = _moss_settings_defaults()
+        kw_ep = kwargs.get("endpoint") if kwargs.get("endpoint") is not None else kwargs.get("base_url")
+        ep_in = kw_ep if (kw_ep is not None and kw_ep != "") else (settings_base or None)
+        kw_model = kwargs.get("model")
+        model_in = kw_model if (kw_model is not None and kw_model != "") else (settings_model or None)
+        try:
+            endpoint = resolve_endpoint(ep_in)
+            model = resolve_model(model_in)
+        except ArtError as exc:
+            raise GenerationError(str(exc), provider=self.name, retryable=False, code="invalid_moss_config") from exc
+
         w = int(width)
         h = int(height)
         try:
@@ -356,8 +490,8 @@ class MossProvider:
 
         payload = {
             "engine": "moss",
-            "model": MODEL,
-            "endpoint": ENDPOINT,
+            "model": model,
+            "endpoint": endpoint,
             "mode": "new",
             "prompt": prompt,
             "negative_prompt": negative_prompt or "",
@@ -395,7 +529,7 @@ class MossProvider:
             success=True,
             image_path=str(out_path),
             provider=self.name,
-            model=MODEL,
+            model=model,
             prompt=prompt,
             width=w,
             height=h,

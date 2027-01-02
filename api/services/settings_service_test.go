@@ -85,13 +85,13 @@ func TestUpdateRejectsUnknownSecretName(t *testing.T) {
 
 func TestTestProviderRejectsBusyAndMissingName(t *testing.T) {
 	svc, _ := newTestSettingsService(t)
-	if _, err := svc.TestProvider(context.Background(), ""); !errors.Is(err, ErrInvalidSettings) {
+	if _, err := svc.TestProvider(context.Background(), "", false); !errors.Is(err, ErrInvalidSettings) {
 		t.Fatalf("空 provider 应报参数错误，got %v", err)
 	}
 	// 手动占住全局锁，验证并发保护（不会走到 bridge）。
 	svc.probeMu.Lock()
 	defer svc.probeMu.Unlock()
-	if _, err := svc.TestProvider(context.Background(), "moss"); !errors.Is(err, ErrProbeBusy) {
+	if _, err := svc.TestProvider(context.Background(), "moss", false); !errors.Is(err, ErrProbeBusy) {
 		t.Fatalf("并发测试应返回 busy，got %v", err)
 	}
 }
@@ -104,14 +104,14 @@ func TestTestProviderRejectsUnknownProvider(t *testing.T) {
 		"../../etc/passwd", "evil", "ark ", "ARK", "file:///x", "comfy ui",
 		strings.Repeat("a", 64),
 	} {
-		if _, err := svc.TestProvider(context.Background(), bad); !errors.Is(err, ErrInvalidSettings) {
+		if _, err := svc.TestProvider(context.Background(), bad, false); !errors.Is(err, ErrInvalidSettings) {
 			t.Errorf("未知上游 %q 应被白名单拒绝，got %v", bad, err)
 		}
 	}
 	// 已知上游不得被误伤（占用锁后应走到 busy 分支，而非白名单拒绝）。
 	svc.probeMu.Lock()
 	defer svc.probeMu.Unlock()
-	if _, err := svc.TestProvider(context.Background(), "moss"); !errors.Is(err, ErrProbeBusy) {
+	if _, err := svc.TestProvider(context.Background(), "moss", false); !errors.Is(err, ErrProbeBusy) {
 		t.Errorf("已知上游不应被白名单误伤，got %v", err)
 	}
 }
