@@ -8,10 +8,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(pygmalion_core SHARED
     src/mesh_kernel.cpp
     src/deform_fusion.cpp
+    src/vector_geometry.cpp
+    third_party/clipper2/src/clipper.engine.cpp
+    third_party/clipper2/src/clipper.offset.cpp
+    third_party/clipper2/src/clipper.rectclip.cpp
 )
 
 target_include_directories(pygmalion_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_include_directories(pygmalion_core SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/clipper2/include
 )
 
 if (MSVC)

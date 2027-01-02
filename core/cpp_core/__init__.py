@@ -10,6 +10,14 @@ from core.cpp_core.bridge import (
     mls_rigid_deform,
     eval_ffd_grid,
     fuse_params,
+    polygon_simplify,
+    polygons_boolean,
+    polygons_union,
+    polygons_offset,
+    polygon_topology,
+    fit_bezier,
+    points_in_rings,
+    filter_mesh_triangles,
 )
 
 __all__ = [
@@ -23,4 +31,12 @@ __all__ = [
     "mls_rigid_deform",
     "eval_ffd_grid",
     "fuse_params",
+    "polygon_simplify",
+    "polygons_boolean",
+    "polygons_union",
+    "polygons_offset",
+    "polygon_topology",
+    "fit_bezier",
+    "points_in_rings",
+    "filter_mesh_triangles",
 ]

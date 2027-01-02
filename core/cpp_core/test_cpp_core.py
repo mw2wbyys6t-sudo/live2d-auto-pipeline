@@ -150,3 +150,133 @@ def test_cpp_core_disable_flag_falls_back_cleanly(monkeypatch):
     monkeypatch.setenv("PYGMALION_CPP_CORE", "0")
     assert cpp_core.available() is False
     assert cpp_core.delaunay_triangulate(np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])) is None
+
+
+def _signed_area_sum(rings) -> float:
+    total = 0.0
+    for r in rings:
+        x, y = r[:, 0], r[:, 1]
+        total += 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    return abs(total)
+
+
+def test_abi_v2_polygon_boolean_offset_simplify_and_invalid():
+    from core.cpp_core import bridge
+
+    assert bridge._ABI_VERSION == 2
+    assert cpp_core.available() is True
+
+    a = np.array([[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]])
+    b = np.array([[20.0, 20.0], [60.0, 20.0], [60.0, 60.0], [20.0, 60.0]])
+    for op, expected in (("union", 2800.0), ("intersect", 400.0), ("difference", 1200.0), ("xor", 2400.0)):
+        res = cpp_core.polygons_boolean([a], [b], op=op)
+        assert res is not None and len(res) >= 1
+        assert abs(_signed_area_sum(res) - expected) < 1e-3
+
+    # Self-intersecting / self-union with EvenOdd hole
+    outer = np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]])
+    hole = np.array([[30.0, 30.0], [70.0, 30.0], [70.0, 70.0], [30.0, 70.0]])
+    unioned = cpp_core.polygons_union([outer, hole], fill_rule="evenodd")
+    assert unioned is not None and abs(_signed_area_sum(unioned) - 8400.0) < 1e-3
+
+    expanded = cpp_core.polygons_offset([a], 5.0, join_type="round")
+    assert expanded is not None and _signed_area_sum(expanded) > _signed_area_sum([a])
+    shrunk = cpp_core.polygons_offset([a], -5.0, join_type="miter")
+    assert shrunk is not None and abs(_signed_area_sum(shrunk) - 900.0) < 10.0
+    gone = cpp_core.polygons_offset([a], -100.0)
+    assert gone == []
+
+    # Simplify noisy square -> few vertices, corners preserved
+    rng = np.random.default_rng(11)
+    pts = []
+    for p0, p1 in [((0, 0), (100, 0)), ((100, 0), (100, 100)), ((100, 100), (0, 100)), ((0, 100), (0, 0))]:
+        for t in np.linspace(0, 1, 25, endpoint=False):
+            x = p0[0] + (p1[0] - p0[0]) * t + rng.uniform(-0.4, 0.4)
+            y = p0[1] + (p1[1] - p0[1]) * t + rng.uniform(-0.4, 0.4)
+            pts.append((x, y))
+    noisy = np.array(pts, dtype=np.float64)
+    simp = cpp_core.polygon_simplify(noisy, epsilon=1.5)
+    assert simp is not None and 4 <= len(simp) < 20
+    for c in ([0, 0], [100, 0], [100, 100], [0, 100]):
+        assert np.min(np.linalg.norm(simp - np.asarray(c), axis=1)) < 2.0
+
+    # Invalid inputs return None (never crash / never raise across ABI)
+    assert cpp_core.polygons_boolean([np.zeros((2, 2))], [], op="union") is None
+    assert cpp_core.polygons_boolean([a], [], op="bad_op") is None
+    assert cpp_core.polygons_boolean([a], [], fill_rule="bad_rule") is None
+    assert cpp_core.polygons_boolean([np.array([[0.0, np.nan], [1, 0], [0, 1]])], []) is None
+    assert cpp_core.polygon_simplify(a, epsilon=-1.0) is None
+    assert cpp_core.polygons_offset([a], float("inf")) is None
+
+
+def test_abi_v2_topology_bezier_points_and_mesh_filter():
+    a = np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]])
+    b = np.array([[20.0, 20.0], [50.0, 20.0], [50.0, 50.0], [20.0, 50.0]])
+    c = np.array([[80.0, 80.0], [130.0, 80.0], [130.0, 130.0], [80.0, 130.0]])
+    top = cpp_core.polygon_topology([a, b, c], area_eps=1.0, contact_tol=1.0)
+    assert top is not None
+    assert top["relation"][0, 1] == 1 and top["relation"][1, 0] == 2
+    assert top["relation"][0, 2] == 3
+    assert abs(top["inter_area"][0, 2] - 400.0) < 1e-3
+    assert abs(top["overlap_ratio"][1, 0] - 1.0) < 1e-6
+
+    # Schneider Bezier closed loop: exact seam, bounded geometric error
+    th = np.linspace(0, 2 * np.pi, 90, endpoint=False)
+    poly = np.stack([100.0 + 60.0 * np.cos(th), 100.0 + 40.0 * np.sin(th)], axis=1)
+    segs = cpp_core.fit_bezier(poly, max_error=0.5, is_closed=True)
+    assert segs is not None and segs.shape[1:] == (4, 2) and segs.shape[0] >= 4
+    assert np.allclose(segs[0, 0], poly[0], atol=1e-9)
+    assert np.allclose(segs[-1, 3], poly[0], atol=1e-9)
+    for k in range(len(segs) - 1):
+        assert np.array_equal(segs[k, 3], segs[k + 1, 0])
+    # Dense curve samples stay near original ellipse (within ~1px)
+    ts = np.linspace(0, 1, 40, endpoint=False)[:, None, None]
+    sample = ((1 - ts) ** 3 * segs[None, :, 0] + 3 * (1 - ts) ** 2 * ts * segs[None, :, 1]
+              + 3 * (1 - ts) * ts ** 2 * segs[None, :, 2] + ts ** 3 * segs[None, :, 3]).reshape(-1, 2)
+    # Minimum distance from each original point to dense samples
+    dists = np.sqrt(((poly[:, None, :] - sample[None, :, :]) ** 2).sum(-1)).min(axis=1)
+    assert float(dists.max()) < 1.5
+    assert cpp_core.fit_bezier(poly, max_error=0.0) is None
+
+    # Points in rings with hole
+    rings = [a, b]  # EvenOdd excludes inner square
+    q = np.array([[10.0, 10.0], [30.0, 30.0], [200.0, 200.0]])
+    inside = cpp_core.points_in_rings(q, rings, fill_rule="evenodd")
+    assert inside is not None and inside.tolist() == [True, False, False]
+
+    # Mesh triangle filtering
+    verts = np.array([[25.0, 25.0], [45.0, 25.0], [35.0, 40.0],   # all inside hole b (centroid (35,30))
+                      [5.0, 5.0], [15.0, 5.0], [5.0, 15.0],       # fully outside hole
+                      [10.0, 10.0], [30.0, 30.0], [10.0, 40.0]])  # centroid outside, vertex (30,30) inside hole
+    tris = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8]], dtype=np.int32)
+    keep0 = cpp_core.filter_mesh_triangles(verts, tris, rings, mode=0)
+    assert keep0 is not None and keep0.tolist() == [[3, 4, 5], [6, 7, 8]]
+    keep1 = cpp_core.filter_mesh_triangles(verts, tris, rings, mode=1)
+    assert keep1 is not None and keep1.tolist() == [[3, 4, 5]]
+    assert cpp_core.filter_mesh_triangles(verts, np.array([[0, 1, 99]]), rings) is None
+
+
+def test_abi_v2_fallback_returns_none_when_disabled_or_lib_missing(monkeypatch):
+    from core.cpp_core import bridge
+
+    poly = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
+    tris = np.array([[0, 1, 2]], dtype=np.int32)
+
+    def call_all():
+        return [
+            cpp_core.polygon_simplify(poly, 1.0),
+            cpp_core.polygons_boolean([poly], [poly], "union"),
+            cpp_core.polygons_offset([poly], 1.0),
+            cpp_core.polygon_topology([poly]),
+            cpp_core.fit_bezier(poly, 1.0),
+            cpp_core.points_in_rings(np.array([[1.0, 1.0]]), [poly]),
+            cpp_core.filter_mesh_triangles(poly, tris, [poly]),
+        ]
+
+    monkeypatch.setenv("PYGMALION_CPP_CORE", "0")
+    assert all(v is None for v in call_all())
+
+    monkeypatch.delenv("PYGMALION_CPP_CORE", raising=False)
+    monkeypatch.setattr(bridge, "_lib", None)
+    monkeypatch.setattr(bridge, "_load_attempted", True)
+    assert all(v is None for v in call_all())

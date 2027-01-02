@@ -77,6 +77,44 @@ DEFAULT_HIDDEN_LAYERS = set(LayerComposer.REST_INVISIBLE_PARTS) | {
 }
 
 SEGMENT_MODES = (*MODES, "professional_lined", "universal")
+BOUNDARY_REFINE_CLI_CHOICES = (
+    "pixel", "pixel_only", "opencv", "opencv_approx", "clipper", "clipper_hybrid",
+)
+
+
+def _normalize_boundary_refine(value: str) -> str:
+    from core.segment_engine.hybrid_vector import normalize_boundary_method
+    return normalize_boundary_method(value)
+
+
+def _export_layered_psd(output_dir: Path, image_stem: str, canvas, psd_path=None) -> Dict:
+    """Export published layer PNGs to a real layered PSD via core.psd.creator."""
+    manifest = json.loads((output_dir / "layers.json").read_text(encoding="utf-8"))
+    entries = manifest["layers"]
+    target = Path(psd_path) if psd_path is not None else (output_dir / f"{image_stem}.psd")
+    if target.suffix.lower() != ".psd":
+        raise ValueError(f"PSD output path must end with .psd: {target}")
+    if target.resolve() == (output_dir / entries[0]["file"]).resolve():
+        raise ValueError("PSD output path conflicts with layer PNG")
+    layer_names = [e["name"] for e in entries]
+    states = [
+        {
+            "name": e["name"],
+            "visible": bool(e.get("visible", True)),
+            "opacity": float(e.get("opacity", 255)) / 255.0,
+        }
+        for e in entries
+    ]
+    size = (int(canvas[0]), int(canvas[1])) if canvas else None
+    from core.psd.creator import PSDCreator
+    result = PSDCreator().create_psd(
+        str(output_dir),
+        output_path=str(target),
+        canvas_size=size,
+        ordered_names=layer_names,
+        layer_states=states,
+    )
+    return result
 
 
 def _is_hidden_part(name: str) -> bool:
@@ -371,13 +409,15 @@ def normalize_portrait(path: Path, *, evidence=None, artwork=None) -> Image.Imag
 def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
                    mode: str = "auto", completion: str = "auto", *, guide_dir=None,
                    records=None, detail="high", depth_map=None,
-                   vlm_backend="auto", vlm_model=None, vlm_url=None) -> Dict:
+                   vlm_backend="auto", vlm_model=None, vlm_url=None,
+                   boundary_refine=None, export_psd: bool = False, psd_path=None) -> Dict:
     if mode == "legacy":
         mode = "auto"
     if mode not in SEGMENT_MODES:
         raise ValueError(f"Unknown segmentation mode: {mode}")
     if completion not in COMPLETION_STRATEGIES:
         raise ValueError(f"Unknown completion strategy: {completion}")
+    br_canon = _normalize_boundary_refine(boundary_refine) if boundary_refine is not None else None
     image_path = Path(image_path)
     output_dir = Path(output_dir)
     # 准入与内存门禁先于解码和产物写入；失败时原子回滚，不污染已有图层。
@@ -394,6 +434,8 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
                 extra["depth_map"] = depth_map
             if mode == "universal":
                 extra.update(vlm_backend=vlm_backend, vlm_model=vlm_model, vlm_url=vlm_url)
+            if br_canon is not None:
+                extra["boundary_refine"] = br_canon
             summary = _build_layers(image_path, stage, max_side, mode, completion, **extra)
             for fields in (summary, summary.get("commercial_pack", {})):
                 for key, value in list(fields.items()):
@@ -402,6 +444,12 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
             (stage / "summary.json").write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             _publish_layers(stage, output_dir, image_path.resolve())
+        if export_psd:
+            psd_res = _export_layered_psd(output_dir, image_path.stem, summary.get("canvas"), psd_path)
+            summary["psd_export"] = psd_res
+            summary["psd_path"] = psd_res.get("psd_path") if psd_res.get("success") else None
+            (output_dir / "summary.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         if records is not None:
             entries = json.loads((output_dir / "layers.json").read_text(encoding="utf-8"))["layers"]
             prov_path = output_dir / "layer_provenance.json"
@@ -517,7 +565,8 @@ def _add_lining(stage: Path, entries: list, width: int, height: int, heights: di
 def _build_layers(image_path: Path, output_dir: Path, max_side: int,
                   mode: str, completion: str, *, guide_dir=None,
                   detail: str = "high", depth_map=None,
-                  vlm_backend: str = "auto", vlm_model=None, vlm_url=None) -> Dict:
+                  vlm_backend: str = "auto", vlm_model=None, vlm_url=None,
+                  boundary_refine: str = "pixel") -> Dict:
     t0 = time.monotonic()
     image_path = Path(image_path).resolve(strict=True)
     if not image_path.is_file():
@@ -659,6 +708,35 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
     for s_key in ("face_shadow", "neck_shadow"):
         if s_key in part_masks:
             shadow_masks[s_key] = np.asarray(part_masks.pop(s_key), dtype=bool)
+
+    # Optional pixel + vector hybrid boundary refinement on part ownership masks BEFORE
+    # LayerComposer cuts RGBA from the source image and runs amodal completion. Vector
+    # geometry never writes colors; default "pixel" leaves legacy masks untouched.
+    br_canon = _normalize_boundary_refine(boundary_refine)
+    boundary_info: Dict = {"mode": br_canon, "applied": False}
+    if br_canon != "pixel" and part_masks:
+        from core.segment_engine.hybrid_vector import parts_to_svg, refine_layer_masks_hybrid
+        std_order = list(getattr(LayerComposer, "STANDARD_LAYER_ORDER", ()))
+        draw_order = [n for n in std_order if n in part_masks] + [
+            n for n in part_masks if n not in std_order
+        ]
+        part_masks, refine_rep = refine_layer_masks_hybrid(
+            rgba_arr, part_masks, method=br_canon, simplify_epsilon=0.9,
+            arbitrate=True, layer_order=draw_order, protect_small_area=1200,
+            return_soft=False,
+        )
+        boundary_info = {"mode": br_canon, "applied": True, **refine_rep}
+        try:
+            review_dir = output_dir / "review"
+            review_dir.mkdir(exist_ok=True)
+            (review_dir / "contours_hybrid.svg").write_text(
+                parts_to_svg(part_masks, method=br_canon, simplify_epsilon=0.9, max_error=1.2),
+                encoding="utf-8",
+            )
+            boundary_info["svg_outline"] = "review/contours_hybrid.svg"
+        except Exception as exc:
+            boundary_info["svg_outline_error"] = str(exc)
+        parsing = {**parsing, "boundary_refine": boundary_info}
 
     composer = LayerComposer(device="cpu")
     composed = composer.compose(
@@ -869,6 +947,7 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
         "elapsed_sec": elapsed,
         "engine": parsing.get("engine", "self_split_52"),
         "parsing": parsing,
+        "boundary_refine": boundary_info,
         **completion_summary,
     }
     return summary
@@ -903,13 +982,21 @@ def main() -> int:
     parser.add_argument("--vlm-backend", choices=("auto", "local", "ollama", "openai_compat"), default="auto")
     parser.add_argument("--vlm-model", default=None)
     parser.add_argument("--vlm-url", default=None)
+    parser.add_argument("--boundary-refine", choices=BOUNDARY_REFINE_CLI_CHOICES, default=None,
+                        help="Boundary refinement before pixel cutout: pixel (legacy default), "
+                             "opencv (approxPolyDP), clipper (Clipper2 hybrid with OpenCV fallback)")
+    parser.add_argument("--export-psd", action="store_true",
+                        help="Also export a layered PSD (psd-tools) from the published layer PNGs")
     args = parser.parse_args()
     try:
         summary = run_segment_52(Path(args.image), Path(args.output), max_side=args.max_side,
                                  mode=args.mode, completion=args.completion,
                                  **({"guide_dir": args.guide_dir} if args.guide_dir else {}),
                                  **({"vlm_backend": args.vlm_backend, "vlm_model": args.vlm_model,
-                                     "vlm_url": args.vlm_url} if args.mode == "universal" else {}))
+                                     "vlm_url": args.vlm_url} if args.mode == "universal" else {}),
+                                 **({"boundary_refine": args.boundary_refine}
+                                    if args.boundary_refine is not None else {}),
+                                 **({"export_psd": True} if args.export_psd else {}))
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     except Exception as exc:
