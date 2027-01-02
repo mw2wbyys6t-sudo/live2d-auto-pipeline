@@ -30,10 +30,10 @@ impl Tray {
             .build()?;
         let ctx = ctx.clone();
         let (send, events) = std::sync::mpsc::channel();
-        MenuEvent::set_event_handler(Some(move |event| {
+        let _ = MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
             let _ = send.send(event);
             ctx.request_repaint();
-        }));
+        })));
         Ok(Self {
             _icon: icon,
             keep_pet: crate::window_state::load_keep_pet(),
