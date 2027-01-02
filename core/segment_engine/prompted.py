@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image
 
 from core.app_paths import data_root
+from .inference_guard import cpu_threads, inference_slot
 from .local_patch import decode
 
 REVISION = "b9034919d2d898944252ac8984061e0efa48ed21"
@@ -103,7 +104,7 @@ def _sessions(directory):
         if actual != expected:
             raise ValueError("SAM 2.1 资源缺失或校验失败，请重新安装模型资源")
     options = ort.SessionOptions()
-    options.intra_op_num_threads = min(os.cpu_count() or 2, 4)
+    options.intra_op_num_threads = min(os.cpu_count() or 2, cpu_threads(4))
     options.enable_cpu_mem_arena = False
     return (
         ort.InferenceSession(str(directory / "vision_encoder_quantized.onnx"), options, providers=["CPUExecutionProvider"]),
@@ -168,6 +169,7 @@ def _png(mask):
     return "data:image/png;base64," + base64.b64encode(stream.getvalue()).decode("ascii")
 
 
+@inference_slot()
 def segment(image, points=None, box=None, crop=None):
     started = time.perf_counter()
     rgba = decode(image, "RGBA")

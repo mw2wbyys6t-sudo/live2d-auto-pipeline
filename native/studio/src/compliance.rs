@@ -137,12 +137,12 @@ pub fn draw_compliance_content(
                     ),
                     (
                         "Live2D Cubism Core (live2d-py)",
-                        lang.pick("未随包分发 · 专有", "External · Proprietary"),
+                        lang.pick("随安装包提供 · 专有", "Bundled · Proprietary"),
                         theme::status_warn(),
                         theme::status_warn_bg(),
                         lang.pick(
-                            "native/studio 不随包分发 Cubism Core DLL/pyd；仅导出 PSD + rig_manifest.json 供外部 Cubism 5.3 半自动流程使用。WebSocket 插件 API (127.0.0.1:22033) 仅支持参数读写/导出通知，不支持创建变形器或关键形态。",
-                            "native/studio does NOT bundle Cubism Core binaries. Export PSD + rig_manifest.json for semi-auto Cubism 5.3 use. Plugin API (127.0.0.1:22033) cannot create deformers or keyforms.",
+                            "Windows 安装包的 Python 运行时通过 live2d-py 提供 Cubism Core，用于加载已有模型。组件及许可说明见安装目录的 NOTICE。制作新模型时，可导出 PSD 和 rig_manifest.json，再在 Cubism Editor 中完成绑定和编译。",
+                            "The Windows installer includes Cubism Core via live2d-py for loading existing models. See NOTICE in the installation folder for component and license details. To author a new model, export the PSD and rig_manifest.json, then finish rigging and compilation in Cubism Editor.",
                         ),
                     ),
                     (
@@ -157,12 +157,12 @@ pub fn draw_compliance_content(
                     ),
                     (
                         "Local Neural TTS & Voice Cloning (Kokoro-82M / OpenVoice V2 / sherpa-onnx)",
-                        "Apache-2.0 / MIT · Local",
-                        theme::status_ok(),
-                        theme::status_ok_bg(),
+                        lang.pick("可选 · 需另装", "Optional · Separate install"),
+                        theme::status_warn(),
+                        theme::status_warn_bg(),
                         lang.pick(
-                            "本地离线神经语音合成（Kokoro-82M v1.1 FP32，Apache-2.0；sherpa-onnx，Apache-2.0）与零样本声音克隆（OpenVoice V2 ONNX，MIT）；所有参考音频与声纹仅存于本机 workspace/voices，不上传云端。",
-                            "Offline neural TTS (Kokoro-82M v1.1 FP32 Apache-2.0, sherpa-onnx Apache-2.0) and zero-shot voice cloning (OpenVoice V2 ONNX MIT); all reference audio & embeddings stay strictly local.",
+                            "使用本地神经语音或声音克隆前，需要另外安装相应运行依赖和模型。默认安装包未提供 Kokoro 或 OpenVoice 权重。参考音频与声纹保存在本机。",
+                            "Offline neural speech and voice cloning require additional dependencies and models. The default installer omits Kokoro and OpenVoice weights. Reference audio and voice embeddings stay local.",
                         ),
                     ),
                     (

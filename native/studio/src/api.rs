@@ -180,7 +180,7 @@ pub fn decode_png_data_url(value: &str) -> Result<image::RgbaImage, String> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -225,16 +225,32 @@ mod tests {
         let server = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0u8; 4096];
-                let count = stream.read(&mut buffer).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut bytes = Vec::new();
+                loop {
+                    let mut buffer = [0u8; 4096];
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert!(count > 0, "request ended before its declared body");
+                    bytes.extend_from_slice(&buffer[..count]);
+                    assert!(bytes.len() < 65536);
+                    if let Some(header_end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                        let length = headers.lines().filter_map(|line| line.split_once(':'))
+                            .find(|(name,_)| name.eq_ignore_ascii_case("content-length"))
+                            .map_or(0, |(_,v)| v.trim().parse::<usize>().unwrap());
+                        if bytes.len() >= header_end + 4 + length { break; }
+                    }
+                }
+                let request = String::from_utf8(bytes).unwrap();
                 seen_thread.lock().unwrap().push(request);
                 let body = "{\"success\":true}";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = stream.write_all(response.as_bytes());
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                stream.shutdown(Shutdown::Write).unwrap();
             }
         });
         let session = Session {
@@ -262,6 +278,7 @@ mod tests {
         assert!(!get.contains("origin:"));
 
         let post = captured[1].to_ascii_lowercase();
+        assert!(post.ends_with("{}"));
         assert!(post.starts_with("post /api/probe"));
         assert!(post.contains(&format!("cookie: pygmalion_{port}={}", "b".repeat(64))));
         assert!(post.contains(&format!("origin: http://127.0.0.1:{port}")));

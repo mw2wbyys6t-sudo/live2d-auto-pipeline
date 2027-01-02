@@ -28,6 +28,7 @@ from PIL import Image
 from core.logger import get_logger
 from core.segment_engine import face_detect, isnet_onnx
 from core.segment_engine.errors import ModelUnavailable
+from core.segment_engine.inference_guard import inference_slot
 from core.utils.image_utils import estimate_foreground_silhouette
 
 log = get_logger("segment.semantic")
@@ -38,12 +39,6 @@ try:
     HAS_CV2 = True
 except ImportError:  # pragma: no cover
     HAS_CV2 = False
-
-try:
-    import torch  # type: ignore
-    HAS_TORCH = True
-except ImportError:  # pragma: no cover
-    HAS_TORCH = False
 
 try:
     import rembg  # type: ignore
@@ -202,9 +197,11 @@ class SemanticSegmenter:
     @staticmethod
     def _resolve_device(device: str) -> str:
         if device == "auto":
-            if HAS_TORCH and torch.cuda.is_available():  # type: ignore[name-defined]
-                return "cuda"
-            return "cpu"
+            try:
+                import torch  # type: ignore
+            except ImportError:
+                return "cpu"
+            return "cuda" if torch.cuda.is_available() else "cpu"
         return device
 
     # ------------------------------------------------------------ custom model
@@ -458,6 +455,7 @@ class SemanticSegmenter:
                     log.warning(f"Visible-part refinement unavailable: {exc}")
         return clean
 
+    @inference_slot()
     def layer(
         self,
         image: Image.Image,

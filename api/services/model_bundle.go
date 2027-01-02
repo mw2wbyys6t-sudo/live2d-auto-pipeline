@@ -23,29 +23,19 @@ type OptionalModelFile struct {
 //go:embed data/sd15_manifest.json
 var sd15ModelManifest []byte
 
+//go:embed data/anime_body_manifest.json
+var animeBodyManifest []byte
+
 func optionalModelCatalog() []OptionalComponent {
-	var manifest struct {
-		Name       string              `json:"name"`
-		License    string              `json:"license"`
-		LicenseURL string              `json:"license_url"`
-		Files      []OptionalModelFile `json:"files"`
-	}
-	if err := json.Unmarshal(sd15ModelManifest, &manifest); err != nil {
-		panic(err)
-	}
-	var total int64
-	for _, file := range manifest.Files {
-		total += file.Size
-	}
+	sd15 := pinnedComponent(sd15ModelManifest, "本机 SD 1.5 生成式局部补画，含安全检查器。先安装扩散运行时，下载约 2.6 GB。需复核生成细节。")
+	sd15.Label = "SD 1.5 局部补画模型"
+	body := pinnedComponent(animeBodyManifest, "本机动漫精细分层，识别 19 类部件并继续拆分五官和关节。需 PyTorch 运行时（由扩散运行时提供），下载约 1.3 GB。")
+	body.Label = "动漫身体精细分层模型"
 	const sam2Revision = "b9034919d2d898944252ac8984061e0efa48ed21"
 	const sam2Base = "https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX/resolve/" + sam2Revision + "/onnx/"
 	return []OptionalComponent{
-		{
-			Name: manifest.Name, Label: "SD 1.5 局部补画模型", RelPath: manifest.Name,
-			SizeHintMB:  int((total + (1 << 20) - 1) / (1 << 20)),
-			Note:        "本机 SD 1.5 生成式局部补画，含安全检查器。先安装扩散运行时，下载约 2.6 GB。需复核生成细节。",
-			RequiresPkg: "diffusion", License: manifest.License, LicenseURL: manifest.LicenseURL, Files: manifest.Files,
-		},
+		sd15,
+		body,
 		{
 			Name: "lama", Label: "LaMa 遮挡补画模型", RelPath: "lama", SizeHintMB: 199,
 			Note:    "本地遮挡补画/局部重绘（LaMa ONNX）。未下载时自动回退确定性补全。",
@@ -80,6 +70,24 @@ func optionalModelCatalog() []OptionalComponent {
 			},
 		},
 	}
+}
+
+func pinnedComponent(data []byte, note string) OptionalComponent {
+	var manifest struct {
+		Name       string              `json:"name"`
+		License    string              `json:"license"`
+		LicenseURL string              `json:"license_url"`
+		Files      []OptionalModelFile `json:"files"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		panic(err)
+	}
+	var total int64
+	for _, file := range manifest.Files {
+		total += file.Size
+	}
+	return OptionalComponent{Name: manifest.Name, RelPath: manifest.Name, SizeHintMB: int((total + (1 << 20) - 1) / (1 << 20)),
+		Note: note, RequiresPkg: "diffusion", License: manifest.License, LicenseURL: manifest.LicenseURL, Files: manifest.Files}
 }
 
 func (m *ModelDownloader) modelPath(relative string) (string, error) {

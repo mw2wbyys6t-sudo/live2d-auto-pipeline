@@ -38,6 +38,7 @@ def _run(video: Path) -> tuple[int, list[dict]]:
             "--width", "320",
             "--height", "240",
             "--fps", "30",
+            "--box-estimator",
         ],
         capture_output=True,
         text=True,

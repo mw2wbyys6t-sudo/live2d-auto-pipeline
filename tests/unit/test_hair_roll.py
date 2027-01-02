@@ -55,53 +55,57 @@ def test_pitch_chain_has_one_writer_and_no_lateral_input():
                 assert "ParamAngleY" not in sources
 
 
-def test_exported_pitch_response_in_web_solver():
-    """Feed the actual generated physics document to the TypeScript player solver."""
+def test_exported_pitch_response_in_native_solver(tmp_path):
+    """Feed generated physics3 to the production native evaluator."""
     import json
+    import math
+    import os
     from pathlib import Path
-    import shutil
     import subprocess
 
     import pytest
     from live2d_builder.physics.config import PhysicsBuilder
 
-    node = shutil.which("node")
-    if not node or int(subprocess.check_output([node, "-p", "process.versions.node.split('.')[0]"])) < 23:
-        pytest.skip("TypeScript playback test requires Node 23+")
+    root = Path(__file__).resolve().parents[2]
+    configured = os.environ.get("PYGMALION_STUDIO_BINARY")
+    binary = Path(configured) if configured else (
+        root / "native/studio/target/debug" /
+        ("pygmalion-studio.exe" if os.name == "nt" else "pygmalion-studio"))
+    if not binary.is_file():
+        pytest.skip("Native integration requires a built pygmalion-studio binary")
     builder = PhysicsBuilder()
     builder.build_hair_physics(["hair_front", "hair_back", "hair_back_right"])
-    script = """
-        import {readFileSync} from 'node:fs';
-        import {parsePhysics3, PhysicsEngine} from './web/lib/live2d-physics.ts';
-        const physics = new PhysicsEngine(parsePhysics3(JSON.parse(readFileSync(0, 'utf8'))));
-        const values = {};
-        const io = {
-            read: key => values[key] ?? 0,
-            range: key => ({min: key.startsWith('ParamHairPitch') ? -1 : -30,
-                            max: key.startsWith('ParamHairPitch') ? 1 : 30, default: 0}),
-            write: (key, value) => {values[key] = value},
-        };
-        const frames = Number(process.argv[1]);
-        const samples = [];
-        for (let frame = -120; frame <= 240; frame++) {
-            const phase = Math.PI * frame / frames;
-            const input = process.argv[2] === 'nod' ? 22.5 * Math.sin(phase) ** 2 : 30 * Math.sin(2 * phase);
-            values.ParamAngleY = frame > 0 && frame < frames ? input : 0;
-            physics.step(1 / 60, io);
-            if (frame >= 0) samples.push([
-                values.ParamHairPitch, values.ParamHairPitchBack, values.ParamHairPitchSide,
-                values.ParamHairSwing, values.ParamHairSwingBack, values.ParamHairSwingSideR,
-            ]);
-        }
-        console.log(JSON.stringify(samples));
-    """
+    document = builder.to_physics3_json()
+    output_ids = [
+        "ParamHairPitch", "ParamHairPitchBack", "ParamHairPitchSide",
+        "ParamHairSwing", "ParamHairSwingBack", "ParamHairSwingSideR",
+    ]
+    ids = {entry["Source"]["Id"] for chain in document["PhysicsSettings"]
+           for entry in chain["Input"]} | set(output_ids)
+    ids |= {entry["Destination"]["Id"] for chain in document["PhysicsSettings"]
+            for entry in chain["Output"]}
+    ranges = {key: {"min": -1 if key.startswith("ParamHairPitch") else -30,
+                    "max": 1 if key.startswith("ParamHairPitch") else 30,
+                    "default": 0} for key in ids}
     for motion, frames, expected_peak in [
         ("cycle", 60, 30), ("cycle", 105, 10),
         ("nod", 48, 37), ("nod", 72, 19), ("nod", 96, 21),
     ]:
-        samples = json.loads(subprocess.check_output(
-            [node, "--experimental-strip-types", "--input-type=module", "-e", script, str(frames), motion],
-            cwd=Path(__file__).resolve().parents[2], text=True, input=json.dumps(builder.to_physics3_json())))
+        inputs = []
+        for frame in range(-120, 241):
+            phase = math.pi * frame / frames
+            value = (22.5 * math.sin(phase) ** 2 if motion == "nod"
+                     else 30 * math.sin(2 * phase))
+            inputs.append({"ParamAngleY": value if 0 < frame < frames else 0})
+        request = tmp_path / f"{motion}-{frames}.json"
+        output = tmp_path / f"{motion}-{frames}-result.json"
+        request.write_text(json.dumps({
+            "physics": document, "ranges": ranges, "frames": inputs, "dt": 1 / 60,
+        }), encoding="utf-8")
+        subprocess.run([str(binary), "--simulate-physics", str(request), str(output)],
+                       check=True, cwd=root, capture_output=True, text=True, timeout=30)
+        data = json.loads(output.read_text(encoding="utf-8"))[120:]
+        samples = [[row.get(key, 0) for key in output_ids] for row in data]
         pitch = [abs(row[0]) for row in samples]
         assert all(row[3:] == [0, 0, 0] for row in samples)
         for channel in (1, 2):

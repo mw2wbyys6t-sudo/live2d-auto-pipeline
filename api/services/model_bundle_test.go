@@ -254,24 +254,42 @@ func TestSD15ManifestMatchesPythonAndIsPinned(t *testing.T) {
 	if string(data) != string(sd15ModelManifest) {
 		t.Fatal("Go and Python manifests differ")
 	}
-	for _, c := range optionalModelCatalog() {
-		if c.Label == "" || c.License == "" || c.LicenseURL == "" || len(c.Files) == 0 {
-			t.Fatalf("incomplete optional model: %+v", c)
+	data, err = os.ReadFile(filepath.Join("..", "..", "core", "segment_engine", "anime_body_manifest.json"))
+	if err != nil || string(data) != string(animeBodyManifest) {
+		t.Fatal("Go and Python anime manifests differ")
+	}
+	expectedCounts := map[string]int{"sd15-inpaint": 17, "anime-body": 4, "lama": 1, "schp": 1, "sam2": 4}
+	catalog := optionalModelCatalog()
+	if len(catalog) != len(expectedCounts) {
+		t.Fatalf("unexpected optional catalog size: %d", len(catalog))
+	}
+	for _, c := range catalog {
+		expected, known := expectedCounts[c.Name]
+		if !known || len(c.Files) != expected {
+			t.Fatalf("unexpected/incomplete model bundle %s (%d files)", c.Name, len(c.Files))
 		}
-		if c.Name == "sd15-inpaint" && len(c.Files) != 17 {
-			t.Fatal("incomplete sd15 model bundle")
+		if c.Label == "" || c.License == "" || c.LicenseURL == "" {
+			t.Fatalf("incomplete optional model metadata: %+v", c)
 		}
 		for _, file := range c.Files {
 			if len(file.SHA256) != 64 || file.Size <= 0 || !strings.HasPrefix(file.URL, "https://") || file.File == "" {
 				t.Fatalf("unverified file %+v in %s", file, c.Name)
 			}
-			if c.Name == "sd15-inpaint" &&
-				!strings.Contains(file.URL, "8a4288a76071f7280aedbdb3253bdb9e9d5d84bb") &&
-				!strings.Contains(file.URL, "14d42d09bffd871b1666a084fc954a50cff72ac0") {
-				t.Fatalf("unpinned %s", file.URL)
-			}
-			if c.Name != "sd15-inpaint" && !strings.Contains(file.URL, "/resolve/") {
-				t.Fatalf("unpinned %s", file.URL)
+			switch c.Name {
+			case "anime-body":
+				if !strings.Contains(file.URL, "/24yearsold/l2d_sam_iter2/resolve/0b0608310fb7a89e32ecd7397147a249540cf1e7/") {
+					t.Fatalf("unpinned %s", file.URL)
+				}
+			case "sam2":
+				if !strings.Contains(file.URL, "/resolve/b9034919d2d898944252ac8984061e0efa48ed21/") {
+					t.Fatalf("unpinned %s", file.URL)
+				}
+			default:
+				if !strings.Contains(file.URL, "/resolve/") &&
+					!strings.Contains(file.URL, "8a4288a76071f7280aedbdb3253bdb9e9d5d84bb") &&
+					!strings.Contains(file.URL, "14d42d09bffd871b1666a084fc954a50cff72ac0") {
+					t.Fatalf("unpinned %s", file.URL)
+				}
 			}
 		}
 	}

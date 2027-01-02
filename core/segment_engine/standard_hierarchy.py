@@ -13,6 +13,7 @@ pixel-grounded sublayer refinements:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -118,9 +119,23 @@ STANDARD_CORE_PARAMETERS: List[Tuple[str, str, str]] = [
 ]
 
 
+def _layer_side(name: str) -> str:
+    """Match an explicit side token. 'lower', 'lash' and 'bright' are not sides."""
+    # Keep compound names such as leftArm and armLowerR, and numbered
+    # strands such as hair_side_L2. Prefer the suffix in nested names.
+    tokens = re.split(r"(?<=[a-z])(?=[A-Z])|[^A-Za-z]+", name)
+    for token in reversed(tokens):
+        if token.lower() in ("l", "left"):
+            return "L"
+        if token.lower() in ("r", "right"):
+            return "R"
+    return ""
+
+
 def classify_hierarchy_node(name: str) -> Dict[str, str]:
     """Map a layer name to its commercial Live2D folder path and Chinese display name."""
     low = name.lower()
+    side = _layer_side(name)
     if low == "underlay":
         return {"group_path": "系统/垫底层", "parent_part": "Root", "display_name": "垫底层"}
     if "hair_back" in low or "back_hair" in low or "scalp" in low:
@@ -128,16 +143,16 @@ def classify_hierarchy_node(name: str) -> Dict[str, str]:
     if "ahoge" in low:
         return {"group_path": "头/呆毛", "parent_part": "Part_HairFront", "display_name": "呆毛"}
     if "hair_side" in low or "side_hair" in low:
-        label = "左侧发" if ("_l" in low or "left" in low) else "右侧发"
+        label = {"L": "左侧发", "R": "右侧发"}.get(side, "侧发")
         return {"group_path": "头/侧发", "parent_part": "Part_HairSide", "display_name": label}
     if "hair_front" in low or "bang" in low or low == "hair":
         return {"group_path": "头/前发", "parent_part": "Part_HairFront", "display_name": name}
-    if "ear" in low and "wear" not in low and "tear" not in low:
+    if "ear" in low and "wear" not in low and "tear" not in low and "forearm" not in low:
         return {"group_path": "头/耳朵", "parent_part": "Part_Ears", "display_name": name}
     if "eyebrow" in low or "brow" in low:
         return {"group_path": "头/五官/眉毛", "parent_part": "Part_Eyebrows", "display_name": name}
-    if any(k in low for k in ("eyewhite", "eye_white", "irides", "iris", "pupil", "highlight", "eyelid", "eyelash", "eye_")):
-        side_cn = "左眼" if ("_l" in low or "left" in low) else ("右眼" if ("_r" in low or "right" in low) else "眼睛")
+    if any(k in low for k in ("eyewhite", "eye_white", "irides", "iris", "pupil", "highlight", "eyelid", "eyelash", "eye_", "eyes_")):
+        side_cn = {"L": "左眼", "R": "右眼"}.get(side, "眼睛")
         part_id = "Part_EyeL" if side_cn == "左眼" else ("Part_EyeR" if side_cn == "右眼" else "Part_Eyes")
         return {"group_path": f"头/五官/{side_cn}", "parent_part": part_id, "display_name": name}
     if "tear" in low or "sweat" in low or "effect" in low:
@@ -165,11 +180,11 @@ def classify_hierarchy_node(name: str) -> Dict[str, str]:
     if "skirt" in low or "bottomwear" in low or "clothes_bottom" in low:
         return {"group_path": "身体/裙子/裙前", "parent_part": "Part_Skirt", "display_name": name}
     if any(k in low for k in ("arm", "sleeve", "cuff", "hand")):
-        side_cn = "左臂" if ("_l" in low or "left" in low) else ("右臂" if ("_r" in low or "right" in low) else "手臂")
+        side_cn = {"L": "左臂", "R": "右臂"}.get(side, "手臂")
         part_id = "Part_ArmL" if side_cn == "左臂" else ("Part_ArmR" if side_cn == "右臂" else "Part_Arms")
         return {"group_path": f"身体/手臂/{side_cn}", "parent_part": part_id, "display_name": name}
     if any(k in low for k in ("leg", "thigh", "calf", "sock", "boot", "shoe", "foot")):
-        side_cn = "左腿" if ("_l" in low or "left" in low) else ("右腿" if ("_r" in low or "right" in low) else "腿")
+        side_cn = {"L": "左腿", "R": "右腿"}.get(side, "腿")
         part_id = "Part_LegL" if side_cn == "左腿" else ("Part_LegR" if side_cn == "右腿" else "Part_Legs")
         return {"group_path": f"身体/腿/{side_cn}", "parent_part": part_id, "display_name": name}
     if "tail" in low:

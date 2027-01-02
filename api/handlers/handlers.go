@@ -24,7 +24,7 @@ import (
 
 // Version 是后端的语义版本号，集中定义避免散落多处版本字符串不同步。
 // v0.10.3：首次集中化管理，更新时只需改这一处。
-const Version = "v0.10.13-go"
+const Version = "v0.12.4-go"
 
 type Handler struct {
 	cfg             *config.Config
@@ -1901,7 +1901,10 @@ func (h *Handler) StartTracking(c *gin.Context) {
 	var req trackingStartRequest
 	if c.Request.Body != nil {
 		decoder := json.NewDecoder(c.Request.Body)
-		if err := decoder.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		body := &req
+		err := decoder.Decode(&body)
+		if body == nil || (err != nil && !errors.Is(err, io.EOF)) ||
+			(err == nil && !errors.Is(decoder.Decode(new(interface{})), io.EOF)) {
 			c.JSON(http.StatusBadRequest, models.Response{
 				Success: false,
 				Error:   "面捕启动参数不是有效 JSON",
@@ -1968,7 +1971,7 @@ func (h *Handler) StartTracking(c *gin.Context) {
 			return
 		}
 		info, err := os.Stat(opts.VideoPath)
-		if err != nil || info.IsDir() {
+		if err != nil || !info.Mode().IsRegular() {
 			c.JSON(http.StatusBadRequest, models.Response{
 				Success: false,
 				Error:   fmt.Sprintf("视频文件不存在或不可读：%s", opts.VideoPath),
@@ -1994,6 +1997,12 @@ func (h *Handler) StartTracking(c *gin.Context) {
 	}
 
 	if h.nativeBridge.IsRunning() {
+		if current := h.nativeBridge.ActiveSource(); current != "" && current != opts.Source {
+			c.JSON(http.StatusConflict, models.Response{
+				Success: false, Error: "请先停止当前面捕，再切换输入源",
+			})
+			return
+		}
 		c.JSON(http.StatusOK, models.Response{
 			Success: true,
 			Message: "面捕已在运行",
@@ -2075,7 +2084,8 @@ func (h *Handler) TrackingStatus(c *gin.Context) {
 func (h *Handler) TrackingFrame(c *gin.Context) {
 	frame, ok := h.nativeBridge.LatestFrame()
 	if !ok {
-		c.JSON(http.StatusOK, models.Response{Success: true, Data: nil})
+		// A typed nil map serializes as JSON null despite Response.Data's omitempty.
+		c.JSON(http.StatusOK, models.Response{Success: true, Data: frame})
 		return
 	}
 	c.JSON(http.StatusOK, models.Response{Success: true, Data: frame})

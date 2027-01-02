@@ -1,6 +1,7 @@
 package services
 
 import (
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -144,5 +145,94 @@ func TestLatestFrameExpiresAfterTTL(t *testing.T) {
 	nb.frameMu.Unlock()
 	if _, ok := nb.LatestFrame(); ok {
 		t.Fatal("超过 TTL 的旧帧必须失效，避免死帧被当作实时帧")
+	}
+}
+
+func TestLatestFrameZeroTimestampAndDuplicateDoesNotRenewTTL(t *testing.T) {
+	const frame = `{"type":"frame","timestamp_ms":0,"has_face":true,"live2d_params":{"ParamEyeLOpen":0.8}}` + "\n"
+	nb := NewNativeBridge(nil, nil)
+	calls := 0
+	nb.SetFrameSink(func(p map[string]float64) {
+		calls++
+		p["ParamEyeLOpen"] = 0
+	})
+	nb.readLoop(strings.NewReader(frame))
+	first, ok := nb.LatestFrame()
+	if !ok || first["timestamp"] != uint64(0) || first["has_face"] != true ||
+		first["live2d_params"].(map[string]float64)["ParamEyeLOpen"] != 0.8 {
+		t.Fatal("video's first sample must survive a zero timestamp and a mutable subscriber", first)
+	}
+	first["live2d_params"].(map[string]float64)["ParamEyeLOpen"] = 0
+	again, _ := nb.LatestFrame()
+	if again["live2d_params"].(map[string]float64)["ParamEyeLOpen"] != 0.8 {
+		t.Fatal("caller mutated the cached frame")
+	}
+	nb.frameMu.Lock()
+	nb.latestFrameAt = time.Now().Add(-2 * latestFrameMaxAge)
+	nb.frameMu.Unlock()
+	nb.readLoop(strings.NewReader(frame))
+	if _, ok := nb.LatestFrame(); ok || calls != 1 {
+		t.Fatal("repeated timestamps must not revive an expired frame")
+	}
+}
+
+func TestReadLoopFaceLossSuppressesNeutralControls(t *testing.T) {
+	for _, signal := range []string{
+		`"blendshapes":{}`,
+		`"has_face":false,"blendshapes":{"jawOpen":0.4}`,
+		`"landmark_count":0`,
+	} {
+		nb := NewNativeBridge(nil, nil)
+		calls := 0
+		nb.SetFrameSink(func(map[string]float64) { calls++ })
+		stream := `{"type":"frame","blendshapes":{"jawOpen":0.2},"timestamp_ms":1700000000123,"live2d_params":{"ParamAngleX":12.5}}` + "\n" +
+			`{"type":"frame","timestamp_ms":1700000000156,"live2d_params":{"ParamAngleX":0},` + signal + "}\n"
+		nb.readLoop(strings.NewReader(stream))
+		f, ok := nb.LatestFrame()
+		if !ok || f["timestamp"] != uint64(1700000000156) || f["has_face"] != false ||
+			f["live2d_params"] != nil || f["blendshapes"] != nil || calls != 1 {
+			t.Fatalf("lost tracking must not drive the pet or keep the prior expression: %v, calls %d", f, calls)
+		}
+	}
+}
+
+func TestSessionLateExitCannotClobberReplacement(t *testing.T) {
+	old, current := &exec.Cmd{}, &exec.Cmd{}
+	nb := NewNativeBridge(nil, nil)
+	nb.cmd = current
+	nb.running.Store(true)
+	nb.source.Store(TrackingSourceVideo)
+	nb.setLatestFrame(map[string]interface{}{"timestamp": uint64(7)})
+	nb.SetFrameSink(func(map[string]float64) { t.Error("stale process drove pet") })
+	for _, stream := range []string{
+		`{"type":"frame","timestamp_ms":2,"blendshapes":{"jawOpen":0.6},"live2d_params":{"ParamMouthOpenY":0.6}}`,
+		`{"type":"error","message":"previous camera"}`,
+		`{"type":"stopped"}`, "",
+	} {
+		nb.readSession(old, strings.NewReader(stream))
+		f, ok := nb.LatestFrame()
+		if !ok || f["timestamp"] != uint64(7) || nb.cmd != current ||
+			!nb.IsRunning() || nb.ActiveSource() != TrackingSourceVideo || nb.LastError() != "" {
+			t.Fatalf("replacement affected by old stdout: %v", f)
+		}
+	}
+}
+
+func TestSessionEndResetsPollerAndPreservesWorkerError(t *testing.T) {
+	for _, tc := range []struct{ end, message string }{
+		{"", ""},
+		{`{"type":"stopped"}`, ""},
+		{`{"type":"error","message":"camera unavailable"}`, "camera unavailable"},
+	} {
+		nb := NewNativeBridge(nil, nil)
+		nb.cmd = &exec.Cmd{}
+		nb.running.Store(true)
+		nb.source.Store(TrackingSourceCamera)
+		nb.setLatestFrame(map[string]interface{}{"timestamp": uint64(123)})
+		nb.readSession(nb.cmd, strings.NewReader(tc.end))
+		if _, ok := nb.LatestFrame(); ok || nb.IsRunning() || nb.cmd != nil ||
+			nb.ActiveSource() != "" || nb.LastError() != tc.message {
+			t.Fatalf("stale state after %q: running=%v, error=%q", tc.end, nb.IsRunning(), nb.LastError())
+		}
 	}
 }

@@ -50,16 +50,15 @@ pub struct Candidate {
 struct Proposal {
     image: RgbaImage,
     label: String,
+    review: Vec<u32>,
 }
 
 pub enum Action {
     Replace {
-        index: usize,
         image: RgbaImage,
         note: String,
     },
     Add {
-        index: usize,
         name: String,
         image: RgbaImage,
         note: String,
@@ -68,7 +67,7 @@ pub enum Action {
 
 enum Event {
     Candidates(Vec<Candidate>, String),
-    Proposal(Proposal, String),
+    Proposal(Vec<Proposal>, String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +90,16 @@ struct RawCandidate {
 struct PatchReply {
     png: String,
     #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    rect: Option<[u32; 4]>,
+    #[serde(default)]
+    risk_png: Option<String>,
+    #[serde(default)]
+    colour_matched: bool,
+    #[serde(default)]
+    alternatives: Vec<PatchReply>,
+    #[serde(default)]
     method: String,
     #[serde(default)]
     pixels: usize,
@@ -104,7 +113,7 @@ struct PatchReply {
 
 pub struct Panel {
     pub open: bool,
-    layer_index: usize,
+    layer_id: String,
     layer_name: String,
     width: u32,
     height: u32,
@@ -126,7 +135,10 @@ pub struct Panel {
     patch_method: String,
     patch_prompt: String,
     patch_seed: u32,
-    proposal: Option<Proposal>,
+    patch_count: u32,
+    proposals: Vec<Proposal>,
+    proposal_index: usize,
+    show_review: bool,
     show_proposal: bool,
     message: String,
     pending: Option<mpsc::Receiver<Result<Event, String>>>,
@@ -140,6 +152,7 @@ pub struct Panel {
 impl Panel {
     pub fn open(
         layer_index: usize,
+        layer_id: String,
         layer_name: String,
         base: RgbaImage,
         source: Option<RgbaImage>,
@@ -148,7 +161,7 @@ impl Panel {
         let pixels = (width as usize).saturating_mul(height as usize);
         Self {
             open: true,
-            layer_index,
+            layer_id,
             layer_name,
             width,
             height,
@@ -170,7 +183,10 @@ impl Panel {
             patch_method: "auto".into(),
             patch_prompt: String::new(),
             patch_seed: 19,
-            proposal: None,
+            patch_count: 2,
+            proposals: Vec::new(),
+            proposal_index: 0,
+            show_review: false,
             show_proposal: true,
             message: "点选正/负提示点或拖出选框，运行 AI 精细选区；也可用蒙版刷选后生成局部补画候选。"
                 .into(),
@@ -183,6 +199,13 @@ impl Panel {
         }
     }
 
+    pub fn resolve_target(&self, doc: &inference::Segmentation) -> Option<usize> {
+        let mut matches = doc.layers.iter().enumerate()
+            .filter(|(_, layer)| !self.layer_id.is_empty() && layer.id == self.layer_id);
+        let (index, _) = matches.next()?;
+        (matches.next().is_none() && doc.layer_image(index) == self.base).then_some(index)
+    }
+
     fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -193,6 +216,7 @@ impl Panel {
             Ok(Ok(Event::Candidates(candidates, message))) => {
                 self.pending = None;
                 if let Some(first) = candidates.first() {
+                    self.push_mask_history();
                     self.mask = first.mask.clone();
                     self.revision += 1;
                 }
@@ -200,9 +224,11 @@ impl Panel {
                 self.candidates = candidates;
                 self.message = message;
             }
-            Ok(Ok(Event::Proposal(proposal, message))) => {
+            Ok(Ok(Event::Proposal(proposals, message))) => {
                 self.pending = None;
-                self.proposal = Some(proposal);
+                self.proposals = proposals;
+                self.proposal_index = 0;
+                self.show_review = false;
                 self.show_proposal = true;
                 self.revision += 1;
                 self.message = message;
@@ -220,6 +246,7 @@ impl Panel {
     }
 
     fn push_mask_history(&mut self) {
+        self.proposals.clear();
         if self.mask_history.len() >= 30 {
             self.mask_history.remove(0);
         }
@@ -262,18 +289,24 @@ impl Panel {
         if self.preview_revision == self.revision && self.preview.is_some() {
             return;
         }
-        let showing_proposal = self.show_proposal && self.proposal.is_some();
-        let mut display = if showing_proposal {
-            self.proposal
-                .as_ref()
-                .map(|proposal| proposal.image.clone())
-                .unwrap_or_else(|| self.base.clone())
+        let proposal = self.proposals.get(self.proposal_index).filter(|_| self.show_proposal);
+        let mut display = if let Some(proposal) = proposal {
+            let mut result = proposal.image.clone();
+            if self.show_review {
+                for index in &proposal.review {
+                    let pixel = result.get_pixel_mut(*index % self.width, *index / self.width);
+                    pixel.0[0] = 152 + pixel.0[0] / 3;
+                    pixel.0[1] /= 3;
+                    pixel.0[2] /= 3;
+                }
+            }
+            result
         } else if self.show_source {
             self.source.clone().unwrap_or_else(|| self.base.clone())
         } else {
             self.base.clone()
         };
-        if !showing_proposal {
+        if proposal.is_none() {
             for (pixel, &selected) in display.pixels_mut().zip(self.mask.iter()) {
                 if selected != 0 {
                     pixel.0[0] = ((u16::from(pixel.0[0]) * 150 + 158 * 105) / 255) as u8;
@@ -338,7 +371,7 @@ impl Panel {
                     if ui.checkbox(&mut self.show_source, "显示原始立绘").changed() {
                         self.revision += 1;
                     }
-                    if self.proposal.is_some()
+                    if !self.proposals.is_empty()
                         && ui.checkbox(&mut self.show_proposal, "查看补画候选").changed()
                     {
                         self.revision += 1;
@@ -383,6 +416,7 @@ impl Panel {
                         && let Some(previous) = self.mask_history.pop()
                     {
                         self.mask_future.push(std::mem::replace(&mut self.mask, previous));
+                        self.proposals.clear();
                         self.revision += 1;
                     }
                     if ui
@@ -391,6 +425,7 @@ impl Panel {
                         && let Some(next) = self.mask_future.pop()
                     {
                         self.mask_history.push(std::mem::replace(&mut self.mask, next));
+                        self.proposals.clear();
                         self.revision += 1;
                     }
                     if ui
@@ -400,7 +435,6 @@ impl Panel {
                         self.push_mask_history();
                         self.mask.fill(0);
                         self.candidates.clear();
-                        self.proposal = None;
                         self.revision += 1;
                     }
                     ui.label(
@@ -443,7 +477,7 @@ impl Panel {
                                 self.pending = Some(rx);
                                 let ctx = ctx.clone();
                                 std::thread::spawn(move || {
-                                    let result = run_segment(port, &body).map(|candidates| {
+                                    let result = run_segment(port, &body, image.dimensions()).map(|candidates| {
                                         let count = candidates.len();
                                         let msg = format!(
                                             "已得到 {count} 个可见区域候选；预测 IoU 仅表示模型置信度，请核对边界。"
@@ -479,7 +513,6 @@ impl Panel {
                             if self.source.is_some() { "原始立绘" } else { "当前图层" }
                         );
                         action = Some(Action::Add {
-                            index: self.layer_index + 1,
                             name: self.extract_name.trim().to_owned(),
                             image,
                             note,
@@ -500,7 +533,6 @@ impl Panel {
                             self.base.clone()
                         };
                         action = Some(Action::Replace {
-                            index: self.layer_index,
                             image,
                             note: "用原图填充选区".into(),
                         });
@@ -537,99 +569,87 @@ impl Panel {
                         self.patch_seed = (self.patch_seed.wrapping_mul(1664525).wrapping_add(1013904223))
                             & 0x7fff_ffff;
                     }
+                    let diffusion = self.patch_method == "sd15";
+                    if diffusion {
+                        ui.add(egui::DragValue::new(&mut self.patch_count)
+                            .range(1..=3u32).prefix("候选 ").suffix(" 张"))
+                            .on_hover_text("逐张生成并比较接缝、颜色和纹理。生成多张会增加耗时。");
+                    }
                     let has_mask = self.mask.iter().any(|v| *v != 0);
                     if ui
-                        .add_enabled(
-                            !busy && has_mask,
-                            theme::accent_outline_button("生成补画候选"),
-                        )
+                        .add_enabled(!busy && has_mask, theme::accent_outline_button("生成补画候选"))
                         .on_disabled_hover_text("需要非空选区")
                         .clicked()
                     {
-                        let active_base = self
-                            .proposal
-                            .as_ref()
+                        let base = self.proposals.get(self.proposal_index)
                             .filter(|_| self.show_proposal)
-                            .map(|proposal| proposal.image.clone())
-                            .unwrap_or_else(|| self.base.clone());
-                        let base_png = api::png_data_url(&active_base);
-                        let context = if self.patch_method == "sd15" {
-                            self.source
-                                .as_ref()
-                                .map(api::png_data_url)
-                                .transpose()
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        };
-                        let body = base_png.and_then(|layer_png| {
-                            encode_mask_png(&self.mask, self.width, self.height).and_then(
-                                |mask_png| {
-                                    build_patch_body(
-                                        layer_png,
-                                        mask_png,
-                                        &self.layer_name,
-                                        &self.patch_method,
-                                        context,
-                                        &self.patch_prompt,
-                                        self.patch_seed,
-                                    )
-                                },
-                            )
+                            .map(|p| p.image.clone()).unwrap_or_else(|| self.base.clone());
+                        let context = if diffusion { self.source.clone() } else { None };
+                        let count = if diffusion { self.patch_count } else { 1 };
+                        let method = self.patch_method.clone();
+                        let prompt = self.patch_prompt.clone();
+                        let part = self.layer_name.clone();
+                        let seed = self.patch_seed;
+                        let mask = self.mask.clone();
+                        let (width, height) = base.dimensions();
+                        let (tx, rx) = mpsc::channel();
+                        self.pending = Some(rx);
+                        self.message = format!("正在本机生成 {count} 张候选，完成后可逐张比较。");
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let result = (|| {
+                                let mut body = build_patch_body(
+                                    api::png_data_url(&base)?,
+                                    encode_mask_png(&mask, width, height)?,
+                                    &part, &method,
+                                    context.as_ref().map(api::png_data_url).transpose()?,
+                                    &prompt, seed,
+                                )?;
+                                body["candidate_count"] = count.into();
+                                body["compact"] = true.into();
+                                let (proposals, label) = run_patch(port, &body, base, &mask, width, height)?;
+                                Ok(Event::Proposal(proposals, label))
+                            })();
+                            let _ = tx.send(result);
+                            ctx.request_repaint();
                         });
-                        match body {
-                            Ok(body) => {
-                                let (tx, rx) = mpsc::channel();
-                                self.pending = Some(rx);
-                                let ctx = ctx.clone();
-                                let base = active_base;
-                                let mask = self.mask.clone();
-                                let (width, height) = (self.width, self.height);
-                                std::thread::spawn(move || {
-                                    let result = run_patch(
-                                        port,
-                                        &body,
-                                        base,
-                                        &mask,
-                                        width,
-                                        height,
-                                    )
-                                    .map(|(proposal, label)| {
-                                        Event::Proposal(proposal, label)
-                                    });
-                                    let _ = tx.send(result);
-                                    ctx.request_repaint();
-                                });
-                            }
-                            Err(error) => self.message = error,
-                        }
                     }
                 });
 
-                let proposal_view = self
-                    .proposal
-                    .as_ref()
-                    .map(|proposal| (proposal.image.clone(), proposal.label.clone()));
-                if let Some((proposal_image, proposal_label)) = proposal_view {
+                if !self.proposals.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&proposal_label)
-                                .size(11.0)
-                                .color(theme::accent_cyan()),
-                        );
-                        if ui
-                            .add_enabled(!busy, theme::primary_btn("应用补画候选", !busy))
-                            .clicked()
+                        if self.proposals.len() > 1 {
+                            for i in 0..self.proposals.len() {
+                                let name = if i == 0 { "首选".into() } else { format!("备选 {i}") };
+                                if ui.add_enabled(!busy, egui::Button::new(name)
+                                    .selected(self.proposal_index == i && self.show_proposal)).clicked()
+                                {
+                                    self.proposal_index = i;
+                                    self.show_proposal = true;
+                                    self.revision += 1;
+                                }
+                            }
+                        }
+                        let proposal = &self.proposals[self.proposal_index];
+                        ui.label(RichText::new(&proposal.label).size(11.0).color(theme::accent_cyan()));
+                        if !proposal.review.is_empty() && ui.checkbox(&mut self.show_review,
+                                format!("标红待核对区 · {} px", proposal.review.len()))
+                            .on_hover_text("接缝色差较大、远离可见像素或不同种子差异较大的位置。标记不会写入图层。")
+                            .changed()
+                        {
+                            self.show_proposal = true;
+                            self.revision += 1;
+                        }
+                        if ui.add_enabled(!busy && self.show_proposal,
+                            theme::primary_btn("应用补画候选", !busy && self.show_proposal)).clicked()
                         {
                             action = Some(Action::Replace {
-                                index: self.layer_index,
-                                image: proposal_image.clone(),
-                                note: proposal_label.clone(),
+                                image: proposal.image.clone(),
+                                note: proposal.label.clone(),
                             });
                         }
                         if ui.add_enabled(!busy, egui::Button::new("放弃候选")).clicked() {
-                            self.proposal = None;
+                            self.proposals.clear();
                             self.show_proposal = false;
                             self.revision += 1;
                             self.message = "已保留原图层及选区".into();
@@ -644,11 +664,12 @@ impl Panel {
                     );
                 }
                 if !self.candidates.is_empty() {
+                    let mut selected_mask = None;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("AI 蒙版候选").size(11.0).color(theme::text_muted()));
                         for (index, candidate) in self.candidates.iter().enumerate() {
                             let selected = self.candidate_index == index;
-                            if ui
+                            if !busy && ui
                                 .selectable_label(
                                     selected,
                                     format!(
@@ -660,13 +681,16 @@ impl Panel {
                                 )
                                 .clicked()
                             {
-                                self.candidate_index = index;
-                                self.mask = candidate.mask.clone();
-                                self.proposal = None;
-                                self.revision += 1;
+                                selected_mask = Some((index, candidate.mask.clone()));
                             }
                         }
                     });
+                    if let Some((index, mask)) = selected_mask {
+                        self.push_mask_history();
+                        self.candidate_index = index;
+                        self.mask = mask;
+                        self.revision += 1;
+                    }
                 }
 
                 ui.add_space(4.0);
@@ -736,7 +760,7 @@ impl Panel {
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        if let Some(pointer) = response.interact_pointer_pos()
+                        if !busy && let Some(pointer) = response.interact_pointer_pos()
                             && let Some(image_point) = self.image_coords(pointer, rect)
                         {
                             if response.clicked() {
@@ -832,7 +856,7 @@ impl Panel {
                 if brush_ended {
                     self.revision += 1;
                 }
-                if let Some(proposal) = self.proposal.as_ref() {
+                if let Some(proposal) = self.proposals.get(self.proposal_index) {
                     ui.label(
                         RichText::new(&proposal.label)
                             .size(10.5)
@@ -1030,7 +1054,7 @@ fn apply_patch_pixels(base: &RgbaImage, mask: &[u8], patch: &RgbaImage) -> Resul
     Ok(output)
 }
 
-fn run_segment(port: u16, body: &Value) -> Result<Vec<Candidate>, String> {
+fn run_segment(port: u16, body: &Value, expected: (u32, u32)) -> Result<Vec<Candidate>, String> {
     let response = api::agent(Duration::from_secs(240))
         .post(format!("http://127.0.0.1:{port}/api/layers/segment"))
         .header("Content-Type", "application/json")
@@ -1048,7 +1072,7 @@ fn run_segment(port: u16, body: &Value) -> Result<Vec<Candidate>, String> {
             .pixels()
             .map(|pixel| u8::from(pixel.0[0] >= 128))
             .collect();
-        if mask.len() != image.width() as usize * image.height() as usize {
+        if image.dimensions() != expected {
             return Err("候选蒙版尺寸无效".into());
         }
         decoded.push(Candidate {
@@ -1068,18 +1092,59 @@ fn run_patch(
     mask: &[u8],
     width: u32,
     height: u32,
-) -> Result<(Proposal, String), String> {
+) -> Result<(Vec<Proposal>, String), String> {
     let response = api::agent(Duration::from_secs(14 * 60))
         .post(format!("http://127.0.0.1:{port}/api/layers/patch"))
         .header("Content-Type", "application/json")
         .send(body.to_string())
         .map_err(|error| error.to_string())?;
-    let reply: PatchReply = api::decode_envelope(response)?;
-    let patch = api::decode_png_data_url(&reply.png)?;
-    if patch.dimensions() != (width, height) {
-        return Err("补画返回了不同的画布尺寸".into());
+    let mut reply: PatchReply = api::decode_envelope(response)?;
+    let alternatives = std::mem::take(&mut reply.alternatives);
+    if alternatives.len() > 2 || base.dimensions() != (width, height) {
+        return Err("补画候选数量或画布尺寸不正确".into());
     }
-    let image = apply_patch_pixels(&base, mask, &patch)?;
+    let proposals = std::iter::once(reply).chain(alternatives)
+        .map(|item| decode_proposal(item, &base, mask)).collect::<Result<Vec<_>, _>>()?;
+    let message = format!("已生成 {} 张候选。内容分仅衡量局部衔接，请核对后应用。选区外像素保持不变。", proposals.len());
+    Ok((proposals, message))
+}
+
+fn decode_proposal(reply: PatchReply, base: &RgbaImage, mask: &[u8]) -> Result<Proposal, String> {
+    let patch = api::decode_png_data_url(&reply.png)?;
+    let (width, height) = base.dimensions();
+    let [x, y, w, h] = reply.rect.unwrap_or([0, 0, width, height]);
+    if mask.len() != base.as_raw().len() / 4 || w == 0 || h == 0 || w > width || h > height
+        || x > width - w || y > height - h || !reply.alternatives.is_empty()
+    {
+        return Err("补画选区尺寸无效".into());
+    }
+    let risk = reply.risk_png.as_deref().map(api::decode_png_data_url).transpose()?;
+    if risk.as_ref().is_some_and(|r| r.dimensions() != (w, h)) {
+        return Err("待核对区域尺寸无效".into());
+    }
+    let mut image = if reply.compact {
+        if patch.dimensions() != (w, h) {
+            return Err("局部补画尺寸无效".into());
+        }
+        base.clone()
+    } else {
+        apply_patch_pixels(base, mask, &patch)?
+    };
+    let mut review = Vec::new();
+    for (index, selected) in mask.iter().enumerate() {
+        if *selected == 0 { continue; }
+        let px = index as u32 % width;
+        let py = index as u32 / width;
+        if !(x..x+w).contains(&px) || !(y..y+h).contains(&py) {
+            return Err("候选未覆盖全部选区".into());
+        }
+        if reply.compact {
+            image.put_pixel(px, py, *patch.get_pixel(px-x, py-y));
+        }
+        if risk.as_ref().is_some_and(|r| r.get_pixel(px-x, py-y).0[0] >= 128) {
+            review.push(index as u32);
+        }
+    }
     let method = if reply.method.is_empty() {
         "auto".to_owned()
     } else {
@@ -1097,27 +1162,39 @@ fn run_patch(
     {
         label.push_str(" · 肤色校正");
     }
-    let message = format!("候选已生成（{label}），请对比后应用；选区外像素保持不变。");
-    Ok((
-        Proposal {
-            image,
-            label,
-        },
-        message,
-    ))
+    if reply.colour_matched {
+        label.push_str(" · 边缘校色");
+    }
+    if reply.score.is_none_or(|score| score < 0.65) {
+        label.push_str(" · 需重点核对");
+    }
+    Ok(Proposal { image, label, review })
 }
 
 /// 打开面板前载入可选原图与当前图层。
 pub fn prepare(
     image_path: Option<&Path>,
     layer_index: usize,
+    layer_id: String,
     layer_name: String,
     layer_image: RgbaImage,
 ) -> Panel {
+    let (w, h) = layer_image.dimensions();
     let source = image_path
         .and_then(|path| inference::open_image(path).ok())
-        .map(|image| image.into_rgba8());
-    Panel::open(layer_index, layer_name, layer_image, source)
+        .and_then(|image| {
+            let (sw, sh) = (image.width(), image.height());
+            if (sw, sh) == (w, h) {
+                Some(image.into_rgba8())
+            } else if (i64::from(sw) * i64::from(h) - i64::from(sh) * i64::from(w)).abs()
+                <= i64::from(sw.max(sh).max(w).max(h))
+            {
+                Some(image.resize_exact(w, h, image::imageops::FilterType::Lanczos3).into_rgba8())
+            } else {
+                None
+            }
+        });
+    Panel::open(layer_index, layer_id, layer_name, layer_image, source)
 }
 
 #[cfg(test)]
@@ -1195,6 +1272,42 @@ mod tests {
     }
 
     #[test]
+    fn repair_follows_layer_identity_and_rejects_stale_pixels() {
+        let base = RgbaImage::from_pixel(2, 2, Rgba([20, 40, 60, 255]));
+        let mut document = inference::Segmentation {
+            image: base.clone(),
+            model_name: "test".into(),
+            layers: Vec::new(),
+            evidence: Default::default(),
+        };
+        assert!(document.insert_layer_image(0, "hair".into(), base.clone()));
+        let panel = Panel::open(0, document.layers[0].id.clone(), "hair".into(), base.clone(), None);
+        assert!(document.insert_layer_image(0, "other".into(), base));
+        assert_eq!(panel.resolve_target(&document), Some(1));
+        assert!(document.replace_layer_image(1, RgbaImage::new(2, 2)));
+        assert_eq!(panel.resolve_target(&document), None);
+        document.layers.remove(1);
+        assert_eq!(panel.resolve_target(&document), None);
+    }
+
+    #[test]
+    fn validates_compact_patches_and_only_overlays_selected_review_pixels() {
+        let base = RgbaImage::from_pixel(4, 3, Rgba([40, 60, 80, 0]));
+        let patch = api::png_data_url(&RgbaImage::from_pixel(2, 1, Rgba([255, 0, 0, 255]))).unwrap();
+        let reply = |x| serde_json::from_value(serde_json::json!({
+            "png": patch, "compact": true, "risk_png": patch, "rect": [x, 1, 2, 1]
+        })).unwrap();
+        let mut mask = [0; 12];
+        mask[5] = 1;
+        let proposal = decode_proposal(reply(1), &base, &mask).unwrap();
+        assert_eq!(proposal.review, vec![5]);
+        assert_eq!(proposal.image.get_pixel(1, 1), &Rgba([255, 0, 0, 255]));
+        assert_eq!(proposal.image.get_pixel(2, 1), base.get_pixel(2, 1));
+        assert!(decode_proposal(reply(2), &base, &mask).is_err());
+        assert!(decode_proposal(reply(3), &base, &mask).is_err());
+    }
+
+    #[test]
     fn runs_segment_and_patch_against_mock_http() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1203,8 +1316,25 @@ mod tests {
         let server = std::thread::spawn(move || {
             for index in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0u8; 65536];
-                let _ = stream.read(&mut buffer);
+                // Headers and the JSON payload can arrive in different reads.
+                // Closing with unread bytes can reset the socket on Windows.
+                use std::io::{BufRead, BufReader};
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut size = None;
+                loop {
+                    let mut header = String::new();
+                    assert!(reader.read_line(&mut header).unwrap() > 0);
+                    if header == "\r\n" { break; }
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        size = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut payload = vec![0u8; size.unwrap()];
+                reader.read_exact(&mut payload).unwrap();
+                assert!(serde_json::from_slice::<serde_json::Value>(&payload).unwrap().is_object());
                 let body = if index == 0 {
                     serde_json::json!({"data":{"candidates":[{"id":0,"mask":mask_png,"predicted_iou":0.9,"pixels":4}],"performance":{"wall_seconds":0.1}}})
                 } else {
@@ -1228,7 +1358,7 @@ mod tests {
             2,
         )
         .unwrap();
-        let candidates = run_segment(port, &body).unwrap();
+        let candidates = run_segment(port, &body, (2, 2)).unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].pixels, 4);
         assert_eq!(candidates[0].mask, vec![1, 1, 1, 1]);
@@ -1246,7 +1376,9 @@ mod tests {
         )
         .unwrap();
         let (proposal, message) = run_patch(port, &patch_body, base, &mask, 2, 2).unwrap();
-        assert!(message.contains("classical"));
+        let proposal = &proposal[0];
+        assert!(message.contains("1 张候选"));
+        assert!(proposal.label.contains("classical"));
         assert_eq!(proposal.image.get_pixel(0, 0), &Rgba([200, 50, 20, 255]));
         assert_eq!(proposal.image.get_pixel(1, 0), &Rgba([10, 20, 30, 255]));
         server.join().unwrap();

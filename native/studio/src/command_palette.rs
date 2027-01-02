@@ -89,10 +89,10 @@ const COMMANDS: &[CommandSpec] = &[
         action: PaletteAction::ChoosePath(PathAction::ImportModelPack),
         cat_zh: "文件",
         cat_en: "File",
-        title_zh: "导入外部模型包（.model3.json / .iki / .zip）",
-        title_en: "Import External Model Pack",
+        title_zh: "导入外部模型包（.model3.json / .iki / .zip / .zip.001 分卷）",
+        title_en: "Import External Model Pack or Split ZIP (.zip.001)",
         shortcut: "",
-        keywords: "import model3 iki zip live2d moxing",
+        keywords: "import model3 iki zip zip.001 split archive live2d moxing fenjuan 分卷",
     },
     CommandSpec {
         action: PaletteAction::StartAutoSegment,
@@ -652,6 +652,20 @@ mod tests {
         pal.query = "focus".into();
         let res2 = pal.filtered_indices();
         assert!(res2.iter().any(|&i| COMMANDS[i].action == PaletteAction::ToggleFocusMode));
+    }
+
+    #[test]
+    fn finds_split_zip_model_import_in_both_languages() {
+        let mut pal = CommandPalette::default();
+        for query in ["分卷", ".zip.001", "split zip", "fenjuan"] {
+            pal.query = query.into();
+            assert!(
+                pal.filtered_indices().iter().any(|&i| {
+                    COMMANDS[i].action == PaletteAction::ChoosePath(PathAction::ImportModelPack)
+                }),
+                "{query}"
+            );
+        }
     }
 
     #[test]

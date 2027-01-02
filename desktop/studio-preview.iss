@@ -10,7 +10,7 @@
 [Setup]
 CloseApplications=no
 AppName=Pygmalion Studio
-AppVersion=0.10.13
+AppVersion=0.12.4
 AppId=PygmalionStudio
 DefaultDirName={localappdata}\Programs\Pygmalion Studio
 DefaultGroupName=Pygmalion Studio

@@ -175,6 +175,16 @@ pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                     });
                     ui.add_space(12.0);
 
+                    if let Some(recovery) = studio.recovery_file.clone() {
+                        if ui.add_enabled(!busy, theme::outline_btn("恢复最近自动保存的工程", !busy))
+                            .on_hover_text("恢复副本每两分钟保存，原有手动保存保持完整")
+                            .clicked()
+                        {
+                            studio.apply_path(ctx, PathAction::OpenProject, recovery);
+                        }
+                        ui.add_space(8.0);
+                    }
+
                     // Secondary import & resume card
                     theme::elevated_card_frame(theme::card_tint(234))
                         .show(ui, |ui| {

@@ -52,21 +52,135 @@ enum OutputKind {
 
 #[derive(Clone)]
 pub struct Layer {
+    pub id: String,
     pub name: String,
+    pub groups: Vec<LayerGroup>,
     pixels: std::sync::Arc<LayerPixels>,
     pub visible: bool,
     pub opacity: u8,
+    /// Measurements describe the imported source until a pixel edit marks them stale.
+    pub evidence: Evidence,
+}
+
+/// File order is bottom-to-top. Group ancestry is root-to-leaf, and the
+/// source ID distinguishes adjacent groups that happen to share a name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerGroup {
+    pub id: u32,
+    pub name: String,
+    pub visible: bool,
+    pub opacity: u8,
+    pub expanded: bool,
+    pub pass_through: bool,
+}
+
+impl LayerGroup {
+    pub fn from_path(path: &str) -> Vec<Self> {
+        path.split('/').filter(|name| !name.is_empty()).map(|name| Self {
+            id: 0,
+            name: name.to_owned(),
+            visible: true,
+            opacity: 255,
+            expanded: true,
+            pass_through: true,
+        }).collect()
+    }
+
+    // Keep sibling folders with the same name separate. A path change joins
+    // the longest contiguous matching prefix without reordering other art.
+    pub fn for_path(layers: &[Layer], index: usize, path: &str) -> Vec<Self> {
+        let mut result = Self::from_path(path);
+        let mut shared = 0;
+        for sibling in [index, index.saturating_sub(1), index + 1] {
+            let Some(layer) = layers.get(sibling) else { continue };
+            let common = layer.groups.iter().zip(&result)
+                .take_while(|(a,b)| a.name == b.name).count();
+            if common > shared {
+                result[..common].clone_from_slice(&layer.groups[..common]);
+                shared = common;
+            }
+        }
+        result
+    }
+
+    pub fn siblings(layers: &[Layer], index: usize, depth: usize) -> std::ops::Range<usize> {
+        let prefix = &layers[index].groups[..=depth];
+        let left = layers[..index].iter().rev().take_while(|l| l.groups.starts_with(prefix)).count();
+        let right = layers[index..].iter().take_while(|l| l.groups.starts_with(prefix)).count();
+        index-left..index+right
+    }
+}
+
+impl Layer {
+    pub fn group_path(&self) -> String {
+        self.groups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>().join("/")
+    }
+
+    pub fn group_visible(&self) -> bool {
+        self.groups.iter().all(|group| group.visible && group.opacity != 0)
+    }
+
+    pub fn preview_opacity(&self) -> u8 {
+        self.groups.iter().fold(self.opacity, |opacity, group| scale_alpha(opacity, group.opacity))
+    }
 }
 
 enum LayerPixels {
     Mask(Vec<u8>),
     Rgba(RgbaImage),
+    // Retain the source rectangle, including artwork beyond the visible canvas.
+    Region { origin: [i32; 2], image: RgbaImage },
 }
 
+#[derive(Clone)]
 pub struct Segmentation {
     pub image: RgbaImage,
     pub model_name: String,
     pub layers: Vec<Layer>,
+    pub evidence: Evidence,
+}
+
+pub type Evidence = BTreeMap<String, serde_json::Value>;
+
+fn evidence_key(key: &str, document: bool) -> bool {
+    key.starts_with("completion_") || if document {
+        matches!(key, "parsing" | "standard_profile" | "generated_part_count" | "review_required")
+    } else {
+        matches!(key, "completed" | "completed_pixels" | "filled_pixels" | "filled_count"
+            | "synthesized" | "status" | "provenance" | "mouth_fit" | "split_limited" | "split_warnings"
+            | "review_required")
+    }
+}
+
+fn checked_evidence(mut evidence: Evidence, document: bool) -> Result<Evidence> {
+    evidence.retain(|key, _| evidence_key(key, document));
+    fn bounded(value: &serde_json::Value, depth: usize, nodes: &mut usize) -> bool {
+        *nodes += 1;
+        if depth > 12 || *nodes > 8192 { return false; }
+        match value {
+            serde_json::Value::String(s) => s.len() <= 16384,
+            serde_json::Value::Array(values) => values.len() <= 2048
+                && values.iter().all(|v| bounded(v, depth + 1, nodes)),
+            serde_json::Value::Object(values) => values.len() <= 256
+                && values.iter().all(|(k,v)| k.len() <= 128 && bounded(v, depth + 1, nodes)),
+            _ => true,
+        }
+    }
+    let mut nodes = 0;
+    if evidence.len() > 128 || evidence.iter().any(|(key, value)|
+        key.len() > 128 || !bounded(value, 0, &mut nodes))
+        || serde_json::to_vec(&evidence)?.len() > if document { 256 * 1024 } else { 64 * 1024 }
+    {
+        return Err("图层来源证据超过结构或大小限制".into());
+    }
+    Ok(evidence)
+}
+
+fn changed_evidence(mut evidence: Evidence, status: &str, scope: &str) -> Evidence {
+    evidence.insert("completion_evidence_status".into(), status.into());
+    evidence.insert("completion_evidence_scope".into(), scope.into());
+    evidence.insert("review_required".into(), true.into());
+    evidence
 }
 
 pub fn open_image(path: &Path) -> Result<DynamicImage> {
@@ -305,6 +419,7 @@ pub fn segment(
         image,
         model_name: manifest.name,
         layers,
+        evidence: Evidence::new(),
     })
 }
 
@@ -335,10 +450,13 @@ fn add_layer(
     }
     if mask.contains(&1) {
         layers.push(Layer {
+            id: uuid::Uuid::new_v4().to_string(),
             name: name.to_owned(),
+            groups: Vec::new(),
             pixels: std::sync::Arc::new(LayerPixels::Mask(mask)),
             visible: true,
             opacity: 255,
+            evidence: Evidence::new(),
         });
     }
 }
@@ -348,16 +466,32 @@ struct ExportManifest {
     model: String,
     canvas: [u32; 2],
     layers: Vec<ExportLayer>,
+    #[serde(flatten)]
+    evidence: Evidence,
 }
 
 #[derive(Serialize, Deserialize)]
 struct ExportLayer {
+    #[serde(default = "new_layer_id")]
+    id: String,
     name: String,
     file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    group_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<LayerGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    psd_bounds: Option<[i32; 4]>,
     #[serde(default = "visible_default")]
     visible: bool,
     #[serde(default = "opacity_default")]
     opacity: u8,
+    #[serde(flatten)]
+    evidence: Evidence,
+}
+
+fn new_layer_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn visible_default() -> bool {
@@ -376,6 +510,11 @@ impl Segmentation {
         let mask = match self.layers[index].pixels.as_ref() {
             LayerPixels::Mask(mask) => mask,
             LayerPixels::Rgba(image) => return image.clone(),
+            LayerPixels::Region { origin, image } => {
+                let mut canvas = RgbaImage::new(self.image.width(), self.image.height());
+                image::imageops::replace(&mut canvas, image, i64::from(origin[0]), i64::from(origin[1]));
+                return canvas;
+            }
         };
         let mut image = self.image.clone();
         for (pixel, &included) in image.pixels_mut().zip(mask) {
@@ -390,10 +529,23 @@ impl Segmentation {
         if image.dimensions() != self.image.dimensions() {
             return false;
         }
+        if index >= self.layers.len() { return false; }
+        let changed = self.layer_image(index) != image;
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
-        layer.pixels = std::sync::Arc::new(LayerPixels::Rgba(image));
+        let pixels = match layer.pixels.as_ref() {
+            LayerPixels::Region { origin, image: region } => {
+                let (origin, image) = crate::psd::update_region(*origin, region, &image);
+                LayerPixels::Region { origin, image }
+            }
+            _ => LayerPixels::Rgba(image),
+        };
+        layer.pixels = std::sync::Arc::new(pixels);
+        if changed {
+            layer.evidence = changed_evidence(std::mem::take(&mut layer.evidence),
+                "source_pixels_changed", "source_pixels");
+        }
         true
     }
 
@@ -402,13 +554,18 @@ impl Segmentation {
             return false;
         }
         let index = index.min(self.layers.len());
+        let groups = self.layers.get(index.saturating_sub(1))
+            .map(|layer| layer.groups.clone()).unwrap_or_default();
         self.layers.insert(
             index,
             Layer {
+                id: new_layer_id(),
                 name,
+                groups,
                 pixels: std::sync::Arc::new(LayerPixels::Rgba(image)),
                 visible: true,
                 opacity: 255,
+                evidence: changed_evidence(Evidence::new(), "added", "unassessed_pixels"),
             },
         );
         true
@@ -419,7 +576,8 @@ impl Segmentation {
         let lower = top.checked_sub(1)?;
         let top_layer = self.layers.get(top)?;
         let lower_layer = &self.layers[lower];
-        if !top_layer.visible || !lower_layer.visible {
+        if !top_layer.visible || !lower_layer.visible || !top_layer.group_visible()
+            || top_layer.groups != lower_layer.groups {
             return None;
         }
         let mut base = self.layer_image(lower);
@@ -429,99 +587,124 @@ impl Segmentation {
             top.0[3] = scale_alpha(top.0[3], top_layer.opacity);
             bottom.blend(&top);
         }
+        let mut sources = Vec::new();
+        let mut source_ids = std::collections::BTreeSet::new();
+        for layer in [lower_layer, top_layer] {
+            if let Some(previous) = layer.evidence.get("completion_source_evidence")
+                .and_then(|value| value.as_array()) {
+                for source in previous {
+                    if let Some(id) = source.get("layer_id").and_then(|id| id.as_str()) {
+                        if source_ids.insert(id.to_owned()) { sources.push(source.clone()); }
+                    }
+                }
+            }
+            let mut evidence = layer.evidence.clone();
+            // Flatten the source catalogue so repeated merges retain measurements
+            // without increasing JSON nesting depth.
+            evidence.remove("completion_source_evidence");
+            let source = serde_json::json!({"layer_id": layer.id, "metadata": evidence});
+            if source_ids.insert(layer.id.clone()) {
+                sources.push(source);
+            } else if let Some(existing) = sources.iter_mut().find(|source|
+                source.get("layer_id").and_then(|id| id.as_str()) == Some(layer.id.as_str())) {
+                *existing = source;
+            }
+        }
+        let mut evidence = changed_evidence(Evidence::new(), "derived", "source_layers");
+        evidence.insert("completion_source_layer_ids".into(),
+            serde_json::json!([lower_layer.id, top_layer.id]));
+        evidence.insert("completion_source_evidence".into(), sources.into());
+        let evidence = checked_evidence(evidence, false).ok()?;
         Some(Layer {
+            id: new_layer_id(),
             name: format!("{} + {}", lower_layer.name, top_layer.name),
+            groups: lower_layer.groups.clone(),
             pixels: std::sync::Arc::new(LayerPixels::Rgba(base)),
             visible: true,
             opacity: 255,
+            evidence,
         })
     }
 
     pub fn composite(&self) -> RgbaImage {
-        use image::Pixel;
         let mut composite = RgbaImage::new(self.image.width(), self.image.height());
-        for (index, layer) in self
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|(_, layer)| layer.visible)
-        {
-            let pixels = self.layer_image(index);
-            for (base, mut top) in composite.pixels_mut().zip(pixels.pixels().copied()) {
-                top.0[3] = scale_alpha(top.0[3], layer.opacity);
+        self.paint_stack(0, self.layers.len(), 0, &mut composite);
+        composite
+    }
+
+    fn paint_stack(&self, mut first: usize, end: usize, depth: usize, target: &mut RgbaImage) {
+        use image::Pixel;
+        while first < end {
+            let layer = &self.layers[first];
+            let (pixels, opacity) = if let Some(group) = layer.groups.get(depth) {
+                let next = first + self.layers[first..end].iter()
+                    .take_while(|sibling| sibling.groups.get(depth) == Some(group)).count();
+                let start = first;
+                first = next;
+                if !group.visible || group.opacity == 0 {
+                    continue;
+                }
+                if group.opacity == 255 {
+                    self.paint_stack(start, next, depth + 1, target);
+                    continue;
+                }
+                // Attenuate the aggregate once so overlapping children cannot
+                // make a partially transparent group more opaque than intended.
+                let mut buffer = RgbaImage::new(target.width(), target.height());
+                self.paint_stack(start, next, depth + 1, &mut buffer);
+                (buffer, group.opacity)
+            } else {
+                first += 1;
+                if !layer.visible || layer.opacity == 0 {
+                    continue;
+                }
+                (self.layer_image(first - 1), layer.opacity)
+            };
+            for (base, mut top) in target.pixels_mut().zip(pixels.pixels().copied()) {
+                top.0[3] = scale_alpha(top.0[3], opacity);
                 base.blend(&top);
             }
         }
-        composite
+    }
+
+    pub(crate) fn psd_region(&self, index: usize) -> ([i32; 2], std::borrow::Cow<'_, RgbaImage>) {
+        use std::borrow::Cow;
+        if let LayerPixels::Region { origin, image } = self.layers[index].pixels.as_ref() {
+            return (*origin, Cow::Borrowed(image));
+        }
+        let image = self.layer_image(index);
+        let [x, y, w, h] = crate::psd::pixel_rect(&image);
+        ([x as i32, y as i32], Cow::Owned(image::imageops::crop_imm(&image, x, y, w, h).to_image()))
     }
 
     pub fn import_psd(path: &Path) -> Result<Self> {
         use std::io::Read;
         let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(PSD_IMPORT_BUDGET + 1)
-            .read_to_end(&mut bytes)?;
+        fs::File::open(path)?.take(PSD_IMPORT_BUDGET + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > PSD_IMPORT_BUDGET {
             return Err("PSD 文件超过 512 MiB".into());
         }
-        let Some(header) = bytes.get(..26) else {
-            return Err("PSD 文件头不完整".into());
+        let (width, height, records) = crate::psd::read(&bytes, PSD_IMPORT_BUDGET)?;
+        let layers = records.into_iter().map(|record| Layer {
+            id: new_layer_id(),
+            name: record.name,
+            groups: record.groups,
+            pixels: std::sync::Arc::new(LayerPixels::Region {
+                origin: record.origin,
+                image: record.image,
+            }),
+            visible: record.visible,
+            opacity: record.opacity,
+            evidence: Evidence::new(),
+        }).collect();
+        let mut document = Self {
+            image: RgbaImage::new(width, height),
+            model_name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            layers,
+            evidence: Evidence::new(),
         };
-        if &header[..6] != b"8BPS\0\x01" || header[22..26] != [0, 8, 0, 3] {
-            return Err("此入口支持 8 位 RGB PSD".into());
-        }
-        let height = u32::from_be_bytes(header[14..18].try_into()?);
-        let width = u32::from_be_bytes(header[18..22].try_into()?);
-        if width == 0
-            || height == 0
-            || width > MAX_SIDE
-            || height > MAX_SIDE
-            || u64::from(width) * u64::from(height) * 4 > MASK_BUDGET as u64
-        {
-            return Err("PSD 画布超出工作台内存预算".into());
-        }
-        std::panic::catch_unwind(|| {
-            let psd = psd::Psd::from_bytes(&bytes)?;
-            let count = psd.layers().len();
-            if count == 0
-                || count > 128
-                || u64::from(width) * u64::from(height) * 4 * (count as u64 + 1)
-                    > PSD_IMPORT_BUDGET
-            {
-                return Err("PSD 没有可导入图层或图层超出预算".into());
-            }
-            if !psd.groups().is_empty()
-                || psd
-                    .layers()
-                    .iter()
-                    .any(|layer| layer.blend_mode() as u32 != 1)
-            {
-                return Err("目前支持普通混合的平铺 PSD 图层，请先展开图层组".into());
-            }
-            let mut layers = Vec::with_capacity(count);
-            // psd 0.3.5 reverses file records (bottom-to-top) into top-to-bottom order.
-            for layer in psd.layers().iter().rev() {
-                let image =
-                    RgbaImage::from_raw(width, height, layer.rgba()).ok_or("PSD 图层像素不完整")?;
-                layers.push(Layer {
-                    name: layer.name().to_owned(),
-                    pixels: std::sync::Arc::new(LayerPixels::Rgba(image)),
-                    // psd 0.3.5 exposes the raw hidden bit as visible().
-                    visible: !layer.visible(),
-                    opacity: layer.opacity(),
-                });
-            }
-            Ok(Self {
-                image: RgbaImage::new(width, height),
-                model_name: path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                layers,
-            })
-        })
-        .map_err(|_| "PSD 解析失败，文件结构不受支持")?
+        document.image = document.composite();
+        Ok(document)
     }
 
     pub fn import_png_folder(folder: &Path) -> Result<Self> {
@@ -557,14 +740,17 @@ impl Segmentation {
                 return Err("批量导入需要画布尺寸一致的 PNG".into());
             }
             layers.push(Layer {
+                id: new_layer_id(),
                 name: file
                     .file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
+                groups: Vec::new(),
                 pixels: std::sync::Arc::new(LayerPixels::Rgba(image)),
                 visible: true,
                 opacity: 255,
+                evidence: Evidence::new(),
             });
         }
         let (width, height) = dimensions.ok_or("目录中没有 PNG 图层")?;
@@ -576,16 +762,32 @@ impl Segmentation {
                 .to_string_lossy()
                 .into_owned(),
             layers,
+            evidence: Evidence::new(),
         })
     }
 
     pub fn reopen(path: &Path) -> Result<Self> {
-        use image::Pixel;
         let path = path.canonicalize()?;
         if path.metadata()?.len() > 1024 * 1024 {
             return Err("图层清单超过 1 MiB".into());
         }
-        let manifest: ExportManifest = serde_json::from_reader(fs::File::open(&path)?)?;
+        let manifest: ExportManifest = serde_json::from_reader(std::io::BufReader::new(fs::File::open(&path)?))?;
+        let mut evidence = checked_evidence(manifest.evidence, true)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for layer in &manifest.layers {
+            if layer.id.is_empty() || layer.id.len() > 128 || !ids.insert(&layer.id) {
+                return Err("图层 ID 为空、过长或重复".into());
+            }
+        }
+        if !evidence.is_empty() || manifest.layers.iter().any(|layer|
+            layer.evidence.keys().any(|key| evidence_key(key, false))) {
+            evidence.entry("completion_source_layer_ids".into())
+                .or_insert_with(|| serde_json::json!(manifest.layers.iter()
+                    .map(|layer| &layer.id).collect::<Vec<_>>()));
+            evidence.entry("completion_evidence_scope".into())
+                .or_insert_with(|| "source_manifest".into());
+        }
+        let evidence = checked_evidence(evidence, true)?;
         let [width, height] = manifest.canvas;
         let size = u64::from(width) * u64::from(height);
         if manifest.layers.is_empty()
@@ -599,9 +801,17 @@ impl Segmentation {
             return Err("图层数量或画布尺寸超出工作台内存预算".into());
         }
         let root = path.parent().ok_or("清单缺少目录")?;
-        let mut image = RgbaImage::new(width, height);
+        let mut remaining = PSD_IMPORT_BUDGET - size * 4;
         let mut layers = Vec::with_capacity(manifest.layers.len());
         for layer in manifest.layers {
+            let mut layer_evidence = checked_evidence(layer.evidence, false)?;
+            if !layer_evidence.is_empty() {
+                layer_evidence.entry("completion_evidence_scope".into())
+                    .or_insert_with(|| "source_pixels".into());
+                layer_evidence.entry("completion_source_layer_id".into())
+                    .or_insert_with(|| layer.id.clone().into());
+            }
+            let layer_evidence = checked_evidence(layer_evidence, false)?;
             let relative = Path::new(&layer.file);
             if relative.file_name() != Some(relative.as_os_str()) {
                 return Err("图层文件名必须是清单同目录中的 PNG".into());
@@ -614,24 +824,42 @@ impl Segmentation {
             if rgba.dimensions() != (width, height) {
                 return Err(format!("图层 {} 与画布尺寸不一致", layer.name).into());
             }
-            for (base, top) in image.pixels_mut().zip(rgba.pixels()) {
-                base.blend(top);
-            }
+            let groups = if layer.groups.is_empty() {
+                LayerGroup::from_path(&layer.group_path)
+            } else {
+                layer.groups
+            };
+            crate::psd::validate_groups(&groups, width, height)?;
+            let pixels = if let Some(bounds) = layer.psd_bounds {
+                let (origin, image) = crate::psd::restore_region(root, relative, bounds, &rgba, &mut remaining)?;
+                LayerPixels::Region { origin, image }
+            } else {
+                remaining = remaining.checked_sub(size * 4).ok_or("图层大小超出工作台内存预算")?;
+                LayerPixels::Rgba(rgba)
+            };
             layers.push(Layer {
+                id: layer.id,
                 name: layer.name,
-                pixels: std::sync::Arc::new(LayerPixels::Rgba(rgba)),
+                groups,
+                pixels: std::sync::Arc::new(pixels),
                 visible: layer.visible,
                 opacity: layer.opacity,
+                evidence: layer_evidence,
             });
         }
-        Ok(Self {
-            image,
+        let mut document = Self {
+            image: RgbaImage::new(width, height),
             model_name: manifest.model,
             layers,
-        })
+            evidence,
+        };
+        document.image = document.composite();
+        Ok(document)
     }
 
-    pub fn segment_52_python(image: &Path, python: &str, repo_root: &Path) -> Result<Self> {
+    pub fn segment_52_python(
+        image: &Path, python: &str, repo_root: &Path, mode: &str, completion: &str,
+    ) -> Result<(Self, Option<serde_json::Value>)> {
         let script = [
             repo_root.join("scripts/studio_segment_52.py"),
             repo_root.join("studio_segment_52.py"),
@@ -653,9 +881,22 @@ impl Segmentation {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
+        let mut roots = vec![repo_root.join("models")];
+        if let Some(parent) = repo_root.parent() {
+            roots.push(parent.join("models"));
+        }
+        if let Some(paths) = std::env::var_os("LIVE2D_MODELS_DIR") {
+            roots.extend(std::env::split_paths(&paths));
+        }
         let output = command
             .current_dir(repo_root)
             .arg(&script)
+            .arg("--mode")
+            .arg(mode)
+            .arg("--completion")
+            .arg(completion)
+            .env("LIVE2D_MODELS_DIR", std::env::join_paths(roots)?)
+            .env("HF_HUB_OFFLINE", "1")
             .arg("--image")
             .arg(image)
             .arg("--output")
@@ -672,10 +913,33 @@ impl Segmentation {
             )
             .into());
         }
-        Self::reopen(&out_dir.path().join("layers.json"))
+        let path = out_dir.path().join("layers.json");
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        Ok((Self::reopen(&path)?, manifest.get("parsing").cloned()))
     }
 
     pub fn export(&self, parent: &Path) -> Result<PathBuf> {
+        let mut ids = std::collections::BTreeSet::new();
+        if self.layers.iter().any(|layer|
+            layer.id.is_empty() || layer.id.len() > 128 || !ids.insert(&layer.id)) {
+            return Err("图层 ID 为空、过长或重复".into());
+        }
+        let mut evidence = checked_evidence(self.evidence.clone(), true)?;
+        let source_ids = evidence.get("completion_source_layer_ids").and_then(|v| v.as_array());
+        let ids_changed = source_ids.is_some_and(|ids| {
+            let source: std::collections::BTreeSet<_> = ids.iter().filter_map(|v| v.as_str()).collect();
+            let current: std::collections::BTreeSet<_> = self.layers.iter().map(|l| l.id.as_str()).collect();
+            source != current
+        });
+        let pixels_changed = self.layers.iter().any(|layer| layer.evidence
+            .get("completion_evidence_status").and_then(|v| v.as_str())
+            .is_some_and(|status| matches!(status, "source_pixels_changed" | "derived" | "added")));
+        if ids_changed || pixels_changed {
+            evidence = changed_evidence(evidence, if pixels_changed {
+                "source_pixels_changed"
+            } else { "layer_set_changed" }, "source_manifest");
+        }
+        let evidence = checked_evidence(evidence, true)?;
         let staging = tempfile::Builder::new()
             .prefix("pygmalion-")
             .tempdir_in(parent)?;
@@ -683,6 +947,7 @@ impl Segmentation {
             model: self.model_name.clone(),
             canvas: [self.image.width(), self.image.height()],
             layers: Vec::with_capacity(self.layers.len()),
+            evidence,
         };
         for (index, layer) in self.layers.iter().enumerate() {
             let name: String = layer
@@ -699,17 +964,34 @@ impl Segmentation {
                 .collect();
             let file = format!("{index:03}_{name}.png");
             self.layer_image(index).save(staging.path().join(&file))?;
+            let psd_bounds = if let LayerPixels::Region { origin: [x, y], image } = layer.pixels.as_ref() {
+                let bounds = [*x, *y, image.width() as i32, image.height() as i32];
+                if crate::psd::extends_canvas(bounds, &self.image) && !image.is_empty() {
+                    let extra = staging.path().join("offcanvas");
+                    fs::create_dir_all(&extra)?;
+                    image.save(extra.join(&file))?;
+                }
+                Some(bounds)
+            } else {
+                None
+            };
             manifest.layers.push(ExportLayer {
+                id: layer.id.clone(),
                 name: layer.name.clone(),
+                group_path: layer.group_path(),
+                groups: layer.groups.clone(),
+                psd_bounds,
                 file,
                 visible: layer.visible,
                 opacity: layer.opacity,
+                evidence: checked_evidence(layer.evidence.clone(), false)?,
             });
         }
-        serde_json::to_writer_pretty(
-            fs::File::create(staging.path().join("layers.json"))?,
-            &manifest,
-        )?;
+        let encoded = serde_json::to_vec_pretty(&manifest)?;
+        if encoded.len() > 1024 * 1024 {
+            return Err("图层清单超过 1 MiB".into());
+        }
+        fs::write(staging.path().join("layers.json"), encoded)?;
         Ok(staging.keep())
     }
 }
@@ -768,18 +1050,25 @@ mod tests {
         let original = Segmentation {
             image: RgbaImage::from_pixel(2, 1, image::Rgba([50, 100, 150, 200])),
             model_name: "fixture".into(),
+            evidence: Evidence::new(),
             layers: vec![
                 Layer {
+                    id: new_layer_id(),
                     name: "左".into(),
+                    groups: Vec::new(),
                     pixels: std::sync::Arc::new(LayerPixels::Mask(vec![1, 0])),
                     visible: true,
                     opacity: 255,
+                    evidence: Evidence::new(),
                 },
                 Layer {
+                    id: new_layer_id(),
                     name: "右".into(),
+                    groups: Vec::new(),
                     pixels: std::sync::Arc::new(LayerPixels::Mask(vec![0, 1])),
                     visible: true,
                     opacity: 255,
+                    evidence: Evidence::new(),
                 },
             ],
         };
@@ -804,3 +1093,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "inference_evidence_tests.rs"]
+mod evidence_tests;

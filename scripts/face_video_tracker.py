@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """Local video-file face capture worker for Pygmalion Studio.
 
-Reads a user-selected local video, runs local OpenCV face detection
-(YuNet ONNX when available, otherwise a skin-tone bounding-box fallback),
-maps the detected face to Live2D parameter JSON Lines and emits the same
+Run bundled MediaPipe Tasks (478-point face blendshapes + optional pose) locally
+and emit Live2D parameter JSON Lines for the desktop bridge, using the same
 protocol as native/face_tracker (started / frame / stopped / error).
+When the face task is absent or `--box-estimator` is given, falls back to local
+OpenCV YuNet face boxes (skin-tone fallback when YuNet is absent).
 
 Important product rules:
-  - strictly local: no network access, no upload, no logging of frames;
+  - strictly local: no network access, no upload, no logging/writing of frames;
   - no synthetic frames: a frame is emitted only when a face was detected;
   - when no face is detected the worker stays silent (the UI reports waiting);
   - `--loop` replays the video, otherwise the worker emits `stopped` at EOF.
-
-This is a video-input heuristic capture path, not a 478-point landmark tracker.
-The packaged desktop build ships YuNet for face boxes; skin-tone fallback keeps
-the feature usable when that model is absent.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import sys
@@ -191,6 +189,67 @@ def face_to_params(obs: FaceObservation, frame_w: int, frame_h: int, eye_open: f
     }
 
 
+class VideoLandmarks:
+    """Stream the installed face and optional body tasks on the CPU."""
+
+    def __init__(self, stack, fallback=False):
+        self.face = self.pose = self.box = None
+        self.reference = {}
+        if __package__:
+            from . import studio_video_retarget as motion
+        else:
+            # Windows embedded Python uses an isolated ._pth search path.
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import studio_video_retarget as motion
+        self.motion = motion
+        model = motion._asset(None, "face_landmarker.task", "face.task")
+        if not model or fallback:
+            self.box = FaceDetector()
+            self.backend = self.box.backend
+            return
+        import mediapipe as mp
+        self.mp = mp
+        vision = mp.tasks.vision
+        def options(path):
+            return dict(base_options=mp.tasks.BaseOptions(model_asset_buffer=path.read_bytes(),
+                        delegate=mp.tasks.BaseOptions.Delegate.CPU), running_mode=vision.RunningMode.VIDEO)
+        pose = motion._asset(None, "pose_landmarker.task", "pose.task")
+        if pose:
+            self.pose = stack.enter_context(vision.PoseLandmarker.create_from_options(
+                vision.PoseLandmarkerOptions(**options(pose), num_poses=1)))
+        self.face = stack.enter_context(vision.FaceLandmarker.create_from_options(
+            vision.FaceLandmarkerOptions(**options(model), num_faces=1, min_face_detection_confidence=.45,
+                                         output_face_blendshapes=True, output_facial_transformation_matrixes=True)))
+        self.backend = "mediapipe_tasks_cpu"
+
+    def sample(self, frame, ms):
+        h, w = frame.shape[:2]
+        if self.box:
+            obs = self.box.detect(frame)
+            if not obs:
+                return None
+            eye, jaw = estimate_eye_mouth(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), obs)
+            return face_to_params(obs, w, h, eye, jaw), {
+                "eyeBlinkLeft": 1-eye, "eyeBlinkRight": 1-eye, "jawOpen": jaw}
+        mp = self.mp
+        motion = self.motion
+        def image(rgb):
+            return mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        poses = self.pose.detect_for_video(image(rgb), ms).pose_landmarks if self.pose else None
+        points = poses[0] if poses else None
+        face = self.face.detect_for_video(image(motion._face_roi(rgb, points)), ms)
+        if not face.face_blendshapes:
+            return None
+        body = motion._body(points, w / h, self.reference) if points else {}
+        params = motion._face(face, body)
+        params.update({k: v for k, v in body.items() if k.startswith("ParamBodyAngle")})
+        scores = {s.category_name: round(s.score, 5) for s in face.face_blendshapes[0]
+                  if math.isfinite(s.score)}
+        bounded = {k: _clamp(v, *motion._bounds(k)) for k, v in params.items() if math.isfinite(v)}
+        return (bounded, scores) if bounded and scores else None
+
+
 class ParamSmoother:
     def __init__(self, smoothing: float) -> None:
         self.alpha = _clamp(0.15 + smoothing * 0.55, 0.1, 0.9)
@@ -237,29 +296,47 @@ def run_video(args: argparse.Namespace) -> int:
     emit_fps = min(source_fps, float(requested_fps))
     emit_fps = max(1.0, emit_fps)
 
-    detector = FaceDetector()
+    stack = ExitStack()
+    try:
+        detector = VideoLandmarks(stack, args.box_estimator)
+    except Exception as exc:
+        stack.close()
+        cap.release()
+        _emit({"type": "error", "message": f"本地面捕模型加载失败：{exc}"})
+        return 1
     smoother = ParamSmoother(float(args.smoothing))
     started = False
     frames_emitted = 0
     inspected = 0
     start_monotonic = time.monotonic()
-    next_deadline = start_monotonic
+    decoded = cycle_frames = 0
+    next_sample = 0.
 
     try:
         while True:
             ok, frame = cap.read()
             if not ok or frame is None:
-                if args.loop:
+                if args.loop and cycle_frames:
+                    cycle_frames = 0
                     cap.release()
                     try:
                         cap, _fps, _w, _h = _open_capture(video_path)
-                        next_deadline = time.monotonic()
                         continue
                     except Exception as exc:
                         _emit({"type": "error", "message": f"视频循环重开失败：{exc}"})
                         return 1
                 break
 
+            # Decimate by source time. A 60 fps clip requested at 15 fps
+            # must not play four times slower, even across a loop boundary.
+            pts = decoded / source_fps
+            decoded += 1
+            if pts + 1e-8 < next_sample:
+                continue
+            next_sample += 1.0 / emit_fps
+            wait = start_monotonic + pts - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
             frame_h, frame_w = frame.shape[:2]
             if not started:
                 started = True
@@ -278,36 +355,23 @@ def run_video(args: argparse.Namespace) -> int:
                 small = cv2.resize(frame, (640, max(1, int(frame_h * scale))), interpolation=cv2.INTER_AREA)
             else:
                 small = frame
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            obs = detector.detect(small)
             inspected += 1
-            if obs is not None:
-                eye_open, mouth_open = estimate_eye_mouth(gray, obs)
-                params = smoother.apply(
-                    face_to_params(obs, small.shape[1], small.shape[0], eye_open, mouth_open)
-                )
-                blendshapes = {
-                    "eyeBlinkLeft": round(1.0 - params.get("ParamEyeLOpen", 1.0), 3),
-                    "eyeBlinkRight": round(1.0 - params.get("ParamEyeROpen", 1.0), 3),
-                    "jawOpen": round(params.get("ParamMouthOpenY", 0.0), 3),
-                }
+            sample = detector.sample(small, int(round(pts * 1000)))
+            if sample:
+                values, blendshapes = sample
+                params = smoother.apply(values)
                 _emit({
                     "type": "frame",
                     "source": "video",
                     "live2d_params": params,
                     "blendshapes": blendshapes,
                     "fps": round(emit_fps, 1),
-                    "timestamp_ms": int((time.monotonic() - start_monotonic) * 1000),
+                    "timestamp_ms": int(round(pts * 1000)),
                 })
                 frames_emitted += 1
+                cycle_frames += 1
 
-            # Pace like a live source so recording timestamps match wall time.
-            next_deadline += 1.0 / emit_fps
-            sleep_for = next_deadline - time.monotonic()
-            if sleep_for > 0:
-                time.sleep(sleep_for)
-            else:
-                next_deadline = time.monotonic()
+
 
         if not started:
             _emit({"type": "error", "message": "视频有效帧数为 0"})
@@ -325,6 +389,7 @@ def run_video(args: argparse.Namespace) -> int:
         return 1
     finally:
         cap.release()
+        stack.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -335,6 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fps", type=int, default=30, help="Target frame rate (1-60)")
     parser.add_argument("--smoothing", type=float, default=0.5, help="EMA smoothing 0..1")
     parser.add_argument("--loop", action="store_true", help="Loop video until stopped")
+    parser.add_argument("--box-estimator", action="store_true", help="Use the legacy face-box estimator")
     return parser
 
 

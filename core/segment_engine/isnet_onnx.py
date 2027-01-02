@@ -26,6 +26,8 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image
 
+from .inference_guard import cpu_threads
+
 try:  # pragma: no cover - onnxruntime 是桌面必装依赖
     import onnxruntime as ort  # type: ignore
     HAS_ORT = True
@@ -128,7 +130,9 @@ class OnnxForegroundModel:
                 if "CUDAExecutionProvider" in available
                 else ["CPUExecutionProvider"]
             )
-        self.session = ort.InferenceSession(str(self.path), providers=providers)
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = cpu_threads(0)
+        self.session = ort.InferenceSession(str(self.path), options, providers=providers)
         self.input_name = self.session.get_inputs()[0].name
         shape = self.session.get_inputs()[0].shape
         # 动态维度按家族默认值兜底

@@ -9,8 +9,9 @@ from PIL import Image
 @lru_cache(maxsize=2)
 def session(path):
     import onnxruntime as ort
+    from .inference_guard import cpu_threads
     options = ort.SessionOptions()
-    options.intra_op_num_threads = min(os.cpu_count() or 2, 4)
+    options.intra_op_num_threads = min(os.cpu_count() or 2, cpu_threads(4))
     options.enable_cpu_mem_arena = False
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 

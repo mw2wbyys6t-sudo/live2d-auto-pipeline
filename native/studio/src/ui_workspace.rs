@@ -65,7 +65,7 @@ pub fn draw_top_bar(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                         ("导入分组 PSD（兼容服务）", "Import Grouped PSD", PathAction::ImportComplexPsd),
                         ("导入 PNG 图层目录", "Import PNG Folder", PathAction::ImportPng),
                         ("打开已保存图层", "Reopen Layers", PathAction::Reopen),
-                        ("导入外部模型包（.model3/.iki）", "Import External Model Pack", PathAction::ImportModelPack),
+                        ("导入模型包（含 ZIP 分卷）", "Import Model Pack or Split ZIP", PathAction::ImportModelPack),
                         ("选择分层模型（model.json）", "Select ONNX Model", PathAction::Manifest),
                         ("选择 ONNX Runtime", "Select ONNX Runtime", PathAction::Runtime),
                         ("另存项目快照 (Ctrl+S)", "Save Snapshot (Ctrl+S)", PathAction::SaveProject),
@@ -442,7 +442,7 @@ pub fn draw_status_bar(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
                             .on_hover_text("点击立即另存本地项目快照 (Ctrl+S)")
                             .clicked()
                         {
-                            studio.choose_path(ctx, PathAction::SaveProject);
+                            studio.save_current_project(ctx);
                         }
                     }
 
@@ -555,6 +555,71 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                             run_image_check = true;
                         }
                     });
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(lang.pick("分层", "Split")).size(11.5));
+                            if studio.manifest.is_some() && EnvProbe::runtime_found(&studio.runtime) {
+                                ui.label("ONNX");
+                                if ui.small_button(lang.pick("改用内置模型", "Built-in")).clicked() {
+                                    studio.manifest = None;
+                                }
+                            } else {
+                                let modes = [
+                                    ("auto", lang.pick("自动 · 优先 AI", "Auto · AI first")),
+                                    ("fast", lang.pick("快速 · 768 px", "Fast · 768 px")),
+                                    ("standard", lang.pick("标准 · 本地细分", "Standard")),
+                                    ("professional", lang.pick("精细 · AI 部件", "Detailed · AI")),
+                                    ("professional_lined", lang.pick("精细 · 动作防露缝", "AI · seam guard")),
+                                ];
+                                let current = modes.iter().find(|v| v.0 == studio.segmentation_mode)
+                                    .map_or(modes[0].1, |v| v.1);
+                                egui::ComboBox::from_id_salt("segmentation-mode")
+                                    .selected_text(current)
+                                    .width(145.0)
+                                    .show_ui(ui, |ui| {
+                                        for (id, label) in modes {
+                                            ui.selectable_value(&mut studio.segmentation_mode, id, label);
+                                        }
+                                    });
+                                if studio.segmentation_mode == "professional_lined" {
+                                    ui.label(RichText::new(lang.pick("需上衣和腰带", "Top + belt required"))
+                                        .size(11.0).color(theme::text_secondary()))
+                                        .on_hover_text(lang.pick("在被遮挡处补上衣衬底与后发，处理透明边缘。无独立腰带的角色请选择「精细 · AI 部件」。",
+                                            "Adds a removable lining and fills hidden hair joins. Use Detailed for outfits without a waistband."));
+                                }
+                                ui.label(RichText::new(lang.pick("补画", "Fill")).size(11.5));
+                                let completions = [
+                                    ("auto", lang.pick("自动 · 连续性选择", "Auto · continuity")),
+                                    ("lama", "LaMa"),
+                                    ("sd15_materials", lang.pick("SD1.5 · 发丝与衣物", "SD1.5 · hair and fabric")),
+                                    ("sd15", lang.pick("SD1.5 · 全部补画部件", "SD1.5 · all filled parts")),
+                                    ("classical", lang.pick("经典填充", "Classical")),
+                                ];
+                                let current = completions.iter().find(|v| v.0 == studio.completion_mode)
+                                    .map_or(completions[0].1, |v| v.1);
+                                egui::ComboBox::from_id_salt("completion-mode")
+                                    .selected_text(current).width(160.0)
+                                    .show_ui(ui, |ui| {
+                                        for (id, label) in completions {
+                                            ui.selectable_value(&mut studio.completion_mode, id, label);
+                                        }
+                                    }).response.on_hover_text(lang.pick(
+                                        "生成式补画使用本机模型。发丝与衣物模式对脸部、颈部使用自动补全。CPU 耗时较长，生成区域需复核。指定模型不可用时会报错。",
+                                        "Local generative model. Hair and fabric mode uses automatic completion for face and neck. CPU can be slow. Review generated regions. A missing selected model fails the task."
+                                    ));
+                            }
+                        });
+                    });
+                    if let Some(info) = studio.layer_evidence.as_ref().filter(|v| v.get("engine").is_some()) {
+                        if let Some(reason) = info["fallback_reason"].as_str() {
+                            ui.small(lang.pick("已回退标准分层 · 查看原因", "Standard fallback · details"))
+                                .on_hover_text(reason);
+                        } else if let Some(rate) = info["positive_coverage"].as_f64() {
+                            let device = info["device"].as_str().unwrap_or_default().to_uppercase();
+                            ui.small(format!("AI · {device} · {} {:.1}%", lang.pick("前景识别覆盖", "Coverage"), rate*100.0))
+                                .on_hover_text(lang.pick("被识别出部件的前景像素比例，准确度需人工复核。", "Fraction of foreground labelled. Check boundaries visually."));
+                        }
+                    }
                     if let Some(report) = &studio.image_check {
                         ui.label(
                             RichText::new(report)
@@ -769,13 +834,14 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                 .filter(|(_, layer)| {
                                     if !query.is_empty()
                                         && !layer.name.to_lowercase().contains(&query)
+                                        && !layer.group_path().to_lowercase().contains(&query)
                                     {
                                         return false;
                                     }
                                     let slot = crate::layer_ir::match_slot(&layer.name);
                                     match filter {
                                         crate::LayerFilter::All => {}
-                                        crate::LayerFilter::VisibleOnly if !layer.visible => {
+                                        crate::LayerFilter::VisibleOnly if !layer.visible || !layer.group_visible() => {
                                             return false;
                                         }
                                         crate::LayerFilter::HiddenPartsOnly
@@ -804,6 +870,8 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                         let is_solo = solo_active_idx == Some(index);
                                         let can_merge = index > 0
                                             && layer.visible
+                                            && layer.group_visible()
+                                            && layer.groups == result.layers[index - 1].groups
                                             && result.layers[index - 1].visible;
                                         let row_bg = if selected {
                                             theme::accent_lavender_bg()
@@ -839,7 +907,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                                     {
                                                         ctx_action = Some(LayerCtxAction::ToggleVis(index));
                                                     }
-                                                    let name_color = if layer.visible {
+                                                    let name_color = if layer.visible && layer.group_visible() {
                                                         theme::text_primary()
                                                     } else {
                                                         theme::text_muted()
@@ -850,6 +918,12 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                                             .size(11.5)
                                                             .color(name_color),
                                                     );
+                                                    let row_resp = if layer.groups.is_empty() {
+                                                        row_resp
+                                                    } else {
+                                                        let hint = if layer.group_visible() { "" } else { " · 组已隐藏" };
+                                                        row_resp.on_hover_text(format!("PSD · {}{hint}", layer.group_path()))
+                                                    };
                                                     if row_resp.clicked() {
                                                         select_idx = Some(index);
                                                     }
@@ -863,6 +937,9 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                                                 .color(theme::accent_lavender()),
                                                         );
                                                         ui.separator();
+                                                        if let Some(s) = slot {
+                                                            ui.small(format!("当前层序 {} · 槽位建议层序 {}", index * 2, s.draw_order));
+                                                        }
                                                         let solo_txt = if is_solo {
                                                             "恢复全部图层显隐"
                                                         } else {
@@ -1024,6 +1101,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
             LayerCtxAction::Duplicate(idx) => {
                 studio.edit_stack(|layers| {
                     if let Some(mut dup) = layers.get(idx).cloned() {
+                        dup.id = uuid::Uuid::new_v4().to_string();
                         dup.name = format!("{}_副本", dup.name);
                         layers.insert(idx + 1, dup);
                     }
@@ -1114,7 +1192,12 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                         let count = doc.layers.len();
                         let (mut visible, mut opacity) = (layer.visible, layer.opacity);
                         let name = layer.name.clone();
-                        let can_merge = index > 0 && visible && doc.layers[index - 1].visible;
+                        let groups = layer.groups.clone();
+                        let group_path = layer.group_path();
+                        let canvas = doc.image.dimensions();
+                        let layer_id = layer.id.clone();
+                        let can_merge = index > 0 && visible && doc.layers[index - 1].visible
+                            && layer.group_visible() && groups == doc.layers[index - 1].groups;
                         let is_solo = studio.solo_snapshot.as_ref().is_some_and(|(i, _)| *i == index);
 
                         ui.horizontal(|ui| {
@@ -1160,6 +1243,54 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                     });
                                 }
                                 ui.add_space(4.0);
+                                ui.label(RichText::new("PSD 组路径").size(11.5).color(theme::text_muted()));
+                                let id = ui.id().with(("psd-group-path", &layer_id));
+                                let mut path = ui.data(|data| data.get_temp::<String>(id))
+                                    .unwrap_or_else(|| group_path.clone());
+                                let edit = ui.add(egui::TextEdit::singleline(&mut path).id(id)
+                                    .hint_text("头部/眼睛 · 留空移至根目录").char_limit(512)
+                                    .desired_width(f32::INFINITY))
+                                    .on_hover_text("按 / 分组；仅移动当前层。相邻同路径将共用文件夹，保持绘制顺序。");
+                                if edit.has_focus() {
+                                    ui.data_mut(|data| data.insert_temp(id, path.clone()));
+                                } else {
+                                    ui.data_mut(|data| data.remove::<String>(id));
+                                }
+                                if edit.lost_focus() && group_path != path.trim()
+                                    && let Some(doc) = &studio.segmentation
+                                {
+                                    let updated = crate::inference::LayerGroup::for_path(&doc.layers, index, path.trim());
+                                    if let Err(e) = crate::psd::validate_groups(&updated, canvas.0, canvas.1) {
+                                        studio.status = e.to_string();
+                                    } else {
+                                        studio.edit_stack(|layers| layers[index].groups = updated);
+                                    }
+                                } else if !groups.is_empty() {
+                                    ui.collapsing("组显隐与不透明度", |ui| {
+                                        for (depth, group) in groups.iter().enumerate() {
+                                            let mut next = group.clone();
+                                            ui.push_id(depth, |ui| {
+                                                ui.checkbox(&mut next.visible, &group.name);
+                                                ui.add(egui::Slider::new(&mut next.opacity, 0..=255));
+                                            });
+                                            if next == *group { continue; }
+                                            let Some(doc) = &studio.segmentation else { continue; };
+                                            let range = crate::inference::LayerGroup::siblings(&doc.layers, index, depth);
+                                            let valid = doc.layers[range.clone()].iter().try_for_each(|l| {
+                                                let mut path = l.groups.clone();
+                                                path[depth] = next.clone();
+                                                crate::psd::validate_groups(&path, canvas.0, canvas.1)
+                                            });
+                                            if let Err(e) = valid {
+                                                studio.status = e.to_string();
+                                            } else {
+                                                studio.edit_stack(|layers| {
+                                                    for l in &mut layers[range] { l.groups[depth] = next.clone(); }
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
                                 if ui.checkbox(&mut visible, "在合成中显示").changed() {
                                     studio.solo_snapshot = None;
                                     studio.edit_stack(|layers| {
@@ -1229,6 +1360,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                                     {
                                         studio.edit_stack(|layers| {
                                             if let Some(mut dup) = layers.get(index).cloned() {
+                                                dup.id = uuid::Uuid::new_v4().to_string();
                                                 dup.name = format!("{}_副本", dup.name);
                                                 layers.insert(index + 1, dup);
                                             }
@@ -1279,7 +1411,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                         theme::card_frame().show(ui, |ui| {
                             if let Some(doc) = &studio.segmentation {
                                 let (w, h) = doc.image.dimensions();
-                                let vis_cnt = doc.layers.iter().filter(|l| l.visible).count();
+                                let vis_cnt = doc.layers.iter().filter(|l| l.visible && l.group_visible()).count();
                                 let hidden_parts = doc
                                     .layers
                                     .iter()
@@ -1338,16 +1470,16 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                         });
                     }
 
-                    if let (Some(index), Some(manifest)) = (studio.selected_layer, &studio.layer_evidence)
-                        && let Some(layer) = studio
-                            .segmentation
-                            .as_ref()
-                            .and_then(|doc| doc.layers.get(index))
-                    {
+                    let evidence_lines = studio.selected_layer
+                        .and_then(|index| studio.segmentation.as_ref().and_then(|doc| doc.layers.get(index)))
+                        .map(|layer| crate::remote_layers::saved_evidence_summary(layer,
+                            studio.layer_evidence.as_ref().filter(|v| v.get("engine").is_none())))
+                        .unwrap_or_default();
+                    if !evidence_lines.is_empty() {
                         ui.add_space(8.0);
                         theme::card_frame().show(ui, |ui| {
-                            ui.label(RichText::new("图层依据（layer_manifest）").size(12.0).strong());
-                            for line in crate::remote_layers::evidence_summary(manifest, &layer.name) {
+                            ui.label(RichText::new("图层依据").size(12.0).strong());
+                            for line in evidence_lines {
                                 let color = if line.starts_with("需复核") {
                                     theme::status_warn()
                                 } else {
@@ -1482,7 +1614,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy: 
                         {
                             lang.pick("自动分层 (ONNX)", "Auto-Segment (ONNX)")
                         } else {
-                            lang.pick("自动分层 (52槽位)", "Auto-Segment (52-slot)")
+                            lang.pick("自动分层", "Auto-Segment")
                         };
                         if ui
                             .add_enabled(can_segment, theme::primary_btn(seg_label, can_segment))

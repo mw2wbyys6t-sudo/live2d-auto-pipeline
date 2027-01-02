@@ -20,8 +20,11 @@ mod live_preview;
 mod motion;
 mod paint;
 mod param_mixer;
+mod performance_export;
+mod model_pack;
 mod pet_center;
 mod physics_engine;
+mod physics3;
 mod production;
 mod project;
 mod psd;
@@ -55,6 +58,35 @@ use inference::Segmentation;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command] = args.as_slice() && command == "--check-runtime" {
+        return match runtime::check_bundled() {
+            Ok(report) => { println!("{}", report); ExitCode::SUCCESS }
+            Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
+        };
+    }
+    if let [command, input, output] = args.as_slice() && command == "--render-project" {
+        return report_path(performance_export::export_project(Path::new(input),Path::new(output)));
+    }
+    if let [command, input, output] = args.as_slice() && command == "--pack-project" {
+        return report_path((|| {
+            let path = model_pack::resolve_project(Path::new(input))?;
+            let p = project::open(&path).map_err(|e| e.to_string())?;
+            let layers = p.layers.ok_or("项目没有图层")?;
+            model_pack::export(Path::new(output),p.source.as_deref(),Arc::new(layers),p.settings)
+        })());
+    }
+    if let [command, layers, motion, output] = args.as_slice()
+        && command == "--render-motion"
+    {
+        return report_path(performance_export::export(
+            Path::new(layers), Path::new(motion), Path::new(output),
+        ));
+    }
+    if let [command, input, output] = args.as_slice()
+        && command == "--simulate-physics"
+    {
+        return report_path(physics3::simulate_file(Path::new(input), Path::new(output)));
+    }
     if let [command, port, file, output] = args.as_slice()
         && command == "--import-legacy-psd"
     {
@@ -133,9 +165,14 @@ fn main() -> ExitCode {
         [cmd, file] if cmd == "--open-psd" => Some(PathBuf::from(file)),
         _ => None,
     };
+    let opening_project = match filtered.as_slice() {
+        [cmd, file] if cmd == "--open-project" => Some(PathBuf::from(file)),
+        _ => None,
+    };
     let (image, manifest, runtime) = match filtered.as_slice() {
         [] => (None, None, inference::default_runtime()),
         _ if opening_psd.is_some() => (None, None, inference::default_runtime()),
+        _ if opening_project.is_some() => (None, None, inference::default_runtime()),
         [command, image, manifest, runtime] if command == "--open" => (
             Some(PathBuf::from(image)),
             Some(PathBuf::from(manifest)),
@@ -143,13 +180,13 @@ fn main() -> ExitCode {
         ),
         _ => {
             eprintln!(
-                "Usage: pygmalion-studio [--preview-splash | --preview-splash-error | --no-splash] [--open IMAGE MODEL_JSON ONNX_RUNTIME | --open-psd FILE | --segment IMAGE MODEL_JSON ONNX_RUNTIME OUTPUT_FOLDER | --psd LAYERS_JSON OUTPUT_FOLDER | --import-psd FILE OUTPUT_FOLDER | --audit-25d LAYERS_JSON OUTPUT_FOLDER]"
+                "Usage: pygmalion-studio [--preview-splash | --preview-splash-error | --no-splash] [--open IMAGE MODEL_JSON ONNX_RUNTIME | --open-project PROJECT_OR_NATIVE_MODEL | --open-psd FILE | --segment IMAGE MODEL_JSON ONNX_RUNTIME OUTPUT_FOLDER | --psd LAYERS_JSON OUTPUT_FOLDER | --import-psd FILE OUTPUT_FOLDER | --audit-25d LAYERS_JSON OUTPUT_FOLDER | --render-motion LAYERS_JSON MOTION_JSON OUTPUT_FOLDER | --render-project PROJECT_OR_NATIVE_MODEL OUTPUT_FOLDER | --pack-project PROJECT_OR_NATIVE_MODEL OUTPUT_FOLDER]"
             );
             return ExitCode::FAILURE;
         }
     };
 
-    let show_splash = preview_splash || (!no_splash && opening_psd.is_none() && image.is_none());
+    let show_splash = preview_splash || (!no_splash && opening_psd.is_none() && opening_project.is_none() && image.is_none());
 
     let saved_win = window_state::load_window_state();
     let mut viewport = egui::ViewportBuilder::default()
@@ -178,6 +215,13 @@ fn main() -> ExitCode {
             if let Some(path) = opening_psd {
                 studio.home = false;
                 studio.apply_path(&cc.egui_ctx, PathAction::ImportPsd, path);
+            }
+            if let Some(path) = opening_project {
+                studio.home = false;
+                match model_pack::resolve_project(&path) {
+                    Ok(path) => studio.apply_path(&cc.egui_ctx,PathAction::OpenProject,path),
+                    Err(error) => studio.error = Some(error),
+                }
             }
             #[cfg(windows)]
             match tray::Tray::create(&cc.egui_ctx) {
@@ -398,7 +442,7 @@ fn run_audit_25d(manifest: &Path, out_dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub(crate) enum JobResult {
-    Segmented(Result<Segmentation, String>),
+    Segmented(Result<(Segmentation, Option<serde_json::Value>), String>),
     Reopened(Result<Segmentation, String>, recent::Entry),
     Exported(Result<PathBuf, String>),
     ProjectSaved(Result<PathBuf, String>),
@@ -452,7 +496,7 @@ impl PathAction {
             Self::ImportPng => "导入 PNG 图层目录",
             Self::ImportPsd => "导入 PSD",
             Self::ImportComplexPsd => "导入分组 PSD（本机兼容服务）",
-            Self::ImportModelPack => "导入外部模型包（.model3.json / .iki / .zip）",
+            Self::ImportModelPack => "导入模型包（.model3.json / .iki / .zip / .zip.001）",
             Self::OpenProject => "打开本地项目",
             Self::SaveProject => "将本地项目另存为快照",
             Self::Export => "选择 PNG 导出目录",
@@ -460,7 +504,7 @@ impl PathAction {
             Self::ExportModelPack => "选择模型包交付导出目录",
             Self::MotionFile => "选择动作文件（.motion3.json）",
             Self::MotionVideo => "选择动作重定向参考视频（.mp4 / .mov / .webm）",
-            Self::FaceVideo => "选择本地面捕视频文件（.mp4 / .webm / .mov）",
+            Self::FaceVideo => "选择本地面捕视频文件（.mp4 / .webm / .mov / .mkv / .avi）",
             Self::BatchAddImage => "添加立绘至批量生产队列（PNG / JPEG / WebP）",
         }
     }
@@ -530,6 +574,11 @@ pub(crate) enum SettingsTab {
     LegacyApi,
 }
 
+pub(crate) enum LayerEdit {
+    Layers(Vec<inference::Layer>),
+    Replace(Arc<Segmentation>, Option<serde_json::Value>),
+}
+
 pub(crate) struct Studio {
     pub(crate) home: bool,
     pub(crate) paint: Option<paint::Editor>,
@@ -549,6 +598,11 @@ pub(crate) struct Studio {
     pub(crate) layer_filter: LayerFilter,
     pub(crate) solo_snapshot: Option<(usize, Vec<bool>)>,
     pub(crate) has_unsaved_edits: bool,
+    pub(crate) project_file: Option<PathBuf>,
+    last_project_save: std::time::Instant,
+    recovery_job: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    pub(crate) recovery_file: Option<PathBuf>,
+    last_recovery_check: std::time::Instant,
     pub(crate) recent: Vec<recent::Entry>,
     pub(crate) mascot: Option<egui::TextureHandle>,
     startup: Option<mpsc::Receiver<Result<RgbaImage, String>>>,
@@ -580,6 +634,8 @@ pub(crate) struct Studio {
     pub(crate) backend: runtime::Runtime,
     pub(crate) image: Option<PathBuf>,
     pub(crate) manifest: Option<PathBuf>,
+    pub(crate) segmentation_mode: &'static str,
+    pub(crate) completion_mode: &'static str,
     pub(crate) runtime: PathBuf,
     pub(crate) segmentation: Option<Arc<Segmentation>>,
     pub(crate) original_preview: Option<egui::TextureHandle>,
@@ -587,8 +643,8 @@ pub(crate) struct Studio {
     pub(crate) selected_layer: Option<usize>,
     composite_preview: Option<egui::TextureHandle>,
     pub(crate) show_source: bool,
-    pub(crate) undo: Vec<Vec<inference::Layer>>,
-    pub(crate) redo: Vec<Vec<inference::Layer>>,
+    pub(crate) undo: Vec<LayerEdit>,
+    pub(crate) redo: Vec<LayerEdit>,
     job: Option<mpsc::Receiver<JobResult>>,
     path_dialog: Option<(PathAction, String)>,
     pub(crate) status: String,
@@ -629,6 +685,12 @@ impl Studio {
             layer_filter: LayerFilter::All,
             solo_snapshot: None,
             has_unsaved_edits: false,
+            project_file: None,
+            last_project_save: std::time::Instant::now(),
+            recovery_job: None,
+            recovery_file: recent::settings_dir()
+                .and_then(|root| project::latest_recovery(&root.join("recovery"))),
+            last_recovery_check: std::time::Instant::now(),
             recent: recent::load(),
             mascot: None,
             startup: None,
@@ -660,6 +722,8 @@ impl Studio {
             backend: runtime::Runtime::start(),
             image: None,
             manifest,
+            segmentation_mode: "auto",
+            completion_mode: "auto",
             runtime,
             segmentation: None,
             original_preview: None,
@@ -704,6 +768,7 @@ impl Studio {
         self.layer_filter = LayerFilter::All;
         self.solo_snapshot = None;
         self.has_unsaved_edits = false;
+        self.project_file = None;
         self.layer_preview = None;
         self.selected_layer = None;
         self.composite_preview = None;
@@ -711,6 +776,9 @@ impl Studio {
         self.undo.clear();
         self.redo.clear();
         self.live_preview.invalidate();
+        self.live_preview = live_preview::LivePreview::default();
+        self.motion = motion::Editor::default();
+        self.rig = rig::Editor::default();
         self.error = None;
         self.status = "等待分层".into();
     }
@@ -821,6 +889,9 @@ impl Studio {
     }
 
     pub(crate) fn start_segmentation(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
         let Some(image) = self.image.clone() else {
             return;
         };
@@ -829,7 +900,9 @@ impl Studio {
         let use_onnx = manifest.is_some() && desktop_probe::EnvProbe::runtime_found(&runtime);
         let python = self.tools.python_executable().to_owned();
         let repo_root = self.tools.repo_root();
-        self.reset_work();
+        let mode = self.segmentation_mode;
+        let completion = self.completion_mode;
+        self.error = None;
         self.status = if use_onnx {
             "正在本机运行 ONNX 分层…".into()
         } else {
@@ -840,9 +913,11 @@ impl Studio {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = if let (true, Some(manifest)) = (use_onnx, manifest) {
-                inference::segment(&image, &manifest, &runtime).map_err(|e| e.to_string())
+                inference::segment(&image, &manifest, &runtime)
+                    .map(|doc| (doc, None))
+                    .map_err(|e| e.to_string())
             } else {
-                inference::Segmentation::segment_52_python(&image, &python, &repo_root)
+                inference::Segmentation::segment_52_python(&image, &python, &repo_root, mode, completion)
                     .map_err(|e| e.to_string())
             };
             let _ = sender.send(JobResult::Segmented(result));
@@ -865,14 +940,14 @@ impl Studio {
                     picker.add_filter("PSD", &["psd"]).pick_file()
                 }
                 PathAction::ImportModelPack => picker
-                    .add_filter("Live2D / Iki Model Pack", &["json", "iki", "zip", "moc3"])
+                    .add_filter("Live2D / Iki / ZIP 分卷首卷", &["json", "iki", "zip", "001", "moc3"])
                     .pick_file(),
                 PathAction::Reopen => picker.add_filter("layers.json", &["json"]).pick_file(),
                 PathAction::MotionFile => picker
                     .add_filter("Live2D Motion (.motion3.json)", &["json"])
                     .pick_file(),
                 PathAction::MotionVideo | PathAction::FaceVideo => picker
-                    .add_filter("Video (.mp4 / .mov / .webm)", &["mp4", "mov", "webm", "mkv"])
+                    .add_filter("Video (.mp4 / .mov / .webm / .mkv / .avi)", &["mp4", "mov", "webm", "mkv", "avi"])
                     .pick_file(),
                 PathAction::Export
                 | PathAction::ExportPsd
@@ -918,26 +993,31 @@ impl Studio {
         match action {
             PathAction::Image => self.load_image(ctx, path),
             PathAction::Manifest => {
-                self.reset_work();
                 self.status = format!("已选择模型：{}", path.display());
                 self.manifest = Some(path);
             }
             PathAction::Runtime => {
-                self.reset_work();
                 self.status = format!("已选择运行时库：{}", path.display());
                 self.runtime = path;
             }
             PathAction::ImportModelPack => {
-                if !path.exists() {
-                    self.error = Some(format!("外部模型包路径不存在：{}", path.display()));
+                if !path.is_file() {
+                    self.error = Some(format!("请选择有效的模型文件：{}", path.display()));
                     return;
                 }
-                let is_zip = path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
-                if is_zip {
+                if legacy_projects::is_model_zip(&path) {
                     self.start_model_zip_import(ctx, path);
+                    return;
+                }
+                let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                if name == "native_model.json" {
+                    self.apply_path(ctx, PathAction::OpenProject, path);
+                    return;
+                }
+                if ![".model3.json", ".model.json", ".iki", ".moc3"].iter().any(|suffix| name.ends_with(suffix))
+                    && name != "model.json"
+                {
+                    self.error = Some("无法识别模型格式，请选 .model3.json、.iki、.moc3、.zip 或 .zip.001 分卷".into());
                     return;
                 }
                 let display = path.to_string_lossy().into_owned();
@@ -947,7 +1027,7 @@ impl Studio {
                 }
                 self.home = false;
                 self.stage = Stage::Rig;
-                let msg = format!("已导入外部模型包并同步至绑定/动画/桌宠：{}", path.display());
+                let msg = format!("已设置外部模型路径，运行时加载后可确认兼容性：{}", path.display());
                 self.status = msg.clone();
                 self.error = None;
                 self.event_log
@@ -977,6 +1057,10 @@ impl Studio {
                 });
             }
             PathAction::OpenProject => {
+                let path = match model_pack::resolve_project(&path) {
+                    Ok(path) => path,
+                    Err(error) => { self.error = Some(error); return; }
+                };
                 self.status = "正在恢复项目快照…".into();
                 self.error = None;
                 let (sender, receiver) = mpsc::channel();
@@ -1015,6 +1099,17 @@ impl Studio {
                     zoom: self.zoom,
                     checkerboard: self.checkerboard,
                     model_manifest: self.manifest.clone(),
+                    segmentation_mode: self.segmentation_mode.into(),
+                    completion_mode: self.completion_mode.into(),
+                    fit_video_pose: self.motion.fit_video_pose,
+                    rig_params: Some(self.live_preview.params.clone()),
+                    expression: self.live_preview.mixer.expression,
+                    physics_config: self.live_preview.physics.config.clone(),
+                    warp_keyforms: self.live_preview.warp_lattice.keyform_deltas,
+                    rig_document: self.rig.document_snapshot(),
+                    native_mesh_document: self.live_preview.has_layers().then(|| self.live_preview.native_mesh_document()),
+                    motion_document: self.motion.document_snapshot(),
+                    motion_playhead: self.motion.playhead(),
                 };
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
@@ -1054,32 +1149,108 @@ impl Studio {
         }
     }
 
+    pub(crate) fn save_current_project(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(file) = self.project_file.clone() else {
+            self.choose_path(ctx, PathAction::SaveProject);
+            return;
+        };
+        let settings = self.project_settings();
+        let source = self.image.clone();
+        let layers = self.segmentation.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        self.status = "正在写入项目修订…".into();
+        self.error = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = project::save_revision(&file, source.as_deref(), layers, settings)
+                .map_err(|error| error.to_string());
+            let _ = sender.send(JobResult::ProjectSaved(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn project_settings(&self) -> project::Settings {
+        project::Settings {
+            stage: self.stage,
+            selected_layer: self.selected_layer,
+            show_source: self.show_source,
+            zoom: self.zoom,
+            checkerboard: self.checkerboard,
+            model_manifest: self.manifest.clone(),
+            segmentation_mode: self.segmentation_mode.into(),
+            completion_mode: self.completion_mode.into(),
+            fit_video_pose: self.motion.fit_video_pose,
+            rig_params: Some(self.live_preview.params.clone()),
+            expression: self.live_preview.mixer.expression,
+            physics_config: self.live_preview.physics.config.clone(),
+            warp_keyforms: self.live_preview.warp_lattice.keyform_deltas,
+            rig_document: self.rig.document_snapshot(),
+            native_mesh_document: self.live_preview.has_layers().then(|| self.live_preview.native_mesh_document()),
+            motion_document: self.motion.document_snapshot(),
+            motion_playhead: self.motion.playhead(),
+        }
+    }
+
+    fn poll_recovery(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.recovery_job {
+            match job.try_recv() {
+                Ok(result) => {
+                    self.recovery_job = None;
+                    match result {
+                        Ok(path) => {
+                            self.recovery_file = Some(path);
+                            self.event_log.push(compliance::LogLevel::Info, "RECOVERY", "已写入独立自动恢复副本");
+                        }
+                        Err(error) => self.event_log.push(
+                            compliance::LogLevel::Error, "RECOVERY", format!("自动恢复保存失败：{error}"),
+                        ),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.recovery_job = None;
+                    self.event_log.push(compliance::LogLevel::Error, "RECOVERY", "自动恢复线程提前退出");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.last_recovery_check.elapsed().as_secs() < 120
+            || self.recovery_job.is_some() || self.job.is_some() || self.home
+            || (self.image.is_none() && self.segmentation.is_none())
+        {
+            return;
+        }
+        self.last_recovery_check = std::time::Instant::now();
+        // Autosave is a separate copy. It cannot overwrite the user's explicit
+        // save or an earlier working revision during a failed write.
+        let Some(root) = recent::settings_dir().map(|root| root.join("recovery")) else { return; };
+        let source = self.image.clone();
+        let layers = self.segmentation.clone();
+        let settings = self.project_settings();
+        let (send, receive) = mpsc::channel();
+        self.recovery_job = Some(receive);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = project::save_recovery(&root, source.as_deref(), layers, settings)
+                .map_err(|error| error.to_string());
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+    }
+
     fn export_model_pack_to_dir(&mut self, parent: PathBuf) {
-        let Some(seg) = self.segmentation.as_deref() else {
+        let Some(seg) = self.segmentation.clone() else {
             self.error = Some("请先打开或生成图层后再导出模型包".into());
             return;
         };
-        let ir = layer_ir::build_layer_ir(seg);
-        if let Err(errors) = layer_ir::validate_layer_ir(&ir) {
-            self.error = Some(format!("LayerIR 校验未通过：{}", errors.join("；")));
-            return;
-        }
-        let manifest = layer_ir::build_rig_manifest(&ir);
-        let result = (|| -> Result<PathBuf, String> {
-            let bundle_dir = parent.join("pygmalion_model_pack");
-            std::fs::create_dir_all(&bundle_dir).map_err(|e| e.to_string())?;
-            psd::export(seg, &bundle_dir).map_err(|e| e.to_string())?;
-            workspace_store::write_json_atomic(&bundle_dir.join("layer_ir.json"), &ir)
-                .map_err(|e| e.to_string())?;
-            workspace_store::write_json_atomic(&bundle_dir.join("rig_manifest.json"), &manifest)
-                .map_err(|e| e.to_string())?;
-            seg.export(&bundle_dir).map_err(|e| e.to_string())?;
-            Ok(bundle_dir)
-        })();
+        let result = model_pack::export(&parent,self.image.as_deref(),seg,self.project_settings());
         match result {
             Ok(dir) => {
                 let msg = format!(
-                    "已导出模型包（RLE PSD + LayerIR + rig_manifest + PNG 图层包）→ {}",
+                    "已导出本地模型包，包含可重开项目、网格、动作、物理及 PSD → {}",
                     dir.display()
                 );
                 self.status = msg.clone();
@@ -1171,10 +1342,25 @@ impl Studio {
         };
         self.job = None;
         match message {
-            JobResult::Segmented(Ok(result)) => {
+            JobResult::Segmented(Ok((result, evidence))) => {
+                if let Some(previous) = self.segmentation.take() {
+                    if self.undo.len() >= 32 {
+                        self.undo.remove(0);
+                    }
+                    self.undo.push(LayerEdit::Replace(previous, self.layer_evidence.take()));
+                }
+                self.redo.clear();
                 self.status = format!("分层完成 · {} · {} 个部件", result.model_name, result.layers.len());
+                if let Some(reason) = evidence.as_ref().and_then(|v| v["fallback_reason"].as_str()) {
+                    self.status.push_str(&format!(" · 已回退标准分层，{reason}"));
+                }
+                self.layer_evidence = evidence;
                 self.segmentation = Some(Arc::new(result));
-                self.show_source = false;
+                self.has_unsaved_edits = true;
+                self.solo_snapshot = None;
+                self.retouch = None;
+                self.selected_layer = None;
+                self.invalidate_preview();
             }
             JobResult::Reopened(Ok(result), entry) => {
                 self.reset_work();
@@ -1202,10 +1388,46 @@ impl Studio {
                 self.stage = project.settings.stage;
                 self.zoom = project.settings.zoom.clamp(0.25, 4.0);
                 self.checkerboard = project.settings.checkerboard;
+                self.segmentation_mode = match project.settings.segmentation_mode.as_str() {
+                    "fast" => "fast", "standard" => "standard",
+                    "professional" => "professional", "professional_lined" => "professional_lined",
+                    _ => "auto",
+                };
+                self.completion_mode = match project.settings.completion_mode.as_str() {
+                    "sd15_materials" => "sd15_materials",
+                    "sd15" => "sd15", "lama" => "lama", "classical" => "classical", _ => "auto",
+                };
                 self.manifest = project
                     .settings
                     .model_manifest
                     .filter(|path| path.is_file());
+                if let Some(params) = project.settings.rig_params {
+                    self.live_preview.params = params;
+                }
+                self.live_preview.mixer.expression = project.settings.expression;
+                self.live_preview.fit_video_pose = project.settings.fit_video_pose;
+                self.live_preview.physics.config = project.settings.physics_config;
+                self.live_preview.warp_lattice.keyform_deltas = project.settings.warp_keyforms;
+                self.live_preview.auto_showcase = false;
+                self.live_preview.clear_native_meshes();
+                if let Some(seg) = &self.segmentation {
+                    self.live_preview.sync_segmentation(ctx, seg);
+                }
+                if let Some(document) = project.settings.native_mesh_document
+                    && let Err(error) = self.live_preview.install_native_mesh_document(document)
+                {
+                    self.error = Some(error);
+                }
+                if let Some(document) = project.settings.rig_document
+                    && let Err(error) = self.rig.restore_document(document)
+                {
+                    self.error = Some(error);
+                }
+                if let Some(document) = project.settings.motion_document {
+                    self.motion.load_document(document, "项目动作已恢复");
+                    self.motion.restore_playhead(project.settings.motion_playhead);
+                }
+                self.motion.fit_video_pose = project.settings.fit_video_pose;
                 self.show_source = self.image.is_some() && project.settings.show_source;
                 if !self.show_source {
                     let layer = project.settings.selected_layer.filter(|&i| {
@@ -1216,11 +1438,16 @@ impl Studio {
                     self.select_layer(ctx, layer);
                 }
                 self.home = false;
+                self.project_file = Some(entry.path.clone());
+                self.last_project_save = std::time::Instant::now();
                 self.status = "项目快照已恢复".into();
                 self.remember(entry);
             }
             JobResult::ProjectSaved(Ok(path)) => {
                 self.has_unsaved_edits = false;
+                self.rig.mark_native_saved();
+                self.project_file = Some(path.clone());
+                self.last_project_save = std::time::Instant::now();
                 self.status = format!("已保存项目快照 {}", path.display());
                 self.remember(recent::Entry {
                     path,
@@ -1375,6 +1602,7 @@ impl Studio {
         let panel = retouch::prepare(
             self.image.as_deref(),
             index,
+            layer.id.clone(),
             layer_name,
             layer_image,
         );
@@ -1382,16 +1610,22 @@ impl Studio {
     }
 
     fn apply_retouch(&mut self, ctx: &egui::Context, action: retouch::Action) {
+        let Some(index) = self.retouch.as_ref().and_then(|panel| {
+            self.segmentation.as_ref().and_then(|doc| panel.resolve_target(doc))
+        }) else {
+            self.error = Some("目标图层已修改或删除，未写入候选。请重新打开补画窗口。".into());
+            return;
+        };
         let before = self.segmentation.as_ref().map(|doc| doc.layers.clone());
-        let Some(document) = self.segmentation.as_mut().and_then(Arc::get_mut) else {
+        let Some(document) = self.segmentation.as_mut().map(Arc::make_mut) else {
             self.error = Some("图层正在被后台任务读取，请稍候再编辑".into());
             return;
         };
         let (applied, selected, note) = match action {
-            retouch::Action::Replace { index, image, note } => {
+            retouch::Action::Replace { image, note } => {
                 (document.replace_layer_image(index, image), index, note)
             }
-            retouch::Action::Add { index, name, image, note } => {
+            retouch::Action::Add { name, image, note } => {
                 let mut base = if name.trim().is_empty() {
                     "AI选区".to_owned()
                 } else {
@@ -1404,7 +1638,7 @@ impl Studio {
                     suffix += 1;
                 }
                 base = candidate;
-                let insert_index = index.min(document.layers.len());
+                let insert_index = index + 1;
                 (
                     document.insert_layer_image(insert_index, base, image),
                     insert_index,
@@ -1417,12 +1651,11 @@ impl Studio {
                 if self.undo.len() == 32 {
                     self.undo.remove(0);
                 }
-                self.undo.push(before);
+                self.undo.push(LayerEdit::Layers(before));
                 self.redo.clear();
             }
-            self.layer_preview = None;
-            self.composite_preview = None;
-            self.live_preview.invalidate();
+            self.has_unsaved_edits = true;
+            self.invalidate_preview();
             self.select_layer(ctx, Some(selected));
             self.status = format!("已应用：{note}（可撤销）");
         } else {
@@ -1789,7 +2022,7 @@ impl Studio {
             painter.text(
                 box_rect.center() + egui::vec2(0.0, 18.0),
                 egui::Align2::CENTER_CENTER,
-                "支持立绘 PNG/JPG/WebP · 分层 PSD · 动作 .motion3.json · 项目快照 · 模型包 ZIP",
+                "支持立绘 PNG/JPG/WebP · 分层 PSD · 动作 .motion3.json · 项目快照 · ZIP 及其分卷",
                 egui::FontId::proportional(11.5),
                 theme::text_secondary(),
             );
@@ -1817,15 +2050,20 @@ impl Studio {
                 }
             } else if lower.ends_with(".motion3.json") {
                 self.apply_path(ctx, PathAction::MotionFile, path);
-            } else if lower.ends_with(".model3.json") || ext == "zip" || ext == "iki" {
+            } else if legacy_projects::is_model_zip(&path) {
+                // One import resolves all sibling volumes. Never start a second
+                // background job over the same receiver on a multi-file drop.
                 self.apply_path(ctx, PathAction::ImportModelPack, path);
-            } else if lower.ends_with("project.json") {
+                break;
+            } else if lower.ends_with(".model3.json") || ext == "iki" {
+                self.apply_path(ctx, PathAction::ImportModelPack, path);
+            } else if lower.ends_with("project.json") || lower.ends_with("native_model.json") {
                 self.home = false;
                 self.apply_path(ctx, PathAction::OpenProject, path);
             } else if lower.ends_with("layers.json") {
                 self.home = false;
                 self.apply_path(ctx, PathAction::Reopen, path);
-            } else if matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv") {
+            } else if matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv" | "avi") {
                 if !self.home && self.stage.normalized() == Stage::FaceCapture {
                     self.apply_path(ctx, PathAction::FaceVideo, path);
                 } else {
@@ -1950,7 +2188,7 @@ impl Studio {
             }
         }
         if !busy && save && (self.image.is_some() || self.segmentation.is_some()) {
-            self.choose_path(ctx, PathAction::SaveProject);
+            self.save_current_project(ctx);
         }
         if fit {
             self.zoom = 1.0;
@@ -1976,7 +2214,7 @@ impl Studio {
         if self.undo.len() == 32 {
             self.undo.remove(0);
         }
-        self.undo.push(document.layers.clone());
+        self.undo.push(LayerEdit::Layers(document.layers.clone()));
         self.redo.clear();
         edit(&mut document.layers);
         self.has_unsaved_edits = true;
@@ -1987,7 +2225,7 @@ impl Studio {
         if self.job.is_some() {
             return;
         }
-        let Some(document) = self.segmentation.as_mut().and_then(Arc::get_mut) else {
+        let Some(document) = self.segmentation.as_mut() else {
             return;
         };
         let (source, destination) = if undo {
@@ -1995,8 +2233,20 @@ impl Studio {
         } else {
             (&mut self.redo, &mut self.undo)
         };
-        if let Some(layers) = source.pop() {
-            destination.push(std::mem::replace(&mut document.layers, layers));
+        if let Some(edit) = source.pop() {
+            let reverse = match edit {
+                LayerEdit::Layers(layers) => LayerEdit::Layers(std::mem::replace(
+                    &mut Arc::make_mut(document).layers, layers,
+                )),
+                LayerEdit::Replace(snapshot, evidence) => LayerEdit::Replace(
+                    std::mem::replace(document, snapshot),
+                    std::mem::replace(&mut self.layer_evidence, evidence),
+                ),
+            };
+            destination.push(reverse);
+            self.solo_snapshot = None;
+            self.retouch = None;
+            self.has_unsaved_edits = true;
             self.selected_layer = self
                 .selected_layer
                 .filter(|&i| i < document.layers.len())
@@ -2166,6 +2416,7 @@ impl eframe::App for Studio {
         }
 
         self.receive_result(ctx);
+        self.poll_recovery(ctx);
         let port = self.compatibility.port();
         self.env_probe.poll(ctx, port);
         if self.job.is_none()
@@ -2184,6 +2435,7 @@ impl eframe::App for Studio {
         let motion_active = self.motion.is_playing()
             || self.stage.normalized() == Stage::Motion
             || (self.show_timeline_drawer && self.motion.has_document());
+        self.live_preview.fit_video_pose = self.motion.fit_video_pose;
         let motion_frame = self.motion.parameter_frame();
         if motion_active {
             self.live_preview.set_timeline_frame(motion_frame.clone());
@@ -2191,11 +2443,12 @@ impl eframe::App for Studio {
             self.live_preview.set_timeline_frame(Vec::new());
         }
         self.tools.publish_motion(motion_frame);
-        if !self.face_capture.tracking_active
-            || (self.stage.normalized() != Stage::FaceCapture
-                && !(self.stage.normalized() == Stage::Pet && self.link_face_to_pet))
-        {
-            self.live_preview.set_face_capture_frame(None);
+        if self.stage.normalized() != Stage::FaceCapture {
+            self.face_capture.update_background(
+                self.settings.consent.camera_local_consent,
+                self.stage.normalized() == Stage::Pet && self.link_face_to_pet,
+                &mut self.live_preview,
+            );
         }
         self.generation.task_center(ctx, port);
         self.tools.poll(ctx);
@@ -2358,11 +2611,11 @@ impl eframe::App for Studio {
             (panel.open, action)
         });
         if let Some((open, action)) = retouch_outcome {
-            if !open {
-                self.retouch = None;
-            }
             if let Some(action) = action {
                 self.apply_retouch(ctx, action);
+            }
+            if !open {
+                self.retouch = None;
             }
         }
 

@@ -1,9 +1,11 @@
 """装配清理规则的隔离回归测试：不得删掉库自身的私有模块。"""
 import importlib.util
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location(
     "bundle", Path(__file__).with_name("build_desktop_bundle.py"))
@@ -119,6 +121,53 @@ class PruneReleaseTreeTests(unittest.TestCase):
             bundle.copy_pinned_resource(source, target, "0" * 64, {})
         self.assertEqual(source.read_bytes(), b"x")
         self.assertEqual(target.read_bytes(), b"x")
+
+    def test_default_build_copies_pose_model_from_offline_cache(self):
+        from scripts.release_policy import MODEL_HASHES
+        source = self.write("cache/pose_landmarker.task")
+        target = self.root / "release/models"
+        expected = bundle.sha256_file(source)
+        record = {}
+        with patch.object(bundle, "ROOT", self.root / "repo"), patch.dict(
+                MODEL_HASHES, {"pose_landmarker.task": expected}):
+            bundle.copy_pose_resource(target, source.parent, True, record)
+        self.assertEqual((target / "pose_landmarker.task").read_bytes(), b"x")
+        self.assertEqual(record, {"models/pose_landmarker.task": expected})
+
+    def test_pose_model_override_is_checked_and_never_downloaded(self):
+        from scripts.release_policy import MODEL_HASHES
+        source = self.write("input/pose.task")
+        target = self.root / "release/models"
+        with patch.object(bundle, "download", side_effect=AssertionError("unexpected download")), patch.dict(
+                MODEL_HASHES, {"pose_landmarker.task": bundle.sha256_file(source)}):
+            bundle.copy_pose_resource(target, self.root / "cache", True, {}, source)
+        self.assertEqual((target / "pose_landmarker.task").read_bytes(), source.read_bytes())
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            bundle.copy_pose_resource(target, self.root / "cache", True, {}, source)
+        self.assertEqual(source.read_bytes(), b"x")
+        self.assertEqual((target / "pose_landmarker.task").read_bytes(), b"x")
+
+    def test_copy_ignore_preserves_required_inductor_operator(self):
+        source = self.write("python/Lib/diffusion-packages/torch/_inductor/test_operators.py")
+        excluded = bundle.release_copy_ignore(str(source.parent), [source.name])
+        self.assertNotIn(source.name, excluded)
+
+    def test_anime_body_without_sd15_requires_full_runtime_in_smoke(self):
+        self.write("bundle/python/python.exe")
+        (self.root / "bundle/models/anime-body").mkdir(parents=True)
+        results = {name: "ok" for name in bundle.SMOKE_REQUIRED + bundle.SMOKE_OPTIONAL}
+        results.update({name: "ok" for name in (
+            "torch", "torchvision", "diffusers", "transformers", "accelerate",
+            "safetensors", "OpenGL.GL", "live2d.v3", "mediapipe.tasks.python.vision")})
+        results["__ORT_PROVIDERS__"] = ["DmlExecutionProvider", "CPUExecutionProvider"]
+        response = SimpleNamespace(stdout="__SMOKE__" + json.dumps(results), stderr="", returncode=0)
+        with patch.object(bundle.platform, "system", return_value="Windows"), patch.object(
+                bundle.subprocess, "run", return_value=response) as run:
+            bundle.smoke_test(self.root / "bundle")
+        code = run.call_args.args[0][-1]
+        self.assertIn("activate('diffusion')", code)
+        self.assertIn('"torch"', code)
+        self.assertNotIn("LIVE2D_DIFFUSION_PACKAGES", run.call_args.kwargs["env"])
 
     def test_sam_resources_copy_only_the_approved_inventory(self):
         from scripts.release_policy import SAM2_RESOURCE_HASHES

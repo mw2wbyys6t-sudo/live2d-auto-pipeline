@@ -16,9 +16,10 @@ func TestModelDownloaderListAndGuards(t *testing.T) {
 			byName[name] = item
 		}
 	}
-	if len(list) != 4 || byName["sd15-inpaint"] == nil ||
-		byName["sd15-inpaint"]["license"] != "CreativeML-OpenRAIL-M" {
-		t.Fatalf("缺少可选模型清单（SD1.5/LaMa/SCHP/SAM2）: %v", list)
+	if len(list) != 5 || list[0]["name"] != "sd15-inpaint" || list[1]["name"] != "anime-body" ||
+		byName["sd15-inpaint"] == nil || byName["sd15-inpaint"]["license"] != "CreativeML-OpenRAIL-M" ||
+		byName["anime-body"] == nil || byName["anime-body"]["license"] != "Apache-2.0" {
+		t.Fatalf("缺少固定版本和许可的可选模型清单: %v", list)
 	}
 	for _, name := range []string{"lama", "schp", "sam2"} {
 		if byName[name] == nil || byName[name]["license"] == "" || byName[name]["label"] == "" {

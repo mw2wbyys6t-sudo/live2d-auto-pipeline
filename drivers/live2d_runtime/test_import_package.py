@@ -70,3 +70,55 @@ def test_archive_entry_limits_without_extraction(tmp_path, monkeypatch):
         monkeypatch.setattr(module,'MAX_EXPANDED',1)
         with pytest.raises(ValueError,match='512 MiB'):
             inspect_archive(z)
+
+
+def test_authoring_sources_are_indexed_without_being_extracted(tmp_path):
+    source = make_package(tmp_path, extra=[
+        ("Sources/layers.psd", b"private source data"),
+        ("Model/settings.vbridger", b"{}"),
+    ])
+    target = tmp_path / "import"
+    target.mkdir()
+    result = import_package(source, target, verify_core=False)
+    assert len(result["ignored_authoring_resources"]) == 2
+    assert not list((target / "package").rglob("*.psd"))
+    assert not list((target / "package").rglob("*.vbridger"))
+
+
+def test_missing_standard_sidecars_are_restored_only_in_owned_copy(tmp_path):
+    expression = json.dumps({"Type": "Live2D Expression", "Parameters": []})
+    motion = json.dumps({"Version": 3, "Meta": {"Duration": 1}, "Curves": []})
+    source = make_package(tmp_path, extra=[
+        ("Model/Exp3/smile.exp3.json", expression),
+        ("Model/Animation/IDLE.motion3.json", motion),
+        ("Model/Animation/wave.motion3.json", motion),
+    ])
+    before = source.read_bytes()
+    target = tmp_path / "import"
+    target.mkdir()
+    result = import_package(source, target, verify_core=False)
+    refs = json.loads((target / "package/Model/model.model3.json").read_text("utf8"))["FileReferences"]
+    assert refs["Expressions"] == [{"Name": "smile", "File": "Exp3/smile.exp3.json"}]
+    assert len(refs["Motions"]["idle"]) == len(refs["Motions"]["imported"]) == 1
+    assert len(result["models"][0]["discovered_sidecars"]["motions"]) == 2
+    assert source.read_bytes() == before
+
+
+def test_legacy_gbk_filenames_follow_json_references(tmp_path):
+    class GbkInfo(zipfile.ZipInfo):
+        def _encodeFilenameFlags(self):
+            return self.filename.encode("gbk"), self.flag_bits & ~0x800
+
+    buffer = io.BytesIO()
+    Image.new("RGBA", (8, 8), (20, 30, 40, 255)).save(buffer, "PNG")
+    archive = tmp_path / "gbk.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(GbkInfo("角色/模型.model3.json"), json.dumps({
+            "Version": 3, "FileReferences": {"Moc": "模型.moc3", "Textures": ["贴图.png"]}
+        }, ensure_ascii=False))
+        z.writestr(GbkInfo("角色/模型.moc3"), b"MOC3" + b"\0" * 60)
+        z.writestr(GbkInfo("角色/贴图.png"), buffer.getvalue())
+    target = tmp_path / "import"
+    target.mkdir()
+    result = import_package(archive, target, verify_core=False)
+    assert result["models"][0]["manifest"] == "角色/模型.model3.json"

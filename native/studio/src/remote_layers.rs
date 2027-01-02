@@ -93,6 +93,23 @@ fn fetch_manifest(port: u16, reference: &str) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|error| format!("图层依据 JSON 无效：{error}"))
 }
 
+/// Read persisted layer evidence after import, rename, edit or project reopen.
+/// The current selected layer takes precedence over an older response manifest.
+pub fn saved_evidence_summary(layer: &crate::inference::Layer, fallback: Option<&Value>) -> Vec<String> {
+    if layer.evidence.is_empty() {
+        return fallback.map(|manifest| evidence_summary(manifest, &layer.name)).unwrap_or_default();
+    }
+    let mut entry: serde_json::Map<String, Value> = layer.evidence.clone().into_iter().collect();
+    entry.insert("id".into(), layer.id.clone().into());
+    entry.insert("name".into(), layer.name.clone().into());
+    let mut manifest = serde_json::Map::new();
+    if let Some(geometry) = fallback.and_then(|m| m.get("geometry_quality")) {
+        manifest.insert("geometry_quality".into(), geometry.clone());
+    }
+    manifest.insert("layers".into(), Value::Array(vec![Value::Object(entry)]));
+    evidence_summary(&Value::Object(manifest), &layer.name)
+}
+
 /// 为选中图层提取可读的依据摘要（来源、支持度、补画方式与警告）。
 pub fn evidence_summary(manifest: &Value, layer_name: &str) -> Vec<String> {
     let mut lines = Vec::new();
@@ -102,6 +119,7 @@ pub fn evidence_summary(manifest: &Value, layer_name: &str) -> Vec<String> {
         .and_then(|layers| {
             layers.iter().find(|entry| {
                 entry.get("id").and_then(Value::as_str) == Some(layer_name)
+                    || entry.get("name").and_then(Value::as_str) == Some(layer_name)
                     || entry.get("file").and_then(Value::as_str) == Some(&format!("{layer_name}.png"))
             })
         });
@@ -146,6 +164,13 @@ pub fn evidence_summary(manifest: &Value, layer_name: &str) -> Vec<String> {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
+    if entry.get("review_required").and_then(Value::as_bool) == Some(true) {
+        warnings.push("当前图层标记为需要人工复核".into());
+    }
+    if entry.get("completion_evidence_status").and_then(Value::as_str)
+        .is_some_and(|status| matches!(status, "source_pixels_changed" | "derived" | "added")) {
+        warnings.push("像素已修改，原始补画测量仅供历史参考".into());
+    }
     warnings.extend(
         entry
             .get("completion_semantic_flags")
@@ -179,6 +204,44 @@ pub fn evidence_summary(manifest: &Value, layer_name: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_evidence_survives_rename_reopen_and_duplicate_names() -> Result<(), Box<dyn std::error::Error>> {
+        let input = tempfile::tempdir()?;
+        let output = tempfile::tempdir()?;
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([45, 90, 160, 255]))
+            .save(input.path().join("part.png"))?;
+        let path = input.path().join("layers.json");
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
+            "model":"persisted evidence", "canvas":[8,8], "layers":[
+                {"id":"stable-a","name":"first","file":"part.png",
+                 "completion_method":"sd15_inpaint","review_required":true},
+                {"id":"stable-b","name":"second","file":"part.png",
+                 "completion_method":"lama_onnx","review_required":true,
+                 "completion_evidence_status":"source_pixels_changed"}
+            ]
+        }))?)?;
+        let mut document = Segmentation::reopen(&path)?;
+        for layer in &mut document.layers { layer.name = "同名图层".into(); }
+        let saved = document.export(output.path())?;
+        let restored = Segmentation::reopen(&saved.join("layers.json"))?;
+        let stale = serde_json::json!({"layers":[{"name":"同名图层","completion_method":"wrong_old_method"}],
+            "geometry_quality":{"reasons":["同名图层 轮廓需复核"]}});
+        let first = saved_evidence_summary(&restored.layers[0], None).join("\n");
+        assert!(first.contains("sd15_inpaint") && first.contains("需要人工复核"));
+        let second = saved_evidence_summary(&restored.layers[1], Some(&stale)).join("\n");
+        assert!(second.contains("lama_onnx") && second.contains("历史参考"));
+        assert!(second.contains("轮廓需复核"));
+        assert!(!second.contains("wrong_old_method") && !second.contains("sd15_inpaint"));
+        Ok(())
+    }
+
+    #[test]
+    fn named_manifest_and_boolean_review_flags_are_displayed() {
+        let manifest = serde_json::json!({"layers":[{"name":"hair","review_required":true}]});
+        let text = evidence_summary(&manifest, "hair").join("\n");
+        assert!(text.contains("需要人工复核") && !text.contains("无记录"));
+    }
 
     #[test]
     fn methods_match_web_contract() {

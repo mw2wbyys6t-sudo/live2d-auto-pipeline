@@ -17,6 +17,12 @@ func productionFixture(t *testing.T) (*config.Config, string) {
 	t.Helper()
 	cfg := &config.Config{}
 	cfg.Output.BaseDir = t.TempDir()
+	// Fake-stage tests own their model roots. An installed multi-GB cache
+	// must not affect their timing, output, or access to user files.
+	t.Setenv("LIVE2D_MODELS_DIR", "")
+	t.Setenv("LIVE2D_CUSTOM_MODELS", "")
+	t.Setenv("HOME", cfg.Output.BaseDir)
+	t.Setenv("USERPROFILE", cfg.Output.BaseDir)
 	dir := filepath.Join(cfg.Output.BaseDir, "uploads")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -75,6 +81,7 @@ func TestProductionRealArtifactsAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer q.Close()
 	job, err := q.Enqueue(source, ProductionOptions{})
 	if err != nil {
 		t.Fatal(err)

@@ -6,13 +6,19 @@ use tempfile::NamedTempFile;
 
 use crate::{inference::Segmentation, live_preview::LivePreview, runtime_tools::Tools, theme};
 
+mod smoothing;
+
+const MAX_MOTION_BYTES: u64 = 8 * 1024 * 1024;
+
 pub struct Editor {
     path: String,
     track_search: String,
     new_track_id: String,
     video_path: String,
+    pub(crate) fit_video_pose: bool,
     retarget_rx: Option<mpsc::Receiver<Result<(Value, String), String>>>,
     document: Option<Value>,
+    smoothing: Option<smoothing::Snapshot>,
     curve: usize,
     status: String,
     status_is_error: bool,
@@ -29,8 +35,10 @@ impl Default for Editor {
             track_search: String::new(),
             new_track_id: "ParamAngleY".into(),
             video_path: String::new(),
+            fit_video_pose: false,
             retarget_rx: None,
             document: None,
+            smoothing: None,
             curve: 0,
             status: "读取 .motion3.json，或点击「新建示范动作」/ 离线视频动作重定向".into(),
             status_is_error: false,
@@ -44,6 +52,9 @@ impl Default for Editor {
 
 impl Editor {
     pub fn load_document(&mut self, doc: Value, notice: impl Into<String>) {
+        self.retarget_rx = None;
+        self.smoothing = None;
+        self.fit_video_pose = false;
         self.document = Some(doc);
         self.curve = 0;
         self.playhead = 0.0;
@@ -53,6 +64,28 @@ impl Editor {
 
     pub fn has_document(&self) -> bool {
         self.document.is_some()
+    }
+
+    /// A project snapshot owns its motion document so reopening a project does
+    /// not depend on the original .motion3.json path.
+    pub fn document_snapshot(&self) -> Option<Value> {
+        let mut doc = self.document.clone()?;
+        update_counts(&mut doc);
+        Some(doc)
+    }
+
+    pub fn playhead(&self) -> f64 {
+        self.playhead
+    }
+
+    pub fn restore_playhead(&mut self, playhead: f64) {
+        let duration = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc["Meta"]["Duration"].as_f64())
+            .unwrap_or(0.0);
+        self.playhead = playhead.clamp(0.0, duration.max(0.0));
+        self.playing = false;
     }
 
     pub fn is_playing(&self) -> bool {
@@ -104,11 +137,7 @@ impl Editor {
         match load(path) {
             Ok(document) => {
                 let count = document["Curves"].as_array().map_or(0, Vec::len);
-                self.document = Some(document);
-                self.curve = 0;
-                self.playhead = 0.0;
-                self.playing = false;
-                self.set_ok(format!("动作已载入 · {count} 条轨道"));
+                self.load_document(document, format!("动作已载入 · {count} 条轨道"));
             }
             Err(error) => {
                 self.playing = false;
@@ -118,6 +147,7 @@ impl Editor {
     }
 
     pub fn set_video_path(&mut self, path: &Path) {
+        self.retarget_rx = None;
         self.video_path = path.to_string_lossy().into_owned();
         self.set_ok(format!("已选择参考视频：{}", path.display()));
     }
@@ -148,11 +178,8 @@ impl Editor {
     }
 
     pub fn load_demo_motion(&mut self) {
-        self.document = Some(sample_motion_document());
-        self.curve = 0;
-        self.playhead = 0.0;
-        self.playing = false;
-        self.set_ok("已载入示范动作（4.0s · 4 条轨道，可直接播放、拖动曲线与增删关键帧）");
+        self.path.clear();
+        self.load_document(sample_motion_document(), "已载入示范动作（4.0s · 4 条轨道，可直接播放、拖动曲线与增删关键帧）");
     }
 
     fn apply_performance_clip(&mut self, kind: &str) -> Result<(), String> {
@@ -160,11 +187,8 @@ impl Editor {
         validate(&document).map_err(|error| error.to_string())?;
         let curves = document["Curves"].as_array().map_or(0, Vec::len);
         let duration = document["Meta"]["Duration"].as_f64().unwrap_or(0.0);
-        self.document = Some(document);
-        self.curve = 0;
-        self.playhead = 0.0;
-        self.playing = false;
-        self.set_ok(format!(
+        self.path.clear();
+        self.load_document(document, format!(
             "已生成性能片段 · {kind} · {duration:.1}s · {curves} 条轨道（幅度 {:.0}%，可另存）",
             self.strength * 100.0
         ));
@@ -193,13 +217,23 @@ impl Editor {
         segmentation: Option<&Arc<Segmentation>>,
         live_preview: &mut LivePreview,
     ) {
-        if let Some(rx) = &self.retarget_rx
-            && let Ok(result) = rx.try_recv()
-        {
-            self.retarget_rx = None;
-            match result {
-                Ok((doc, msg)) => self.load_document(doc, msg),
-                Err(err) => self.set_err(err),
+        if let Some(rx) = &self.retarget_rx {
+            match rx.try_recv() {
+                Ok(Ok((doc, msg))) => {
+                    // A new retarget must never inherit a previous clip's save path.
+                    self.path.clear();
+                    self.load_document(doc, msg);
+                    self.fit_video_pose = true;
+                }
+                Ok(Err(err)) => {
+                    self.retarget_rx = None;
+                    self.set_err(err);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.retarget_rx = None;
+                    self.set_err("视频跟踪任务已中断，原动作仍保留");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(seg) = segmentation {
@@ -279,6 +313,9 @@ impl Editor {
 
                     ui.add_space(5.0);
                     theme::card_frame().show(ui, |ui| {
+                        ui.checkbox(&mut self.fit_video_pose, "按立绘原姿势校正视频动作")
+                            .on_hover_text("根据肩、肘、腕及腿部接点校正视频角度。仅校正同时具有两段轨道的肢体。手绘相对动作可关闭此项，原关键帧保持不变。");
+                        self.smoothing_controls(ui);
                         egui::CollapsingHeader::new(
                             RichText::new("离线视频动作重定向 (.mp4/.mov)").size(11.5).strong(),
                         )
@@ -378,7 +415,7 @@ impl Editor {
                                 if !tid.is_empty()
                                     && let Some(d) = self.document.as_mut()
                                 {
-                                    let dur = d["Meta"]["Duration"].as_f64().unwrap_or(4.0).max(0.5);
+                                    let dur = d["Meta"]["Duration"].as_f64().unwrap_or(4.0);
                                     let added_len = if let Some(arr) = d["Curves"].as_array_mut()
                                         && !arr.iter().any(|c| c["Id"].as_str() == Some(tid.as_str()))
                                     {
@@ -445,6 +482,7 @@ impl Editor {
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         if live_preview.has_layers() {
+                            live_preview.fit_video_pose = self.fit_video_pose;
                             live_preview.set_timeline_frame(self.parameter_frame());
                             live_preview.tick(ctx, self.document.is_some());
                             theme::card_frame().show(ui, |ui| {
@@ -506,7 +544,7 @@ impl Editor {
                                         .color(theme::text_muted()),
                                 );
                             } else {
-                                for (id, val) in frame.iter().take(16) {
+                                for (id, val) in &frame {
                                     let is_active = id == &active_track_id;
                                     ui.horizontal(|ui| {
                                         if ui
@@ -784,6 +822,7 @@ impl Editor {
                     }
                 };
                 let mut delete_frame: Option<usize> = None;
+                let mut interpolation = None;
                 theme::card_frame().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -830,15 +869,7 @@ impl Editor {
                                             ui.end_row();
                                             continue;
                                         };
-                                        let incoming_bezier =
-                                            frame > 0 && index - points[frame - 1] == 7;
-                                        let outgoing_bezier = points
-                                            .get(frame + 1)
-                                            .is_some_and(|&next| next - index == 7);
-                                        let valid_range = min <= time
-                                            && time <= max
-                                            && !incoming_bezier
-                                            && !outgoing_bezier;
+                                        let valid_range = min <= time && time <= max;
                                         let range = if valid_range {
                                             min..=max
                                         } else {
@@ -855,19 +886,17 @@ impl Editor {
                                             )
                                             .changed()
                                         {
-                                            segments[index] = time.into();
+                                            move_key(segments, &points, frame, time, value);
                                         }
                                         if ui
                                             .add(egui::DragValue::new(&mut value).speed(0.05))
                                             .changed()
                                         {
-                                            segments[index + 1] = value.into();
+                                            move_key(segments, &points, frame, time, value);
                                         }
                                         let can_delete = points.len() > 2
                                             && frame > 0
-                                            && frame + 1 < points.len()
-                                            && !incoming_bezier
-                                            && !outgoing_bezier;
+                                            && frame + 1 < points.len();
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             if ui.small_button("定位").clicked() {
@@ -879,11 +908,25 @@ impl Editor {
                                                     egui::Button::new("删").small(),
                                                 )
                                                 .on_disabled_hover_text(
-                                                    "保留首尾端点；Bezier 控制段暂不支持删除",
+                                                    "保留首尾端点",
                                                 )
                                                 .clicked()
                                             {
                                                 delete_frame = Some(frame);
+                                            }
+                                            if let Some(&next) = points.get(frame + 1) {
+                                                let current = segments[index + 2].as_f64().unwrap() as usize;
+                                                let modes = ["线性", "贝塞尔", "阶跃", "反阶跃"];
+                                                ui.menu_button(modes[current], |ui| {
+                                                    for (mode, label) in modes.iter().enumerate() {
+                                                        if ui.selectable_label(current == mode, *label).clicked() {
+                                                            if current != mode {
+                                                                interpolation = Some((index, next, mode as u8));
+                                                            }
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
                                             }
                                         });
                                         ui.end_row();
@@ -900,6 +943,8 @@ impl Editor {
                         }
                         Err(msg) => pending_notice = Some((true, msg.into())),
                     }
+                } else if let Some((a, b, mode)) = interpolation {
+                    change_interpolation(segments, a, b, mode);
                 }
                 if let Some(l) = pending_loop {
                     doc["Meta"]["Loop"] = l.into();
@@ -998,14 +1043,15 @@ impl Editor {
                     self.load_demo_motion();
                 }
                 ui.add_space(4.0);
-                if let Some(doc) = &self.document
+                if let Some(doc) = &mut self.document
                     && let Some(duration) = doc["Meta"]["Duration"].as_f64().filter(|&v| v > 0.0)
-                    && let Some(curves) = doc["Curves"].as_array()
-                    && let Some(curve) = curves.get(self.curve.min(curves.len().saturating_sub(1)))
-                    && let Some(segments) = curve["Segments"].as_array()
+                    && let Some(meta_loop) = Some(doc["Meta"]["Loop"].as_bool().unwrap_or(true))
+                    && let Some(curves) = doc["Curves"].as_array_mut()
+                    && let Some(curve) = curves.get_mut(self.curve)
+                    && let Some(segments) = curve["Segments"].as_array_mut()
                     && let Ok(points) = endpoints(segments, duration)
                 {
-                    let looping = doc["Meta"]["Loop"].as_bool().unwrap_or(true);
+                    let looping = meta_loop;
                     if self.playing {
                         self.playhead +=
                             f64::from(ctx.input(|input| input.stable_dt).min(0.1)) * self.speed;
@@ -1173,7 +1219,7 @@ fn sample_motion_document() -> Value {
 
 fn curve_graph(
     ui: &mut egui::Ui,
-    values: &[Value],
+    values: &mut [Value],
     points: &[usize],
     duration: f64,
     time: &mut f64,
@@ -1183,11 +1229,6 @@ fn curve_graph(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click_and_drag(),
     );
-    if (response.clicked() || response.dragged())
-        && let Some(pointer) = response.interact_pointer_pos()
-    {
-        *time = f64::from(((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)) * duration;
-    }
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(8), theme::viewport_bg());
     painter.rect_stroke(
@@ -1200,6 +1241,12 @@ fn curve_graph(
     let pad_x = 12.0;
     let pad_y = 18.0;
     let inner = rect.shrink2(egui::vec2(pad_x, pad_y));
+    let seconds = |x: f32| f64::from(((x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0)) * duration;
+    if (response.clicked() || response.dragged())
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        *time = seconds(pointer.x);
+    }
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
     let steps = 160;
@@ -1211,9 +1258,18 @@ fn curve_graph(
         max_v = max_v.max(v);
         samples.push((t, v));
     }
-    if !min_v.is_finite() || !max_v.is_finite() || (max_v - min_v).abs() < 1e-3 {
+    for &idx in points {
+        if let Some(value) = values[idx + 1].as_f64() {
+            min_v = min_v.min(value);
+            max_v = max_v.max(value);
+        }
+    }
+    if !min_v.is_finite() || !max_v.is_finite() {
         min_v = -1.0;
         max_v = 1.0;
+    } else if max_v - min_v < 1e-3 {
+        min_v -= 1.0;
+        max_v += 1.0;
     } else {
         let margin = (max_v - min_v) * 0.12;
         min_v -= margin;
@@ -1270,12 +1326,28 @@ fn curve_graph(
     ));
 
     // Keyframe markers
-    for &index in points {
+    for (frame, &index) in points.iter().enumerate() {
         if let (Some(sec), Some(val)) = (
             values.get(index).and_then(Value::as_f64),
             values.get(index + 1).and_then(Value::as_f64),
         ) {
             let p = egui::pos2(x_of(sec), y_of(val));
+            let handle = ui.interact(
+                egui::Rect::from_center_size(p, egui::vec2(11.0, 11.0)),
+                response.id.with(index), egui::Sense::click_and_drag(),
+            );
+            if handle.clicked() {
+                *time = sec;
+            }
+            if handle.dragged() {
+                let delta = handle.drag_delta();
+                let min = if frame == 0 { 0.0 } else { values[points[frame - 1]].as_f64().unwrap() + 1e-6 };
+                let max = points.get(frame + 1).map_or(duration, |&next| values[next].as_f64().unwrap() - 1e-6);
+                let moved = if min < max { seconds(p.x + delta.x).clamp(min, max) } else { sec };
+                let value = val - f64::from(delta.y / inner.height().max(1.0)) * (max_v - min_v);
+                move_key(values, points, frame, moved, value);
+                *time = moved;
+            }
             painter.circle_filled(p, 5.0, theme::bg_card());
             painter.circle_stroke(p, 5.0, Stroke::new(1.8_f32, theme::accent_lavender()));
         }
@@ -1290,6 +1362,60 @@ fn curve_graph(
     if let Some(cv) = sample(values, points, *time) {
         painter.circle_filled(egui::pos2(px, y_of(cv)), 4.5, theme::accent_coral());
     }
+}
+
+fn bezier_at(t: f64, [a, b, c, d]: [f64; 4]) -> f64 {
+    let u = 1.0 - t;
+    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+}
+
+fn bezier_time(time: f64, x: [f64; 4]) -> f64 {
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..36 {
+        let t = (low + high) / 2.0;
+        if bezier_at(t, x) < time {
+            low = t;
+        } else {
+            high = t;
+        }
+    }
+    (low + high) / 2.0
+}
+
+/// Move the selected key, keeping its neighboring controls attached and ordered.
+fn move_key(values: &mut [Value], points: &[usize], frame: usize, time: f64, value: f64) {
+    let i = points[frame];
+    let old_time = values[i].as_f64().unwrap();
+    let delta = value - values[i + 1].as_f64().unwrap();
+    if frame > 0 && i - points[frame - 1] == 7 {
+        let start = values[i - 7].as_f64().unwrap();
+        for control in [i - 4, i - 2] {
+            let ratio = (values[control].as_f64().unwrap() - start) / (old_time - start);
+            values[control] = (start + ratio * (time - start)).into();
+        }
+        values[i - 1] = (values[i - 1].as_f64().unwrap() + delta).into();
+    }
+    if points.get(frame + 1) == Some(&(i + 7)) {
+        let end = values[i + 7].as_f64().unwrap();
+        for control in [i + 3, i + 5] {
+            let ratio = (end - values[control].as_f64().unwrap()) / (end - old_time);
+            values[control] = (end - ratio * (end - time)).into();
+        }
+        values[i + 4] = (values[i + 4].as_f64().unwrap() + delta).into();
+    }
+    values[i] = time.into();
+    values[i + 1] = value.into();
+}
+
+fn change_interpolation(values: &mut Vec<Value>, a: usize, b: usize, mode: u8) {
+    let mut segment = vec![Value::from(mode)];
+    if mode == 1 {
+        let t0 = values[a].as_f64().unwrap();
+        let third = (values[b].as_f64().unwrap() - t0) / 3.0;
+        segment.extend([(t0 + third).into(), values[a + 1].clone(),
+                        (t0 + third * 2.0).into(), values[b + 1].clone()]);
+    }
+    values.splice((a + 2)..b, segment);
 }
 
 fn insert_keyframe(
@@ -1328,7 +1454,22 @@ fn insert_keyframe(
         .and_then(Value::as_f64)
         .ok_or("插值段类型无效")?;
     if seg_type == 1.0 {
-        return Err("Bezier 曲线段暂不支持直接拆分插入");
+        // de Casteljau subdivision preserves the shape even for nonuniform time handles.
+        let at = |offset: usize| segments[prev_idx + offset].as_f64().unwrap();
+        let t = bezier_time(clamped, [t0, at(3), at(5), t1]);
+        let lerp = |a: f64, b: f64| a + (b - a) * t;
+        let split = |a: f64, b: f64, c: f64, d: f64| {
+            let (ab, bc, cd) = (lerp(a, b), lerp(b, c), lerp(c, d));
+            let (abc, bcd) = (lerp(ab, bc), lerp(bc, cd));
+            [ab, abc, lerp(abc, bcd), bcd, cd]
+        };
+        let x = split(t0, at(3), at(5), t1);
+        let y = split(at(1), at(4), at(6), at(8));
+        segments.splice((prev_idx + 2)..next_idx, [
+            1.0, x[0], y[0], x[1], y[1], clamped, value,
+            1.0, x[3], y[3], x[4], y[4],
+        ].map(Value::from));
+        return Ok(());
     }
     let insert_at = next_idx - 1;
     segments.splice(
@@ -1355,7 +1496,13 @@ fn remove_keyframe(
     let cur_idx = points[frame];
     let next_idx = points[frame + 1];
     if cur_idx - prev_idx == 7 || next_idx - cur_idx == 7 {
-        return Err("Bezier 曲线控制端点暂不支持删除");
+        let at = |i: usize| segments[i].as_f64().unwrap();
+        let third = (at(next_idx) - at(prev_idx)) / 3.0;
+        let y1 = if cur_idx - prev_idx == 7 { at(prev_idx + 4) } else { at(prev_idx + 1) };
+        let y2 = if next_idx - cur_idx == 7 { at(next_idx - 1) } else { at(next_idx + 1) };
+        let merged = [1.0, at(prev_idx) + third, y1, at(next_idx) - third, y2];
+        segments.splice((prev_idx + 2)..next_idx, merged.map(Value::from));
+        return Ok(());
     }
     segments.drain((cur_idx - 1)..(cur_idx + 2));
     Ok(())
@@ -1383,20 +1530,7 @@ fn sample(values: &[Value], points: &[usize], time: f64) -> Option<f64> {
         3 => Some(y1),
         1 => {
             let (cx1, cy1, cx2, cy2) = (at(a + 3)?, at(a + 4)?, at(a + 5)?, at(a + 6)?);
-            let bezier = |t: f64, p0: f64, p1: f64, p2: f64, p3: f64| {
-                let u = 1.0 - t;
-                u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
-            };
-            let (mut low, mut high) = (0.0, 1.0);
-            for _ in 0..24 {
-                let t = (low + high) / 2.0;
-                if bezier(t, x0, cx1, cx2, x1) < time {
-                    low = t;
-                } else {
-                    high = t;
-                }
-            }
-            Some(bezier((low + high) / 2.0, y0, cy1, cy2, y1))
+            Some(bezier_at(bezier_time(time, [x0, cx1, cx2, x1]), [y0, cy1, cy2, y1]))
         }
         _ => Some(y0 + (y1 - y0) * (time - x0) / span),
     }
@@ -1440,7 +1574,7 @@ fn endpoints(values: &[Value], duration: f64) -> Result<Vec<usize>, &'static str
 }
 
 fn load(path: &Path) -> Result<Value, Box<dyn std::error::Error>> {
-    if fs::metadata(path)?.len() > 8 * 1024 * 1024 {
+    if fs::metadata(path)?.len() > MAX_MOTION_BYTES {
         return Err("动作文件超过 8 MiB".into());
     }
     let data = fs::read_to_string(path)?;
@@ -1449,7 +1583,7 @@ fn load(path: &Path) -> Result<Value, Box<dyn std::error::Error>> {
     Ok(doc)
 }
 
-fn validate(doc: &Value) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn validate(doc: &Value) -> Result<(), Box<dyn std::error::Error>> {
     let duration = doc["Meta"]["Duration"]
         .as_f64()
         .filter(|&v| v.is_finite() && v > 0.0)
@@ -1468,14 +1602,32 @@ fn validate(doc: &Value) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn update_counts(doc: &mut Value) {
+    let Some(curves) = doc["Curves"].as_array() else { return };
+    let mut segments = 0usize;
+    let mut points = 0usize;
+    for curve in curves {
+        let Some(values) = curve["Segments"].as_array() else { return };
+        let Ok(indices) = endpoints(values, f64::MAX) else { return };
+        segments += indices.len() - 1;
+        points += indices.len() + 2 * indices.windows(2).filter(|pair| pair[1] - pair[0] == 7).count();
+    }
+    let count = curves.len();
+    doc["Meta"]["CurveCount"] = count.into();
+    doc["Meta"]["TotalSegmentCount"] = segments.into();
+    doc["Meta"]["TotalPointCount"] = points.into();
+}
+
 fn save(path: &Path, doc: &Value) -> Result<(), Box<dyn std::error::Error>> {
     validate(doc)?;
+    let mut doc = doc.clone();
+    update_counts(&mut doc);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut file = NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut file, doc)?;
+    serde_json::to_writer(&mut file, &doc)?;
     file.write_all(b"\n")?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
@@ -1491,8 +1643,8 @@ fn run_offline_video_retarget(
     if !script.is_file() {
         return Err(format!("找不到离线视频重定向脚本：{}", script.display()));
     }
-    let tmp = NamedTempFile::new().map_err(|e| format!("创建临时输出文件失败：{e}"))?;
-    let out_path = tmp.path().to_path_buf();
+    let tmp = tempfile::tempdir().map_err(|e| format!("创建临时输出目录失败：{e}"))?;
+    let out_path = tmp.path().join("video.motion3.json");
     let mut cmd = Command::new(py);
     #[cfg(windows)]
     {
@@ -1508,17 +1660,27 @@ fn run_offline_video_retarget(
         .output()
         .map_err(|e| format!("启动离线视频重定向失败：{e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let report = stdout.lines().rev().find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .unwrap_or(Value::Null);
     if !output.status.success() {
+        if let Some(error) = report["error"].as_str() {
+            return Err(format!("视频重定向失败 · {error}"));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(format!("视频重定向失败：{stdout} {stderr}"));
     }
     let doc = load(&out_path).map_err(|e| format!("回读重定向动作失败：{e}"))?;
     let curves = doc["Curves"].as_array().map_or(0, Vec::len);
     let dur = doc["Meta"]["Duration"].as_f64().unwrap_or(0.0);
-    Ok((
-        doc,
-        format!("离线视频动作重定向完成 · {curves} 条轨道 · {dur:.2}s（可直接播放与另存）"),
-    ))
+    let mut status = format!("离线跟踪完成 · {curves} 条轨道 · {dur:.2}s");
+    if let Some(frames) = report["frame_count"].as_u64() {
+        status += &format!(" · 人体 {}/{frames} 帧 · 面部 {}/{frames} 帧",
+            report["pose_frames"], report["face_frames"]);
+    }
+    for warning in report["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        status += &format!(" · {warning}");
+    }
+    Ok((doc, status))
 }
 
 #[cfg(test)]
@@ -1563,6 +1725,24 @@ mod tests {
     }
 
     #[test]
+    fn bezier_keyframe_editing_preserves_valid_curve_contract() {
+        let mut values = serde_json::json!([
+            0.0, 0.0, 1, 0.25, 0.0, 0.75, 10.0, 1.0, 10.0
+        ]).as_array().unwrap().clone();
+        let before = sample(&values, &endpoints(&values, 1.0).unwrap(), 0.25).unwrap();
+        insert_keyframe(&mut values, 1.0, 0.5, 5.0).expect("split bezier");
+        let points = endpoints(&values, 1.0).expect("split remains valid");
+        assert_eq!(points.len(), 3);
+        assert!((sample(&values, &points, 0.25).unwrap() - before).abs() < 0.02);
+        remove_keyframe(&mut values, 1.0, 1).expect("merge bezier");
+        assert_eq!(endpoints(&values, 1.0).unwrap().len(), 2);
+        assert!(validate(&serde_json::json!({
+            "Meta": {"Duration": 1.0},
+            "Curves": [{"Id": "ParamAngleX", "Segments": values}]
+        })).is_ok());
+    }
+
+    #[test]
     fn rejects_malformed_documents_without_panicking() {
         assert!(validate(&serde_json::json!({})).is_err());
         assert!(validate(&serde_json::json!({"Meta":{"Duration":0},"Curves":[]})).is_err());
@@ -1574,6 +1754,21 @@ mod tests {
             .is_err()
         );
         assert!(sample(&[], &[], 0.0).is_none());
+    }
+
+    #[test]
+    fn video_calibration_does_not_leak_between_clips() {
+        let mut editor = Editor::default();
+        editor.fit_video_pose = true;
+        editor.path = "previous.motion3.json".into();
+        editor.load_demo_motion();
+        assert!(!editor.fit_video_pose && editor.path.is_empty());
+        editor.fit_video_pose = true;
+        editor.apply_performance_clip("dance").unwrap();
+        assert!(!editor.fit_video_pose);
+        editor.fit_video_pose = true;
+        editor.load_document(sample_motion_document(), "clip");
+        assert!(!editor.fit_video_pose);
     }
 
     #[test]

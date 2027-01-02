@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,7 +119,11 @@ func (nb *NativeBridge) LatestFrame() (map[string]interface{}, bool) {
 	}
 	copied := make(map[string]interface{}, len(nb.latestFrame))
 	for key, value := range nb.latestFrame {
-		copied[key] = value
+		if numbers, ok := value.(map[string]float64); ok {
+			copied[key] = maps.Clone(numbers)
+		} else {
+			copied[key] = value
+		}
 	}
 	return copied, true
 }
@@ -175,6 +180,9 @@ func NewNativeBridge(cfg *config.Config, hub *WSHub) *NativeBridge {
 // FindBinary 查找 face_tracker 可执行文件。
 // 搜索顺序：配置路径 → 开发构建目录 → 生产部署目录。
 func (nb *NativeBridge) FindBinary() string {
+	if nb == nil || nb.cfg == nil {
+		return ""
+	}
 	// 1. 配置指定的路径
 	if p := nb.cfg.NativeTracker.BinaryPath; p != "" {
 		if _, err := os.Stat(p); err == nil {
@@ -280,6 +288,8 @@ func (nb *NativeBridge) StartTracking(opts TrackingOptions) error {
 	default:
 		return fmt.Errorf("不支持的输入源：%s", opts.Source)
 	}
+	// Use the same hidden child-process policy as the existing inference workers.
+	configurePythonProcess(cmd)
 	cmd.Stderr = os.Stderr // 面捕的调试日志走 stderr，不污染 stdout 协议
 
 	stdin, err := cmd.StdinPipe()
@@ -308,7 +318,12 @@ func (nb *NativeBridge) StartTracking(opts TrackingOptions) error {
 	log.Printf("[native_bridge] 面捕进程已启动 (pid=%d, source=%s)", cmd.Process.Pid, opts.Source)
 
 	// 启动 stdout 读取循环
-	go nb.readLoop(stdout)
+	go nb.readSession(cmd, stdout)
+
+	if opts.Source == TrackingSourceVideo {
+		// 视频 worker 通过命令行参数启动，无需发送 start 命令。
+		return nil
+	}
 
 	if opts.Source == TrackingSourceVideo {
 		// 视频 worker 通过命令行参数启动，无需发送 start 命令。
@@ -351,6 +366,9 @@ func (nb *NativeBridge) Shutdown() {
 
 // shutdownLocked 关闭子进程并释放资源；调用方必须已持有 nb.mu。
 func (nb *NativeBridge) shutdownLocked() {
+	nb.running.Store(false)
+	nb.source.Store("")
+	nb.setLatestFrame(nil)
 	if nb.stdin != nil {
 		// 尽力让子进程优雅退出（失败无妨，随后 Kill 兜底）
 		_ = nb.sendCommand(map[string]interface{}{"cmd": "quit"})
@@ -361,12 +379,8 @@ func (nb *NativeBridge) shutdownLocked() {
 	if nb.cmd != nil && nb.cmd.Process != nil {
 		nb.cmd.Process.Kill()
 		nb.cmd.Wait()
-		nb.cmd = nil
 	}
-
-	nb.running.Store(false)
-	nb.setLatestFrame(nil)
-	nb.source.Store("")
+	nb.cmd = nil
 	log.Printf("[native_bridge] 面捕进程已关闭")
 }
 
@@ -384,8 +398,13 @@ func (nb *NativeBridge) sendCommand(cmd map[string]interface{}) error {
 	return err
 }
 
-// readLoop 持续读取面捕子进程的 stdout（JSON Lines）。
+// readLoop 也用于离线读取没有关联子进程的协议样本。
 func (nb *NativeBridge) readLoop(stdout io.Reader) {
+	nb.readSession(nil, stdout)
+}
+
+// stdout 的归属必须和当前进程一致。旧进程退出时不能清除下一次面捕的状态。
+func (nb *NativeBridge) readSession(owner *exec.Cmd, stdout io.Reader) {
 	scanner := bufio.NewScanner(stdout)
 	// 面捕帧可能包含较大的 blendshape/live2d_params 字段，扩大缓冲区
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
@@ -402,6 +421,7 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 			Version          string             `json:"version,omitempty"`
 			HasCamera        bool               `json:"has_camera,omitempty"`
 			HasModel         bool               `json:"has_model,omitempty"`
+			HasFace          *bool              `json:"has_face,omitempty"`
 			LandmarkCount    *int               `json:"landmark_count,omitempty"`
 			BlendshapeSource string             `json:"blendshape_source,omitempty"`
 			CameraID         uint32             `json:"camera_id,omitempty"`
@@ -415,7 +435,7 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 			} `json:"head_rotation,omitempty"`
 			Live2DParams map[string]float64 `json:"live2d_params,omitempty"`
 			FPS          float64            `json:"fps,omitempty"`
-			TimestampMs  uint64             `json:"timestamp_ms,omitempty"`
+			TimestampMs  *uint64            `json:"timestamp_ms,omitempty"`
 			Message      string             `json:"message,omitempty"`
 			Running      bool               `json:"running,omitempty"`
 			Smoothing    float64            `json:"smoothing,omitempty"`
@@ -427,6 +447,16 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 			continue
 		}
 
+		var timestamp uint64
+		if msg.TimestampMs != nil {
+			timestamp = *msg.TimestampMs
+		}
+		nb.mu.Lock()
+		if nb.cmd != owner {
+			nb.mu.Unlock()
+			return
+		}
+		var params map[string]float64
 		switch msg.Type {
 		case "ready":
 			log.Printf("[native_bridge] 面捕就绪 (version=%s, camera=%v, model=%v)",
@@ -439,7 +469,7 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 				if source == "" {
 					source = "native"
 				}
-				nb.hub.Broadcast("tracking_status", map[string]interface{}{
+				nb.publish("tracking_status", map[string]interface{}{
 					"status":    "started",
 					"camera_id": msg.CameraID,
 					"width":     msg.Width,
@@ -449,42 +479,54 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 			}
 
 		case "frame":
-			frameData := map[string]interface{}{
-				"source":    "native",
-				"timestamp": msg.TimestampMs,
-				"fps":       msg.FPS,
+			// 无脸时原生摄像头也会发送中性参数。旧协议依靠非空
+			// blendshapes 区分检测和待机，新协议优先采用显式 has_face。
+			face := len(msg.Blendshapes) > 0
+			if msg.HasFace != nil {
+				face = *msg.HasFace
 			}
-			if msg.Live2DParams != nil {
+			face = face && len(msg.Live2DParams) > 0
+			// 相同时间戳的重复帧不刷新有效期，0 是视频合法的首帧。
+			if face && msg.TimestampMs != nil {
+				nb.frameMu.RLock()
+				repeated := nb.latestFrame["has_face"] == true && nb.latestFrame["timestamp"] == timestamp
+				nb.frameMu.RUnlock()
+				if repeated {
+					nb.mu.Unlock()
+					continue
+				}
+			}
+			frameData := map[string]interface{}{
+				"source":       "native",
+				"input_source": nb.ActiveSource(),
+				"timestamp":    timestamp,
+				"fps":          msg.FPS,
+				"has_face":     face,
+			}
+			if face {
 				frameData["live2d_params"] = msg.Live2DParams
+				params = msg.Live2DParams
 			}
 			if msg.LandmarkCount != nil {
 				frameData["landmark_count"] = *msg.LandmarkCount
 				frameData["blendshape_source"] = msg.BlendshapeSource
 			}
-			if msg.Blendshapes != nil {
+			if face && len(msg.Blendshapes) > 0 {
 				frameData["blendshapes"] = msg.Blendshapes
 			}
-			if msg.HeadRotation != nil {
-				frameData["head_rotation"] = msg.HeadRotation
+			if face && msg.HeadRotation != nil {
+				rot := msg.HeadRotation
+				frameData["head_rotation"] = map[string]float64{"pitch": rot.Pitch, "yaw": rot.Yaw, "roll": rot.Roll}
 			}
 			// Keep the newest frame for local pollers even without WS clients.
 			nb.setLatestFrame(frameData)
 			// 每帧通过 WebSocket 推送给前端
-			if nb.hub != nil {
-				nb.hub.Broadcast("tracking_frame", frameData)
-			}
-			// 有真实人脸时才转发给进程内消费者（桌宠）；无人脸时消费者
-			// 收不到新帧，会自行回落到待机动画。
-			if msg.Blendshapes != nil && msg.Live2DParams != nil {
-				nb.emitFrame(msg.Live2DParams)
-			}
+			nb.publish("tracking_frame", frameData)
 
 		case "stopped":
-			nb.running.Store(false)
-			nb.setLatestFrame(nil)
 			log.Printf("[native_bridge] 面捕已停止")
 			if nb.hub != nil {
-				nb.hub.Broadcast("tracking_status", map[string]interface{}{
+				nb.publish("tracking_status", map[string]interface{}{
 					"status": "stopped",
 					"source": "native",
 				})
@@ -498,29 +540,42 @@ func (nb *NativeBridge) readLoop(stdout io.Reader) {
 			log.Printf("[native_bridge] 面捕错误: %s", msg.Message)
 			nb.lastError.Store(msg.Message)
 			if nb.hub != nil {
-				nb.hub.Broadcast("tracking_error", models.WSMessage{
+				nb.publish("tracking_error", models.WSMessage{
 					Type:    "tracking_error",
 					Message: msg.Message,
-					Time:    int64(msg.TimestampMs),
+					Time:    int64(timestamp),
 				})
 			}
 		}
+		if msg.Type == "stopped" || msg.Type == "error" {
+			nb.shutdownLocked()
+			nb.mu.Unlock()
+			return
+		}
+		nb.mu.Unlock()
+		// 回调可能主动停止跟踪，不能持有进程锁或泄露缓存内的映射。
+		if params != nil {
+			nb.emitFrame(maps.Clone(params))
+		}
 	}
 
-	// stdout 关闭 = 子进程退出。仅在确实有运行中的会话时清空帧，
-	// 保留测试直接喂有限 JSONL 流后的最新帧语义。
-	if nb.running.Swap(false) {
-		nb.setLatestFrame(nil)
-		nb.source.Store("")
-	}
-	log.Printf("[native_bridge] 面捕进程 stdout 已关闭")
-
-	// 确保进程被回收
+	// stdout 关闭后先核对会话归属再清理，避免旧进程退出覆盖新会话状态。
 	nb.mu.Lock()
-	if nb.cmd != nil && nb.cmd.Process != nil {
-		nb.cmd.Wait()
-		nb.cmd = nil
+	defer nb.mu.Unlock()
+	if nb.cmd != owner {
+		return
 	}
-	nb.stdin = nil
-	nb.mu.Unlock()
+	if err := scanner.Err(); err != nil {
+		nb.lastError.Store("面捕数据读取失败: " + err.Error())
+	}
+	if owner != nil || nb.running.Load() {
+		nb.shutdownLocked()
+	}
+}
+
+// 不允许缓慢的 WebSocket 消费者阻塞面捕停止与重新启动。
+func (nb *NativeBridge) publish(kind string, data interface{}) {
+	if nb.hub != nil {
+		nb.hub.Publish(models.WSMessage{Type: kind, Time: time.Now().UnixMilli(), Data: data})
+	}
 }

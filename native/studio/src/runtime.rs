@@ -282,6 +282,25 @@ fn launch(binary: &Path) -> Result<Ready, String> {
     Err(last_error)
 }
 
+/// Exercise the same managed-process handshake as the desktop without opening a window.
+pub fn check_bundled() -> Result<serde_json::Value, String> {
+    let binary = Runtime::find_go_binary().ok_or("未找到随包 Go 核心")?;
+    let started = Instant::now();
+    let ready = launch(&binary)?;
+    let report = serde_json::json!({
+        "ready": true,
+        "shell_version": env!("CARGO_PKG_VERSION"),
+        "engine_version": format!("v{}-go", env!("CARGO_PKG_VERSION")),
+        "identity_verified": true,
+        "pid_verified": true,
+        "managed": true,
+        "port": ready.port,
+        "seconds": started.elapsed().as_secs_f64(),
+    });
+    drop(ready);
+    Ok(report)
+}
+
 fn probe(port: u16, pid: u32, token: &str) -> std::io::Result<bool> {
     let timeout = Duration::from_secs(2);
     let mut stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)?;
