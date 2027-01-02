@@ -10,6 +10,8 @@ pub(crate) struct PixelLayer {
     pub image: RgbaImage,
     pub visible: bool,
     pub opacity: u8,
+    pub blend_key: [u8; 4],
+    pub clipping_mask: bool,
 }
 
 struct Input<'a>(&'a [u8]);
@@ -50,6 +52,8 @@ struct Descriptor {
     opacity: u8,
     divider: u32,
     pass_through: bool,
+    blend_key: [u8; 4],
+    clipping_mask: bool,
 }
 
 fn descriptor(input: &mut Input, width: u32, height: u32) -> Result<Descriptor> {
@@ -131,11 +135,20 @@ fn descriptor(input: &mut Input, width: u32, height: u32) -> Result<Descriptor> 
             _ => {}
         }
     }
-    if clipped || !(mode == b"norm" || (mode == b"pass" && divider != 0)) {
-        return Err(Error::other(
-            "含剪贴层或特殊混合模式的 PSD 请使用复杂 PSD 导入或先栅格化",
-        ));
-    }
+    let blend_key: [u8; 4] = match (divider, mode) {
+        (0, b"norm") => *b"norm",
+        (0, b"mul ") => *b"mul ",
+        (0, b"scrn") => *b"scrn",
+        (0, b"over") => *b"over",
+        (0, b"lddg") => *b"lddg",
+        (_, b"norm") => *b"norm",
+        (d, b"pass") if d != 0 => *b"pass",
+        _ => {
+            return Err(Error::other(
+                "含不支持混合模式的 PSD 请先栅格化对应图层或使用兼容导入",
+            ))
+        }
+    };
     name.truncate(name.trim_end_matches('\0').len());
     if name.contains('\0') || name.len() > 4096 {
         return Err(Error::other("PSD 图层名含空字符或过长"));
@@ -148,6 +161,8 @@ fn descriptor(input: &mut Input, width: u32, height: u32) -> Result<Descriptor> 
         opacity,
         divider,
         pass_through: mode == b"pass",
+        blend_key,
+        clipping_mask: divider == 0 && clipped,
     })
 }
 
@@ -327,6 +342,8 @@ pub(crate) fn read(bytes: &[u8], budget: u64) -> Result<(u32, u32, Vec<PixelLaye
                 groups: groups.clone(),
                 visible: desc.visible,
                 opacity: desc.opacity,
+                blend_key: desc.blend_key,
+                clipping_mask: desc.clipping_mask,
             }),
         }
     }

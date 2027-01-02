@@ -25,7 +25,7 @@ fn named(p: &RigParams, id: &str) -> Option<f32> {
         "ParamMouthOpenY" => p.mouth_open, "ParamMouthForm" => p.mouth_form,
         "ParamArmLA" => p.arm_l_angle, "ParamArmRA" => p.arm_r_angle,
         "ParamArmLB" => p.forearm_l_angle, "ParamArmRB" => p.forearm_r_angle,
-        "ParamLegLA" => p.thigh_l_angle, "ParamLegRA" => p.thigh_r_angle,
+        "ParamLegLA" => p.leg_l_angle, "ParamLegRA" => p.leg_r_angle,
         "ParamLegLB" => p.calf_l_angle, "ParamLegRB" => p.calf_r_angle,
         "ParamMoveX" => p.move_x, "ParamMoveY" => p.move_y,
         _ => return None,

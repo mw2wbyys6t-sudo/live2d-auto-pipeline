@@ -228,7 +228,6 @@ def generate(rgb, known, hole, base):
     k = known[region]
     crop[k] = rgb[region][k]
     m = hole[region].astype('uint8')
-    crop[m>0] = 0
     top, left = max(0,-y), max(0,-x)
     padding = (top,n-top-len(m),left,n-left-m.shape[1])
     frame = cv2.copyMakeBorder(crop,*padding,cv2.BORDER_REPLICATE)
@@ -243,6 +242,10 @@ def generate(rgb, known, hole, base):
     if not mask.any():
         return None
     data = cv2.resize(frame,(512,512)).astype('float32') / 255
+    # Mask *after* resampling. Bilinear sampling of a zeroed crop mixes
+    # black into valid context beside the nearest-neighbour mask, causing
+    # LaMa to extend dark halos across the hair, jaw and collar.
+    data[mask > 0] = 0
     out = net.run(None, {"image":data.transpose(2,0,1)[None], "mask":mask[None,None].astype('float32')})[0]
     if not np.isfinite(out).all():
         raise ValueError("LaMa emitted non-finite colors")

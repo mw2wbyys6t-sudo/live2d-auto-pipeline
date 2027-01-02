@@ -1,10 +1,86 @@
 use std::{fs, io::Write, path::Path, process::Command, sync::{Arc, mpsc}};
 
-use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
-use crate::{inference::Segmentation, live_preview::LivePreview, runtime_tools::Tools, theme};
+use crate::{
+    inference::Segmentation,
+    live_preview::{LivePreview, OverlayOptions},
+    runtime_tools::Tools,
+    theme,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EasingMode {
+    Linear,
+    EaseInOut,
+    Stepped,
+}
+
+/// Local viewport state shared by performance editors, independent of exported parameters.
+pub(crate) struct PerformanceView {
+    pan:egui::Vec2,
+    zoom:f32,
+    portrait:bool,
+    bg:u8,
+    pub focus:bool,
+    mesh:bool,
+    physics:bool,
+    onion:bool,
+}
+
+impl PerformanceView {
+    pub(crate) fn new(portrait:bool)->Self{
+        Self{pan:egui::Vec2::ZERO,zoom:1.,portrait,bg:0,focus:false,mesh:false,physics:false,onion:false}
+    }
+    fn reset(&mut self){
+        self.pan=egui::Vec2::ZERO;
+        self.zoom=1.;
+    }
+    pub(crate) fn draw(&mut self,ctx:&egui::Context,ui:&mut egui::Ui,live:&mut LivePreview,height:f32) {
+        if self.focus && ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.focus=false;}
+        ui.horizontal_wrapped(|ui|{
+            if ui.selectable_label(!self.portrait,"全身").clicked(){self.portrait=false;self.reset();}
+            if ui.selectable_label(self.portrait,"面部").clicked(){self.portrait=true;self.reset();}
+            if ui.small_button(format!("{:.0}%",self.zoom*100.)).on_hover_text("重置缩放与平移").clicked(){self.reset();}
+            ui.toggle_value(&mut self.onion,"洋葱皮").on_hover_text("叠加中性姿态对照当前位置");
+            ui.menu_button("显示",|ui|{
+                ui.checkbox(&mut self.mesh,"网格");
+                ui.checkbox(&mut self.physics,"物理链");
+                ui.separator();
+                for (i,label) in ["舞台","浅底","深底","棋盘"].iter().enumerate(){ui.selectable_value(&mut self.bg,i as u8,*label);}
+            });
+            let label=if self.focus{"退出专注"}else{"专注"};
+            ui.toggle_value(&mut self.focus,label).on_hover_text("隐藏两侧工具栏，按 Esc 退出");
+        });
+        let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),height.max(120.)),egui::Sense::click_and_drag());
+        crate::atelier::navigate(ctx,&response,&mut self.pan,&mut self.zoom,true);
+        let painter=ui.painter_at(rect);
+        crate::atelier::background(&painter,rect,self.bg);
+        let area=rect.shrink(6.);
+        let frame=if self.portrait{live.portrait_rect(area)}else{area};
+        // Scale the fitted portrait around the visible panel center, not the offscreen body center.
+        let target=egui::Rect::from_center_size(area.center()+(frame.center()-area.center())*self.zoom+self.pan,frame.size()*self.zoom);
+        live.paint_with_overlays(&painter,target,1.,OverlayOptions{
+            show_onion_skin:self.onion,show_mesh:self.mesh,show_physics:self.physics,..Default::default()
+        },None);
+        let stats=live.last_stats;
+        ui.horizontal_wrapped(|ui|{
+            ui.weak(format!("{} 层 · {} 顶点 · {} 物理链",stats.layer_count,stats.vertex_count,stats.active_physics_chains));
+            if stats.inverted_triangles>0{
+                ui.colored_label(theme::status_warn(),format!("{} 个翻面三角形",stats.inverted_triangles)).on_hover_text("请暂停后逐帧检查，再回绑定调整变形范围。");
+            }
+            ui.weak("滚轮缩放 · 拖动平移 · 双击复位");
+        });
+    }
+}
+
+fn step_time(current:f64,duration:f64,fps:f64,forward:bool)->f64{
+    let hz=if fps.is_finite()&&(1.0..=240.0).contains(&fps){fps}else{30.};
+    let frame=if forward{(current*hz+1e-8).floor()+1.}else{(current*hz-1e-8).ceil()-1.};
+    (frame/hz).clamp(0.,duration.max(0.))
+}
 
 mod smoothing;
 
@@ -19,6 +95,7 @@ pub struct Editor {
     retarget_rx: Option<mpsc::Receiver<Result<(Value, String), String>>>,
     document: Option<Value>,
     smoothing: Option<smoothing::Snapshot>,
+    revision: u64,
     curve: usize,
     status: String,
     status_is_error: bool,
@@ -26,6 +103,9 @@ pub struct Editor {
     playing: bool,
     speed: f64,
     strength: f32,
+    dopesheet_mode: bool,
+    view:PerformanceView,
+    dragging_kf: Option<usize>,
 }
 
 impl Default for Editor {
@@ -39,22 +119,44 @@ impl Default for Editor {
             retarget_rx: None,
             document: None,
             smoothing: None,
+            revision: 0,
             curve: 0,
-            status: "读取 .motion3.json，或点击「新建示范动作」/ 离线视频动作重定向".into(),
+            status: "打开 .motion3.json、载入示范动作，或从本地视频生成动作".into(),
             status_is_error: false,
             playhead: 0.0,
             playing: false,
             speed: 1.0,
             strength: 0.8,
+            dopesheet_mode: false,
+            view:PerformanceView::new(false),
+            dragging_kf: None,
         }
     }
 }
 
 impl Editor {
+    pub(crate) fn has_pending_work(&self)->bool{self.retarget_rx.is_some()}
+    pub fn snapshot(&self)->Option<Value>{self.document.clone()}
+    pub fn revision(&self)->u64{self.revision}
+
+    pub fn restore_snapshot(&mut self,doc:Option<Value>){
+        if let Some(d)=doc.as_ref() && let Err(e)=validate(d){
+            self.set_err(format!("项目动作无效，已保留原动作。{e}"));
+            return;
+        }
+        self.retarget_rx=None;
+        self.curve=0;self.playhead=0.;self.playing=false;self.dragging_kf=None;
+        self.track_search.clear();self.path.clear();self.video_path.clear();self.view.reset();
+        self.document=doc;
+        self.revision=self.revision.wrapping_add(1);
+        self.set_ok(if self.document.is_some(){"已恢复项目动作"}else{"项目尚未添加动作"});
+    }
+
     pub fn load_document(&mut self, doc: Value, notice: impl Into<String>) {
         self.retarget_rx = None;
         self.smoothing = None;
         self.fit_video_pose = false;
+        self.revision=self.revision.wrapping_add(1);
         self.document = Some(doc);
         self.curve = 0;
         self.playhead = 0.0;
@@ -62,10 +164,29 @@ impl Editor {
         self.set_ok(notice);
     }
 
+    pub fn timeline_summary(&self) -> String {
+        self.document.as_ref().map_or_else(||"导入动作或从视频提取曲线".into(), |doc|
+            format!("{} 条轨道 · {:.2} / {:.2} s",doc["Curves"].as_array().map_or(0,Vec::len),
+                    self.playhead,doc["Meta"]["Duration"].as_f64().unwrap_or(0.)))
+    }
+
     pub fn has_document(&self) -> bool {
         self.document.is_some()
     }
 
+    // Advance once per app frame, even if the curve editor and its drawer are hidden.
+    pub fn advance(&mut self,dt:f64){
+        if !self.playing||!dt.is_finite()||dt<=0.{return;}
+        let Some(doc)=&self.document else{self.playing=false;return;};
+        let Some(length)=doc["Meta"]["Duration"].as_f64().filter(|v|v.is_finite()&&*v>0.) else{
+            self.playing=false;return;
+        };
+        self.playhead+=dt.min(0.1)*self.speed;
+        if self.playhead>=length{
+            self.playing=doc["Meta"]["Loop"].as_bool().unwrap_or(true);
+            self.playhead=if self.playing{self.playhead%length}else{length};
+        }
+    }
     /// A project snapshot owns its motion document so reopening a project does
     /// not depend on the original .motion3.json path.
     pub fn document_snapshot(&self) -> Option<Value> {
@@ -127,7 +248,11 @@ impl Editor {
         };
         let current_val = sample(segments, &points, self.playhead).unwrap_or(0.0);
         match insert_keyframe(segments, duration, self.playhead, current_val) {
-            Ok(()) => self.set_ok(format!("已在 {:.3}s 插入关键帧（I）", self.playhead)),
+            Ok(()) => {
+                sync_motion3_meta_counts(doc);
+                self.revision=self.revision.wrapping_add(1);
+                self.set_ok(format!("已在 {:.3}s 插入关键帧（I）", self.playhead));
+            }
             Err(msg) => self.set_err(msg),
         }
     }
@@ -213,6 +338,8 @@ impl Editor {
         show_left: bool,
         show_right: bool,
         expert_mode: bool,
+        face_tracking_active: bool,
+        jump_stage: &mut Option<crate::Stage>,
         trigger_action: &mut Option<crate::PathAction>,
         segmentation: Option<&Arc<Segmentation>>,
         live_preview: &mut LivePreview,
@@ -239,17 +366,14 @@ impl Editor {
         if let Some(seg) = segmentation {
             live_preview.sync_segmentation(ctx, seg);
         }
-        let panel_frame = egui::Frame::new()
-            .fill(theme::bg_surface())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .inner_margin(Margin::same(10));
+        let panel_frame = theme::floating_island_frame()
+            .outer_margin(Margin::symmetric(8, 6));
 
         // Left Panel: Motion File + Collapsible Video Retarget + Built-in Presets + Track Selector
-        if show_left {
-            egui::SidePanel::left("motion-left")
-                .default_width(244.0)
-                .frame(panel_frame)
-                .show(ctx, |ui| {
+        if !live_preview.has_layers(){self.view.focus=false;}
+        if show_left && !self.view.focus {
+            crate::panel_layout::left(ctx,"motion-left",panel_frame,|ui| {
+                    egui::ScrollArea::vertical().id_salt("motion_tools_scroll").show(ui,|ui|{
                     theme::card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("动作文件").size(12.5).strong());
@@ -317,7 +441,7 @@ impl Editor {
                             .on_hover_text("根据肩、肘、腕及腿部接点校正视频角度。仅校正同时具有两段轨道的肢体。手绘相对动作可关闭此项，原关键帧保持不变。");
                         self.smoothing_controls(ui);
                         egui::CollapsingHeader::new(
-                            RichText::new("离线视频动作重定向 (.mp4/.mov)").size(11.5).strong(),
+                            RichText::new("视频动作提取（.mp4 / .mov）").size(11.5).strong(),
                         )
                         .id_salt("motion-video-retarget")
                         .default_open(expert_mode || !self.video_path.trim().is_empty())
@@ -367,7 +491,7 @@ impl Editor {
 
                     ui.add_space(6.0);
                     theme::card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("性能片段（内置）").size(12.5).strong());
+                        ui.label(RichText::new("内置动作").size(12.5).strong());
                         ui.add(
                             egui::Slider::new(&mut self.strength, 0.1..=1.0)
                                 .text("幅度")
@@ -408,7 +532,7 @@ impl Editor {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_track_id)
                                     .hint_text("新轨道参数 ID…")
-                                    .desired_width(ui.available_width() - 56.0),
+                                    .desired_width(148.0),
                             );
                             if ui.small_button("加轨").clicked() {
                                 let tid = self.new_track_id.trim().to_owned();
@@ -429,7 +553,8 @@ impl Editor {
                                         None
                                     };
                                     if let Some(len) = added_len {
-                                        d["Meta"]["CurveCount"] = serde_json::json!(len);
+                                        sync_motion3_meta_counts(d);
+                                        self.revision=self.revision.wrapping_add(1);
                                         self.curve = len.saturating_sub(1);
                                     }
                                 }
@@ -437,8 +562,8 @@ impl Editor {
                         });
                         ui.add(
                             egui::TextEdit::singleline(&mut self.track_search)
-                                .hint_text("搜索轨道 ID…")
-                                .desired_width(f32::INFINITY),
+                                .hint_text("搜索眼睛、身体或参数…")
+                                .desired_width(210.0),
                         );
                         let query = self.track_search.trim().to_lowercase();
                         egui::ScrollArea::vertical()
@@ -446,7 +571,8 @@ impl Editor {
                             .show(ui, |ui| {
                                 for (i, c) in curves.iter().enumerate() {
                                     let name = c["Id"].as_str().unwrap_or("<未命名>");
-                                    if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                                    let label=track_title(name);
+                                    if !query.is_empty() && !name.to_lowercase().contains(&query) && !label.to_lowercase().contains(&query) {
                                         continue;
                                     }
                                     let kf_cnt = c["Segments"]
@@ -454,7 +580,7 @@ impl Editor {
                                         .and_then(|segs| endpoints(segs, f64::MAX).ok())
                                         .map_or(0, |pts| pts.len());
                                     ui.horizontal(|ui| {
-                                        if ui.selectable_label(self.curve == i, name).clicked() {
+                                        if ui.selectable_label(self.curve == i, label).on_hover_text(name).clicked() {
                                             self.curve = i;
                                         }
                                         ui.with_layout(
@@ -471,15 +597,13 @@ impl Editor {
                                 }
                             });
                     }
+                    });
                 });
         }
 
         // Right Panel: Live 2.5D Animated Preview + Clickable Parameter Readout + Collapsible Cubism Preview
-        if show_right {
-            egui::SidePanel::right("motion-right")
-                .default_width(256.0)
-                .frame(panel_frame)
-                .show(ctx, |ui| {
+        if show_right && !self.view.focus {
+            crate::panel_layout::right(ctx,"motion-right",panel_frame,|ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         if live_preview.has_layers() {
                             live_preview.fit_video_pose = self.fit_video_pose;
@@ -487,30 +611,119 @@ impl Editor {
                             live_preview.tick(ctx, self.document.is_some());
                             theme::card_frame().show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("实时 2.5D 角色动画").size(12.5).strong());
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.monospace(
-                                            RichText::new(format!(
-                                                "X {:+.0}° Y {:+.0}°",
-                                                live_preview.resolved.angle_x,
-                                                live_preview.resolved.angle_y
-                                            ))
-                                            .size(10.0)
-                                            .color(theme::accent_cyan()),
-                                        );
-                                    });
+                                    ui.label(
+                                        RichText::new("轨道混合")
+                                            .size(10.5)
+                                            .color(theme::text_secondary()),
+                                    );
+                                    for (mode, lbl) in [
+                                        (crate::param_mixer::MixBlend::Replace, "覆盖"),
+                                        (crate::param_mixer::MixBlend::Add, "叠加"),
+                                        (crate::param_mixer::MixBlend::Setup, "基准"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                live_preview.mixer.timeline_blend == mode,
+                                                RichText::new(lbl).size(10.5),
+                                            )
+                                            .clicked()
+                                        {
+                                            live_preview.mixer.timeline_blend = mode;
+                                        }
+                                    }
                                 });
-                                ui.add_space(4.0);
-                                let (prev_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 208.0),
-                                    egui::Sense::hover(),
-                                );
-                                let painter = ui.painter_at(prev_rect);
-                                painter.rect_filled(prev_rect, 8.0, theme::viewport_bg());
-                                live_preview.paint(&painter, prev_rect, 1.0, false, false);
                             });
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                         }
+                        // Floating Live Face-Capture PiP Card (Atelier Motion ↔ Live Capture Bridge)
+                        theme::card_frame().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("当前表情参数").size(12.0).strong());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    theme::badge(
+                                        ui,
+                                        if face_tracking_active { "实时联机" } else { "本地待机" },
+                                        if face_tracking_active {
+                                            theme::status_ok()
+                                        } else {
+                                            theme::text_muted()
+                                        },
+                                        if face_tracking_active {
+                                            theme::status_ok_bg()
+                                        } else {
+                                            theme::bg_elevated()
+                                        },
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let (pip_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 64.0),
+                                egui::Sense::hover(),
+                            );
+                            let pp = ui.painter_at(pip_rect);
+                            pp.rect(
+                                pip_rect,
+                                CornerRadius::same(8),
+                                theme::viewport_bg(),
+                                Stroke::new(1.0_f32, theme::border_subtle()),
+                                egui::StrokeKind::Inside,
+                            );
+                            // Real-time face landmark wireframe driven by live resolved parameters
+                            let c = egui::pos2(pip_rect.left() + 36.0, pip_rect.center().y);
+                            let yaw_dx = (live_preview.resolved.angle_x / 30.0) * 7.0;
+                            let pitch_dy = -(live_preview.resolved.angle_y / 30.0) * 5.0;
+                            let head_c = egui::pos2(c.x + yaw_dx * 0.4, c.y + pitch_dy * 0.4);
+                            pp.circle_stroke(head_c, 20.0, Stroke::new(1.3_f32, theme::accent_cyan()));
+                            let eye_y = head_c.y - 3.5 + pitch_dy * 0.5;
+                            let eye_l_h = (live_preview.resolved.eye_l_open * 3.2).max(0.6);
+                            let eye_r_h = (live_preview.resolved.eye_r_open * 3.2).max(0.6);
+                            pp.circle_filled(
+                                egui::pos2(head_c.x - 6.8 + yaw_dx * 0.6, eye_y),
+                                eye_r_h,
+                                theme::accent_gold(),
+                            );
+                            pp.circle_filled(
+                                egui::pos2(head_c.x + 6.8 + yaw_dx * 0.6, eye_y),
+                                eye_l_h,
+                                theme::accent_gold(),
+                            );
+                            let mouth_h = 1.2 + live_preview.resolved.mouth_open * 4.0;
+                            pp.rect_stroke(
+                                egui::Rect::from_center_size(
+                                    egui::pos2(head_c.x + yaw_dx * 0.65, head_c.y + 8.0 + pitch_dy * 0.4),
+                                    egui::vec2(9.0, mouth_h * 2.0),
+                                ),
+                                CornerRadius::same(3),
+                                Stroke::new(1.2_f32, theme::accent_coral()),
+                                egui::StrokeKind::Inside,
+                            );
+                            pp.text(
+                                egui::pos2(pip_rect.left() + 70.0, pip_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                format!(
+                                    "Y{:+.0}°  P{:+.0}°\n眼{:.0}%  嘴{:.0}%",
+                                    live_preview.resolved.angle_x,
+                                    live_preview.resolved.angle_y,
+                                    live_preview.resolved.eye_l_open * 100.0,
+                                    live_preview.resolved.mouth_open * 100.0,
+                                ),
+                                egui::FontId::monospace(10.0),
+                                theme::text_secondary(),
+                            );
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    theme::outline_btn("◎ 展开面捕录制工作台 →", true)
+                                        .min_size(egui::vec2(ui.available_width(), 24.0)),
+                                )
+                                .on_hover_text("打开面捕工作台，录制表情并生成 .motion3.json 动画曲线")
+                                .clicked()
+                            {
+                                *jump_stage = Some(crate::Stage::FaceCapture);
+                            }
+                        });
+                        ui.add_space(6.0);
                         theme::card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("当前帧参数快照").size(12.5).strong());
@@ -591,7 +804,7 @@ impl Editor {
                         ui.add_space(8.0);
                         theme::card_frame().show(ui, |ui| {
                             egui::CollapsingHeader::new(
-                                RichText::new("联动 Cubism 预览（外部模型）").size(12.0).strong(),
+                                RichText::new("外部模型预览").size(12.0).strong(),
                             )
                             .id_salt("motion-cubism-preview")
                             .default_open(expert_mode || !tools.model.trim().is_empty())
@@ -617,8 +830,16 @@ impl Editor {
                 ui.label(RichText::new(&self.status).size(11.5).color(status_color));
                 ui.add_space(4.0);
 
+                if live_preview.has_layers(){
+                    live_preview.set_timeline_frame(self.parameter_frame());
+                    live_preview.tick(ctx,self.document.is_some());
+                    let available=ui.available_height();
+                    let height=if self.view.focus{available-155.}else{(available*0.48).clamp(152.,520.)};
+                    self.view.draw(ctx,ui,live_preview,height);
+                }
+                egui::ScrollArea::vertical().id_salt("motion_curves_scroll").auto_shrink([false,false]).show(ui,|ui|{
                 let Some(doc) = &mut self.document else {
-                    ui.add_space((ui.available_height() * 0.22).max(20.0));
+                    ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
                         theme::elevated_card_frame(theme::bg_card()).show(ui, |ui| {
                             ui.set_max_width(460.0);
@@ -627,7 +848,7 @@ impl Editor {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(
-                                        "可浏览或直接拖入 .motion3.json，或一键载入内置动作片段实时驱动 2.5D 角色（Space 播放/暂停 · I 插入关键帧）。",
+                                        "拖入 .motion3.json 或选择内置动作即可预览。按空格播放或暂停，按 I 插入关键帧",
                                     )
                                     .size(12.0)
                                     .color(theme::text_muted()),
@@ -670,6 +891,7 @@ impl Editor {
                     self.set_err("动作 Meta.Duration 无效");
                     return;
                 };
+                let fps=doc["Meta"]["Fps"].as_f64().unwrap_or(30.);
                 let mut looping = doc["Meta"]["Loop"].as_bool().unwrap_or(true);
                 let mut pending_loop: Option<bool> = None;
                 let Some(curves) = doc["Curves"].as_array_mut() else {
@@ -685,6 +907,24 @@ impl Editor {
                 if self.curve >= curves.len() {
                     self.curve = 0;
                 }
+                let dopesheet_tracks: Vec<(String, Vec<f64>)> = if self.dopesheet_mode {curves
+                    .iter()
+                    .map(|c| {
+                        let cid = c["Id"].as_str().unwrap_or("<未命名>").to_owned();
+                        let times = c["Segments"]
+                            .as_array()
+                            .and_then(|segs| endpoints(segs, duration).ok())
+                            .map(|pts| {
+                                pts.into_iter()
+                                    .filter_map(|idx| c["Segments"].get(idx).and_then(Value::as_f64))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (cid, times)
+                    })
+                    .collect()} else {Vec::new()};
+                let mut select_curve: Option<usize> = None;
+                let mut meta_needs_sync = false;
                 let track_id = curves[self.curve]["Id"]
                     .as_str()
                     .unwrap_or("<未命名>")
@@ -704,9 +944,9 @@ impl Editor {
                 };
 
                 self.playhead = self.playhead.clamp(0.0, duration);
-                // Transport Bar (single crisp row)
-                theme::card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                // Transport bar remains usable when both property panels are open.
+                theme::floating_pill_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let play_btn = if self.playing {
                             theme::outline_btn("暂停", true)
@@ -723,50 +963,72 @@ impl Editor {
                             self.playhead = 0.0;
                             self.playing = false;
                         }
+                        for (forward,label) in [(false,"上一帧"),(true,"下一帧")]{
+                            if ui.small_button(label).clicked(){
+                                self.playing=false;
+                                self.playhead=step_time(self.playhead,duration,fps,forward);
+                            }
+                        }
                         if ui.checkbox(&mut looping, "循环").changed() {
                             pending_loop = Some(looping);
                         }
                         ui.separator();
-                        for (lbl, spd) in [("0.5×", 0.5), ("1×", 1.0), ("2×", 2.0)] {
-                            ui.selectable_value(&mut self.speed, spd, lbl);
+                        egui::ComboBox::from_id_salt("motion_rate").width(55.).selected_text(format!("{}×",self.speed))
+                            .show_ui(ui,|ui|{
+                                for spd in [0.25,0.5,1.,1.5,2.] {
+                                    ui.selectable_value(&mut self.speed,spd,format!("{spd}×"));
+                                }
+                            });
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        if ui
+                            .selectable_label(!self.dopesheet_mode, "~ 曲线图")
+                            .on_hover_text("拖动菱形关键帧，调整动作曲线")
+                            .clicked()
+                        {
+                            self.dopesheet_mode = false;
+                        }
+                        if ui
+                            .selectable_label(self.dopesheet_mode, "≡ 摄影表")
+                            .on_hover_text("在时间轴上查看所有轨道的关键帧")
+                            .clicked()
+                        {
+                            self.dopesheet_mode = true;
                         }
                     });
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         ui.monospace(
                             RichText::new(format!("{:.3}s / {:.3}s", self.playhead, duration))
                                 .size(11.0)
-                                .color(theme::text_secondary()),
+                                .color(theme::accent_cyan()),
                         );
                         ui.add_space(6.0);
                         ui.scope(|ui| {
                             ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(120.0);
-                            ui.add(
+                            if ui.add(
                                 egui::Slider::new(&mut self.playhead, 0.0..=duration)
                                     .show_value(false)
                                     .trailing_fill(true),
-                            );
+                            ).changed(){self.playing=false;ctx.request_repaint();}
                         });
                     });
                 });
 
-                if self.playing {
-                    self.playhead +=
-                        f64::from(ctx.input(|input| input.stable_dt).min(0.1)) * self.speed;
-                    if self.playhead >= duration {
-                        self.playhead = if looping {
-                            self.playhead % duration
-                        } else {
-                            duration
-                        };
-                        self.playing = looping;
-                    }
-                    ctx.request_repaint();
-                }
-
                 ui.add_space(8.0);
-                // Curve Graph View
+                // Curve Graph / Dope-Sheet Editor Card
                 theme::card_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (next,label) in [(false,"上一关键帧"),(true,"下一关键帧")] {
+                            let target = adjacent_key(segments,&points,self.playhead,next);
+                            if ui.add_enabled(target.is_some(),egui::Button::new(label).small()).clicked()
+                                && let Some(time) = target {
+                                self.playhead = time;
+                                self.playing = false;
+                            }
+                        }
+                        ui.monospace(format!("{:.3} s", self.playhead));
+                    });
                     let current_val = sample(segments, &points, self.playhead).unwrap_or(0.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&track_id).strong());
@@ -774,29 +1036,46 @@ impl Editor {
                         theme::badge(
                             ui,
                             &format!("{} 关键帧", points.len()),
-                            theme::accent_lavender(),
-                            theme::accent_lavender_bg(),
+                            theme::accent_cyan(),
+                            theme::accent_cyan_bg(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.monospace(
                                 RichText::new(format!("当前值 {current_val:+.3}"))
-                                    .color(theme::accent_coral()),
+                                    .color(theme::accent_gold()),
                             );
                         });
                     });
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(
-                            RichText::new("拖动节点编辑 · 红线为播放头")
+                            RichText::new("段缓动:")
                                 .size(10.5)
                                 .color(theme::text_muted()),
                         );
+                        for (mode, lbl, tip) in [
+                            (EasingMode::Linear, "线性", "让当前片段匀速变化"),
+                            (EasingMode::EaseInOut, "★ 缓入缓出", "让当前片段平滑加速和减速"),
+                            (EasingMode::Stepped, "阶梯", "保持当前姿势，到下一关键帧时直接切换"),
+                        ] {
+                            if ui.small_button(lbl).on_hover_text(tip).clicked() {
+                                match set_segment_easing(segments, duration, self.playhead, mode) {
+                                    Ok(()) => {
+                                        meta_needs_sync = true;
+                                        pending_notice = Some((false, format!("已将当前段缓动切换为「{lbl}」")));
+                                    }
+                                    Err(msg) => pending_notice = Some((true, msg.into())),
+                                }
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(theme::outline_btn("插入关键帧", true)).clicked()
                             {
                                 match insert_keyframe(segments, duration, self.playhead, current_val)
                                 {
                                     Ok(()) => {
+                                        meta_needs_sync = true;
                                         pending_notice = Some((
                                             false,
                                             format!("已在 {:.3}s 插入关键帧", self.playhead),
@@ -808,8 +1087,27 @@ impl Editor {
                         });
                     });
                     ui.add_space(6.0);
-                    let points_now = endpoints(segments, duration).unwrap_or_else(|_| points.clone());
-                    curve_graph(ui, segments, &points_now, duration, &mut self.playhead);
+                    if self.dopesheet_mode {
+                        if let Some(clicked_track) = dopesheet_view(
+                            ui,
+                            &dopesheet_tracks,
+                            self.curve,
+                            duration,
+                            &mut self.playhead,
+                        ) {
+                            select_curve = Some(clicked_track);
+                        }
+                    } else {
+                        let points_now = endpoints(segments, duration).unwrap_or_else(|_| points.clone());
+                        if curve_graph_editable(
+                            ui,
+                            segments,
+                            &points_now,
+                            duration,
+                            &mut self.playhead,
+                            &mut self.dragging_kf,
+                        ){self.revision=self.revision.wrapping_add(1);self.playing=false;}
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -836,7 +1134,7 @@ impl Editor {
                     });
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
-                        .id_salt("motion-kf-scroll")
+                        .id_salt("motion-kf-scroll").max_height(325.)
                         .show(ui, |ui| {
                             egui::Grid::new("motion-keyframes")
                                 .striped(true)
@@ -887,12 +1185,14 @@ impl Editor {
                                             .changed()
                                         {
                                             move_key(segments, &points, frame, time, value);
+                                            self.revision = self.revision.wrapping_add(1);
                                         }
                                         if ui
                                             .add(egui::DragValue::new(&mut value).speed(0.05))
                                             .changed()
                                         {
                                             move_key(segments, &points, frame, time, value);
+                                            self.revision = self.revision.wrapping_add(1);
                                         }
                                         let can_delete = points.len() > 2
                                             && frame > 0
@@ -938,6 +1238,7 @@ impl Editor {
                 if let Some(frame) = delete_frame {
                     match remove_keyframe(segments, duration, frame) {
                         Ok(()) => {
+                            meta_needs_sync = true;
                             pending_notice =
                                 Some((false, format!("已删除第 {} 个关键帧", frame + 1)))
                         }
@@ -946,8 +1247,16 @@ impl Editor {
                 } else if let Some((a, b, mode)) = interpolation {
                     change_interpolation(segments, a, b, mode);
                 }
+                if meta_needs_sync {
+                    self.revision=self.revision.wrapping_add(1);
+                    sync_motion3_meta_counts(doc);
+                }
+                if let Some(idx) = select_curve {
+                    self.curve = idx;
+                }
                 if let Some(l) = pending_loop {
                     doc["Meta"]["Loop"] = l.into();
+                    self.revision=self.revision.wrapping_add(1);
                 }
                 if let Some((is_err, msg)) = pending_notice {
                     if is_err {
@@ -956,6 +1265,7 @@ impl Editor {
                         self.set_ok(msg);
                     }
                 }
+                });
             });
     }
 
@@ -968,16 +1278,10 @@ impl Editor {
         if !*open {
             return;
         }
-        let frame = egui::Frame::new()
-            .fill(theme::bg_surface())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
+        let frame = theme::floating_island_frame()
+            .outer_margin(Margin::symmetric(8, 6))
             .inner_margin(Margin::symmetric(12, 8));
-        egui::TopBottomPanel::bottom("motion-timeline-drawer")
-            .resizable(true)
-            .default_height(186.0)
-            .height_range(130.0..=320.0)
-            .frame(frame)
-            .show(ctx, |ui| {
+        crate::panel_layout::bottom(ctx,"motion-timeline-drawer",frame,|ui| {
                 let mut load_demo = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1051,25 +1355,11 @@ impl Editor {
                     && let Some(segments) = curve["Segments"].as_array_mut()
                     && let Ok(points) = endpoints(segments, duration)
                 {
-                    let looping = meta_loop;
-                    if self.playing {
-                        self.playhead +=
-                            f64::from(ctx.input(|input| input.stable_dt).min(0.1)) * self.speed;
-                        if self.playhead >= duration {
-                            self.playhead = if looping {
-                                self.playhead % duration
-                            } else {
-                                duration
-                            };
-                            self.playing = looping;
-                        }
-                        ctx.request_repaint();
-                    }
                     curve_graph(ui, segments, &points, duration, &mut self.playhead);
                 } else {
                     ui.label(
                         RichText::new(lang.pick(
-                            "点击「载入示范动作」或在「3 动画与曲线」打开 .motion3.json，即可在任意模式下联动预览曲线。",
+                            "点击「载入示范动作」，或在「动画」打开 .motion3.json，即可在各工作区查看曲线",
                             "Click 'Load Demo Motion' or open a .motion3.json in Motion mode to scrub curves across any mode.",
                         ))
                         .size(11.5)
@@ -1080,8 +1370,72 @@ impl Editor {
     }
 }
 
+fn track_title(id:&str)->&str{
+    match id{
+        "ParamAngleX"=>"左右转头","ParamAngleY"=>"抬头与低头","ParamAngleZ"=>"歪头",
+        "ParamBodyAngleX"=>"转身","ParamBodyAngleY"=>"身体俯仰","ParamBodyAngleZ"=>"身体倾斜",
+        "ParamEyeLOpen"=>"左眼开合","ParamEyeROpen"=>"右眼开合","ParamEyeBallX"=>"视线左右",
+        "ParamEyeBallY"=>"视线上下","ParamMouthOpenY"=>"嘴巴开合","ParamMouthForm"=>"嘴角",
+        "ParamBreath"=>"呼吸","ParamArmLA"=>"左上臂","ParamArmRA"=>"右上臂",
+        "ParamArmLB"=>"左前臂","ParamArmRB"=>"右前臂",
+        "ParamLegLA"=>"左大腿","ParamLegRA"=>"右大腿",
+        "ParamLegLB"=>"左膝","ParamLegRB"=>"右膝",
+        "ParamBrowLY"=>"左眉","ParamBrowRY"=>"右眉",_=>id
+    }
+}
+
+fn sync_motion3_meta_counts(doc: &mut Value) {
+    let mut curve_count = 0usize;
+    let mut total_segments = 0usize;
+    let mut total_points = 0usize;
+    if let Some(curves) = doc["Curves"].as_array() {
+        curve_count = curves.len();
+        for curve in curves {
+            if let Some(segs) = curve["Segments"].as_array()
+                && segs.len() >= 2
+            {
+                total_points += 1; // initial keyframe (t0, v0)
+                let mut offset = 2usize;
+                while offset < segs.len() {
+                    match segs[offset].as_f64() {
+                        Some(1.0) => {
+                            total_segments += 1;
+                            total_points += 3; // c1, c2, end
+                            offset += 7;
+                        }
+                        Some(0.0 | 2.0 | 3.0) => {
+                            total_segments += 1;
+                            total_points += 1; // end
+                            offset += 3;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    let user_data_count = doc["UserData"].as_array().map_or(0, Vec::len);
+    let total_user_data_size: usize = doc["UserData"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item["Value"].as_str().map_or(0, str::len))
+                .sum()
+        })
+        .unwrap_or(0);
+    if let Some(meta) = doc["Meta"].as_object_mut() {
+        meta.entry("AreBeziersRestricted").or_insert(Value::from(true));
+        meta.insert("CurveCount".into(), Value::from(curve_count));
+        meta.insert("TotalSegmentCount".into(), Value::from(total_segments));
+        meta.insert("TotalPointCount".into(), Value::from(total_points));
+        meta.insert("UserDataCount".into(), Value::from(user_data_count));
+        meta.insert("TotalUserDataSize".into(), Value::from(total_user_data_size));
+    }
+}
+
 fn curve_document(duration: f64, looped: bool, curves: Vec<Value>) -> Value {
-    serde_json::json!({
+    let mut doc = serde_json::json!({
         "Version": 3,
         "Meta": {
             "Duration": duration,
@@ -1090,7 +1444,9 @@ fn curve_document(duration: f64, looped: bool, curves: Vec<Value>) -> Value {
             "AreBeziersRestricted": true
         },
         "Curves": curves
-    })
+    });
+    sync_motion3_meta_counts(&mut doc);
+    doc
 }
 
 fn linear_curve(id: &str, samples: &[(f64, f64)], neutral: f64, strength: f64) -> Value {
@@ -1156,35 +1512,57 @@ pub fn performance_document(kind: &str, strength: f32) -> Result<Value, String> 
         Ok(curve_document(duration, false, curves))
     } else if kind == "dance" {
         let duration = 4.0;
-        let points = 121usize;
-        let wave = |amplitude: f64, delay: f64, cycles: f64| -> Vec<f64> {
-            let last = (points - 1) as f64;
-            (0..points)
-                .map(|i| {
-                    amplitude
-                        * ((i as f64 / last).mul_add(cycles, -delay) * std::f64::consts::TAU).sin()
-                })
-                .collect()
+        // A repeating eight-beat phrase. Anticipate with the eyes and torso;
+        // lead with the upper arm, then let the elbow and knee settle later.
+        // Zero slopes at extrema prevent the planted leg from overshooting.
+        let phrase = |keys: [f64; 8], delay: f64| -> Vec<f64> {
+            let slope = |a: f64, b: f64| if a*b <= 0.0 {0.0} else {2.0*a*b/(a+b)};
+            (0..=120).map(|frame| {
+                let t = (frame as f64 / 15.0 - delay).rem_euclid(8.0);
+                let i = t.floor() as usize % 8;
+                let f = t.fract();
+                let a = keys[i];
+                let b = keys[(i+1)%8];
+                let m = slope(a-keys[(i+7)%8], b-a);
+                let n = slope(b-a, keys[(i+2)%8]-b);
+                a + (b-a)*f*f*(3.0-2.0*f) + f*(1.0-f)*(m*(1.0-f)-n*f)
+            }).collect()
         };
-        add_scaled(&mut curves, "ParamBodyAngleZ", &wave(8.0, 0.0, 2.0), duration, 0.0, strength);
-        add_scaled(&mut curves, "ParamBodyAngleX", &wave(9.0, 0.08, 2.0), duration, 0.0, strength);
-        add_scaled(&mut curves, "ParamAngleZ", &wave(-10.0, 0.13, 2.0), duration, 0.0, strength);
-        add_scaled(&mut curves, "ParamAngleX", &wave(15.0, 0.04, 2.0), duration, 0.0, strength);
-        for side in ["L", "R"] {
-            let phase = if side == "L" { 0.0 } else { 0.5 };
-            add_scaled(&mut curves, &format!("ParamArm{side}A"), &wave(42.0, phase + 0.1, 2.0), duration, 0.0, strength);
-            add_scaled(&mut curves, &format!("ParamArm{side}B"), &wave(24.0, phase + 0.17, 4.0), duration, 0.0, strength);
-            add_scaled(&mut curves, &format!("ParamLeg{side}A"), &wave(13.0, phase, 2.0), duration, 0.0, strength);
-            add_scaled(&mut curves, &format!("ParamLeg{side}B"), &wave(9.0, phase + 0.12, 2.0), duration, 0.0, strength);
+        for (id, keys, delay) in [
+            ("ParamBodyAngleZ",[0.,-5.,-2.,6.,0.,-7.,4.,2.],0.0),
+            ("ParamBodyAngleX",[-2.,8.,4.,-7.,-3.,6.,-8.,-4.],-0.08),
+            ("ParamBodyAngleY",[0.,3.,-4.,2.,-2.,4.,-3.,3.],0.12),
+            ("ParamAngleZ",[1.,7.,-2.,-8.,3.,10.,-6.,-2.],0.19),
+            ("ParamAngleX",[-4.,16.,6.,-14.,-3.,12.,-17.,-6.],-0.16),
+            ("ParamAngleY",[0.,5.,-3.,6.,-4.,7.,-2.,4.],0.21),
+            ("ParamArmLA",[-4.,-33.,-17.,8.,-7.,-30.,-12.,-28.],0.06),
+            ("ParamArmRA",[-5.,7.,-9.,-34.,-8.,-12.,-31.,-26.],0.06),
+            ("ParamArmLB",[7.,-20.,15.,24.,5.,-23.,7.,-13.],0.23),
+            ("ParamArmRB",[8.,22.,10.,-22.,9.,17.,-21.,-14.],0.23),
+            ("ParamLegLA",[0.,-10.,-3.,1.,0.,-12.,0.,-4.],-0.08),
+            ("ParamLegRA",[0.,-1.,3.,10.,0.,1.,11.,3.],-0.08),
+            ("ParamLegLB",[0.,5.,0.,-2.,0.,9.,0.,2.],0.07),
+            ("ParamLegRB",[0.,2.,0.,-6.,0.,-1.,-8.,-2.],0.07),
+            ("ParamEyeBallX",[-0.1,0.45,0.15,-0.5,0.,0.45,-0.5,0.],-0.24),
+            ("ParamMouthForm",[0.1,0.55,0.4,0.65,0.3,0.7,0.6,0.4],0.09),
+        ] {
+            add_scaled(&mut curves,id,&phrase(keys,delay),duration,0.0,strength);
+        }
+        let blink: Vec<f64> = (0..=120).map(|i| {
+            let distance = (i as f64-53.0).abs();
+            (distance / if i < 53 {2.} else {4.}).min(1.)
+        }).collect();
+        for id in ["ParamEyeLOpen","ParamEyeROpen"] {
+            add_scaled(&mut curves,id,&blink,duration,1.0,strength);
         }
         Ok(curve_document(duration, true, curves))
     } else {
-        Err("未知性能片段".into())
+        Err("未知动作片段".into())
     }
 }
 
 fn sample_motion_document() -> Value {
-    serde_json::json!({
+    let mut doc = serde_json::json!({
         "Version": 3,
         "Meta": {
             "Duration": 4.0,
@@ -1214,7 +1592,22 @@ fn sample_motion_document() -> Value {
                 "Segments": [0.0, 1.0, 0, 1.8, 1.0, 0, 1.92, 0.0, 0, 2.08, 1.0, 0, 4.0, 1.0]
             }
         ]
-    })
+    });
+    sync_motion3_meta_counts(&mut doc);
+    doc
+}
+
+fn draw_diamond(painter: &egui::Painter, c: egui::Pos2, r: f32, fill: Color32, stroke: Stroke) {
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(c.x, c.y - r),
+            egui::pos2(c.x + r, c.y),
+            egui::pos2(c.x, c.y + r),
+            egui::pos2(c.x - r, c.y),
+        ],
+        fill,
+        stroke,
+    ));
 }
 
 fn curve_graph(
@@ -1224,22 +1617,48 @@ fn curve_graph(
     duration: f64,
     time: &mut f64,
 ) {
-    let height = 210.0;
+    let mut dummy_drag = None;
+    let mut clone_vals = values.to_vec();
+    curve_graph_impl(ui, &mut clone_vals, points, duration, time, &mut dummy_drag, false);
+}
+
+fn curve_graph_editable(
+    ui: &mut egui::Ui,
+    values: &mut [Value],
+    points: &[usize],
+    duration: f64,
+    time: &mut f64,
+    dragging_kf: &mut Option<usize>,
+)->bool {
+    curve_graph_impl(ui, values, points, duration, time, dragging_kf, true)
+}
+
+fn curve_graph_impl(
+    ui: &mut egui::Ui,
+    values: &mut [Value],
+    points: &[usize],
+    duration: f64,
+    time: &mut f64,
+    dragging_kf: &mut Option<usize>,
+    editable: bool,
+)->bool {
+    let mut changed=false;
+    let height = if editable { 216.0 } else { 126.0 };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click_and_drag(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), theme::viewport_bg());
+    painter.rect_filled(rect, CornerRadius::same(10), theme::viewport_bg());
     painter.rect_stroke(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(10),
         Stroke::new(1.0_f32, theme::border_subtle()),
         egui::StrokeKind::Inside,
     );
 
-    let pad_x = 12.0;
-    let pad_y = 18.0;
+    let pad_x = 14.0;
+    let pad_y = 20.0;
     let inner = rect.shrink2(egui::vec2(pad_x, pad_y));
     let seconds = |x: f32| f64::from(((x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0)) * duration;
     if (response.clicked() || response.dragged())
@@ -1271,7 +1690,7 @@ fn curve_graph(
         min_v -= 1.0;
         max_v += 1.0;
     } else {
-        let margin = (max_v - min_v) * 0.12;
+        let margin = (max_v - min_v) * 0.16;
         min_v -= margin;
         max_v += margin;
     }
@@ -1282,7 +1701,49 @@ fn curve_graph(
         inner.bottom() - u * inner.height()
     };
 
-    // Subtle horizontal grid lines
+    // Interactive keyframe diamond dragging (vertical value sculpt) or playhead scrub
+    if editable && response.drag_started()
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        *dragging_kf = None;
+        let mut best_d = 12.0_f32;
+        for (fi, &index) in points.iter().enumerate() {
+            if let (Some(sec), Some(val)) = (
+                values.get(index).and_then(Value::as_f64),
+                values.get(index + 1).and_then(Value::as_f64),
+            ) {
+                let p = egui::pos2(x_of(sec), y_of(val));
+                let d = p.distance(pointer);
+                if d < best_d {
+                    best_d = d;
+                    *dragging_kf = Some(fi);
+                }
+            }
+        }
+    }
+    if editable
+        && response.dragged()
+        && let Some(fi) = *dragging_kf
+        && let Some(&index) = points.get(fi)
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let u = ((inner.bottom() - pointer.y) / inner.height().max(1.0)).clamp(-0.15, 1.15);
+        let new_val = ((min_v + f64::from(u) * (max_v - min_v)) * 100.0).round() / 100.0;
+        if let Some(slot) = values.get_mut(index + 1) {
+            changed=slot.as_f64()!=Some(new_val);
+            *slot = Value::from(new_val);
+        }
+    } else if (response.clicked() || response.dragged())
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        *time = f64::from(((pointer.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0))
+            * duration;
+    }
+    if response.drag_stopped() {
+        *dragging_kf = None;
+    }
+
+    // Subtle horizontal & vertical studio grid lines
     let grid_stroke = Stroke::new(1.0_f32, theme::grid_line());
     for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let y = inner.top() + inner.height() * frac;
@@ -1290,8 +1751,12 @@ fn curve_graph(
             [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
             grid_stroke,
         );
+        let x = inner.left() + inner.width() * frac;
+        painter.line_segment(
+            [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
+            grid_stroke,
+        );
     }
-    // Zero line if inside range
     if min_v < 0.0 && max_v > 0.0 {
         let zy = y_of(0.0);
         painter.line_segment(
@@ -1299,69 +1764,244 @@ fn curve_graph(
             Stroke::new(1.0_f32, theme::grid_axis()),
         );
     }
-    // Range ticks
     painter.text(
         egui::pos2(rect.left() + 6.0, rect.top() + 3.0),
         egui::Align2::LEFT_TOP,
         format!("{max_v:.1}"),
-        egui::FontId::proportional(10.0),
+        egui::FontId::monospace(9.5),
         theme::text_muted(),
     );
     painter.text(
         egui::pos2(rect.left() + 6.0, rect.bottom() - 3.0),
         egui::Align2::LEFT_BOTTOM,
         format!("{min_v:.1}"),
-        egui::FontId::proportional(10.0),
+        egui::FontId::monospace(9.5),
         theme::text_muted(),
     );
 
-    // Waveform polyline
+    // Visualize Cubic Bezier tangent handles for Bezier segments (kind == 1)
+    let tan_stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(245, 185, 113, 160));
+    for w in points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a == 7
+            && let (Some(x0), Some(y0), Some(cx1), Some(cy1), Some(cx2), Some(cy2), Some(x1), Some(y1)) = (
+                values.get(a).and_then(Value::as_f64),
+                values.get(a + 1).and_then(Value::as_f64),
+                values.get(a + 3).and_then(Value::as_f64),
+                values.get(a + 4).and_then(Value::as_f64),
+                values.get(a + 5).and_then(Value::as_f64),
+                values.get(a + 6).and_then(Value::as_f64),
+                values.get(b).and_then(Value::as_f64),
+                values.get(b + 1).and_then(Value::as_f64),
+            )
+        {
+            let p0 = egui::pos2(x_of(x0), y_of(y0));
+            let c1 = egui::pos2(x_of(cx1), y_of(cy1));
+            let c2 = egui::pos2(x_of(cx2), y_of(cy2));
+            let p1 = egui::pos2(x_of(x1), y_of(y1));
+            painter.line_segment([p0, c1], tan_stroke);
+            painter.line_segment([p1, c2], tan_stroke);
+            painter.circle_filled(c1, 2.8, theme::accent_gold());
+            painter.circle_filled(c2, 2.8, theme::accent_gold());
+        }
+    }
+
+    // Luminous Mint waveform polyline (glow pass + crisp core)
     let line_pts: Vec<_> = samples
         .into_iter()
         .map(|(t, v)| egui::pos2(x_of(t), y_of(v)))
         .collect();
     painter.add(egui::Shape::line(
+        line_pts.clone(),
+        Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(94, 234, 212, 42)),
+    ));
+    painter.add(egui::Shape::line(
         line_pts,
-        Stroke::new(2.0_f32, theme::accent_lavender()),
+        Stroke::new(2.2_f32, theme::accent_cyan()),
     ));
 
-    // Keyframe markers
-    for (frame, &index) in points.iter().enumerate() {
+    // Spine/Cubism Champagne-Gold Keyframe Diamonds
+    for (fi, &index) in points.iter().enumerate() {
         if let (Some(sec), Some(val)) = (
             values.get(index).and_then(Value::as_f64),
             values.get(index + 1).and_then(Value::as_f64),
         ) {
             let p = egui::pos2(x_of(sec), y_of(val));
-            let handle = ui.interact(
-                egui::Rect::from_center_size(p, egui::vec2(11.0, 11.0)),
-                response.id.with(index), egui::Sense::click_and_drag(),
+            let active = *dragging_kf == Some(fi);
+            draw_diamond(
+                &painter,
+                p,
+                if active { 6.5 } else { 5.2 },
+                if active { theme::accent_cyan() } else { theme::accent_gold() },
+                Stroke::new(1.3_f32, theme::bg_canvas()),
             );
-            if handle.clicked() {
-                *time = sec;
-            }
-            if handle.dragged() {
-                let delta = handle.drag_delta();
-                let min = if frame == 0 { 0.0 } else { values[points[frame - 1]].as_f64().unwrap() + 1e-6 };
-                let max = points.get(frame + 1).map_or(duration, |&next| values[next].as_f64().unwrap() - 1e-6);
-                let moved = if min < max { seconds(p.x + delta.x).clamp(min, max) } else { sec };
-                let value = val - f64::from(delta.y / inner.height().max(1.0)) * (max_v - min_v);
-                move_key(values, points, frame, moved, value);
-                *time = moved;
-            }
-            painter.circle_filled(p, 5.0, theme::bg_card());
-            painter.circle_stroke(p, 5.0, Stroke::new(1.8_f32, theme::accent_lavender()));
         }
     }
 
-    // Playhead
+    // Luminous Coral-Red Playhead Needle
     let px = x_of(*time);
     painter.line_segment(
         [egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())],
-        Stroke::new(2.0_f32, theme::accent_coral()),
+        Stroke::new(2.0_f32, Color32::from_rgb(251, 113, 133)),
     );
     if let Some(cv) = sample(values, points, *time) {
-        painter.circle_filled(egui::pos2(px, y_of(cv)), 4.5, theme::accent_coral());
+        painter.circle_filled(
+            egui::pos2(px, y_of(cv)),
+            4.5,
+            Color32::from_rgb(251, 113, 133),
+        );
     }
+    changed
+}
+
+/// Multi-track Spine/Cubism Dope-Sheet showing every parameter curve's keyframe diamonds.
+fn dopesheet_view(
+    ui: &mut egui::Ui,
+    tracks: &[(String, Vec<f64>)],
+    active_curve: usize,
+    duration: f64,
+    time: &mut f64,
+) -> Option<usize> {
+    let row_h = 24.0_f32;
+    let visible_rows = tracks.len().clamp(4, 10);
+    let total_h = (visible_rows as f32 * row_h + 22.0).max(160.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), total_h),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), theme::viewport_bg());
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, theme::border_subtle()),
+        egui::StrokeKind::Inside,
+    );
+
+    let label_w = 128.0_f32.min(rect.width() * 0.34);
+    let lane_left = rect.left() + label_w;
+    let lane_w = (rect.right() - lane_left - 12.0).max(40.0);
+    let header_h = 20.0_f32;
+    let mut clicked_track = None;
+
+    // Header time ticks
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let x = lane_left + frac * lane_w;
+        painter.line_segment(
+            [egui::pos2(x, rect.top() + header_h), egui::pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, theme::grid_line()),
+        );
+        painter.text(
+            egui::pos2(x, rect.top() + 4.0),
+            egui::Align2::CENTER_TOP,
+            format!("{:.1}s", duration * f64::from(frac)),
+            egui::FontId::monospace(9.5),
+            theme::text_muted(),
+        );
+    }
+
+    if (response.clicked() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        if pos.x >= lane_left {
+            *time = f64::from(((pos.x - lane_left) / lane_w).clamp(0.0, 1.0)) * duration;
+        }
+        if response.clicked() && pos.y >= rect.top() + header_h {
+            let row = ((pos.y - (rect.top() + header_h)) / row_h) as usize;
+            if row < tracks.len() {
+                clicked_track = Some(row);
+            }
+        }
+    }
+
+    for (idx, (name, times)) in tracks.iter().take(visible_rows).enumerate() {
+        let y0 = rect.top() + header_h + idx as f32 * row_h;
+        let row_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 2.0, y0),
+            egui::vec2(rect.width() - 4.0, row_h - 1.0),
+        );
+        let is_active = idx == active_curve;
+        if is_active {
+            painter.rect_filled(row_rect, CornerRadius::same(4), theme::accent_cyan_bg());
+        } else if idx % 2 == 1 {
+            painter.rect_filled(row_rect, CornerRadius::same(2), theme::bg_surface().linear_multiply(0.45));
+        }
+        let short = if name.chars().count() > 16 {
+            format!("{}…", name.chars().take(15).collect::<String>())
+        } else {
+            name.clone()
+        };
+        painter.text(
+            egui::pos2(rect.left() + 8.0, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            short,
+            egui::FontId::monospace(10.0),
+            if is_active { theme::accent_cyan() } else { theme::text_secondary() },
+        );
+        for &sec in times {
+            let kx = lane_left + ((sec / duration).clamp(0.0, 1.0) as f32) * lane_w;
+            draw_diamond(
+                &painter,
+                egui::pos2(kx, row_rect.center().y),
+                4.3,
+                if is_active { theme::accent_cyan() } else { theme::accent_gold() },
+                Stroke::new(1.0_f32, theme::bg_canvas()),
+            );
+        }
+    }
+
+    let px = lane_left + ((*time / duration).clamp(0.0, 1.0) as f32) * lane_w;
+    painter.line_segment(
+        [egui::pos2(px, rect.top() + header_h), egui::pos2(px, rect.bottom())],
+        Stroke::new(2.0_f32, Color32::from_rgb(251, 113, 133)),
+    );
+    clicked_track
+}
+
+/// Converts the segment spanning `playhead` between Linear (0), Cubic Bezier Ease-In-Out (1), and Stepped (2).
+pub fn set_segment_easing(
+    segments: &mut Vec<Value>,
+    duration: f64,
+    playhead: f64,
+    mode: EasingMode,
+) -> Result<(), &'static str> {
+    let points = endpoints(segments, duration)?;
+    if points.len() < 2 {
+        return Err("至少需要两个关键帧才能修改缓动曲线");
+    }
+    let clamped = playhead.clamp(0.0, duration);
+    let mut seg_idx = 0_usize;
+    for i in 0..points.len() - 1 {
+        let t0 = segments.get(points[i]).and_then(Value::as_f64).unwrap_or(0.0);
+        let t1 = segments.get(points[i + 1]).and_then(Value::as_f64).unwrap_or(duration);
+        if clamped >= t0 && clamped <= t1 {
+            seg_idx = i;
+            break;
+        }
+    }
+    let a = points[seg_idx];
+    let b = points[seg_idx + 1];
+    let x0 = segments.get(a).and_then(Value::as_f64).ok_or("起点时间无效")?;
+    let y0 = segments.get(a + 1).and_then(Value::as_f64).ok_or("起点数值无效")?;
+    let x1 = segments.get(b).and_then(Value::as_f64).ok_or("终点时间无效")?;
+    let y1 = segments.get(b + 1).and_then(Value::as_f64).ok_or("终点数值无效")?;
+    let span = (x1 - x0).max(1e-4);
+
+    let replacement: Vec<Value> = match mode {
+        EasingMode::Linear => vec![Value::from(0)],
+        EasingMode::Stepped => vec![Value::from(2)],
+        EasingMode::EaseInOut => vec![
+            Value::from(1),
+            Value::from(((x0 + span * 0.36) * 10000.0).round() / 10000.0),
+            Value::from(y0),
+            Value::from(((x0 + span * 0.64) * 10000.0).round() / 10000.0),
+            Value::from(y1),
+        ],
+    };
+    segments.splice((a + 2)..b, replacement);
+    endpoints(segments, duration)?;
+    Ok(())
 }
 
 fn bezier_at(t: f64, [a, b, c, d]: [f64; 4]) -> f64 {
@@ -1508,6 +2148,11 @@ fn remove_keyframe(
     Ok(())
 }
 
+fn adjacent_key(values:&[Value],points:&[usize],time:f64,next:bool)->Option<f64>{
+    let mut times=points.iter().filter_map(|&i|values.get(i)?.as_f64());
+    if next {times.find(|&t| t>time+1e-7)} else {times.rfind(|&t|t<time-1e-7)}
+}
+
 fn sample(values: &[Value], points: &[usize], time: f64) -> Option<f64> {
     let at = |i: usize| values.get(i).and_then(Value::as_f64);
     let first = at(1)?;
@@ -1620,14 +2265,14 @@ fn update_counts(doc: &mut Value) {
 
 fn save(path: &Path, doc: &Value) -> Result<(), Box<dyn std::error::Error>> {
     validate(doc)?;
-    let mut doc = doc.clone();
-    update_counts(&mut doc);
+    let mut synced = doc.clone();
+    sync_motion3_meta_counts(&mut synced);
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut file = NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut file, &doc)?;
+    serde_json::to_writer_pretty(&mut file, &synced)?;
     file.write_all(b"\n")?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
@@ -1686,6 +2331,61 @@ fn run_offline_video_retarget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_and_edit_revision_are_separate_from_playback(){
+        let mut editor=Editor::default();
+        editor.load_demo_motion();
+        let original=editor.snapshot();
+        let version=editor.revision();
+        editor.toggle_play(); editor.advance(0.035);
+        assert_eq!(editor.revision(),version);
+        editor.insert_keyframe_at_playhead();
+        assert!(editor.revision()>version);
+        let edited=editor.snapshot();
+        assert_ne!(edited,original);
+        editor.restore_snapshot(Some(serde_json::json!({"Curves":[]})));
+        assert_eq!(editor.snapshot(),edited);
+        editor.restore_snapshot(None);
+        assert!(editor.snapshot().is_none()&&!editor.is_playing());
+        editor.restore_snapshot(original.clone());
+        assert_eq!(editor.snapshot(),original);
+        assert_eq!(editor.playhead,0.);
+    }
+
+    #[test]
+    fn frame_steps_respect_fps_clip_and_fractional_positions(){
+        assert_eq!(step_time(0.0,4.0,24.0,true),1.0/24.);
+        assert_eq!(step_time(0.0,4.0,24.0,false),0.);
+        assert_eq!(step_time(0.99,1.0,24.0,true),1.);
+        assert_eq!(step_time(0.01,1.,f64::NAN,true),1./30.);
+        assert_eq!(step_time(1.0/24.0,4.,24.,false),0.);
+    }
+
+    #[test]
+    fn playback_advances_outside_editor_and_stops_or_loops(){
+        let mut m=Editor::default();
+        m.load_demo_motion();
+        m.toggle_play();
+        m.advance(0.05);
+        assert!(m.playhead>0.);
+        let doc=m.document.as_mut().unwrap();
+        let len=doc["Meta"]["Duration"].as_f64().unwrap();
+        doc["Meta"]["Loop"]=serde_json::json!(true);
+        m.playhead=len-0.01;m.advance(0.04);assert!(m.playhead<len&&m.is_playing());
+        m.document.as_mut().unwrap()["Meta"]["Loop"]=serde_json::json!(false);
+        m.playhead=len-0.01;m.advance(0.04);assert_eq!(m.playhead,len);assert!(!m.is_playing());
+    }
+
+    #[test]
+    fn navigation_skips_bezier_controls_and_stops_at_ends() {
+        let values=serde_json::json!([0,0,1,0.2,0.1,0.7,0.9,1,1,0,2,0]);
+        let segments=values.as_array().unwrap();
+        let points=endpoints(segments,2.).unwrap();
+        assert_eq!(adjacent_key(segments,&points,0.,true),Some(1.));
+        assert_eq!(adjacent_key(segments,&points,1.,false),Some(0.));
+        assert_eq!(adjacent_key(segments,&points,2.,true),None);
+    }
 
     #[test]
     fn samples_each_motion_segment_type() {
@@ -1775,6 +2475,30 @@ mod tests {
     fn built_in_demo_motion_passes_validation() {
         let doc = sample_motion_document();
         assert!(validate(&doc).is_ok());
+        assert_eq!(doc["Meta"]["CurveCount"], 4);
+        assert_eq!(doc["Meta"]["TotalSegmentCount"], 15);
+        assert_eq!(doc["Meta"]["TotalPointCount"], 19);
+    }
+
+    #[test]
+    fn motion3_meta_syncs_exact_sdk_counts_with_bezier_and_stepped_segments() {
+        let mut doc = serde_json::json!({
+            "Version": 3,
+            "Meta": { "Duration": 4.0, "Fps": 30.0, "Loop": false },
+            "Curves": [
+                {
+                    "Target": "Parameter",
+                    "Id": "ParamAngleX",
+                    // init(1pt) + linear(1seg,1pt) + stepped(1seg,1pt) + invStep(1seg,1pt) + bezier(1seg,3pt) = 4 seg, 7 pt
+                    "Segments": [0, 0, 0, 1, 10, 2, 2, 20, 3, 3, 30, 1, 3.25, 30, 3.75, 40, 4, 40]
+                }
+            ]
+        });
+        sync_motion3_meta_counts(&mut doc);
+        assert_eq!(doc["Meta"]["CurveCount"], 1);
+        assert_eq!(doc["Meta"]["TotalSegmentCount"], 4);
+        assert_eq!(doc["Meta"]["TotalPointCount"], 7);
+        assert_eq!(doc["Meta"]["AreBeziersRestricted"], true);
     }
 
     #[test]
@@ -1782,6 +2506,7 @@ mod tests {
         let smile = performance_document("smile", 0.8).unwrap();
         assert!(validate(&smile).is_ok());
         assert_eq!(smile["Curves"].as_array().unwrap().len(), 9);
+        assert_eq!(smile["Meta"]["CurveCount"], 9);
         assert_eq!(smile["Meta"]["Duration"], 3.0);
         assert_eq!(smile["Meta"]["Loop"], false);
 
@@ -1794,7 +2519,34 @@ mod tests {
         let dance = performance_document("dance", 1.0).unwrap();
         assert!(validate(&dance).is_ok());
         assert_eq!(dance["Meta"]["Loop"], true);
-        assert_eq!(dance["Curves"].as_array().unwrap().len(), 12);
+        assert_eq!(dance["Curves"].as_array().unwrap().len(), 18);
+        for curve in dance["Curves"].as_array().unwrap(){
+            let values=curve["Segments"].as_array().unwrap();
+            assert!((values[1].as_f64().unwrap()-values.last().unwrap().as_f64().unwrap()).abs()<1e-5);
+        }
+        assert_eq!(dance["Meta"]["CurveCount"], 18);
         assert!(performance_document("unknown", 1.0).is_err());
+    }
+
+    #[test]
+    fn converts_segments_between_linear_bezier_and_stepped_validly() {
+        let mut segs = serde_json::json!([0.0, 0.0, 0, 2.0, 20.0])
+            .as_array()
+            .unwrap()
+            .clone();
+        set_segment_easing(&mut segs, 2.0, 1.0, EasingMode::EaseInOut).expect("bezier");
+        let pts = endpoints(&segs, 2.0).expect("valid bezier");
+        assert_eq!(pts, vec![0, 7]);
+        let mid = sample(&segs, &pts, 1.0).unwrap();
+        assert!((mid - 10.0).abs() < 0.2, "symmetric ease-in-out midpoint should be ~10, got {mid}");
+
+        set_segment_easing(&mut segs, 2.0, 1.0, EasingMode::Stepped).expect("stepped");
+        let pts2 = endpoints(&segs, 2.0).expect("valid stepped");
+        assert_eq!(pts2, vec![0, 3]);
+        assert!((sample(&segs, &pts2, 1.5).unwrap() - 0.0).abs() < 1e-6);
+
+        set_segment_easing(&mut segs, 2.0, 1.0, EasingMode::Linear).expect("linear");
+        let pts3 = endpoints(&segs, 2.0).expect("valid linear");
+        assert!((sample(&segs, &pts3, 1.0).unwrap() - 10.0).abs() < 1e-6);
     }
 }

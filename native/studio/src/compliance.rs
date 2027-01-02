@@ -294,12 +294,7 @@ pub fn draw_log_drawer(ctx: &egui::Context, log: &mut EventLog, lang: Lang, open
         .fill(theme::bg_surface())
         .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
         .inner_margin(Margin::symmetric(12, 6));
-    egui::TopBottomPanel::bottom("log-drawer")
-        .resizable(true)
-        .default_height(140.0)
-        .height_range(84.0..=320.0)
-        .frame(frame)
-        .show(ctx, |ui| {
+    crate::panel_layout::bottom(ctx,"log-drawer",frame,|ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(lang.pick("运行日志（无画面/无 PII）", "Event Log (No Frames / No PII)"))

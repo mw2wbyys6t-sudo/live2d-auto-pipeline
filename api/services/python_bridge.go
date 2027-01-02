@@ -620,7 +620,10 @@ elif method == "kmeans":
     result = KMeansLayerer().layer(img, output_dir=str(out_dir))
 elif method == "semantic_auto":
     from core.segment_engine.semantic import SemanticSegmenter
-    result = SemanticSegmenter(device="cpu", model_type="isnet").layer(img, str(out_dir), portrait_detail="high")
+    result = SemanticSegmenter(device="cpu", model_type="isnet").layer(
+        img, str(out_dir), portrait_detail="high", studio_source=Path(params["image_path"]), depth_map=depth_map)
+    with Image.open(result["preview_path"]) as reference:
+        img = reference.convert("RGBA")
 else:
     if custom_seg is None:
         block_exit(

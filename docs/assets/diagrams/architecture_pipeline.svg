@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 390" role="img" aria-label="Pygmalion Studio Architecture and Ownership Map">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 Z" fill="#64748b"/>
+    </marker>
+    <marker id="arr-c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 Z" fill="#0ea5e9"/>
+    </marker>
+    <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 Z" fill="#ec4899"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="390" rx="16" fill="#111322" stroke="#2f365c" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="28" y="34" font-family="Noto Sans CJK SC, DejaVu Sans, sans-serif" font-size="18" font-weight="700" fill="#f2f4fa">Pygmalion Studio · 系统架构与自研/第三方技术边界图</text>
+  <text x="28" y="56" font-family="Noto Sans CJK SC, DejaVu Sans, sans-serif" font-size="12" fill="#94a3b8">纯原生桌面工作台（Rust/egui） + 回环托管计算侧车（Go） + 本地 AI/图形学引擎（Python）</text>
+
+  <!-- Legend -->
+  <rect x="650" y="18" width="12" height="12" rx="3" fill="#42e3d4"/>
+  <text x="668" y="29" font-family="Noto Sans CJK SC, sans-serif" font-size="12" fill="#e2e8f0">自研核心算法/引擎</text>
+  <rect x="795" y="18" width="12" height="12" rx="3" fill="#a78bfa"/>
+  <text x="813" y="29" font-family="Noto Sans CJK SC, sans-serif" font-size="12" fill="#e2e8f0">自研工程编排</text>
+  <rect x="915" y="18" width="12" height="12" rx="3" fill="#fbbf24"/>
+  <text x="933" y="29" font-family="Noto Sans CJK SC, sans-serif" font-size="12" fill="#e2e8f0">第三方开源/可选模型</text>
+
+  <!-- Row 1: Rust Native Workbench -->
+  <rect x="24" y="76" width="1072" height="92" rx="12" fill="#1a1d33" stroke="#42e3d4" stroke-width="1.6"/>
+  <text x="40" y="100" font-family="Noto Sans CJK SC, sans-serif" font-size="14" font-weight="700" fill="#42e3d4">原生桌面壳 &amp; 实时 2.5D 渲染层 · native/studio (Rust + egui/OpenGL，0 WebView / 0 浏览器)</text>
+
+  <rect x="40" y="112" width="192" height="44" rx="8" fill="#111322" stroke="#334155"/>
+  <text x="52" y="131" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">6 大创作模式 + Ctrl+K</text>
+  <text x="52" y="148" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">ui_workspace / command_palette</text>
+
+  <rect x="246" y="112" width="212" height="44" rx="8" fill="#111322" stroke="#42e3d4"/>
+  <text x="258" y="131" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#42e3d4">2.5D 实时引擎 + XPBD 物理</text>
+  <text x="258" y="148" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">live_preview / physics_engine</text>
+
+  <rect x="472" y="112" width="198" height="44" rx="8" fill="#111322" stroke="#42e3d4"/>
+  <text x="484" y="131" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#42e3d4">多源混合 + 实时面捕</text>
+  <text x="484" y="148" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">param_mixer / face_capture</text>
+
+  <rect x="684" y="112" width="194" height="44" rx="8" fill="#111322" stroke="#a78bfa"/>
+  <text x="696" y="131" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#e2e8f0">桌宠中心 + 50 离线音色</text>
+  <text x="696" y="148" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">pet_center / voice_presets</text>
+
+  <rect x="892" y="112" width="188" height="44" rx="8" fill="#111322" stroke="#a78bfa"/>
+  <text x="904" y="131" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#e2e8f0">原生 RLE PSD + LayerIR</text>
+  <text x="904" y="148" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">psd.rs / layer_ir.rs</text>
+
+  <!-- Connectors Rust -> Go & Rust -> Python Direct -->
+  <line x1="340" y1="168" x2="340" y2="198" stroke="#0ea5e9" stroke-width="2" marker-end="url(#arr-c)"/>
+  <text x="350" y="187" font-family="Noto Sans CJK SC, sans-serif" font-size="11" fill="#94a3b8">127.0.0.1 令牌鉴权 HTTP/SSE</text>
+  <line x1="880" y1="168" x2="880" y2="278" stroke="#ec4899" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-p)"/>
+  <text x="890" y="230" font-family="Noto Sans CJK SC, sans-serif" font-size="11" fill="#f472b6">本地子进程直连</text>
+  <text x="890" y="245" font-family="DejaVu Sans Mono, monospace" font-size="10" fill="#94a3b8">studio_segment_52 / voice</text>
+
+  <!-- Row 2: Go Sidecar -->
+  <rect x="24" y="200" width="820" height="58" rx="12" fill="#1a1d33" stroke="#a78bfa" stroke-width="1.6"/>
+  <text x="40" y="224" font-family="Noto Sans CJK SC, sans-serif" font-size="14" font-weight="700" fill="#c4b5fd">无头任务编排与本地计算侧车 · api/ (Go 1.26，仅回环监听，进程树生命周期托管)</text>
+  <text x="40" y="245" font-family="Noto Sans CJK SC, sans-serif" font-size="12" fill="#94a3b8">幂等任务快照 (queued→running→succeeded/failed) · 生产队列调度 · 语音合成/克隆桥 · 本地模型能力检查 · 合规门禁</text>
+
+  <line x1="430" y1="258" x2="430" y2="280" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Row 3: Python Core + Third-Party -->
+  <rect x="24" y="282" width="1072" height="90" rx="12" fill="#1a1d33" stroke="#ff5a8a" stroke-width="1.6"/>
+  <text x="40" y="305" font-family="Noto Sans CJK SC, sans-serif" font-size="14" font-weight="700" fill="#ff5a8a">AI 分层、自适应网格、自动绑定与 Live2D 编译核心 · core/ &amp; live2d_builder/ (Python)</text>
+
+  <rect x="40" y="316" width="215" height="44" rx="8" fill="#111322" stroke="#42e3d4"/>
+  <text x="52" y="335" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#42e3d4">语义分层 &amp; Amodal 补全</text>
+  <text x="52" y="352" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">semantic / self_split / composer</text>
+
+  <rect x="268" y="316" width="215" height="44" rx="8" fill="#111322" stroke="#42e3d4"/>
+  <text x="280" y="335" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#42e3d4">自适应布点 &amp; 解剖权重</text>
+  <text x="280" y="352" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">mesh/generator.py (0 漏像素)</text>
+
+  <rect x="496" y="316" width="215" height="44" rx="8" fill="#111322" stroke="#42e3d4"/>
+  <text x="508" y="335" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#42e3d4">自研 .moc3 / 60fps 导出</text>
+  <text x="508" y="352" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">moc3_pipeline / physics / Exp3</text>
+
+  <rect x="724" y="316" width="356" height="44" rx="8" fill="#111322" stroke="#fbbf24"/>
+  <text x="736" y="335" font-family="Noto Sans CJK SC, sans-serif" font-size="12" font-weight="700" fill="#fbbf24">可选第三方开源/运行时依赖（按需加载）</text>
+  <text x="736" y="352" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">ISNet · YuNet · Kokoro/OpenVoice · live2d-py(验收)</text>
+</svg>

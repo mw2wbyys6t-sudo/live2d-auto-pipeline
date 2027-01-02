@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Pygmalion Studio - Version information (single source of truth)"""
 
-__version__ = "0.10.13"
-__version_info__ = (0, 10, 13)
-__release_date__ = "2026-12-29"
-__codename__ = "Native Tracking & Quality Gate"
+__version__ = "0.12.4"
+__version_info__ = (0, 12, 4)
+__release_date__ = "2027-01-02"
+__codename__ = "Atelier"
 
 VERSION = __version__
 VERSION_STRING = f"v{__version__}"

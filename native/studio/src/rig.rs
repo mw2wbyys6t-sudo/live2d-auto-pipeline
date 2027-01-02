@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     inference::Segmentation,
-    live_preview::{LivePreview, OverlayOptions, PartGroup},
+    live_preview::{LivePreview, MeshDensity, OverlayOptions, PartGroup},
     param_mixer::ExpressionPreset,
     runtime_tools::Tools,
     theme,
@@ -66,6 +66,7 @@ pub struct Editor {
     dirty: bool,
     mesh: usize,
     mesh_search: String,
+    part_filter: String,
     shape: usize,
     vertex: usize,
     parameter: usize,
@@ -73,6 +74,7 @@ pub struct Editor {
     drag: Option<(usize, egui::Pos2)>,
     deformer: usize,
     zoom: f32,
+    pan:egui::Vec2,
     angle_x: f32,
     angle_y: f32,
     show_mesh: bool,
@@ -81,6 +83,7 @@ pub struct Editor {
     show_physics: bool,
     show_depth: bool,
     edit_native_mesh: bool,
+    show_onion_skin: bool,
     status: String,
     status_is_error: bool,
     pending: Option<mpsc::Receiver<Result<Response, String>>>,
@@ -99,6 +102,7 @@ impl Default for Editor {
             dirty: false,
             mesh: 0,
             mesh_search: String::new(),
+            part_filter: String::new(),
             shape: 0,
             vertex: 0,
             parameter: 0,
@@ -106,6 +110,7 @@ impl Default for Editor {
             drag: None,
             deformer: 0,
             zoom: 1.0,
+            pan:egui::Vec2::ZERO,
             angle_x: 0.0,
             angle_y: 0.0,
             show_mesh: false,
@@ -114,6 +119,7 @@ impl Default for Editor {
             show_physics: false,
             show_depth: false,
             edit_native_mesh: false,
+            show_onion_skin: false,
             status: "从左侧选择模型或输入 /output/.../model3.json 读取绑定".into(),
             status_is_error: false,
             pending: None,
@@ -248,6 +254,7 @@ impl Editor {
         }
     }
 
+    pub(crate) fn has_pending_work(&self)->bool{self.pending.is_some()}
     pub fn has_loaded_state(&self) -> bool {
         self.state.is_some()
     }
@@ -269,6 +276,7 @@ impl Editor {
     }
 
     pub fn reset_zoom(&mut self) {
+        self.pan=egui::Vec2::ZERO;
         self.zoom = 1.0;
     }
 
@@ -298,90 +306,254 @@ impl Editor {
         }
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("9 方向 & 9 自由度控制").size(12.5).strong());
+                ui.label(RichText::new("转头与姿势").size(12.5).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("归零").clicked() {
-                        live_preview.auto_showcase = false;
-                        self.angle_x = 0.0;
-                        self.angle_y = 0.0;
-                        live_preview.params = Default::default();
-                        live_preview.set_expression(ExpressionPreset::Neutral);
+                        self.reset_live_pose(live_preview);
+                        tools.set_angle_xy(0.0, 0.0);
                     }
                     if ui
-                        .selectable_label(live_preview.auto_showcase, "演示")
-                        .on_hover_text("自动循环 9 方向转头 + 呼吸 + 眨眼 + XPBD 发丝物理")
+                        .selectable_label(live_preview.auto_showcase, "自动演示")
+                        .on_hover_text("循环预览九个方向的转头、呼吸、眨眼和发丝摆动")
                         .clicked()
                     {
                         live_preview.auto_showcase = !live_preview.auto_showcase;
                     }
                 });
             });
-            ui.add_space(4.0);
-            let pad_size = egui::vec2(ui.available_width().min(196.0), 112.0);
-            let (rect, response) = ui.allocate_exact_size(pad_size, egui::Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-            painter.rect(
-                rect,
-                CornerRadius::same(8),
-                theme::viewport_bg(),
-                Stroke::new(1.0_f32, theme::border_subtle()),
-                egui::StrokeKind::Inside,
-            );
+            ui.add_space(6.0);
 
-            // Grid crosshairs + 3x3 keyform dots (-30, 0, +30)
-            let inner = rect.shrink(14.0);
-            for frac in [0.0_f32, 0.5, 1.0] {
-                let x = egui::lerp(inner.left()..=inner.right(), frac);
-                let y = egui::lerp(inner.top()..=inner.bottom(), frac);
-                painter.line_segment(
-                    [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
-                    Stroke::new(1.0_f32, theme::border_subtle()),
+            // Side-by-side: Interactive 3D Glass Pose Trackball Sphere + Cubism 3x3 Keyform Matrix
+            ui.horizontal(|ui| {
+                // 1) Interactive 3D Glass Pose Trackball Sphere (108x108)
+                let sphere_d = 108.0_f32;
+                let (s_rect, s_resp) =
+                    ui.allocate_exact_size(egui::vec2(sphere_d, sphere_d), egui::Sense::click_and_drag());
+                let painter = ui.painter_at(s_rect);
+                let center = s_rect.center();
+                let r = sphere_d * 0.46;
+
+                // Smoked-glass sphere backdrop + ambient rim glow
+                painter.circle_filled(center, r + 2.5, theme::accent_cyan_bg());
+                painter.circle_filled(center, r, theme::viewport_bg());
+                painter.circle_filled(
+                    egui::pos2(center.x - r * 0.24, center.y - r * 0.26),
+                    r * 0.46,
+                    theme::stage_glow().linear_multiply(0.55),
                 );
-                painter.line_segment(
-                    [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
-                    Stroke::new(1.0_f32, theme::border_subtle()),
-                );
-            }
-            for gx in [-30.0_f32, 0.0, 30.0] {
-                for gy in [-30.0_f32, 0.0, 30.0] {
-                    let px = egui::lerp(inner.left()..=inner.right(), (gx + 30.0) / 60.0);
-                    let py = egui::lerp(inner.bottom()..=inner.top(), (gy + 30.0) / 60.0);
-                    let active = (self.angle_x - gx).abs() < 4.0 && (self.angle_y - gy).abs() < 4.0;
-                    painter.circle_filled(
-                        egui::pos2(px, py),
-                        if active { 5.0 } else { 3.0 },
-                        if active {
-                            theme::accent_cyan()
-                        } else {
-                            theme::text_muted()
-                        },
+                painter.circle_stroke(center, r, Stroke::new(1.4_f32, theme::border_strong()));
+
+                // 3D-projected latitude & longitude arcs reacting to current Angle X/Y
+                let nx = (live_preview.resolved.angle_x / 30.0).clamp(-1.0, 1.0);
+                let ny = (live_preview.resolved.angle_y / 30.0).clamp(-1.0, 1.0);
+                let arc_stroke = Stroke::new(1.0_f32, theme::border_subtle());
+                let eq_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(94, 234, 212, 130));
+                let segs = 24_usize;
+                for i in 0..segs {
+                    let t0 = (i as f32 / segs as f32) * std::f32::consts::PI - std::f32::consts::FRAC_PI_2;
+                    let t1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::PI - std::f32::consts::FRAC_PI_2;
+                    // Meridian through current yaw
+                    let p0 = egui::pos2(
+                        center.x + r * t0.cos() * nx * 0.85,
+                        center.y + r * t0.sin(),
                     );
+                    let p1 = egui::pos2(
+                        center.x + r * t1.cos() * nx * 0.85,
+                        center.y + r * t1.sin(),
+                    );
+                    painter.line_segment([p0, p1], eq_stroke);
+                    // Parallel through current pitch
+                    let q0 = egui::pos2(
+                        center.x + r * t0.sin(),
+                        center.y - r * t0.cos() * ny * 0.85,
+                    );
+                    let q1 = egui::pos2(
+                        center.x + r * t1.sin(),
+                        center.y - r * t1.cos() * ny * 0.85,
+                    );
+                    painter.line_segment([q0, q1], eq_stroke);
                 }
-            }
+                // Static center crosshair
+                painter.line_segment(
+                    [egui::pos2(center.x - r, center.y), egui::pos2(center.x + r, center.y)],
+                    arc_stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(center.x, center.y - r), egui::pos2(center.x, center.y + r)],
+                    arc_stroke,
+                );
 
-            if (response.clicked() || response.dragged())
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                let nx = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
-                let ny = ((inner.bottom() - pos.y) / inner.height().max(1.0)).clamp(0.0, 1.0);
-                live_preview.auto_showcase = false;
-                self.angle_x = (nx * 60.0 - 30.0).round();
-                self.angle_y = (ny * 60.0 - 30.0).round();
-                live_preview.params.angle_x = self.angle_x;
-                live_preview.params.angle_y = self.angle_y;
-                tools.set_angle_xy(self.angle_x, self.angle_y);
-            }
+                // Drag or click sphere to steer Angle X/Y smoothly; double-click resets
+                if s_resp.double_clicked() {
+                    live_preview.auto_showcase = false;
+                    self.angle_x = 0.0;
+                    self.angle_y = 0.0;
+                    live_preview.params.angle_x = 0.0;
+                    live_preview.params.angle_y = 0.0;
+                    tools.set_angle_xy(0.0, 0.0);
+                } else if (s_resp.clicked() || s_resp.dragged())
+                    && let Some(pos) = s_resp.interact_pointer_pos()
+                {
+                    let dx = ((pos.x - center.x) / r).clamp(-1.0, 1.0);
+                    let dy = ((center.y - pos.y) / r).clamp(-1.0, 1.0);
+                    live_preview.auto_showcase = false;
+                    self.angle_x = (dx * 30.0).clamp(-30.0, 30.0);
+                    self.angle_y = (dy * 30.0).clamp(-30.0, 30.0);
+                    live_preview.params.angle_x = self.angle_x;
+                    live_preview.params.angle_y = self.angle_y;
+                    tools.set_angle_xy(self.angle_x, self.angle_y);
+                }
 
-            let cur_x = egui::lerp(inner.left()..=inner.right(), (self.angle_x + 30.0) / 60.0);
-            let cur_y = egui::lerp(inner.bottom()..=inner.top(), (self.angle_y + 30.0) / 60.0);
-            painter.circle_stroke(
-                egui::pos2(cur_x, cur_y),
-                7.5,
-                Stroke::new(1.8_f32, theme::accent_lavender()),
-            );
-            painter.circle_filled(egui::pos2(cur_x, cur_y), 3.5, theme::accent_cyan());
+                // Glowing gimbal target dot on sphere surface
+                let len_sq = nx * nx + ny * ny;
+                let (sx, sy) = if len_sq > 1.0 {
+                    let s = len_sq.sqrt();
+                    (nx / s, ny / s)
+                } else {
+                    (nx, ny)
+                };
+                let handle_pos = egui::pos2(center.x + sx * r * 0.84, center.y - sy * r * 0.84);
+                painter.line_segment(
+                    [center, handle_pos],
+                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(245, 185, 113, 180)),
+                );
+                painter.circle_stroke(handle_pos, 7.5, Stroke::new(1.8_f32, theme::accent_gold()));
+                painter.circle_filled(handle_pos, 3.8, theme::accent_cyan());
+
+                ui.add_space(6.0);
+
+                // 2) Tactile 3x3 Visual Keyform Matrix
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("3×3 关键形态")
+                            .size(10.5)
+                            .strong()
+                            .color(theme::text_secondary()),
+                    );
+                    ui.add_space(3.0);
+                    let arrows = [
+                        ("↖", -30.0_f32, 30.0_f32, 0_usize),
+                        ("↑", 0.0, 30.0, 1),
+                        ("↗", 30.0, 30.0, 2),
+                        ("←", -30.0, 0.0, 3),
+                        ("●", 0.0, 0.0, 4),
+                        ("→", 30.0, 0.0, 5),
+                        ("↙", -30.0, -30.0, 6),
+                        ("↓", 0.0, -30.0, 7),
+                        ("↘", 30.0, -30.0, 8),
+                    ];
+                    ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                    for row in 0..3 {
+                        ui.horizontal(|ui| {
+                            for col in 0..3 {
+                                let (sym, gx, gy, kf_idx) = arrows[row * 3 + col];
+                                let active = (self.angle_x - gx).abs() < 4.5
+                                    && (self.angle_y - gy).abs() < 4.5;
+                                let edited = live_preview.active_binding().lattice.has_edits(kf_idx);
+                                let fill = if active {
+                                    theme::accent_cyan()
+                                } else if edited {
+                                    theme::accent_gold_bg()
+                                } else {
+                                    theme::bg_elevated()
+                                };
+                                let fg = if active {
+                                    theme::on_accent()
+                                } else if edited {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_primary()
+                                };
+                                let btn = egui::Button::new(RichText::new(sym).size(12.0).color(fg))
+                                    .fill(fill)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if edited {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::border_subtle()
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(28.0, 26.0));
+                                let tip = if edited {
+                                    format!("跳至关键形态 ({gx:+.0}°, {gy:+.0}°) · 已有 3×3 变形笼精修")
+                                } else {
+                                    format!("跳至关键形态 ({gx:+.0}°, {gy:+.0}°)")
+                                };
+                                if ui.add(btn).on_hover_text(tip).clicked() {
+                                    live_preview.auto_showcase = false;
+                                    self.angle_x = gx;
+                                    self.angle_y = gy;
+                                    live_preview.params.angle_x = gx;
+                                    live_preview.params.angle_y = gy;
+                                    tools.set_angle_xy(gx, gy);
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+
+            // Warp Keyform Symmetry & Synthesize Corners Toolbar
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .small_button("左→右镜像")
+                    .on_hover_text("对称反射：把左侧 (-X) 3×3 变形笼精修水平镜像到右侧 (+X)")
+                    .clicked()
+                {
+                    live_preview.edit_binding().lattice.mirror_left_to_right();
+                    self.show_deformer = true;
+                }
+                if ui
+                    .small_button("右→左镜像")
+                    .on_hover_text("对称反射：把右侧 (+X) 3×3 变形笼精修水平镜像到左侧 (-X)")
+                    .clicked()
+                {
+                    live_preview.edit_binding().lattice.mirror_right_to_left();
+                    self.show_deformer = true;
+                }
+                if ui
+                    .add(theme::gold_btn("★ 四角合成", true).small())
+                    .on_hover_text("根据上、下、左、右四个方向，自动补齐四个斜向的变形")
+                    .clicked()
+                {
+                    live_preview.edit_binding().lattice.synthesize_corners();
+                    self.show_deformer = true;
+                }
+            });
 
             ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new("±0.5 质检:")
+                        .size(10.0)
+                        .color(theme::text_muted()),
+                );
+                for (lbl, ax, ay) in [
+                    ("左半", -15.0_f32, 0.0_f32),
+                    ("右半", 15.0, 0.0),
+                    ("抬头", 0.0, 15.0),
+                    ("右上", 15.0, 15.0),
+                ] {
+                    if ui
+                        .small_button(lbl)
+                        .on_hover_text("检查 ±0.5 中间态是否存在折叠、翻面或露缝")
+                        .clicked()
+                    {
+                        live_preview.auto_showcase = false;
+                        self.angle_x = ax;
+                        self.angle_y = ay;
+                        live_preview.params.angle_x = ax;
+                        live_preview.params.angle_y = ay;
+                        tools.set_angle_xy(ax, ay);
+                    }
+                }
+            });
+            ui.add_space(3.0);
             ui.monospace(
                 RichText::new(format!(
                     "X {:+.0}° · Y {:+.0}° · Z {:+.0}°",
@@ -390,7 +562,7 @@ impl Editor {
                     live_preview.resolved.angle_z
                 ))
                 .size(10.5)
-                .color(theme::text_secondary()),
+                .color(theme::accent_cyan()),
             );
             if ui
                 .add(
@@ -410,6 +582,24 @@ impl Editor {
             {
                 live_preview.auto_showcase = false;
             }
+
+            // Adaptive Mesh Density (Cubism Auto-Mesh Presets)
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("网格密度").size(11.0).color(theme::text_secondary()));
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for d in MeshDensity::ALL {
+                    let active = live_preview.scope_density() == d;
+                    if ui
+                        .selectable_label(active, d.label())
+                        .on_hover_text("调整当前范围的布点疏密")
+                        .clicked()
+                    {
+                        live_preview.set_mesh_density(d);
+                    }
+                }
+            });
+
             ui.add_space(4.0);
             ui.label(RichText::new("表情预设（多源混合）").size(11.5).strong());
             ui.horizontal_wrapped(|ui| {
@@ -420,30 +610,76 @@ impl Editor {
                     }
                 }
             });
-            egui::CollapsingHeader::new("高级 9-DOF & 肢体 & 3×3 变形器")
+
+            // Spine 2-Bone IK + 9-DOF + 3x3 Warp Controls
+            egui::CollapsingHeader::new("四肢动作与网格变形")
                 .default_open(false)
                 .show(ui, |ui| {
-                    if ui.add(egui::Slider::new(&mut live_preview.params.head_pos_x, -1.0..=1.0).text("头位移 X")).changed()
-                        || ui.add(egui::Slider::new(&mut live_preview.params.head_pos_y, -1.0..=1.0).text("头位移 Y")).changed()
-                        || ui.add(egui::Slider::new(&mut live_preview.params.head_pos_z, -1.0..=1.0).text("前后深 Z")).changed()
-                        || ui.add(egui::Slider::new(&mut live_preview.params.perspective_boost, -1.0..=1.0).text("立体透视")).changed()
-                        || ui.add(egui::Slider::new(&mut live_preview.params.cheek_puff, 0.0..=1.0).text("脸颊鼓起")).changed()
-                        || ui.add(egui::Slider::new(&mut live_preview.params.mouth_form, -1.0..=1.0).text("嘴角微笑")).changed()
-                        || ui.add(egui::Slider::new(&mut live_preview.params.arm_l_angle, -45.0..=45.0).text("左臂 FK")).changed()
-                        || ui.add(egui::Slider::new(&mut live_preview.params.arm_r_angle, -45.0..=45.0).text("右臂 FK")).changed()
-                    {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(self.show_skeleton, "显示双臂控制点")
+                            .on_hover_text("拖动画布上的金色圆环，让上臂和前臂跟随手部移动")
+                            .clicked()
+                        {
+                            self.show_skeleton = !self.show_skeleton;
+                        }
+                        if ui.small_button("四肢复位").clicked() {
+                            live_preview.params.arm_l_angle = 0.0;
+                            live_preview.params.forearm_l_angle = 0.0;
+                            live_preview.params.arm_r_angle = 0.0;
+                            live_preview.params.forearm_r_angle = 0.0;
+                            live_preview.params.leg_l_angle = 0.0;
+                            live_preview.params.leg_r_angle = 0.0;
+                            live_preview.params.calf_l_angle = 0.0;
+                            live_preview.params.calf_r_angle = 0.0;
+                        }
+                    });
+                    let mut changed = false;
+                    let p = &mut live_preview.params;
+                    for (value, range, label) in [
+                        (&mut p.arm_l_angle, -65.0..=65.0, "左上臂"),
+                        (&mut p.forearm_l_angle, -60.0..=60.0, "左前臂"),
+                        (&mut p.arm_r_angle, -65.0..=65.0, "右上臂"),
+                        (&mut p.forearm_r_angle, -60.0..=60.0, "右前臂"),
+                        (&mut p.leg_l_angle, -40.0..=40.0, "左大腿"),
+                        (&mut p.calf_l_angle, -55.0..=55.0, "左膝"),
+                        (&mut p.leg_r_angle, -40.0..=40.0, "右大腿"),
+                        (&mut p.calf_r_angle, -55.0..=55.0, "右膝"),
+                        (&mut p.head_pos_x, -1.0..=1.0, "头部左右"),
+                        (&mut p.head_pos_y, -1.0..=1.0, "头部上下"),
+                        (&mut p.head_pos_z, -1.0..=1.0, "头部前后"),
+                        (&mut p.perspective_boost, -1.0..=1.0, "立体透视"),
+                        (&mut p.cheek_puff, 0.0..=1.0, "脸颊鼓起"),
+                        (&mut p.mouth_form, -1.0..=1.0, "嘴角微笑"),
+                    ] {
+                        changed |= ui.add(egui::Slider::new(value, range).text(label)).changed();
+                    }
+                    if changed {
                         live_preview.auto_showcase = false;
                     }
-                    if ui.small_button("重置 3×3 Warp 变形器关键帧").clicked() {
-                        live_preview.warp_lattice = Default::default();
+                    if ui.small_button("重置 3×3 变形网格关键帧").clicked() {
+                        live_preview.edit_binding().lattice = Default::default();
                     }
                 });
-            egui::CollapsingHeader::new("XPBD 物理引擎设置")
+            egui::CollapsingHeader::new("物理效果与阵风测试")
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut live_preview.physics.config.enabled, "启用物理");
                         ui.checkbox(&mut live_preview.physics.config.head_collision, "头部防穿透");
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("≈ ← 左阵风").clicked() {
+                            live_preview.trigger_physics_gust(-1.6);
+                            self.show_physics = true;
+                        }
+                        if ui.small_button("右阵风 → ≈").clicked() {
+                            live_preview.trigger_physics_gust(1.6);
+                            self.show_physics = true;
+                        }
+                        if ui.small_button("重置物理").clicked() {
+                            live_preview.physics.reset();
+                        }
                     });
                     ui.add(
                         egui::Slider::new(&mut live_preview.physics.config.global_scale, 0.0..=2.0)
@@ -481,9 +717,6 @@ impl Editor {
                                 .color(theme::accent_cyan()),
                         );
                     }
-                    if ui.small_button("重置所有物理链").clicked() {
-                        live_preview.physics.reset();
-                    }
                 });
         });
     }
@@ -502,6 +735,9 @@ impl Editor {
         jump_stage: &mut Option<crate::Stage>,
         segmentation: Option<&Arc<Segmentation>>,
         live_preview: &mut LivePreview,
+        pipeline: &mut crate::pipeline_bridge::PipelineBridge,
+        compile_now: &mut bool,
+        compile_and_deploy: &mut bool,
     ) {
         if let Some(seg) = segmentation {
             live_preview.sync_segmentation(ctx, seg);
@@ -530,17 +766,12 @@ impl Editor {
             self.start_models(ctx, port);
         }
         let idle = self.pending.is_none();
-        let panel_frame = egui::Frame::new()
-            .fill(theme::bg_surface())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .inner_margin(Margin::same(10));
+        let panel_frame = theme::floating_island_frame()
+            .outer_margin(Margin::symmetric(8, 6));
 
-        // Left Panel: Active Local 2.5D Rig Status FIRST (when active), External Cubism Source collapsible
+        // Left Panel: Live 2.5D Rig + One-Click Live2D Compile/QA + Deformer Hierarchy Tree
         if show_left {
-            egui::SidePanel::left("rig-left")
-                .default_width(276.0)
-                .frame(panel_frame)
-                .show(ctx, |ui| {
+            crate::panel_layout::left(ctx,"rig-left",panel_frame,|ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("rig-left-scroll")
                         .show(ui, |ui| {
@@ -551,12 +782,12 @@ impl Editor {
                                         ui.horizontal(|ui| {
                                             theme::badge(
                                                 ui,
-                                                "已就绪",
+                                                "已载入",
                                                 theme::status_ok(),
                                                 theme::card_tint(200),
                                             );
                                             ui.label(
-                                                RichText::new("纯本地 2.5D 实时绑定")
+                                                RichText::new("自动绑定")
                                                     .size(12.5)
                                                     .strong()
                                                     .color(theme::text_primary()),
@@ -565,10 +796,10 @@ impl Editor {
                                         ui.add_space(4.0);
                                         ui.label(
                                             RichText::new(format!(
-                                                "实时三角网格 {} 顶点 / {} 面 · 翻转 {} · 拖拽视口可 9 方向转头",
+                                                "实时网格 {} 顶点 / {} 面 · 翻转 {} · 拖拽视口 9 方向试动",
                                                 st.vertex_count, st.triangle_count, st.inverted_triangles
                                             ))
-                                            .size(11.0)
+                                            .size(10.8)
                                             .color(theme::text_secondary()),
                                         );
                                         if let Some(seg) = segmentation {
@@ -586,30 +817,201 @@ impl Editor {
                                             }
                                         }
                                         ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            let half = (ui.available_width() - 6.0) * 0.5;
+                                        if pipeline.is_building() {
+                                            let frac = f32::from(pipeline.current_step)
+                                                / f32::from(pipeline.total_steps.max(1));
+                                            ui.add(
+                                                egui::ProgressBar::new(frac)
+                                                    .text(format!(
+                                                        "{}/{} {}",
+                                                        pipeline.current_step,
+                                                        pipeline.total_steps,
+                                                        pipeline.progress_label
+                                                    ))
+                                                    .animate(true),
+                                            );
+                                        } else {
                                             if ui
                                                 .add(
-                                                    theme::primary_btn("动画与曲线 →", true)
-                                                        .min_size(egui::vec2(half, 28.0)),
+                                                    theme::primary_btn(
+                                                        "生成角色模型",
+                                                        true,
+                                                    )
+                                                    .min_size(egui::vec2(ui.available_width(), 30.0)),
                                                 )
-                                                .on_hover_text("带着当前 2.5D 角色直接进入动画编辑")
+                                                .on_hover_text(
+                                                    "自动生成网格、变形器、物理、表情和动作，并检查 .moc3 与 .model3.json",
+                                                )
                                                 .clicked()
                                             {
-                                                *jump_stage = Some(crate::Stage::Motion);
+                                                *compile_now = true;
                                             }
-                                            if ui
-                                                .add(
-                                                    theme::outline_btn("桌宠舞台 →", true)
-                                                        .min_size(egui::vec2(half, 28.0)),
-                                                )
-                                                .on_hover_text("直接送入桌宠中心体验眼神跟随与 50 种语音")
-                                                .clicked()
-                                            {
-                                                *jump_stage = Some(crate::Stage::Pet);
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                let half = (ui.available_width() - 6.0) * 0.5;
+                                                if ui
+                                                    .add(
+                                                        theme::outline_btn("编译并部署 →", true)
+                                                            .min_size(egui::vec2(half, 26.0)),
+                                                    )
+                                                    .on_hover_text("编译完成自动注册到桌宠中心并直达部署台")
+                                                    .clicked()
+                                                {
+                                                    *compile_and_deploy = true;
+                                                }
+                                                if ui
+                                                    .add(
+                                                        theme::outline_btn("动画曲线 →", true)
+                                                            .min_size(egui::vec2(half, 26.0)),
+                                                    )
+                                                    .on_hover_text("使用当前角色编辑动画曲线")
+                                                    .clicked()
+                                                {
+                                                    *jump_stage = Some(crate::Stage::Motion);
+                                                }
+                                            });
+                                        }
+                                    });
+
+                                    // Compiled Live2D QA Gate card
+                                    if let Some(rep) = &pipeline.last_build {
+                                        ui.add_space(6.0);
+                                        pipeline.draw_readiness(ui);
+                                        for issue in rep.mesh_issues.iter().take(6) {
+                                            ui.colored_label(theme::status_warn(), format!("{} · {}", issue.layer, issue.faults.join(" / ")));
+                                        }
+                                        if (!rep.mesh_issues.is_empty() || pipeline.is_dirty_since_build())
+                                            && ui.small_button("回到图层检查").clicked() {
+                                            *jump_stage=Some(crate::Stage::Create);
+                                        }
+                                        let gate_bg = if pipeline.delivery_ready() {
+                                            theme::status_ok_bg()
+                                        } else {
+                                            theme::status_warn_bg()
+                                        };
+                                        theme::elevated_card_frame(gate_bg).show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                theme::badge(
+                                                    ui,
+                                                    if pipeline.delivery_ready() { "QA PASS" } else { "需复核" },
+                                                    if pipeline.delivery_ready() {
+                                                        theme::status_ok()
+                                                    } else {
+                                                        theme::status_warn()
+                                                    },
+                                                    theme::bg_card(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} ({:.1}s)",
+                                                        rep.character_name, rep.elapsed_seconds
+                                                    ))
+                                                    .size(11.5)
+                                                    .strong(),
+                                                );
+                                            });
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "网格 {} 部件 · {} 顶 / {} 面 · 漏覆盖 {} px · 退化 {}",
+                                                    rep.mesh_count,
+                                                    rep.total_vertices,
+                                                    rep.total_triangles,
+                                                    rep.uncovered_pixels_total,
+                                                    rep.degenerate_triangles
+                                                ))
+                                                .size(10.5)
+                                                .color(theme::text_secondary()),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "变形器 {} · 参数 {} · 表情 {} · 物理 {} · moc3 {:.1} KB",
+                                                    rep.deformer_count,
+                                                    rep.parameter_count,
+                                                    rep.expression_count,
+                                                    rep.physics_settings_count,
+                                                    rep.moc3_bytes as f64 / 1024.0
+                                                ))
+                                                .size(10.5)
+                                                .color(theme::text_secondary()),
+                                            );
+                                            let core_note = if rep.cubism_runtime_ready {
+                                                "模型运行库验证通过"
+                                            } else {
+                                                "内置预览已就绪，模型运行库待验证"
+                                            };
+                                            ui.label(
+                                                RichText::new(core_note)
+                                                    .size(10.0)
+                                                    .color(if rep.cubism_runtime_ready {
+                                                        theme::status_ok()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }),
+                                            );
+                                            if pipeline.is_dirty_since_build() {
+                                                ui.label(
+                                                    RichText::new("⚠ 图层有新改动，建议重新编译同步")
+                                                        .size(10.0)
+                                                        .color(theme::status_warn()),
+                                                );
                                             }
                                         });
-                                    });
+                                    }
+
+                                    // Real Deformer & Part Hierarchy Tree (eliminates empty left sidebar)
+                                    if let Some(seg) = segmentation {
+                                        ui.add_space(6.0);
+                                        theme::card_frame().show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("部件与图层")
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(theme::text_primary()),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("{} 层", seg.layers.len()))
+                                                                .size(10.5)
+                                                                .color(theme::text_muted()),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.add(egui::TextEdit::singleline(&mut self.part_filter)
+                                                .hint_text("搜索部件或驱动组").desired_width(f32::INFINITY));
+                                            let query=self.part_filter.trim().to_lowercase();
+                                            let mut groups=std::collections::BTreeMap::new();
+                                            let mut count=0;let mut picked=None;
+                                            for (name,group,vertices,faces,visible) in live_preview.preview_parts() {
+                                                let label=group.title();
+                                                if !name.to_lowercase().contains(&query) && !label.contains(&query) && !crate::layer_ir::part_title(name).contains(&query) {continue;}
+                                                groups.entry(label).or_insert_with(Vec::new).push((name,vertices,faces,visible));
+                                                count+=1;
+                                            }
+                                            ui.small(format!("预览网格 · {count} 个匹配 · 顶点 / 三角形"));
+                                            for (title,parts) in groups {
+                                                egui::CollapsingHeader::new(format!("{title} · {}",parts.len()))
+                                                    .id_salt(("preview-group",&title,query.is_empty()))
+                                                    .default_open(!query.is_empty() || title=="脸部" || parts.iter().any(|p|Some(p.0)==live_preview.scope.as_deref()))
+                                                    .show(ui,|ui|{
+                                                        for (name,vertices,faces,visible) in parts {
+                                                            ui.horizontal_wrapped(|ui|{
+                                                                ui.colored_label(if visible {theme::accent_cyan()}else{theme::text_muted()},
+                                                                    if visible {"●"}else{"○"});
+                                                                if ui.selectable_label(live_preview.scope.as_deref()==Some(name),crate::layer_ir::part_title(name)).on_hover_text(name).clicked(){picked=Some(name.to_owned());}
+                                                                ui.monospace(format!("{vertices} / {faces}"));
+                                                            });
+                                                        }
+                                                    });
+                                            }
+                                            if let Some(name)=picked{live_preview.select_scope(Some(name));self.show_deformer=true;}
+                                        });
+                                    }
                                 } else {
                                     theme::card_frame().show(ui, |ui| {
                                         ui.label(
@@ -620,14 +1022,14 @@ impl Editor {
                                         );
                                         ui.add_space(4.0);
                                         ui.label(
-                                            RichText::new("推荐先在「1 创作与分层」导入立绘/PSD 启用纯本地 2.5D 实时绑定，或展开下方读取外部 .model3.json。")
+                                            RichText::new("在「分层」导入立绘或 PSD 后即可绑定。也可从下方打开已有的 .model3.json")
                                                 .size(11.0)
                                                 .color(theme::text_muted()),
                                         );
                                         ui.add_space(6.0);
                                         if ui
                                             .add(
-                                                theme::primary_btn("前往创作与分层 →", true)
+                                                theme::primary_btn("前往分层 →", true)
                                                     .min_size(egui::vec2(ui.available_width(), 28.0)),
                                             )
                                             .clicked()
@@ -644,7 +1046,7 @@ impl Editor {
                                 || !live_preview.has_layers();
                             theme::card_frame().show(ui, |ui| {
                                 egui::CollapsingHeader::new(
-                                    RichText::new("外部 Cubism 模型源（可选）")
+                                    RichText::new("外部角色文件")
                                         .size(12.5)
                                         .strong(),
                                 )
@@ -756,7 +1158,7 @@ impl Editor {
                                     if !allow_experimental_moc3 {
                                         ui.add_space(3.0);
                                         ui.label(
-                                            RichText::new("默认走半自动 PSD + rig_manifest.json 导出至 Cubism 5.3；实验性 .moc3 已在「设置/合规」中默认隔离。")
+                                            RichText::new("默认导出 PSD 和绑定清单 rig_manifest.json。实验性 .moc3 编译选项位于「设置」的合规页面")
                                                 .size(10.5)
                                                 .color(theme::text_muted()),
                                         );
@@ -843,13 +1245,10 @@ impl Editor {
 
         // Right Panel: 9-Dir Pad + Vertex / Keyform / Deformer Inspector + Collapsible Cubism Preview
         if show_right {
-            egui::SidePanel::right("rig-right")
-                .default_width(276.0)
-                .frame(panel_frame)
-                .show(ctx, |ui| {
+            crate::panel_layout::right(ctx,"rig-right",panel_frame,|ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("绑定检查器").size(13.5).strong());
+                            ui.label(RichText::new("绑定助手").size(13.5).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if self.dirty {
                                     theme::badge(
@@ -861,7 +1260,7 @@ impl Editor {
                                 } else if live_preview.has_layers() && self.state.is_none() {
                                     theme::badge(
                                         ui,
-                                        "2.5D 实时",
+                                        "实时",
                                         theme::status_ok(),
                                         theme::status_ok_bg(),
                                     );
@@ -881,6 +1280,43 @@ impl Editor {
                                 });
                             }
                             ui.add_space(8.0);
+                        }
+                        if live_preview.has_layers() && self.state.is_none(){
+                            theme::card_frame().show(ui,|ui|{
+                                ui.strong("想调整哪里？");
+                                let current=live_preview.scope.clone();
+                                let mut target=current.clone();
+                                egui::ComboBox::from_id_salt("binding_target").width(ui.available_width())
+                                    .selected_text(current.as_deref().unwrap_or("全身"))
+                                    .show_ui(ui,|ui|{
+                                        ui.selectable_value(&mut target,None,"全身");
+                                        for (name,_,_,_,_) in live_preview.preview_parts(){
+                                            ui.selectable_value(&mut target,Some(name.to_string()),name);
+                                        }
+                                    });
+                                if target!=current{live_preview.select_scope(target);self.show_deformer=true;}
+                                ui.small("先自动绑定整个人物，也可以单独调整部件。");
+                                if ui.add_enabled(!pipeline.is_building(),theme::primary_button("确认并自动绑定全身")).clicked(){*compile_now=true;}
+                                ui.horizontal_wrapped(|ui|{
+                                    if ui.checkbox(&mut self.show_deformer,"拖动调整").clicked(){live_preview.vertex_tool=false;}
+                                    if ui.add_enabled(live_preview.scope.is_some(),egui::Button::new("拉动网点").selected(live_preview.vertex_tool)).on_hover_text("先选部件，再拖动实心网点。位移按九点变形器平滑分配到当前关键形").clicked(){
+                                        live_preview.vertex_tool=!live_preview.vertex_tool;
+                                        if live_preview.vertex_tool{self.show_mesh=true;self.show_deformer=false;live_preview.auto_showcase=false;}
+                                    }
+                                    if ui.button("还原调整").clicked(){
+                                        *live_preview.edit_binding()=Default::default();
+                                        if live_preview.scope.is_none(){live_preview.mesh_density=Default::default();}
+                                        live_preview.invalidate();
+                                    }
+                                });
+                                let mut a=live_preview.active_binding().clone();
+                                let mut change=ui.add(egui::Slider::new(&mut a.turn,-45.0..=45.0).text("旋转")).changed();
+                                change|=ui.add(egui::Slider::new(&mut a.bend,-0.35..=0.35).text("弯曲")).changed();
+                                change|=ui.add(egui::Slider::new(&mut a.pin,0.0..=1.0).text("固定上端")).changed();
+                                if change{*live_preview.edit_binding()=a;}
+                                ui.small("手动调整会保存在本地项目中，预览和桌宠同步显示。");
+                            });
+                            ui.add_space(6.);
                         }
                         self.draw_9dir_pad(ui, tools, live_preview);
                         ui.add_space(8.0);
@@ -913,7 +1349,7 @@ impl Editor {
                                 let st = live_preview.last_stats;
                                 ui.label(
                                     RichText::new(format!(
-                                        "本地 2.5D 实时审计：{} 顶点 · {} 三角 · 翻转 {} · {:.1}ms/帧",
+                                        "网格检查  {} 顶点 · {} 三角形 · 翻转 {} · {:.1} 毫秒/帧",
                                         st.vertex_count,
                                         st.triangle_count,
                                         st.inverted_triangles,
@@ -937,7 +1373,7 @@ impl Editor {
                         ui.add_space(8.0);
                         theme::card_frame().show(ui, |ui| {
                             egui::CollapsingHeader::new(
-                                RichText::new("原生 Cubism 预览（外部模型）")
+                                RichText::new("预览外部角色")
                                     .size(12.0)
                                     .strong(),
                             )
@@ -963,9 +1399,9 @@ impl Editor {
                 });
         }
 
-        // Center Panel: Large Interactive Wireframe Mesh Canvas
+        // Center Panel: Spatial Atelier 2.5D Cyclorama Stage & Interactive Mesh/Deformer/IK Viewport
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(Margin::same(10)))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(Margin::symmetric(8, 6)))
             .show(ctx, |ui| {
                 if !idle || !self.status.is_empty() {
                     ui.horizontal(|ui| {
@@ -980,7 +1416,7 @@ impl Editor {
                         let label_text = if self.status_is_error
                             && self.status.to_ascii_lowercase().contains("connection refused")
                         {
-                            "本机核心计算服务未启动（已自动启用纯本地 2.5D 实时绑定与 9 方向引擎）".to_owned()
+                            "本机核心计算服务未启动（已自动启用纯本地 实时绑定与 9 方向引擎）".to_owned()
                         } else {
                             self.status.clone()
                         };
@@ -990,64 +1426,87 @@ impl Editor {
                         );
                     });
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if self.state.as_ref().is_some_and(|s| s.native) {
-                        ui.selectable_value(&mut self.edit_native_mesh, false, "动作预览");
-                        ui.selectable_value(&mut self.edit_native_mesh, true, "编辑网格");
-                    }
-                    ui.add(
-                        egui::Slider::new(&mut self.zoom, 0.5..=4.0)
-                            .logarithmic(true)
-                            .custom_formatter(|z, _| format!("{:.0}%", z * 100.0)),
-                    );
-                    if ui.button("适应").on_hover_text("Ctrl+0").clicked() {
-                        self.zoom = 1.0;
-                    }
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.show_mesh, "网格线框")
-                        .on_hover_text("显示自适应三角网格线框与翻转三角红色告警")
-                        .clicked()
-                    {
-                        self.show_mesh = !self.show_mesh;
-                    }
-                    if ui
-                        .selectable_label(self.show_deformer, "变形器")
-                        .on_hover_text("显示可拖拽 3×3 Warp 变形器控制网（9 方向独立精修）")
-                        .clicked()
-                    {
-                        self.show_deformer = !self.show_deformer;
-                    }
-                    if ui
-                        .selectable_label(self.show_skeleton, "骨骼权重")
-                        .on_hover_text("显示解剖骨骼层级、关节支点与顶点权重热力图")
-                        .clicked()
-                    {
-                        self.show_skeleton = !self.show_skeleton;
-                    }
-                    if ui
-                        .selectable_label(self.show_physics, "物理链")
-                        .on_hover_text("显示 XPBD 发丝/裙摆物理链与头部防穿透碰撞体")
-                        .clicked()
-                    {
-                        self.show_physics = !self.show_physics;
-                    }
-                    if ui
-                        .selectable_label(self.show_depth, "深度图")
-                        .on_hover_text("伪彩色显示 2.5D Z 深度分层")
-                        .clicked()
-                    {
-                        self.show_depth = !self.show_depth;
-                    }
-                    if ui
-                        .selectable_label(*show_timeline, "时间轴")
-                        .on_hover_text("展开/收起底部动画时间轴抽屉进行绑定联动调试")
-                        .clicked()
-                    {
-                        *show_timeline = !*show_timeline;
-                    }
+
+                // Floating Glass Pill Toolbar (Cubism + Spine Overlay & Viewport Switcher)
+                theme::floating_pill_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.add(
+                            egui::Slider::new(&mut self.zoom, 0.18..=12.0)
+                                .logarithmic(true)
+                                .custom_formatter(|z, _| format!("{:.0}%", z * 100.0)),
+                        );
+                        if ui.small_button("适应").on_hover_text("滚轮缩放，中键平移，左键转头，Ctrl+0 复位").clicked() {
+                            self.reset_zoom();
+                        }
+                        ui.separator();
+                        if self.state.as_ref().is_some_and(|s| s.native) {
+                            ui.selectable_value(&mut self.edit_native_mesh, false, "动作预览");
+                            ui.selectable_value(&mut self.edit_native_mesh, true, "编辑网格");
+                            ui.separator();
+                        }
+                        if ui
+                            .selectable_label(self.show_mesh, "网格线")
+                            .on_hover_text("显示三角网格，翻转的三角形标为红色")
+                            .clicked()
+                        {
+                            self.show_mesh = !self.show_mesh;
+                            if self.show_mesh&&!crate::atelier::reduce_motion(ctx){live_preview.mesh_started=Some(ctx.input(|i|i.time));}
+                        }
+                        if ui
+                            .selectable_label(self.show_deformer, "变形笼")
+                            .on_hover_text("拖动 3×3 控制点，分别微调九个方向的变形")
+                            .clicked()
+                        {
+                            self.show_deformer = !self.show_deformer;
+                        }
+                        if ui
+                            .selectable_label(self.show_skeleton, "骨骼")
+                            .on_hover_text("显示骨骼与双臂控制点，拖动圆环调整手臂姿势")
+                            .clicked()
+                        {
+                            self.show_skeleton = !self.show_skeleton;
+                        }
+                        if ui
+                            .selectable_label(self.show_physics, "物理链")
+                            .on_hover_text("显示发丝、裙摆的物理链和头部碰撞范围")
+                            .clicked()
+                        {
+                            self.show_physics = !self.show_physics;
+                        }
+                        if ui
+                            .selectable_label(self.show_depth, "深度图")
+                            .on_hover_text("用颜色区分图层的前后深度")
+                            .clicked()
+                        {
+                            self.show_depth = !self.show_depth;
+                        }
+                        if ui
+                            .selectable_label(self.show_onion_skin, "洋葱皮")
+                            .on_hover_text("叠加半透明的正脸轮廓，方便比较转头前后的变化")
+                            .clicked()
+                        {
+                            self.show_onion_skin = !self.show_onion_skin;
+                        }
+                        if ui
+                            .small_button("≈ 阵风")
+                            .on_hover_text("模拟一阵侧风，观察头发和衣服的摆动")
+                            .clicked()
+                        {
+                            live_preview.trigger_physics_gust(1.5);
+                            self.show_physics = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(*show_timeline, "时间轴")
+                            .on_hover_text("展开/收起底部动画时间轴抽屉进行绑定联动调试")
+                            .clicked()
+                        {
+                            *show_timeline = !*show_timeline;
+                        }
+                    });
                 });
-                ui.separator();
+                ui.add_space(6.0);
 
                 let mut canvas_change = None;
                 if let Some(state) = &self.state
@@ -1082,12 +1541,7 @@ impl Editor {
                     live_preview.tick(ctx, false);
                     let avail = ui.available_size();
                     let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
-                    if response.hovered() {
-                        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-                        if scroll_y.abs() > 0.1 {
-                            self.zoom = (self.zoom * (1.0 + scroll_y * 0.002)).clamp(0.5, 4.0);
-                        }
-                    }
+                    crate::atelier::navigate(ctx,&response,&mut self.pan,&mut self.zoom,false);
                     let dragging_deformer = live_preview.is_dragging_deformer();
                     if response.hovered()
                         && !response.dragged()
@@ -1101,22 +1555,30 @@ impl Editor {
                         live_preview.clear_gaze_target();
                     }
                     let painter = ui.painter_at(rect);
-                    painter.rect_filled(rect, 8.0, theme::viewport_bg());
+                    theme::draw_atelier_stage_bg(&painter, rect, true);
                     let overlay_opts = OverlayOptions {
                         show_mesh: self.show_mesh,
                         show_deformer: self.show_deformer,
                         show_skeleton_weights: self.show_skeleton,
                         show_physics: self.show_physics,
                         show_depth: self.show_depth,
+                        show_onion_skin: self.show_onion_skin,
                     };
                     live_preview.paint_with_overlays(
                         &painter,
-                        rect,
+                        rect.translate(self.pan),
                         self.zoom,
                         overlay_opts,
                         Some(&response),
                     );
-                    if response.dragged() && !live_preview.is_dragging_deformer() {
+                    if let Some((part,total))=live_preview.folded.iter().max_by_key(|(_,n)|*n).cloned(){
+                        let badge=egui::Rect::from_min_size(rect.left_top()+egui::vec2(8.,8.),egui::vec2(244.,28.));
+                        if ui.put(badge,egui::Button::new(format!("定位翻面   {part} · {total} 面"))).clicked(){
+                            live_preview.auto_showcase=false;
+                            live_preview.select_scope(Some(part));self.show_mesh=true;self.show_deformer=true;
+                        }
+                    }
+                    if response.dragged_by(egui::PointerButton::Primary) && !live_preview.is_dragging_deformer() {
                         let delta = response.drag_delta();
                         live_preview.auto_showcase = false;
                         live_preview.params.angle_x = (live_preview.params.angle_x + delta.x * 0.25).clamp(-30.0, 30.0);
@@ -1126,7 +1588,7 @@ impl Editor {
                     }
                     let st = live_preview.last_stats;
                     let hud = format!(
-                        "2.5D 实时引擎 · Angle({:+.0}°, {:+.0}°, {:+.0}°) · {}V/{}T/Inv {} · XPBD {:+.2} · {:.1}ms · 拖拽/滚轮",
+                        "({:+.0}°,{:+.0}°,{:+.0}°) · {}点/{}面 · 翻转 {} · 发丝 {:+.2} · {:.1}ms",
                         live_preview.resolved.angle_x,
                         live_preview.resolved.angle_y,
                         live_preview.resolved.angle_z,
@@ -1136,11 +1598,22 @@ impl Editor {
                         live_preview.physics.front_sway_scalar(),
                         st.frame_ms,
                     );
+                    let hud_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 10.0, rect.bottom() - 28.0),
+                        egui::vec2((rect.width() - 20.0).min(470.0), 22.0),
+                    );
+                    painter.rect(
+                        hud_rect,
+                        CornerRadius::same(11),
+                        theme::glass_fill(),
+                        Stroke::new(1.0_f32, theme::border_subtle()),
+                        egui::StrokeKind::Inside,
+                    );
                     painter.text(
-                        egui::pos2(rect.left() + 12.0, rect.bottom() - 14.0),
-                        egui::Align2::LEFT_BOTTOM,
+                        egui::pos2(hud_rect.left() + 10.0, hud_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
                         hud,
-                        egui::FontId::monospace(11.0),
+                        egui::FontId::monospace(10.5),
                         if st.inverted_triangles > 0 {
                             theme::status_err()
                         } else {
@@ -1157,7 +1630,7 @@ impl Editor {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(
-                                        "从左侧下拉选择一个已导出模型（自动读取 Go 服务 /api/generations/models），即可在此拖拽网格顶点、创建单轴关键形状、调整变形器父链并重编译 .moc3。",
+                                        "从左侧选择已导出的模型，即可移动网格顶点、编辑关键形状、调整变形器层级或重新编译 .moc3",
                                     )
                                     .size(12.0)
                                     .color(theme::text_muted()),
@@ -1309,7 +1782,7 @@ impl Editor {
                                 vertex_count < 32767,
                                 egui::Button::new("细分选中顶点").small(),
                             )
-                            .on_hover_text("在选中顶点相邻三角形内插入重心点，并同步 UV/关键形/权重")
+                            .on_hover_text("在相邻三角形中心添加顶点，同步更新贴图坐标、关键形状与权重")
                             .clicked()
                         {
                             match crate::rig_tools::refine(mesh, vertex) {
@@ -1398,9 +1871,9 @@ impl Editor {
                 let old = deformers[self.deformer]["parent"].as_str().unwrap_or("");
                 let mut chosen = old.to_owned();
                 egui::ComboBox::from_label("父级")
-                    .selected_text(if old.is_empty() { "根（Root）" } else { old })
+                    .selected_text(if old.is_empty() { "根节点" } else { old })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut chosen, String::new(), "根（Root）");
+                        ui.selectable_value(&mut chosen, String::new(), "根节点");
                         for parent in deformers.iter().map(id).filter(|parent| parent != &current) {
                             if valid_parent(deformers, &current, &parent) {
                                 ui.selectable_value(&mut chosen, parent.clone(), parent);

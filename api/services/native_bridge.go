@@ -325,11 +325,6 @@ func (nb *NativeBridge) StartTracking(opts TrackingOptions) error {
 		return nil
 	}
 
-	if opts.Source == TrackingSourceVideo {
-		// 视频 worker 通过命令行参数启动，无需发送 start 命令。
-		return nil
-	}
-
 	// 发送 start 命令
 	if err := nb.sendCommand(trackingStartCommand(opts)); err != nil {
 		nb.shutdownLocked()
@@ -433,13 +428,14 @@ func (nb *NativeBridge) readSession(owner *exec.Cmd, stdout io.Reader) {
 				Yaw   float64 `json:"yaw"`
 				Roll  float64 `json:"roll"`
 			} `json:"head_rotation,omitempty"`
-			Live2DParams map[string]float64 `json:"live2d_params,omitempty"`
-			FPS          float64            `json:"fps,omitempty"`
-			TimestampMs  *uint64            `json:"timestamp_ms,omitempty"`
-			Message      string             `json:"message,omitempty"`
-			Running      bool               `json:"running,omitempty"`
-			Smoothing    float64            `json:"smoothing,omitempty"`
-			Deadzone     float64            `json:"deadzone,omitempty"`
+			Live2DParams        map[string]float64 `json:"live2d_params,omitempty"`
+			FPS                 float64            `json:"fps,omitempty"`
+			DetectionConfidence *float64           `json:"detection_confidence,omitempty"`
+			TimestampMs         *uint64            `json:"timestamp_ms,omitempty"`
+			Message             string             `json:"message,omitempty"`
+			Running             bool               `json:"running,omitempty"`
+			Smoothing           float64            `json:"smoothing,omitempty"`
+			Deadzone            float64            `json:"deadzone,omitempty"`
 		}
 
 		if err := json.Unmarshal(line, &msg); err != nil {
@@ -505,6 +501,9 @@ func (nb *NativeBridge) readSession(owner *exec.Cmd, stdout io.Reader) {
 			}
 			if face {
 				frameData["live2d_params"] = msg.Live2DParams
+				if v := msg.DetectionConfidence; v != nil && *v >= 0 && *v <= 1 {
+					frameData["detection_confidence"] = *v
+				}
 				params = msg.Live2DParams
 			}
 			if msg.LandmarkCount != nil {

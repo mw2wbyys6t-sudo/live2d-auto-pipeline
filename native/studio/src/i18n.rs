@@ -13,6 +13,7 @@ impl Lang {
         };
     }
 
+    #[allow(dead_code)]
     pub fn code(self) -> &'static str {
         match self {
             Self::Zh => "中",

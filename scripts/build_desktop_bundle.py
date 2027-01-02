@@ -147,15 +147,15 @@ ONNXRUNTIME_INNER = Path("runtimes") / "win-x64" / "native" / "onnxruntime.dll"
 
 # MediaPipe Tasks 人脸关键点模型：mediapipe>=0.10.30 删除了经典 solutions API，
 # drivers/face_tracker 会在缺少 solutions 时改用 Tasks FaceLandmarker，需要此模型。
-FACE_LANDMARKER_NAME = "face_landmarker.task"
-FACE_LANDMARKER_URL = (
-    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
-    "face_landmarker/float16/1/face_landmarker.task"
-)
 POSE_LANDMARKER_NAME = "pose_landmarker.task"
 POSE_LANDMARKER_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
     "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+)
+FACE_LANDMARKER_NAME = "face_landmarker.task"
+FACE_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/1/face_landmarker.task"
 )
 
 # Python 工程源码树：只收运行时真正用到的部分（不含 tests/ tools/ docs/ api/）。
@@ -166,6 +166,8 @@ APP_FILES = [
     "scripts/studio_voice.py",
     "scripts/studio_segment_52.py",
     "scripts/studio_cloth_lining.py",
+    "scripts/studio_build_deploy.py",
+    "scripts/audit_native_motion.py",
     "scripts/studio_video_retarget.py",
     "scripts/face_video_tracker.py",
     "scripts/download_models.py",
@@ -214,7 +216,9 @@ if _optional_data:
 
 # 冒烟校验：required 缺失即失败；optional 缺失只告警（按需下载/机型相关）。
 SMOKE_REQUIRED = ["PIL", "numpy", "scipy", "sklearn", "cv2", "psd_tools",
-                  "onnxruntime", "core.version", "live2d_builder.pipeline",
+                  "onnxruntime", "core.image_gen.studio_art", "core.image_gen.studio_edit",
+                  "core.image_gen.moss", "scripts.studio_build_deploy", "defusedxml", "resvg_py",
+                  "core.version", "live2d_builder.pipeline",
                   "live2d_builder.exporter.bindings_recompile", "moc3",
                   "mediapipe.tasks.python.vision"]
 # 注意：torch / torchvision / transformers 刻意**不在**这两个列表里。
@@ -969,6 +973,7 @@ def main() -> int:
                     help="桌面依赖清单（默认 requirements.desktop.txt）")
     ap.add_argument("--go-exe", default=str(ROOT / "api" / "live2d-api.exe"),
                     help="Go 后端可执行文件")
+    ap.add_argument("--pose-landmarker", type=Path, help="本地固定版 MediaPipe 姿态模型")
     ap.add_argument("--face-tracker-exe",
                     default=str(_default_tracker_exe()),
                     help="原生面捕可执行文件（默认 C++ build/ 优先，Rust release/ 兜底）")

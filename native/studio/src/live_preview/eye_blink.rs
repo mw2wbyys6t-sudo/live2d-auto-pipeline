@@ -277,24 +277,8 @@ pub(super) fn recover_mesh(layer: &CachedLayer, fits: [Option<Blink>; 2]) -> Opt
         return None;
     }
     let (vertices_uv, triangles) = build_adaptive_mesh(&layer.crop_rgba, 8, 10, false);
-    Some(CachedLayer {
-        id: layer.id.clone(),
-        _name: layer._name.clone(),
-        group: layer.group,
-        base_group: layer.base_group,
-        visible: layer.visible,
-        opacity: layer.opacity,
-        texture: layer.texture.clone(),
-        crop_rgba: layer.crop_rgba.clone(),
-        nx0: layer.nx0,
-        ny0: layer.ny0,
-        nx1: layer.nx1,
-        ny1: layer.ny1,
-        texture_uv: vertices_uv.clone(),
-        vertices_uv,
-        keyforms: None,
-        triangles,
-    })
+    let texture_uv = vertices_uv.clone();
+    Some(CachedLayer { vertices_uv, texture_uv, triangles, keyforms: None, ..layer.clone() })
 }
 
 fn fill(img: &mut RgbaImage, x: u32, y: u32, skin: Rgba<u8>) {

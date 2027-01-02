@@ -74,6 +74,8 @@ jobs:
             core/segment_engine/test_segment_custom.py \
             core/segment_engine/test_api_segment_gate.py \
             llm_bridge/tts/test_voice_clone_and_tts.py \
+            tests/unit/test_system_voice_delivery.py \
+            scripts/test_native_delivery.py \
             scripts/test_release_policy.py \
             scripts/test_build_desktop_bundle_prune.py
 
@@ -269,12 +271,14 @@ jobs:
         run: cargo build --release
 
       - name: Build Pure-Native Studio Workbench (Rust/egui)
+        env:
+          PYGMALION_UPDATE_PUBLIC_KEY: ${{ vars.PYGMALION_UPDATE_PUBLIC_KEY }}
         run: cargo build --release --locked --manifest-path native/studio/Cargo.toml
 
-      - name: Sign native binaries (no-op unless configured)
+      - name: Sign native binaries (required for release)
         shell: pwsh
         env:
-          L2D_SIGN_MODE: ${{ vars.L2D_SIGN_MODE || 'off' }}
+          L2D_SIGN_MODE: required
           L2D_SIGN_COMMAND: ${{ secrets.L2D_SIGN_COMMAND }}
           L2D_SIGN_PFX_BASE64: ${{ secrets.L2D_SIGN_PFX_BASE64 }}
           L2D_SIGN_PFX_PASSWORD: ${{ secrets.L2D_SIGN_PFX_PASSWORD }}
@@ -325,10 +329,10 @@ jobs:
           & $iscc "/DStudioBundle=$bundle" "/DStudioShell=$shell" "desktop/studio-preview.iss"
           exit $LASTEXITCODE
 
-      - name: Sign installer and app shell (no-op unless configured)
+      - name: Sign installer and app shell (required for release)
         shell: pwsh
         env:
-          L2D_SIGN_MODE: ${{ vars.L2D_SIGN_MODE || 'off' }}
+          L2D_SIGN_MODE: required
           L2D_SIGN_COMMAND: ${{ secrets.L2D_SIGN_COMMAND }}
           L2D_SIGN_PFX_BASE64: ${{ secrets.L2D_SIGN_PFX_BASE64 }}
           L2D_SIGN_PFX_PASSWORD: ${{ secrets.L2D_SIGN_PFX_PASSWORD }}
@@ -353,6 +357,49 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # 发布由 .github/workflows/tauri-build.yml 在 tag push 时统一挂载安装包、
-  # SHA256SUMS.txt 与 docs/release-notes/current.md，避免两个 workflow 重复
-  # 创建 Release、用自动生成说明覆盖手写发版说明，或上传两份不同构建的安装包。
+  # ===== Release (tag push only, single signed installer + signed update manifest) =====
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: [python-checks, go-build, native-studio-checks, windows-installer]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download single-file installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nsis-installer
+          path: dist/installer
+      - name: Set up Python for release signing
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install signing dependency
+        run: python -m pip install "cryptography>=44,<52"
+      - name: Sign stable update manifest and write SHA256SUMS
+        env:
+          PYGMALION_UPDATE_PUBLIC_KEY: ${{ vars.PYGMALION_UPDATE_PUBLIC_KEY }}
+          PYGMALION_UPDATE_PRIVATE_KEY: ${{ secrets.PYGMALION_UPDATE_PRIVATE_KEY }}
+        run: python scripts/windows/sign_update.py --tag "$GITHUB_REF_NAME" --dir dist/installer
+      - name: Verify release asset set is clean and single-file
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          files = sorted(p.name for p in Path('dist/installer').iterdir() if p.is_file())
+          print('release files:', files)
+          assert len(files) == 3, files
+          assert sum(1 for f in files if f.endswith('.exe')) == 1, files
+          assert 'pygmalion-stable.json' in files and 'SHA256SUMS.txt' in files, files
+          EOF
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ github.ref_name }}
+          body_path: docs/release-notes/current.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/installer/*.exe
+            dist/installer/SHA256SUMS.txt
+            dist/installer/pygmalion-stable.json

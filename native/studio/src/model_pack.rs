@@ -22,9 +22,14 @@ pub fn export(parent:&Path, source:Option<&Path>, seg:Arc<Segmentation>, mut set
     let native_mesh = preview.native_mesh_document();
     LivePreview::validate_native_document(&native_mesh)?;
     settings.native_mesh_document = Some(native_mesh.clone());
+    let bindings = settings.bindings.clone();
     let staged = tempfile::Builder::new().prefix(".pygmalion-pack-").tempdir_in(parent).map_err(|e| e.to_string())?;
     let root = staged.path();
     let project = project::save(root,source,Some(seg.clone()),settings).map_err(|e| e.to_string())?;
+    if let Some(layers_rel) = serde_json::from_slice::<serde_json::Value>(&fs::read(&project).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?.get("layers").and_then(|v| v.as_str()).map(PathBuf::from)
+        && let Some(folder) = root.join(layers_rel).parent() {
+        bindings.save_for(folder, &seg)?;
+    }
     let relative = project.strip_prefix(root).map_err(|e| e.to_string())?;
     psd::export(&seg,root).map_err(|e| e.to_string())?;
     workspace_store::write_json_atomic(&root.join("layer_ir.json"),&ir).map_err(|e| e.to_string())?;

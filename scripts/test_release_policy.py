@@ -107,6 +107,7 @@ def test_own_source_is_scanned_for_workstation_paths_and_credentials(tmp_path, t
 def test_allowlisted_scripts_pass_and_unapproved_scripts_fail(tmp_path):
     write(tmp_path, "app/scripts/studio_voice.py", b"# voice bridge\n")
     write(tmp_path, "app/scripts/studio_segment_52.py", b"# segment bridge\n")
+    write(tmp_path, "app/scripts/face_video_tracker.py", b"# tracker\n")
     write(tmp_path, "app/scripts/studio_video_retarget.py", b"# video retarget\n")
     write(tmp_path, "app/scripts/face_video_tracker.py", b"# video face tracker\n")
     write(tmp_path, "app/scripts/studio_cloth_lining.py", b"# cloth lining\n")

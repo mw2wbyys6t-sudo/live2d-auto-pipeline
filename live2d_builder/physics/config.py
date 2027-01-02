@@ -503,20 +503,24 @@ class PhysicsBuilder:
                  f"-> {len(groups)} group(s)（下摆 {len(hem_layers)} 层独立成链）")
         return {"groups": groups}
 
-    def build_accessory_physics(self, accessory_layers: List[str]) -> Dict[str, Any]:
+    def build_accessory_physics(self, accessory_layers: List[str], *, garment=False, scarf=False) -> Dict[str, Any]:
         """头饰 / 飘带的短摆链。"""
         if not accessory_layers:
             return {"groups": []}
         group = self._make_pendulum_group(
-            group_id="Accessory",
-            name="头饰摇摆 (Accessory Swing)",
+            group_id="Scarf" if scarf else "Accessory",
+            name="围巾摆动 (Scarf Swing)" if scarf else "腰饰摇摆 (Garment Swing)" if garment else "头饰摇摆 (Accessory Swing)",
             inputs=[
+                {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 10.0},
+                {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 8.0},
+                {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 4.0, "type": "X"},
+            ] if garment or scarf else [
                 {"target": "Parameter", "id": "ParamAngleX", "weight": 10.0},
                 {"target": "Parameter", "id": "ParamAngleZ", "weight": 8.0},
                 {"target": "Parameter", "id": "ParamAngleY", "weight": 4.0, "type": "X"},
             ],
             outputs=[
-                {"target": "Parameter", "id": "ParamAccessorySwing",
+                {"target": "Parameter", "id": "ParamScarfSwing" if scarf else "ParamAccessorySwing",
                  "weight": 100, "scale": 0.8, "reflect": False},
             ],
             pendulums=self._tapered_chain(
@@ -738,6 +742,8 @@ class PhysicsBuilder:
         self.build_face_micro_physics(has_eyes=has_eyes, has_cheek=True, has_chest=has_chest)
         if skirt_layers:
             self.build_skirt_physics(skirt_layers, layer_heights=layer_heights)
+        if "scarf_drape" in layer_names:
+            self.build_accessory_physics(["scarf_drape"], scarf=True)
         if accessory_layers:
             self.build_accessory_physics(accessory_layers)
         self.build_ear_tail_physics(has_animal_ears=has_ears, has_tail=has_tail)

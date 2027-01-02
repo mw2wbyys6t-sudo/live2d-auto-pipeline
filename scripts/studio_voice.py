@@ -111,8 +111,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_del = sub.add_parser("delete", help="Delete a cloned voice profile")
     p_del.add_argument("--voice-id", required=True, help="Cloned voice ID to remove")
 
+    p_file = sub.add_parser("analyze-wav", help="Analyze a local WAV without synthesis or network I/O")
+    p_file.add_argument("--input", required=True)
+    p_file.add_argument("--output", required=True)
+    p_file.add_argument("--lip-sync-out", required=True)
+    p_file.add_argument("--fps", type=int, default=60)
+
     p_syn = sub.add_parser("synthesize", help="Synthesize speech WAV + 30fps AEIOU lip-sync JSON")
-    p_syn.add_argument("--text", required=True, help="Text to synthesize")
+    text = p_syn.add_mutually_exclusive_group(required=True)
+    text.add_argument("--text", help="Text to synthesize")
+    text.add_argument("--text-stdin", action="store_true", help="Read UTF-8 from standard input")
+    p_syn.add_argument("--engine", choices=["local", "edge", "voicevox", "piper"], default="local")
+    p_syn.add_argument("--allow-network", action="store_true")
+    p_syn.add_argument("--speaker", type=int, default=1)
     p_syn.add_argument("--voice", default="zh_female_gentle", help="Preset ID, sid:<N>, or clone:<id>")
     p_syn.add_argument("--speed", type=float, default=1.0, help="Speech speed [0.5, 2.0]")
     p_syn.add_argument("--tau", type=float, default=None, help="Optional override for OpenVoice tau")
@@ -130,6 +141,36 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.action == "analyze-wav":
+            from llm_bridge.tts.lip_sync import (load_wav_mono, save_wav_pcm16,
+                extract_audio_metrics, extract_lip_sync_timeline)
+            source = Path(args.input)
+            if (source.suffix.lower() != ".wav" or source.stat().st_size > 64 << 20
+                    or source.resolve() in (Path(args.output).resolve(), Path(args.lip_sync_out).resolve())
+                    or Path(args.output).resolve() == Path(args.lip_sync_out).resolve()):
+                raise ValueError("请选择 64 MB 以内的 WAV，并另存输出")
+            samples, rate = load_wav_mono(source, target_sr=24000)
+            if not 0.04 <= len(samples) / rate <= 600:
+                raise ValueError("支持 40 毫秒至 10 分钟的 WAV 文件")
+            save_wav_pcm16(args.output, samples, rate, normalize_peak=None)
+            samples, rate = load_wav_mono(args.output)
+            lip = extract_lip_sync_timeline(samples, rate, fps=args.fps)
+            Path(args.lip_sync_out).write_text(json.dumps(lip, allow_nan=False), "utf8")
+            _emit(dict(ok=True, mode="local_wav", output_wav=args.output,
+                       lip_sync_json=args.lip_sync_out, metrics=extract_audio_metrics(samples, rate)))
+            return 0
+        if args.action == "synthesize":
+            if args.text_stdin:
+                args.text = sys.stdin.buffer.read(65537).decode("utf8")
+                if len(args.text.encode("utf8")) > 65536:
+                    raise ValueError("合成文本过长，请分段处理")
+            if args.engine != "local":
+                from llm_bridge.tts.studio_engines import render
+                res = render(args)
+                if args.play:
+                    res["playback"] = _try_play_wav(Path(res["output_wav"]))
+                _emit(res)
+                return 0
         svc = VoiceStudioService(voices_dir=args.voices_dir)
         if args.action == "status":
             _emit(svc.status())

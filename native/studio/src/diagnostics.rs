@@ -161,10 +161,7 @@ impl Diagnostics {
             .inner_margin(Margin::same(10));
 
         // Left: Live Service & Environment Probes
-        egui::SidePanel::left("diag-left")
-            .default_width(276.0)
-            .frame(panel_frame)
-            .show(ctx, |ui| {
+        crate::panel_layout::left(ctx,"diag-left",panel_frame,|ui| {
                 theme::card_frame().show(ui, |ui| {
                     ui.label(RichText::new("本地环境状态").size(13.5).strong());
                     ui.add_space(6.0);
@@ -224,10 +221,7 @@ impl Diagnostics {
             });
 
         // Right: Face Tracking & Compatibility API shortcuts
-        egui::SidePanel::right("diag-right")
-            .default_width(268.0)
-            .frame(panel_frame)
-            .show(ctx, |ui| {
+        crate::panel_layout::right(ctx,"diag-right",panel_frame,|ui| {
                 theme::card_frame().show(ui, |ui| {
                     ui.label(RichText::new("面捕、对话与语音接口").size(13.0).strong());
                     ui.add_space(4.0);

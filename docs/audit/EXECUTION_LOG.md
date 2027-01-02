@@ -1,5 +1,61 @@
 # 审计执行日志
 
+## 2026-12-31 · 亮雾炭「无界悬浮画室（Spatial Floating Atelier）」与 PS / Cubism 5.3 / Spine 全功能交互汇入（分支 `main`，待审核未提交）
+
+- **用户需求与批准方向**：摒弃旧框架布局，基于批准的 5 屏原创「无界悬浮画室」方案调亮 1.5 档至亮雾炭（`#1C212A`/`#262C38`/`#2D3442` 悬浮烟熏玻璃岛 + 柔光舞台灯 + 薄荷青 `#5EEAD4` + 香槟金 `#F5B971`），同步支持日间白瓷浅色画室（`#EEF2F7`），并将 Photoshop（PS）、Live2D Cubism 5.3 与 Spine 的完整创作与交互能力真实接入原生 Rust Studio 引擎。
+- **核心代码改动（全部保持旧 `layers.json`/`project.json` `#[serde(default)]` 向后兼容）**：
+  1. **视觉体系与悬浮顶栏（`theme.rs` / `ui_workspace.rs` / `main.rs` / `ui_home.rs`）**：亮雾炭/白瓷双主题、`floating_island_frame()`、`floating_pill_frame()`、`gold_btn()`、`draw_prism_logo()`、`draw_atelier_stage_bg()`（柔光摄影棚背幕+地平线+微点阵）、`1280×720` 与 `1920×1080` 自适应平衡三胶囊顶栏、以及主窗口背景层 `LayerId::background()` 无缝底色填充（严格保留 `clear_color=TRANSPARENT` 以维持系统桌面透明浮窗桌宠）。
+  2. **Photoshop（PS）图层引擎与单层精修（`inference.rs` / `psd.rs` / `paint.rs` / `main.rs` / `ui_workspace.rs`）**：实现 5 种 W3C 混合模式（`Normal`/`Multiply`/`Screen`/`Overlay`/`Add`）、剪贴蒙版（`clipping_mask`）、图层锁定（`locked`）、DrawOrder 偏移、HSV 换色 + 5 套 DIY 快捷色票、Cubism 5.3 乘算色/屏幕色；RLE PSD 导出真实写入 Photoshop 4 字节混合键（`norm`/`mul `/`scrn`/`over`/`lddg`）与剪贴标记字节，导入支持非 Normal 混合模式；新增真实紧裁 26×26 部件缩略图、`揭层验缝` 与 `2.5D 拆解` 视图滑块；`paint.rs` 补齐吸管（`Eyedropper`）、BFS 魔棒（`MagicWand` + 容差 + 清除选区）、柔边笔刷硬度与 `Alpha 锁` 并支持单层直接进入精修与 Ctrl+Z 撤销。
+  3. **Live2D Cubism 5.3 与 Spine 绑定交互（`live_preview.rs` / `rig.rs`）**：新增交互式 3D 玻璃「九轴姿态球（3D Pose Trackball Sphere）」、触感化 3×3 关键形态矩阵（含已精修金框高亮）、Cubism 5.3 变形笼对称反射（`左→右镜像` / `右→左镜像`）与「四角形状合成（`synthesize_corners`）」、自适应网格密度切换（`轻量`/`标准`/`高精细`）、Spine 菱形锥体骨骼树 + 画布可拖拽双骨手臂 `IK-L`/`IK-R` 实时解析解算（`solve_two_bone_arm_ik`）、洋葱皮中性态重影（`show_onion_skin`）与 XPBD 阵风脉冲（`trigger_physics_gust`）。
+  4. **Spine/Cubism 曲线时间轴、面捕画中画与声音音波球（`motion.rs` / `face_capture.rs` / `pet_center.rs` / `production.rs`）**：`motion.rs` 实现可直接在画布拖拽关键帧菱形的贝塞尔曲线图（显示三次贝塞尔切线臂）、多轨道 `≡ 摄影表（Dope-Sheet）` 切换、段缓动一键互转（`线性`/`★ 缓入缓出`/`阶梯` + 自动同步 `.motion3.json` SDK 计数）、2.5D 角色洋葱皮开关及右侧「实时面捕画中画」卡片，并修复 `motion-left` 在加载轨道后无上限扩张的布局缺陷；`pet_center.rs` 新增响应唇形振幅的 3D 环形「语音能量音波球」；清除全项目 Linux CJK 缺字方框（`□`）。
+- **真实命令与实测证据（Linux x86_64，无外网）**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（44 Rust / 60 Go 文件，0 禁令、5/5 隐私授权门禁、15 个 P0 守卫模块 0 生产 `.unwrap()`）。
+  - `(cd native/studio && cargo test --locked)` → 退出码 **`0`**（**`95 passed; 0 failed`**，新增 `ps_blend_modes_clipping_mask_and_hsv_recolor_work`、`alpha_lock_eyedropper_and_magic_wand_work`、`cubism_warp_mirror_and_corner_synthesis_are_exact`、`spine_two_bone_arm_ik_reaches_reachable_target`、`converts_segments_between_linear_bezier_and_stepped_validly` 5 项核心测试，0 告警）。
+  - `(cd native/studio && cargo build --locked --release)` → 退出码 **`0`**（**0 warnings**，耗时 `35.98 s`）。
+  - `./native/studio/target/release/pygmalion-studio --audit-25d scratch/nona_run/sem_layers/layers.json scratch/audit_v5_atelier_nona` → 退出码 **`0`**（Nona 43 语义层 / `3,747` 顶点 / `5,880` 三角面，全 42 帧姿态翻转三角 **`0`**，9 条 XPBD 链 3,600 帧 NaN **`0`**，512px 软栅最大帧时 **`7.37 ms`**）。
+  - **Xvfb 双分辨率实机 GUI 验收与逐张人工回读**（`scratch/capture_v5_atelier_gui.py`，输入 Nona 43 层 PSD `pygmalion-5HUKai.psd`，三轮迭代抓图回读）：`1280×720`（创作分层+PS检查器、2.5D 深度拆解、绑定网格+变形笼+双骨 IK+姿态球、贝塞尔曲线+切线臂+面捕画中画、多轨道摄影表 Dope-Sheet、桌宠中心+3D 语音音波球、日间白瓷浅色画室）与 `1920×1080`（创作分层、绑定全叠加态）共计 9 张实机截图全部回读通过，0 缺字、0 重叠、0 裁切（产物：`v5_live_1_create_layers_720p.png` ~ `v5_live_9_rig_1080p.png` 与画廊 `pygmalion_v5_atelier_live_delivery.md`）。
+- **诚实分级（A / B）**：
+  - **A（已实现且本机实测验收）**：亮雾炭/日间白瓷悬浮画室全模块 UI、PS 混合模式/剪贴蒙版/HSV/乘算屏幕色/RLE PSD 写出/单层画笔吸管魔棒 Alpha 锁、Cubism 5.3 姿态球/3×3 变形笼镜像与四角合成/网格密度/洋葱皮、Spine 菱形骨骼/双骨手臂 IK/贝塞尔曲线与多轨道摄影表、桌宠 3D 音波球与双分辨率实机验收。
+  - **B（已实现待宿主机验收）**：Windows DWM / macOS Quartz 合成器透明桌面浮窗逐像素透明抠底、真实物理摄像头高帧率面捕以及官方 Cubism Core（`live2d-py`）宿主端 `.moc3` 逐像素回放。
+
+## 2026-12-30 · 全自动 Live2D 生产闭环、原生透明桌面浮窗桌宠、专业深灰主题与算法/质检升级（分支 `main`，待审核未提交）
+
+- **核心交付范围（对应用户「从素材到可部署运行的 Live2D 模型全自动生成」最低要求与桌宠直出桌面需求）**：
+  1. **全自动端到端构建与质检 CLI（`scripts/studio_build_deploy.py` + `scripts/test_studio_build_deploy.py`）**：串联立绘 Pre-Flight 适格性预检 → 52 槽位语义分层与隐藏件补全 → LayerIR 契约与揭层（`+10px`）验缝 → `Live2DBuilder` 自适应网格/变形器/60fps 物理/表情/动作/`.moc3`/`.model3.json`/`.vtube.json` 编译 → `.motion3.json` SDK 严格计数校验与 UV/纹理探针 → Viewer 级模型差异比对（`diff`）。
+  2. **原生 Rust 管线桥接（`native/studio/src/pipeline_bridge.rs`）**：提供即时纯 Rust Pre-Flight / LayerIR+揭层（`+10px`）验缝、异步流式 6 阶段构建进度、修改脏状态追踪与编译后自动同步至绑定器、桌宠中心与导出弹窗，已纳入 `scripts/check_native_redlines.py` 0 生产 `.unwrap()` 守卫。
+  3. **原生系统桌面透明无边框浮窗桌宠（`native/studio/src/floating_pet.rs` + `main.rs` `clear_color=TRANSPARENT`）**：基于 `eframe 0.33` 次级 `ViewportBuilder`（`decorations(false)`、`transparent(true)`、`always_on_top`、`mouse_passthrough`、`OuterPosition`）直接将角色部署至系统桌面，支持 60 FPS 自由漫步、边缘折返、拖拽抛落重力缓冲、双击跳跃、摸头互动、边缘探头、气泡字幕与右键快捷菜单；零 Electron / WebView 依赖，无需预装 `live2d-py` 即可直出，并与 Windows `native_window.py` 宿主双轨并存。
+  4. **专业中性深灰工作台与全流程入口（`theme.rs` / `ui_workspace.rs` / `rig.rs` / `pet_center.rs`）**：升级深色主题为中性工作台炭灰（`#14151B`/`#1D2029`/`#242834` 与中性棋盘格），避免蓝紫色偏影响立绘选色；模式 1 增加 Pre-Flight 卡、LayerIR/揭层验缝卡与「`⚡ 全自动生成模型`」一键闭环；模式 2 增加 6 组变形器与部件层级树、`±0.5`（`±15°`）中间态质检快选及一键编译 CTA；模式 5 增加运行时验收/模型 Diff 卡与「`🚀 直出系统桌面`」主按钮；顶栏与导出弹窗均提供一键编译与直出桌面入口。
+  5. **运动引擎与 SDK 契约升级（`param_mixer.rs` / `motion.rs` / `live_preview.rs`）**：按 Cubism 官方 12 步评估顺序重构 `ParamMixer::resolve`，新增 `MixBlend::{Replace, Add, Setup}` 轨道混合模式与「动作眼部曲线与自动眨眼严格互斥」；`motion.rs` 导出自动回写精确 `CurveCount / TotalSegmentCount / TotalPointCount / UserDataCount / TotalUserDataSize`；`live_preview.rs` 补齐三段式手臂手腕末梢联动旋转。
+- **真实命令与实测证据（Linux x86_64，无外网）**：
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**（44 Rust / 60 Go 文件，0 禁令、0 本地 Web/Tauri 残留、5/5 授权门禁、15 个 P0 模块 0 生产 `.unwrap()`）。
+  - `(cd native/studio && cargo test --locked)` → 退出码 **`0`**（**`90 passed; 0 failed`**，含新增 `pipeline_bridge` 2 项、`floating_pet` 2 项、`param_mixer` 2 项、`motion` 1 项共 +7 项单测）。
+  - `(cd native/studio && cargo build --locked --release)` → 退出码 **`0`**（**0 warnings**）。
+  - `(cd api && go test -count=1 ./...)` → 退出码 **`0`**（`live2d-api` / `config` / `handlers` / `services` 全绿）。
+  - `.venv-verify/bin/python -B -m pytest -q -p no:cacheprovider scripts/test_studio_build_deploy.py drivers/live2d_runtime core live2d_builder tests` → 退出码 **`0`**（**`485 passed, 2 skipped`**）。
+  - **Nona 单张 PNG 全自动端到端实跑**（`scripts/studio_build_deploy.py build --input docs/assets/demos/nona_input.png --out /tmp/nona_final_e2e --name Nona --quiet`）：退出码 **`0`**，总耗时 **`19.23 s`**；Pre-Flight `PASS`（正脸对称 `97.2%`）；LayerIR `PASS`（`40` 层、`8` 隐藏件、覆盖率 `99.99%`、重组 PSNR `31.55 dB`、揭层 `+10px` 露洞 `5.8%`）；网格/绑定编译产出 **`40` 网格 / `4,073` 顶点 / `5,609` 三角（0 漏盖 / 0 退化 / 0 非流形边） / `24` 变形器 / `49` 参数 / `28` 表情 / `12` 物理链 / `Nona.moc3`（`248,512 B`） / `Nona.model3.json` / `Nona.vtube.json` / `9/9` 动作 SDK 计数全通过 / `uv_mask_probe.passed=True` / `validation_valid=True` / `native_25d_ready=True`**；`diff` 自检 `identical=true`。
+  - **Nona 2.5D 实时审计与 RLE PSD 回读**（`pygmalion-studio --audit-25d` / `--psd`）：退出码 **`0`**；40 层（`3,206` 顶点 / `4,888` 三角）全 42 姿态 **0 翻转三角**，512px CPU 软栅最大帧时 `9.08 ms`，9 条 XPBD 链 3,600 帧 **0 NaN**；RLE PSD `1.8 MB` 实机回读正常。
+  - **Xvfb 实机 GUI 截屏与逐张人工回读**：在 `1280×720` 与 `1920×1080` 分别验证模式 1、模式 2、模式 3、模式 5、原生透明无边框浮窗桌宠次级视口弹出与导出弹窗，排版清晰无截断/溢出（截屏产物：`v3_live_1_create_layers_720p.png` ~ `v3_live_8_rig_deformer_1080p.png`）。
+- **诚实分级与待宿主验证项（A / B）**：
+  - **A（已实现且本机实测验收）**：单张立绘 → 52 槽分层 → LayerIR/揭层验缝 → 自动网格/变形器/物理/`.moc3`/`.model3.json`/`.vtube.json` 全自动编译、2.5D 9 方向零翻转渲染、Cubism 12 步混合/SDK 动作计数、中性深灰 UI 与原生浮窗桌宠 Linux Xvfb 弹出。
+  - **B（已实现待宿主机完整验收）**：`Nona.moc3` 在官方 Cubism Core（`live2d-py`）逐像素验收（本机未装 `live2d-py`，`cubism_runtime_ready=false` 如实上报）；Windows DWM / macOS Quartz 合成器下透明浮窗桌宠 `alpha=0` 逐像素抠底与多屏 DPI 实机回归（已补齐 `eframe::App::clear_color = TRANSPARENT`，待 Windows 真机最终目检）。
+
+## 2026-12-29 · README 重构、核心技术原理可视化与 Nona 端到端实拍案例（分支 `main`，待审核未提交）
+
+- **背景与目标**：按用户在 `main`（`784bc55`）上重构开源首页并控制整体篇幅精炼的要求，使用用户提供的 **Nona** 立绘实跑当前完整自动化管线，将真实产物、技术原理图与精简版中英文 README 落盘至工作区，待用户审阅后再提交。
+- **Nona 端到端真实运行记录（Linux x86_64 纯 CPU、无外网）**：
+  - **输入提取**：从用户上传的 Cubism 视口图提取并清理棋盘格背景生成 `docs/assets/demos/nona_input.png`（`512×768 RGBA`，前景占比 `25.2%`）。
+  - **生产语义分层 + 遮挡补全（`SemanticSegmenter(model_type="isnet")` → `semantic_alpha_gated_color` + `LayerComposer`）**：产出 **43 层**（含自动合成 `eyelid_left/right`、`mouth_cavity`、`cheek`、`tear_left/right`、`skirt_inner` 等），静止重组 `composite_preview.png` 回读一致。
+  - **工作台 52 槽位桥（`scripts/studio_segment_52.py` → `self_split_52`）**：退出码 `0`，耗时 **`6.11 s`**，YuNet 检出人脸，产出 **40 层**（20 目录组、68 参数、8 隐藏件、19 物理组 60fps、16 Exp3、9 动作）。
+  - **网格、绑定与 `.moc3` 编译（`Live2DBuilder`）**：43 个 ArtMesh 总计 **2,915 顶点 / 4,049 三角形**，漏盖像素 **`0`**、退化 **`0`**、非流形边 **`0`**、最大长宽比 `11.47`（`< 12.5`）；编译 **32 个变形器**（22 Warp + 10 Rotation）、28 表情、10 动作（145 曲线）及 `Nona.moc3`（`232,128 B`）；因本机未装 `live2d-py`，`Cubism=False` 如实报错未假绿。
+  - **纯原生 Rust 2.5D & PSD（`pygmalion-studio --audit-25d` / `--psd`）**：退出码 `0`；RLE PSD `1.9 MB`；43 层（3,747 顶点 / 5,880 三角）在 42 帧全姿态实测 **0 翻转三角**、CPU 软栅最大帧时 **`7.13 ms`**、9 条 XPBD 链 3,600 帧 **0 NaN**；并于 Xvfb `1280×720` 实机打开 Nona 43 层 PSD 截得 `docs/assets/screenshots/workbench.png`。
+- **新增/更新的文档与视觉资产（全部经 `view_file` 人工回读核验）**：
+  - 文档：`README.md`（精简至 226 行，彻底移除过期 `web/` 与 Tauri 说明）、`README.en.md`（192 行同步英文版）、`docs/algorithms/intelligent-layering.md`、`docs/algorithms/mesh-generation.md`、`docs/algorithms/rigging-and-25d.md`。
+  - 真实产物图与原理图：`docs/assets/branding/banner.png`、`docs/assets/demos/nona_input.png`、`docs/assets/demos/nona_e2e_pipeline.png`、`docs/assets/demos/nona_live_motion.gif`（`448 KB`，24 帧）、`docs/assets/algorithms/nona_layering_amodal.png`、`docs/assets/algorithms/nona_mesh_parts.png`、`docs/assets/diagrams/architecture_pipeline.svg`、`docs/assets/screenshots/workbench.png`。
+- **工程验收**：
+  - 5 篇文档共计 **75 处**本地图片与相对链接校验：缺失 **`0`**。
+  - `python3 scripts/check_native_redlines.py` → 退出码 **`0`**；`git diff --check` → 退出码 **`0`**。
+- **诚实边界（A/B）**：Nona 实跑、全部图表回读与链接/红线检查达 **A**；`Nona.moc3` 的官方 Cubism Core 逐像素加载验收（需 `live2d-py`）及 Windows 真机安装保持 **B（待宿主机验收）**，并已在 README 如实说明 Nona 齐耳短发在 `±28°` 极端转头+仰俯组合下的局部水平接缝。
+
 ## 2026-12-29 · 全分支全面盘点、冲突消解与合并至 `main`（`origin/main@be93773` + `feat/native-studio-ux-ia@b189da4`）
 
 - **全部分支审查结论（本地 5 个 + 远端 19 个分支逐一核对）**：
@@ -2998,3 +3054,18 @@ fps_ai|synth.json、acceptance_ai|synth.json、video_render_report.json）。未
   - 构建日志：`prune` 清掉 **2,448** 项测试/开发残留；`[audit] 7322 resources verified`；`models` 仅 3 个基础模型；0 个 `__pycache__`/`.pyc`；0 个 `.pyi/.lib/.a/.h/.c/.pyx/.pxd/.exe`（站点包）；0 个 `.github`；唯一保留的 docs 文件为 `pygame/docs/generated/LGPL.txt`（许可证）；`requirements.desktop.txt` 不在包内。
   - Release 附件回读：`Pygmalion-Studio-0.10.13-x64.exe` **354,569,450 字节**（较原 669,821,367 字节减少约 315MB），`SHA256SUMS.txt` 哈希 `afaffa3cfba8c7191af30875aac08e7897a1e8f1521aa1248b9e8147f771f74f` 与构建日志 `Get-FileHash` 一致；PE32 头正常；Release 正文与 `docs/release-notes/current.md` 逐字一致。
   - 本地回归：`pytest scripts/test_build_desktop_bundle_prune.py scripts/test_release_policy.py core/test_app_paths_clean_profile.py core/segment_engine/test_self_split.py core/segment_engine/test_semantic_degradation.py scripts/test_face_video_tracker.py -q` → 85 passed；`cd api && go test ./...` → 全部通过（config/handlers/services 等）；`cargo test --locked --manifest-path native/studio/Cargo.toml` → 85 passed；`python3 scripts/check_native_redlines.py` → 通过（42 Rust / 60 Go 文件，0 违规）。
+
+## 2027-01-02 合并 feat/spatial-floating-atelier（merge 2 到集成分支 integration/unify-20270102）
+
+- **环境与基线**：Linux x86_64（cgroup 4 GiB 内存、2 核、无 swap），rustc 1.92.0 / cargo（`CARGO_BUILD_JOBS=1 RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld -C debuginfo=0"`），Go 1.25.1，Python 3.12.16（`/tmp/venv-research312`）。集成分支前一合并提交 `a802758`（0.10.18），merge 2 的 `MERGE_HEAD=0acd1642`。
+- **合并范围与冲突处置（B：代码与单测/回归已验证，Windows 实机与安装包未在本机执行）**：
+  - 保留 0.10.18 的分层证据保护（`Segmentation.evidence`、稳定层 ID、`checked_evidence` 导出/重开校验、模型包 `model_pack` 与 `performance_export` CLI 契约）、原生 2.5D/物理/`pose_fit` 恢复与固定画幅 `--render-project` 相机；合入 spatial 的 SVG 源导入与矢量轮廓追踪、`LayerGroup`/`BlendMode`/色彩调整/剥皮合成、图层层叠离屏透明度、紧凑瓦片存储（`LayerPixels::Mask/Rgba`）+ 画布外像素保留、`characters` 角色档案与草稿恢复 `Recovery`、MediaPipe+YuNet 视频/摄像头追踪与 `detection_confidence`。
+  - `scripts/studio_segment_52.py` 在同一 `run_segment_52`/`_build_layers` 融合 0.10.18 原子发布/眉毛关节恢复与 spatial SVG/矢量扫描/归属/运动补全；`core/version.py` 为 `0.12.4`；干净单文件安装包白名单与可选大模型默认不随包规则保持。
+  - 交叉语义统一（两侧单测共同驱动）：`eye_blink::prepare` 前置到建层前，在 9 个输入层的临时全画幅副本上清理残眼并回写至图层贴图（不改原图）；手臂 `deform_vertex_25d` 改为纯位置连续肩肘场（跨上臂/前臂/手同画布点严格一致，保留 `pose_fit` 与位移）；`lateral_elbow` 共享接缝置于 `bind_limbs` 之后；`Settings` 仅在没有独立 `motion` 时严格校验 `motion_document`，兼容 `characters/store` 最小动作快照往返。
+- **真实命令与结果（退出码均为 0）**：
+  - `CARGO_BUILD_JOBS=1 RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld -C debuginfo=0" cargo test --manifest-path native/studio/Cargo.toml --no-fail-fast`：247 passed, 0 failed, 8 ignored（ignored 均为需真实签名安装包的分片更新测试）。日志 `/tmp/cargo_test_merge2_b.log`（临时）。
+  - `python3 scripts/check_native_redlines.py`：PASSED（57 Rust / 60 Go 文件，0 违规，15 个受控模块生产代码 0 `.unwrap()`，5/5 consent 门禁）。
+  - `cd api && go vet ./... && go test ./...`：live2d-api、config、handlers、services 全部 `ok`。
+  - `/tmp/venv-research312/bin/python -m pytest`：`scripts/test_release_policy.py scripts/test_release_versions.py scripts/test_face_video_tracker.py scripts/test_studio_segment_52_completion.py scripts/test_native_delivery.py` → 69 passed；spatial 分层子模块 6 个测试文件 → 50 passed；`test_amodal_pixels.py` → 47 passed；`test_build_desktop_bundle_prune.py test_self_split.py` → 40 passed。
+- **未验证范围（C/待验证）**：尚未在 Windows 真机编译/运行 `pygmalion-studio.exe`、未生成真实安装包与 PSD/模型宿主回读；`updates.rs` 与 `sign_update.py` 的分片 `.bin` 逻辑仍待后续统一为单文件契约；MOSS 自定义 API Key 加密链与像素+矢量融合 C++ 扩展在后续任务落地。
+

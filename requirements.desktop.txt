@@ -26,6 +26,9 @@
 # ===== 核心 =====
 pip>=25.3
 Pillow>=13.0.0
+# Offline static SVG rendering and restricted XML parsing.
+resvg-py==0.6.0
+defusedxml==0.7.1
 numpy>=2.4.6
 requests>=2.34.2
 urllib3>=2.8.0

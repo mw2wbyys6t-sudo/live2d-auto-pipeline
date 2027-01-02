@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Local video-file face capture worker for Pygmalion Studio.
 
-Run bundled MediaPipe Tasks (478-point face blendshapes + optional pose) locally
-and emit Live2D parameter JSON Lines for the desktop bridge, using the same
-protocol as native/face_tracker (started / frame / stopped / error).
-When the face task is absent or `--box-estimator` is given, falls back to local
-OpenCV YuNet face boxes (skin-tone fallback when YuNet is absent).
+Run bundled MediaPipe Tasks (478-point face blendshapes + optional pose) locally and emit JSON
+Lines for the desktop bridge, using the same protocol as native/face_tracker
+(started / frame / stopped / error). With `--box-estimator` it uses the local OpenCV
+YuNet box estimator (skin-tone fallback when YuNet is absent). A development install
+without face_landmarker.task raises a clear error unless `--box-estimator` is set.
 
 Important product rules:
   - strictly local: no network access, no upload, no logging/writing of frames;
@@ -19,6 +19,7 @@ import argparse
 from contextlib import ExitStack
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -51,11 +52,14 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 def _find_yunet_model() -> Optional[Path]:
     candidates = [
+        REPO_ROOT.parent / "models" / "face_detection_yunet_2023mar.onnx",
         REPO_ROOT / "models" / "face" / "face_detection_yunet_2023mar.onnx",
         REPO_ROOT / "models" / "face_detection_yunet_2023mar.onnx",
         Path.cwd() / "models" / "face" / "face_detection_yunet_2023mar.onnx",
         Path.cwd() / "models" / "face_detection_yunet_2023mar.onnx",
     ]
+    if os.getenv("LIVE2D_MODELS_DIR"):
+        candidates.insert(0, Path(os.environ["LIVE2D_MODELS_DIR"]) / "face_detection_yunet_2023mar.onnx")
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -89,6 +93,24 @@ class FaceDetector:
         except Exception:
             self._yunet = None
             return False
+
+    def confidence_at(self, rgb, centre):
+        """Return an independent matched YuNet detection score, not a blendshape value."""
+        h, w = rgb.shape[:2]
+        if not self._ensure_yunet(w, h):
+            return None
+        try:
+            _, faces = self._yunet.detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            if faces is not None:
+                cx, cy = centre[0] * w, centre[1] * h
+                scores = [float(row[-1]) for row in faces
+                          if row[0] <= cx <= row[0] + row[2] and row[1] <= cy <= row[1] + row[3]
+                          and math.isfinite(row[-1]) and 0 <= row[-1] <= 1]
+                if len(scores) == 1:
+                    return scores[0]
+        except cv2.error:
+            pass
+        return None
 
     def detect(self, frame_bgr: np.ndarray) -> Optional[FaceObservation]:
         h, w = frame_bgr.shape[:2]
@@ -195,6 +217,8 @@ class VideoLandmarks:
     def __init__(self, stack, fallback=False):
         self.face = self.pose = self.box = None
         self.reference = {}
+        self.quality = FaceDetector()
+        self.confidence = None
         if __package__:
             from . import studio_video_retarget as motion
         else:
@@ -203,7 +227,9 @@ class VideoLandmarks:
             import studio_video_retarget as motion
         self.motion = motion
         model = motion._asset(None, "face_landmarker.task", "face.task")
-        if not model or fallback:
+        if not model and not fallback:
+            raise FileNotFoundError("缺少 face_landmarker.task，无法检测面部关键点")
+        if fallback:
             self.box = FaceDetector()
             self.backend = self.box.backend
             return
@@ -225,6 +251,7 @@ class VideoLandmarks:
     def sample(self, frame, ms):
         h, w = frame.shape[:2]
         if self.box:
+            self.confidence = None
             obs = self.box.detect(frame)
             if not obs:
                 return None
@@ -238,9 +265,12 @@ class VideoLandmarks:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         poses = self.pose.detect_for_video(image(rgb), ms).pose_landmarks if self.pose else None
         points = poses[0] if poses else None
-        face = self.face.detect_for_video(image(motion._face_roi(rgb, points)), ms)
+        roi = motion._face_roi(rgb, points)
+        face = self.face.detect_for_video(image(roi), ms)
         if not face.face_blendshapes:
             return None
+        nose = face.face_landmarks[0][1]
+        self.confidence = self.quality.confidence_at(roi, (nose.x, nose.y))
         body = motion._body(points, w / h, self.reference) if points else {}
         params = motion._face(face, body)
         params.update({k: v for k, v in body.items() if k.startswith("ParamBodyAngle")})
@@ -365,6 +395,7 @@ def run_video(args: argparse.Namespace) -> int:
                     "source": "video",
                     "live2d_params": params,
                     "blendshapes": blendshapes,
+                    "detection_confidence": detector.confidence,
                     "fps": round(emit_fps, 1),
                     "timestamp_ms": int(round(pts * 1000)),
                 })

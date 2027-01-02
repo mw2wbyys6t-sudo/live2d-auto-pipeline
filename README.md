@@ -1,13 +1,14 @@
 <p align="center">
-  <img src="assets/icon/logo_512.png" width="120" alt="Pygmalion Studio">
+  <img src="docs/assets/branding/banner.png" alt="Pygmalion Studio — From Image to Living Character" width="100%">
 </p>
 
-<h1 align="center">Pygmalion Studio</h1>
+<h3 align="center">From Image to Living Character · 从一张静态立绘，到可实时驱动的 2.5D / Live2D 数字角色</h3>
 
 <p align="center">
-  <strong>一句话，生成一个会动的 Live2D 角色。</strong><br>
-  描述角色 → AI 立绘 → 自动分层 → Live2D 模型 → 导出<br>
-  <em>One sentence in, one animated Live2D character out.</em>
+  <a href="https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases"><img src="https://img.shields.io/badge/version-0.10.12-ff5a8a?style=flat-square" alt="version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-42e3d4?style=flat-square" alt="license"></a>
+  <img src="https://img.shields.io/badge/Desktop-Rust%20%2F%20egui%20Pure--Native-a78bfa?style=flat-square" alt="rust">
+  <img src="https://img.shields.io/badge/Core-Python%203.12%20%2B%20Go%201.26-38bdf8?style=flat-square" alt="stack">
 </p>
 
 <p align="center">
@@ -24,20 +25,115 @@
 
 ---
 
-## 这是什么
+## 为什么做 Pygmalion Studio？
 
-用一句中文描述你想要的角色，它会自动完成：
+传统 Live2D 角色从立绘到上线需经历 **人工拆件 → 补画遮挡 → 逐层布点建网格 → 变形器与九轴关键形态绑定 → 物理与动作配置**，单角色通常耗时数天至数周；而常见的 AI 工具往往只解决“生图”或“粗粒度抠图”，无法直接进入绑定与驱动环节。
 
-**生成立绘 → 自动分层 → 绑定骨骼 → 编译 moc3 → 导出模型**
+**Pygmalion Studio** 是一套面向二次元角色的**纯原生桌面自动化 Live2D 生产工作台**，将 **AI 语义分层、运动感知遮挡补全、自适应自动布点网格、解剖绑定与物理、实时 2.5D 预览、语音/桌宠驱动与 `.moc3`/PSD 交付** 整合在同一软件闭环中：
 
-导出的模型可以直接导入 **Live2D Cubism** 或 **VTube Studio**。桌面安装包自带完整运行时，装完即用，无需配置 Python 环境。
+| 对比维度 | 传统纯手工制作 | 单一 AI 生图 / 抠图工具 | **Pygmalion Studio** |
+|---|---|---|---|
+| 输入到可动模型 | 需 PS + Cubism 全手工，周期长 | 仅出平图或散图，无网格与绑定 | 单张立绘/提示词自动完成分层 → 补全 → 网格 → 绑定 → 预览/导出 |
+| 网格与权重 | 逐层手点轮廓与内部点 | 不涉及 | 自研部位感知 Delaunay 自动布点（0 漏像素）+ 4 类解剖约束权重 |
+| 运行与交互形态 | 依赖第三方宿主软件 | 无运行时 | 纯原生 Rust 2.5D 实时驱动（60fps XPBD 物理 + 50 离线音色 + 桌宠）+ `.moc3`/PSD 导出 |
 
 
-## 开发历程
+```mermaid
+flowchart LR
+  A["提示词 / 立绘导入<br/>(半自动/可选)"] --> B["前景门控与语义分层<br/>(全自动)"]
+  B --> C["遮挡推断与 Amodal 补全<br/>(全自动+膨胀守卫)"]
+  C --> D["自适应自动布点与松弛<br/>(全自动·0漏盖)"]
+  D --> E["解剖枢轴·权重·32变形器<br/>(全自动)"]
+  E --> F["60fps物理·表情·动作<br/>(全自动)"]
+  F --> G["Rust 2.5D 预览 / PSD / moc3<br/>(全自动导出·精修可选)"]
+```
 
 2026 年 9 月从零起步。先跑通自研 moc3 导出与桌面安装包，v0.10.11 起导出的模型在浏览器里真正动起来；v0.10.12 起桌面端由原生宿主接管，自动启动并监管本地核心、校验服务身份、退出时清理子进程，安装后不再需要手动开服务。v0.10.13 起默认入口统一为 Rust 原生工作台，补齐摄像头 / 视频真实帧面捕与录制门禁，修复分层质量缺陷，并完成 Windows 0.10.13 预览验收（Cubism Editor 5.3.02 导入 PSD/CMO3、Steam VTube Studio 播放 MOC3、离线运行时与空目录安装文件逐字节核对，详见 [WINDOWS_013_ACCEPTANCE.md](docs/audit/WINDOWS_013_ACCEPTANCE.md)）。
 
-> 详见 [CHANGELOG.md](CHANGELOG.md)。
+---
+
+## 核心技术原理
+
+> 首页仅展示核心原理图与关键公式；完整推导、源码行号与对比实验见 [`docs/algorithms/`](docs/algorithms/)。
+
+### 1. 智能角色分层与运动感知遮挡补全
+
+针对传统矩形切层无法独立驱动的问题，系统结合 **前景剪影门控（ISNet / 源图透明通道）+ 结构/边缘连通域分析（`SelfSplit`）+ 彩色虹膜精分（`_chromatic_iris`）+ 运动感知 Amodal 补全**，并在半透明边缘（$8 < \alpha < 245$）执行前景反混色消除白边：
+
+$$L_i(x,y) = \bigl(I_{\text{fg}}(x,y),\; M_i(x,y)\bigr), \qquad \hat{C}_{\text{fg}} = \operatorname{clip}\!\left(\frac{C_{\text{obs}} - (1 - a)C_{\text{bg}}}{\max(a,\,0.22)},\,0,\,255\right)$$
+
+<p align="center">
+  <img src="docs/assets/algorithms/nona_layering_amodal.png" alt="Nona 真实部件拆分与遮挡补全实拍" width="100%">
+</p>
+
+- **动态隐藏件自动合成**：自动在眼球下方合成融合局部肤色的闭眼层（`_lid_skin` + 抗锯齿 `_closed_lash_coverage`）、对闭合微笑线合成 `rest_opacity=0` 的 D 形口腔/齿/舌层，以及肘/膝圆弧端盖防弯曲漏缝。
+- 深入阅读：[**智能分层与遮挡补全完整原理 →**](docs/algorithms/intelligent-layering.md)
+
+### 2. 自适应网格自动布点与拓扑治理
+
+[`MeshGenerator.generate_combined_mesh`](live2d_builder/mesh/generator.py) 为不同解剖部件执行差异化布点，再经 **六边形错排内部晶格（行距 $s\sqrt{3}/2$）→ Delaunay 剖分 → 跨连通域与大凹口过滤（填充率 $\ge 0.30$）→ 100 轮半权重 Laplacian 松弛 → 4 轮像素全覆盖补片与红绿细长劈分（$\text{AR} > 12.5$）** 保证 **0 漏像素、0 退化面、0 非流形边**：
+
+$$\cos\theta = \frac{\mathbf{v}_1 \cdot \mathbf{v}_2}{\|\mathbf{v}_1\|\|\mathbf{v}_2\|} < 0.74 \;\Rightarrow\; s' = 0.58\,s, \qquad \text{AR} = \frac{L_{\max}^2}{4\sqrt{3}\,A} \le 12.5$$
+
+<p align="center">
+  <img src="docs/assets/algorithms/nona_mesh_parts.png" alt="Nona 6 类典型部件真实自适应网格特写" width="100%">
+</p>
+
+- **小特征兜底**：$\le 400\text{ px}$ 的虹膜、微笑嘴线与眉毛自动走 **5×3 贴合弧形面片**（15 顶点 / 16 三角），弯曲自然且不被切碎。
+- **双网格协同**：离线导出用 Python 精确 Delaunay，工作台实时 60fps 预览用 Rust [`build_adaptive_mesh`](native/studio/src/live_preview.rs)（活跃格元压缩 + 1.5px 安全边距轮廓吸附 + 55% 面积守卫防翻转）。
+- 深入阅读：[**自适应网格自动布点完整原理 →**](docs/algorithms/mesh-generation.md)
+
+### 3. 自动绑定、2.5D 立体投影与物理驱动
+
+系统从分割 Alpha 边界精确定位解剖关节枢轴，按部件生成 4 类约束权重（`owned_rigid` / `proximal_ring` / `neck_hinge` / `root_tip`），再烘焙为规范化的 **parent-first 变形器树（Nona 实测 32 个变形器）**。头部转动严格对齐 Cubism 轴向（`ParamAngleX` 偏航、`ParamAngleY > 0` 抬头）：
+
+$$z = -(d_x \sin\theta_x - d_y \sin\theta_y),\quad p = 1 + \frac{z}{D},\quad t_x = p_x + d_x(0.55 + 0.45\cos\theta_x)p + S_x\sin\theta_x$$
+
+- 离线导出 **60 FPS** 渐缩摆链 `physics3.json`（横摆 `ParamHairSwing*` 与纵向回摆 `ParamHairPitch*` 解耦）；工作台内置自研 **XPBD 物理引擎**（Nona 9 链 × 3,600 帧实测 0 NaN）与多输入源参数混合器（鼠标视线 + 面捕 + 口型 + 表情同步不互抢）。
+- 深入阅读：[**自动绑定、变形器、2.5D 投影与物理原理 →**](docs/algorithms/rigging-and-25d.md)
+
+---
+
+## 系统架构与自研边界
+
+<p align="center">
+  <img src="docs/assets/diagrams/architecture_pipeline.svg" alt="Pygmalion Studio 系统架构与自研边界图" width="100%">
+</p>
+
+| 模块归属 | 代表组件与实现 | 许可说明 |
+|---|---|---|
+| **自研核心算法** | `SelfSplit` 分层、`LayerComposer` 遮挡补全、`MeshGenerator` 自动布点、`moc3` 编译器、Rust 2.5D 引擎与 XPBD 物理、`ParamMixer` | 本项目原创（AGPL-3.0） |
+| **自研工程架构** | 纯原生 Rust/egui 6 模式工作台（含 `Ctrl+K` 命令面板、双主题、原生 RLE PSD）、Go 无头回环任务侧车、合规红线门禁 | 本项目原创（AGPL-3.0） |
+| **第三方开源/按需模型** | `ISNet`（抠图前景）、`YuNet`（人脸检测）、`Kokoro / OpenVoice V2`（离线语音与克隆）、`egui` / `OpenCV` / `SciPy` | MIT / Apache-2.0 / BSD 等，详见 [license-policy.md](docs/license-policy.md) 与 [NOTICE](NOTICE) |
+| **可选官方内核验收** | `live2d-py`（仅用于 `.moc3` 逐像素合规验收，内置 Live2D Cubism Core 属 Live2D Inc. 专有许可） | 不内置分发专有二进制；缺失时如实标为未验收 |
+
+---
+
+## 纯原生工作台与真实宿主兼容性
+
+> 当前 `main` 分支已完成 **100% 纯原生桌面架构重构**（已彻底移除旧 Web 前端与 Tauri WebView，运行期零浏览器）。下方为 Nona 的 43 层 PSD 在纯原生工作台中的实机界面，以及早期导出包在第三方宿主中的导入验证：
+
+<p align="center">
+  <img src="docs/assets/screenshots/workbench.png" alt="Pygmalion Studio 纯原生 Rust 工作台加载 Nona 43 层实机截图" width="100%">
+</p>
+
+| 产物格式 | 支持情况 | 真实说明 |
+|---|---|---|
+| **RLE 分层 `.psd` + `layers.json`** | 全自动生成 | 原生 Rust 编码与 Python 均支持；可直接导入 Live2D Cubism 做画师精修 |
+| **自研 `.moc3` + `.model3.json` + `physics3` + `Exp3` + `motion3` + `.vtube.json`** | 全自动编译 | 已在 Cubism 5.3 与 VTube Studio 实机导入验证；不伪造 `.cmo3` 专有工程格式 |
+| **独立桌宠包 (`pet.json`) &amp; LayerIR** | 全自动打包 | 纯原生 2.5D 运行时直接驱动，支持 50 种内置离线音色、声音克隆与口型同步 |
+
+<details>
+<summary>查看历史导出模型在 Live2D Cubism 5.3 与 VTube Studio 中的实机导入截图</summary>
+<br>
+
+| Live2D Cubism 5.3 | VTube Studio |
+|---|---|
+| ![Live2D Cubism 5.3](docs/assets/screenshots/cubism-5.3.png) | ![VTube Studio](docs/assets/screenshots/vtube-studio.png) |
+
+</details>
+
+---
 
 ## 快速开始
 
@@ -52,8 +148,15 @@
 命令行体验：
 
 ```bash
+# 安装 Python 算法核心依赖
 pip install -r requirements.txt
-python -m core.cli generate "蓝发猫耳少女，白色背景，日系赛璐璐风格"
+
+# 编译并启动纯原生 Rust/egui 工作台（支持 Ctrl+K 命令面板、拖放导入图片/PSD）
+cargo run --release --manifest-path native/studio/Cargo.toml
+
+# 也可直接无界面命令行测试 Nona 52 槽位分层或 RLE PSD 导出
+python scripts/studio_segment_52.py --image docs/assets/demos/nona_input.png --output out/nona_seg
+./native/studio/target/release/pygmalion-studio --psd out/nona_seg/layers.json out/nona_psd
 ```
 
 
@@ -178,37 +281,17 @@ docs/              架构、快速开始、许可、审计记录与验收证据
 前置：Node.js 20+、Go 1.26+、Rust stable、Python 3.12、Inno Setup 6（Windows 打包）。
 
 ```bash
-# 命令行体验
-pip install -r requirements.txt
-python -m core.cli
-
-# 仅前端开发
-cd web && npm ci && npm run dev
-
-# Windows 一键构建桌面安装包
-scripts\build_tauri_release.bat
-```
-
-详细步骤见 [docs/QUICKSTART.md](docs/QUICKSTART.md) 与 [docs/DESKTOP.md](docs/DESKTOP.md)。
-
-## 开发与测试
-
-```bash
-# 前端：类型检查与生产构建
-cd web && npx tsc --noEmit && npm run build
-
-# Go 服务与接口测试
-cd api && go test ./...
-
-# Python 主流程回归
-python -m pytest
-
-# 统一原生桌面工作台
-cargo test --locked --manifest-path native/studio/Cargo.toml
+# 1. 红线与纯原生合规门禁（42 Rust / 60 Go / 13 P0 零 unwrap）
 python3 scripts/check_native_redlines.py
 
-# 旧 Tauri 壳（兼容/回退）
-cd desktop && cargo test --lib
+# 2. Rust 原生工作台单元测试（83 项）
+cargo test --locked --manifest-path native/studio/Cargo.toml
+
+# 3. Go 无头计算侧车测试
+cd api && go test -count=1 ./...
+
+# 4. Python 分层、网格、绑定与导出回归（522 项）
+python -m pytest -q drivers/live2d_runtime core live2d_builder scripts tests
 ```
 
 仓库同时提供 GitHub Actions 与 CircleCI 配置，覆盖 Python / Go / TypeScript 三条回归链路，以及桌面安装包构建。
@@ -283,10 +366,9 @@ Live2D Cubism Core 为 Live2D Inc. 专有软件。逐项许可、载体与分发
 
 ---
 
-<a id="english-version"></a>
+## 当前已知限制与路线图
 
-<details>
-<summary><strong>English</strong> — click to expand / 点击展开英文版</summary>
+我们坚持以真实产物而非宣传口号衡量进度，当前明确存在以下待持续突破的边界：
 
 ## What It Is
 
@@ -600,7 +682,7 @@ carriers and distribution obligations are documented in
 
 ---
 
-<a id="japanese-version"></a>
+## 详细文档 · 参与贡献 · 致谢
 
 <details>
 <summary><strong>日本語</strong> — クリックで展開</summary>

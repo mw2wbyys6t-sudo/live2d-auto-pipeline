@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import inspect
 import json
 import shutil
 import sys
@@ -37,7 +38,7 @@ if __name__ == "__main__":
 from core.segment_engine.character_graph import build_character_graph, write_character_graph
 from core.segment_engine.anime_body import MODES, refine
 from core.segment_engine.inference_guard import inference_slot
-from core.segment_engine.composer import LayerComposer
+from core.segment_engine.composer import LayerComposer, finalize_layer_provenance
 from core.segment_engine.self_split import SelfSplitSegmenter
 from core.segment_engine.standard_hierarchy import (
     build_standard_hierarchy_and_cdi3,
@@ -78,7 +79,8 @@ DEFAULT_HIDDEN_LAYERS = set(LayerComposer.REST_INVISIBLE_PARTS) | {
 
 def _is_hidden_part(name: str) -> bool:
     low = name.lower()
-    return any(k in low for k in HIDDEN_KEYWORDS)
+    # "tear_left" and "headwear" are not hidden ears.
+    return any(k in low for k in HIDDEN_KEYWORDS if k != "ear") or "ear" in low.split("_")
 
 
 def _layer_sort_key(name: str, composed: Dict) -> tuple[int, int, str]:
@@ -127,6 +129,18 @@ def _remove_enclosed_bg_pockets(rgba: Image.Image) -> Tuple[Image.Image, int]:
     num, labels, stats, centroids = cv2.connectedComponentsWithStats(
         is_bg_like.astype(np.uint8), connectivity=4
     )
+    # A light sleeve inside a dark overcoat can be the same white as
+    # the background. Preserve the lining where its neighbour is the same
+    # material across a thin seam. A skin-coloured arm beside a contrasting
+    # shirt does not supply this evidence.
+    center = np.s_[fy0+round(.43*fg_h):fy0+round(.60*fg_h),
+                   max(0,round(fg_cx-.12*fg_w)):round(fg_cx+.12*fg_w)]
+    pale_torso = is_bg_like[center].size and is_bg_like[center].mean() > .32
+    if pale_torso:
+        interior = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 3)
+        cloth_ids = set(np.unique(labels[center])) - {0}
+        cloth = np.isin(labels, list(cloth_ids))
+        near_cloth = cv2.dilate(cloth.astype(np.uint8), np.ones((11,11), np.uint8)) > 0
     removed = 0
     for lbl in range(1, num):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
@@ -141,15 +155,26 @@ def _remove_enclosed_bg_pockets(rgba: Image.Image) -> Tuple[Image.Image, int]:
             continue
 
         comp_mask = labels == lbl
+        if (pale_torso and fy0+.29*fg_h < cy < fy0+.64*fg_h
+                and abs(cx-fg_cx) < .42*fg_w and np.median(interior[comp_mask]) > .020*fg_h
+                and (comp_mask & near_cloth).sum() >= max(2, .012*area)):
+            continue
         comp_rgb = rgb[comp_mask].astype(np.float32)
         mean_diff = float(np.abs(comp_rgb.mean(axis=0) - bg_rgb).max())
         std_rgb = float(comp_rgb.std())
-        if mean_diff <= 6.5 and std_rgb <= 3.6:
+        # Isolated slivers between a wrist and the torso can preserve the
+        # matte tint. Spatial noise must be measured per channel, otherwise
+        # an even, slightly warm background can be mistaken for a white sleeve.
+        aspect = max(stats[lbl,2:4])/max(1,min(stats[lbl,2:4]))
+        pocket = (aspect >= 1.7 and mean_diff <= 5 and
+                  np.sqrt(np.mean(np.var(comp_rgb,axis=0))) <= 3.8)
+        regular = mean_diff <= 6.5 and std_rgb <= 3.6
+        if regular or pocket:
             dil = cv2.dilate(comp_mask.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
             ring = dil & ~comp_mask & fg
             if ring.any():
                 ring_diff = float(np.percentile(diff[ring], 60))
-                if ring_diff >= 35.0:
+                if (regular and ring_diff >= 35.0) or (pocket and ring_diff >= 80.0):
                     alpha[comp_mask] = 0
                     removed += area
 
@@ -162,13 +187,29 @@ def _remove_enclosed_bg_pockets(rgba: Image.Image) -> Tuple[Image.Image, int]:
     return Image.fromarray(arr, "RGBA"), removed
 
 
-def _ensure_transparent_foreground(img: Image.Image) -> Tuple[Image.Image, int]:
+def _ensure_transparent_foreground(img: Image.Image, *, evidence=None) -> Tuple[Image.Image, int]:
+    from core.segment_engine.scene_foreground import scene_foreground
+
     rgba = img.convert("RGBA")
     alpha = np.asarray(rgba, dtype=np.uint8)[:, :, 3]
+    removed = 0
     if float((alpha > 250).mean()) > 0.98:
+        from core.segment_engine.motion_contacts import clean_dark_backdrop
+
         cut = cutout_by_silhouette(rgba).convert("RGBA")
-        return _remove_enclosed_bg_pockets(cut)
-    return rgba, 0
+        cut, removed = _remove_enclosed_bg_pockets(cut)
+        from core.segment_engine.scene_foreground import recover_matte_edges
+        cut, edge_stats = recover_matte_edges(rgba, cut)
+        cut, halo = clean_dark_backdrop(rgba, cut)
+        cut, info = scene_foreground(rgba, cut)
+        if info["method"] != "local_onnx" and edge_stats:
+            info["matte"] = edge_stats
+        removed = 0 if info["method"] == "local_onnx" else removed + halo
+    else:
+        cut, info = scene_foreground(rgba, rgba, transparent=True)
+    if evidence is not None:
+        evidence.update(info)
+    return cut, removed
 
 
 def _trim_visible_spill(img: Image.Image, output_dir: Path, entries: List[Dict]) -> Tuple[int, Dict[str, int]]:
@@ -281,23 +322,106 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
                    mode: str = "auto", completion: str = "auto") -> Dict:
     if completion not in COMPLETION_STRATEGIES:
         raise ValueError(f"Unknown completion strategy: {completion}")
-    image_path = image_path.resolve(strict=True)
-    if not image_path.is_file():
-        raise FileNotFoundError(f"Input image not found: {image_path}")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    # Failures after the first few generated parts must never mix old manifest
-    # entries with newly generated pixels. Publish only a complete attempt.
-    with inference_slot(), tempfile.TemporaryDirectory(dir=output_dir, prefix=".studio-attempt-") as tmp:
-        stage = Path(tmp)
-        summary = _build_layers(image_path, stage, max_side, mode, completion)
-        for fields in (summary, summary.get("commercial_pack", {})):
-            for key, value in fields.items():
-                if isinstance(value, str) and value.startswith(str(stage)):
-                    fields[key] = str(output_dir / Path(value).relative_to(stage))
-        (stage / "summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        _publish_layers(stage, output_dir, image_path)
-        return summary
+def normalize_portrait(path: Path, *, evidence=None, artwork=None) -> Image.Image:
+    """Decode once in display orientation and keep alpha separate during ICC conversion."""
+    import io
+    from PIL import ImageOps
+    report = evidence if evidence is not None else {}
+    if artwork is not None or Path(path).suffix.lower() == ".svg":
+        from core.segment_engine.svg_source import Artwork
+        from core.segment_engine.svg_source import visible_artwork
+        artwork = artwork or Artwork.read(path)
+        report.update(format="SVG", mode="RGBA", source_size=list(artwork.size),
+                      orientation=1, profile="sRGB")
+        return visible_artwork(artwork)
+    with Image.open(path) as original:
+        w, h = original.size
+        if max(w, h) > 8192 or w*h > 8192**2:
+            raise ValueError("图片长边超过 8192 像素，请先缩小原画。")
+        report.update(format=original.format, mode=original.mode, source_size=[w, h],
+                      orientation=int(original.getexif().get(274, 1) or 1))
+        image = ImageOps.exif_transpose(original)
+        icc = image.info.get("icc_profile")
+        if icc and len(icc) <= 4*1024*1024:
+            try:
+                from PIL import ImageCms
+                src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+                alpha = image.convert("RGBA").getchannel("A")
+                rgb = ImageCms.profileToProfile(image if image.mode in ("CMYK", "LAB", "L")
+                                                else image.convert("RGB"), src,
+                                                ImageCms.createProfile("sRGB"), outputMode="RGB")
+                rgb.putalpha(alpha)
+                report["profile"] = "sRGB"
+                return rgb
+            except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+                report["profile"] = "unreadable"
+            except Exception as exc:
+                if type(exc).__name__ != "PyCMSError":
+                    raise
+                report["profile"] = "unreadable"
+        elif icc:
+            report["profile"] = "oversized"
+        else:
+            report["profile"] = "assumed_sRGB"
+        return image.convert("RGBA")
+
+
+def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
+                   mode: str = "auto", completion: str = "auto", *, guide_dir=None,
+                   records=None, detail="high", depth_map=None) -> Dict:
+    if mode not in (*MODES, "professional_lined"):
+        raise ValueError(f"Unknown segmentation mode: {mode}")
+    if completion not in COMPLETION_STRATEGIES:
+        raise ValueError(f"Unknown completion strategy: {completion}")
+    image_path = Path(image_path)
+    output_dir = Path(output_dir)
+    # 准入与内存门禁先于解码和产物写入；失败时原子回滚，不污染已有图层。
+    with inference_slot():
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output_dir, prefix=".studio-attempt-") as tmp:
+            stage = Path(tmp)
+            extra: Dict = {}
+            if guide_dir is not None:
+                extra["guide_dir"] = guide_dir
+            if detail != "high":
+                extra["detail"] = detail
+            if depth_map is not None:
+                extra["depth_map"] = depth_map
+            summary = _build_layers(image_path, stage, max_side, mode, completion, **extra)
+            for fields in (summary, summary.get("commercial_pack", {})):
+                for key, value in list(fields.items()):
+                    if isinstance(value, str) and value.startswith(str(stage)):
+                        fields[key] = str(output_dir / Path(value).relative_to(stage))
+            (stage / "summary.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+            _publish_layers(stage, output_dir, image_path.resolve())
+        if records is not None:
+            entries = json.loads((output_dir / "layers.json").read_text(encoding="utf-8"))["layers"]
+            prov_path = output_dir / "layer_provenance.json"
+            ledger = (json.loads(prov_path.read_text(encoding="utf-8"))["layers"]
+                      if prov_path.is_file() else {})
+            for index, entry in enumerate(entries):
+                key = entry["name"]
+                saved = ledger.get(key, {})
+                with Image.open(output_dir / entry["file"]) as raster:
+                    rgba = raster.convert("RGBA")
+                    bbox = list(rgba.getchannel("A").getbbox() or (0, 0, 0, 0))
+                    pixels = int((np.asarray(rgba)[..., 3] > 0).sum())
+                px_ev = saved.get("pixel_evidence", {})
+                fill_px = int(px_ev.get("fill_pixels", entry.get("completed_pixels", 0) if isinstance(entry, dict) else 0))
+                records.append({
+                    **entry, "path": str(output_dir / entry["file"]),
+                    "index": index, "part_name": key, "part_name_en": key, "label": index,
+                    "size": (rgba.size[0], rgba.size[1]),
+                    "pixel_count": int(saved.get("pixel_count", pixels)), "bbox": saved.get("bbox", bbox),
+                    "color": (110, 140, 180),
+                    "rest_opacity": float(entry["opacity"] / 255) if entry["visible"] else 0.,
+                    "amodal_completed": bool(fill_px),
+                    "status": entry.get("status") or "derived",
+                    "provenance": entry.get("provenance") or "color_heuristic",
+                    "source_mask": key,
+                })
+    return summary
 
 
 def _publish_layers(stage: Path, output: Path, image_path: Path) -> None:
@@ -317,11 +441,17 @@ def _publish_layers(stage: Path, output: Path, image_path: Path) -> None:
     # Rollback data is a sibling of the attempt, so it is retained if a
     # locked destination prevents restoring an earlier file on Windows.
     backup = Path(tempfile.mkdtemp(dir=output, prefix=".studio-rollback-"))
-    installed, replaced = [], []
+    installed, replaced, created_dirs = [], [], []
     try:
         for rel in files:
             dest = output / rel
+            parent = dest.parent
+            missing_parents = []
+            while parent != output and not parent.exists():
+                missing_parents.append(parent)
+                parent = parent.parent
             dest.parent.mkdir(exist_ok=True, parents=True)
+            created_dirs.extend(reversed(missing_parents))
             if dest.exists():
                 saved = backup / rel
                 saved.parent.mkdir(exist_ok=True, parents=True)
@@ -335,6 +465,11 @@ def _publish_layers(stage: Path, output: Path, image_path: Path) -> None:
                 (output / rel).replace(stage / rel)
             for rel in reversed(replaced):
                 (backup / rel).replace(output / rel)
+            for directory in sorted(set(created_dirs), key=lambda p: len(p.parts), reverse=True):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
         except OSError as exc:
             raise RuntimeError(f"无法恢复全部原文件，请保留备份目录 {backup}") from exc
         shutil.rmtree(backup)
@@ -373,9 +508,39 @@ def _add_lining(stage: Path, entries: list, width: int, height: int, heights: di
 
 
 def _build_layers(image_path: Path, output_dir: Path, max_side: int,
-                  mode: str, completion: str) -> Dict:
+                  mode: str, completion: str, *, guide_dir=None,
+                  detail: str = "high", depth_map=None) -> Dict:
     t0 = time.monotonic()
-    img, bg_pockets_removed = _ensure_transparent_foreground(Image.open(image_path))
+    image_path = Path(image_path).resolve(strict=True)
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Input image not found: {image_path}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    foreground = {}
+    input_info = {}
+    from core.segment_engine import vector_scan
+    from core.segment_engine.svg_source import Artwork
+    artwork = Artwork.read(image_path) if image_path.suffix.lower() == ".svg" else None
+    if artwork is None and image_path.suffix.lower() == ".png":
+        from core.segment_engine.svg_source import embedded
+        with Image.open(image_path) as candidate:
+            if candidate.info.get("PygmalionSVG"):
+                artwork = embedded(candidate)
+    normalized = normalize_portrait(image_path, evidence=input_info, artwork=artwork)
+    if not normalized.getchannel("A").getbbox():
+        raise ValueError("原画完全透明，请选择一张可见的人物图片。")
+    fg_kwargs = {}
+    try:
+        params = inspect.signature(_ensure_transparent_foreground).parameters.values()
+        if any(p.name == "evidence" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+            fg_kwargs["evidence"] = foreground
+    except (TypeError, ValueError):
+        pass
+    img, bg_pockets_removed = _ensure_transparent_foreground(normalized, **fg_kwargs)
+    foreground["input"] = input_info
+    if input_info["profile"] in {"unreadable", "oversized"}:
+        foreground["review_required"] = True
+        foreground["reason"] = (foreground.get("reason", "") + "色彩配置无法转换，请核对原画颜色。")
+    del normalized
     orig_w, orig_h = img.size
     if mode == "fast":
         max_side = min(max_side, 768) if max_side > 0 else 768
@@ -388,8 +553,23 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
     segmenter = SelfSplitSegmenter()
     rgba_arr = np.asarray(img.convert("RGBA"))
     lined = mode == "professional_lined"
-    raw_masks, parsing = refine(rgba_arr, segmenter.segment(img), "professional" if lined else mode)
+    base = segmenter.segment(img)
+    raw_masks, parsing = refine(rgba_arr, base, "professional" if lined else mode)
+    from core.segment_engine.figure_fusion import fuse
+    from core.segment_engine.scene_foreground import recover_truncated_clothing
+    raw_masks, fusion = fuse(img, raw_masks, getattr(segmenter, "last_report", None) or {})
     raw_masks = _ensure_hair_front_split(raw_masks)
+    if raw_masks and "clipped_edges" in foreground:
+        raw_masks = recover_truncated_clothing(raw_masks, rgba_arr, foreground)
+    if raw_masks or base:
+        raw_masks, scan, hidden = vector_scan.combine(rgba_arr, raw_masks, base,
+                                                     art=artwork, custom=guide_dir)
+    else:
+        scan, hidden = {"skipped": "no_proposal"}, []
+    fusion["vector"] = foreground["vector"] = scan
+    if scan.get("svg", {}).get("limited"):
+        foreground["review_required"] = True
+        foreground["reason"] = (foreground.get("reason", "") + "SVG 绘制层次过多，已使用合成画面扫描，请核对部件。")
     raw_masks, eye_midline_clipped = sanitize_eye_midline(raw_masks)
     raw_masks, mouth_clipped = sanitize_mouth_bounds(raw_masks)
     part_masks, sublayer_stats = extract_standard_sublayers(raw_masks, rgba_arr)
@@ -423,8 +603,10 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
         part_masks=part_masks,
         original_image=img,
         output_dir=str(output_dir),
+        depth_map=depth_map,
+        portrait_info=({"detail": "basic"} if mode == "fast"
+                       else {"detail": detail} if detail != "high" else None),
         orphan_assign=True,
-        portrait_info={"detail": "basic"} if mode == "fast" else None,
         completion_strategy=completion,
         **({"recovered_brows": brow_report} if brow_report else {}),
     )
@@ -440,10 +622,20 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
             if isinstance(composed, dict):
                 composed[s_key] = {"path": str(out_png), "visible": True, "opacity": 255}
 
-    png_map: Dict[str, Path] = {}
-    for p in sorted(output_dir.iterdir()):
-        if p.stem in composed and p.is_file() and p.suffix.lower() == ".png" and p.name.lower() not in IGNORED_PNGS:
-            png_map[p.stem] = p
+    # Only fresh automatic layers enter ownership repair. User-edited bundles
+    # bypass this entire function on rebuild; geometry is computed afterwards.
+    from core.segment_engine.arm_ownership import repair as repair_arms
+    from core.segment_engine.sleeve_ownership import repair as repair_sleeves
+
+    ownership = {
+        "arms": repair_arms(output_dir, rgba_arr, composed),
+        "sleeves": repair_sleeves(output_dir, rgba_arr, composed),
+    }
+
+    # A second run in an existing folder must not resurrect stale PNGs,
+    # particularly an old front fringe, or treat the input art as a layer.
+    png_map = {name: output_dir / f"{name}.png" for name in composed
+               if (output_dir / f"{name}.png").is_file()}
 
     if not png_map:
         raise RuntimeError("52-slot segmentation produced no layer PNGs")
@@ -511,6 +703,16 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
         lining = _add_lining(output_dir, layers_entries, width, height, layer_heights)
         parsing = {**parsing, "requested_mode": mode, "base_mode": "professional",
                    "completion_lining": lining}
+    from core.segment_engine.motion_support import repair as complete_for_motion
+    vector_fills = vector_scan.restore_underpaint(output_dir, layers_entries, hidden)
+    scan["restored_px"] = {k: sum(int(right-left) for _, left, right in runs)
+                           for k, runs in vector_fills.items()}
+    del hidden
+    support, fills = complete_for_motion(output_dir, layers_entries, rgba_arr)
+    ownership["motion_support"] = support
+    if (output_dir / "layer_provenance.json").is_file():
+        finalize_layer_provenance(output_dir, layers_entries, rgba_arr, ownership, trimmed_by_layer,
+                                  motion_fills=fills, vector_fills=vector_fills)
     hierarchy, cdi3 = build_standard_hierarchy_and_cdi3(layers_entries)
     hierarchy_path, cdi3_path = write_standard_metadata(output_dir, hierarchy, cdi3)
     runtime_pack = write_commercial_runtime_pack(
@@ -523,20 +725,31 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
     completion_summary = _completion_summary(layers_entries, completion)
     if lined:
         completion_summary.update(completion_lining=lining, review_required=True)
+    # The inspection reference is the pre-split foreground. It must not be
+    # reconstructed by overlaying editable layers (including hidden layers).
+    review_dir = output_dir / "review"
+    review_dir.mkdir(exist_ok=True)
+    if review_dir.resolve().parent != output_dir.resolve():
+        raise ValueError("检查参考目录不属于当前工程")
+    reference = review_dir / "portrait.png"
+    if reference.is_symlink() or reference.resolve().parent != review_dir.resolve():
+        raise ValueError("检查参考图片路径无效")
+    img.save(reference)
+    scan["outlines"] = vector_scan.outline_svg(output_dir, layers_entries)
+    foreground["qa_reference"] = ("source_alpha" if foreground.get("method") == "source_alpha"
+                                  else "estimated_input_silhouette")
     manifest = {
-        "model": parsing["engine"],
+        "model": parsing.get("engine", "self_split_52"),
         "parsing": parsing,
+        "foreground": foreground,
+        "ownership": ownership,
+        "fusion": fusion,
         "standard_profile": hierarchy["standard_profile"],
         "canvas": [width, height],
         "layers": layers_entries,
         **completion_summary,
     }
     manifest_path = output_dir / "layers.json"
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
     src_alpha = rgba_arr[:, :, 3] > 8
     graph = build_character_graph(
         canvas=(width, height),
@@ -547,14 +760,30 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
     )
     graph_path = output_dir / "character_graph.json"
     write_character_graph(graph_path, graph)
+    # Persist compact facts, never absolute user paths or model credentials.
+    # They describe the split at creation time, not any subsequent manual edits.
+    foreground["split_parts"] = {
+        p["semantic_id"]: {k: p["provenance"][k] for k in (
+            "pixel_count", "original_px", "amodal_px", "derived_px", "verified",
+            "trimmed_spill_px", "method") if k in p.get("provenance", {})}
+        for p in graph.get("parts", []) if p.get("semantic_id")
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     elapsed = round(time.monotonic() - t0, 3)
     face_source = str((segmenter.last_report or {}).get("face_source", "unknown"))
     summary = {
+        "fusion": fusion,
         "input": str(image_path),
         "original_size": [orig_w, orig_h],
         "canvas": [width, height],
         "face_source": face_source,
+        "foreground": foreground,
+        "ownership": ownership,
+        "eye_recovery": (segmenter.last_report or {}).get("anchors", {}).get("eye_recovery"),
         "layer_count": len(layers_entries),
         "group_count": hierarchy["group_count"],
         "parameter_group_count": len(cdi3["ParameterGroups"]),
@@ -573,16 +802,33 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
         "character_graph_json": str(graph_path),
         "commercial_pack": runtime_pack,
         "elapsed_sec": elapsed,
-        "engine": parsing["engine"],
+        "engine": parsing.get("engine", "self_split_52"),
         "parsing": parsing,
         **completion_summary,
     }
     return summary
 
 
+def layer_result(source, output, *, detail="high", depth_map=None):
+    """Adapter for PSD jobs and the loopback service. Preserve canvas dimensions."""
+    records = []
+    facts = run_segment_52(Path(source), Path(output), max_side=0, records=records,
+                          detail=detail, depth_map=depth_map)
+    parsing = facts["fusion"]
+    method = ("portrait_schp_hybrid" if (parsing.get("torso_parser") not in (None,"rules","unknown")
+                                      and parsing.get("method") != "edge_components")
+              else "self_split_fg_gated" if facts["foreground"]["method"] == "local_onnx"
+              else "self_split_color")
+    return {"success": bool(records), "layers": records, "method": method,
+            "layer_count": len(records), "output_dir": str(output),
+            "preview_path": str(Path(output)/"review"/"portrait.png"),
+            "postprocess": {"parsing": parsing, "foreground": facts["foreground"]}}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local 52-slot portrait segmentation bridge")
-    parser.add_argument("--image", required=True, help="Input portrait PNG/JPG path")
+    parser.add_argument("--image", required=True, help="Input portrait PNG/JPG/WebP/SVG path")
+    parser.add_argument("--guide-dir", type=Path, help="Optional registered decoder owner map")
     parser.add_argument("--output", required=True, help="Output directory for layers + layers.json")
     parser.add_argument("--max-side", type=int, default=1536, help="Max canvas side in pixels")
     parser.add_argument("--mode", choices=(*MODES, "professional_lined"), default="auto")
@@ -591,7 +837,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         summary = run_segment_52(Path(args.image), Path(args.output), max_side=args.max_side,
-                                 mode=args.mode, completion=args.completion)
+                                 mode=args.mode, completion=args.completion,
+                                 **({"guide_dir": args.guide_dir} if args.guide_dir else {}))
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     except Exception as exc:

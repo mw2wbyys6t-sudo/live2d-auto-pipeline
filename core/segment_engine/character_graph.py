@@ -6,7 +6,9 @@ XPBD physics, animation, and desktop pet runtimes.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -22,9 +24,15 @@ def classify_semantic_part(name: str) -> Dict[str, object]:
     part metadata (category, side, depth_z, rigidity, parent, physics)."""
     low = name.lower()
     side = "center"
-    if any(k in low for k in ("_left", "_l", "左")):
+    # "lower" is a segment name, not a side. Respect explicit suffixes
+    # even for compounds such as eyelash_lower_R and hair_L_outer.
+    tokens = re.split(r"[_ .-]+", low)
+    marker = next((v for v in reversed(tokens) if v in ("l","left","r","right")), "")
+    if marker:
+        side = "left" if marker in ("left","l") else "right"
+    elif "左" in low:
         side = "left"
-    elif any(k in low for k in ("_right", "_r", "右")):
+    elif "右" in low:
         side = "right"
 
     if any(k in low for k in ("tail", "尾")):
@@ -67,7 +75,7 @@ def classify_semantic_part(name: str) -> Dict[str, object]:
             "clip_mask": None,
             "physics": {"segments": 4, "stiffness": 0.58, "damping": 0.18, "gravity": 0.8},
         }
-    if any(k in low for k in ("ear", "耳")):
+    if "ear" in tokens or "ears" in tokens or "耳" in low:
         return {
             "category": "ear",
             "side": side,
@@ -188,6 +196,13 @@ def classify_semantic_part(name: str) -> Dict[str, object]:
             "clip_mask": None,
             "physics": {"segments": 4, "stiffness": 0.42, "damping": 0.18, "gravity": 1.0},
         }
+    if low == "scarf_drape":
+        return {"category":"neckwear", "side":side, "depth_z":.24,
+                "rigidity":"flexible_chain", "parent_id":"torso", "clip_mask":None,
+                "physics":{"segments":2,"stiffness":.35,"damping":.18,"gravity":1.}}
+    if low.startswith(("folded_hand_","tucked_sleeve_")):
+        return {"category":"hand" if "hand" in low else "sleeve", "side":side, "depth_z":.22,
+                "rigidity":"semi_rigid", "parent_id":"torso", "clip_mask":None, "physics":None}
     if any(k in low for k in ("hand", "wrist", "手")):
         return {
             "category": "hand",
@@ -286,18 +301,54 @@ def build_character_graph(
     part_records: List[Dict] = []
     bboxes: Dict[str, List[int]] = {}
 
+    # Bring forward only matching evidence. A layer may have been repainted
+    # since the last automatic run. Never infer filled pixels from source alpha.
+    evidence = {}
+    evidence_path = output_dir / "layer_provenance.json"
+    if evidence_path.is_file() and evidence_path.stat().st_size < (48 << 20):
+        try:
+            book = json.loads(evidence_path.read_bytes())
+            if isinstance(book,dict) and isinstance(book.get("layers"),dict):
+                evidence = book["layers"]
+        except (OSError,ValueError):
+            pass
+
+    # Track immediate visible overlaps, not a quadratic matrix of full-size masks.
+    surface = np.zeros((h,w),dtype=np.uint32)
+    overlaps = []
     for z_idx, entry in enumerate(layer_entries):
         name = entry["name"]
         path = output_dir / entry["file"]
         with Image.open(path) as im:
-            alpha = np.asarray(im.convert("RGBA"))[:, :, 3]
+            pixels = np.asarray(im.convert("RGBA"))
+            alpha = pixels[:,:,3]
         bbox, px_count = _bbox_and_pixels(alpha)
         if bbox is None:
             continue
+        if entry.get("visible",True) and entry.get("opacity",255)>0 and alpha.shape==surface.shape:
+            area = np.s_[bbox[1]:bbox[3],bbox[0]:bbox[2]]
+            occupied = alpha[area]>8
+            top = surface[area]
+            counts_below = np.bincount(top[occupied])
+            for idx in np.flatnonzero(counts_below):
+                if idx:
+                    overlaps.append({"behind":layer_entries[idx-1]["name"],"ahead":name,
+                                     "pixels":int(counts_below[idx])})
+            top[occupied]=z_idx+1
         bboxes[name.lower()] = bbox
         meta = classify_semantic_part(name)
         orig_px = int(((alpha > 8) & src_alpha).sum()) if src_alpha is not None else px_count
-        amodal_px = max(0, px_count - orig_px)
+        counts = {"pixel_count": px_count, "support_overlap_px": orig_px if src_alpha is not None else None,
+                  "trimmed_spill_px": int(trimmed_by_layer.get(name, 0)), "verified": False,
+                  "original_px": None, "amodal_px": None, "derived_px": None}
+        previous = evidence.get(name)
+        if (isinstance(previous, dict) and previous.get("rgba_checksum") == hashlib.sha256(pixels.tobytes()).hexdigest()
+                and isinstance(previous.get("pixel_evidence"),dict)):
+            p = previous["pixel_evidence"]
+            values = [p.get(key) for key in ("source_pixels","fill_pixels","derived_pixels")]
+            if all(type(n) is int and n>=0 for n in values) and sum(values)==previous.get("pixel_count"):
+                counts.update(verified=True,original_px=values[0],amodal_px=values[1],derived_px=values[2],
+                              source_count_alpha=previous.get("pixel_count"),method=p.get("completion_method"))
         part_records.append(
             {
                 "semantic_id": name,
@@ -319,12 +370,7 @@ def build_character_graph(
                 "parent_id": meta["parent_id"],
                 "clip_mask": meta["clip_mask"],
                 "physics_chain": meta["physics"],
-                "provenance": {
-                    "pixel_count": px_count,
-                    "original_px": orig_px,
-                    "amodal_px": amodal_px,
-                    "trimmed_spill_px": int(trimmed_by_layer.get(name, 0)),
-                },
+                "provenance": counts,
             }
         )
 
@@ -392,11 +438,18 @@ def build_character_graph(
         rec["pivot_norm"] = [round(piv[0] / max(1, w), 5), round(piv[1] / max(1, h), 5)]
 
     return {
+        "landmark_sources": {
+            "face": "layer" if any(p["category"]=="head_base" for p in part_records) else "estimate",
+            "neck": "layer" if neck_box else "estimate",
+            "mouth": "layer" if "mouth" in bboxes or "lip_upper" in bboxes else "estimate",
+            "nose": "layer" if "nose" in bboxes else "estimate",
+        },
         "schema_version": SCHEMA_VERSION,
         "canvas": [w, h],
         "proportion_type": proportion,
         "head_to_body_ratio": round(head_ratio, 4),
         "landmarks": landmarks,
+        "overlaps": overlaps,
         "part_count": len(part_records),
         "parts": part_records,
     }

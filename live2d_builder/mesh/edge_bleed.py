@@ -91,6 +91,156 @@ def soften_feature_margin(source: Image.Image, expanded: Image.Image) -> Image.I
     return result
 
 
+def reattach_sleeve_slivers(layers, opacities):
+    """Move tiny orphaned opaque skirt islands touching one sleeve to that sleeve.
+
+    Transfer the exact pixels before edge bleed. No deletion or recolouring.
+    Ambiguous contact, translucent art and islands near a skirt panel stay put.
+    """
+    skirt = layers.get("clothes_bottom")
+    names = [f"arm_upper_{side}" for side in ("L", "R")]
+    if (skirt is None or skirt.mode != "RGBA" or not skirt.getbbox()
+            or not any(name in layers for name in names)
+            or (opacities or {}).get("clothes_bottom", 1.) != 1.):
+        return layers, {}
+    import cv2
+    x, y, right, bottom = skirt.getbbox()
+    box = max(0, x-6), max(0, y-6), min(skirt.width, right+6), min(skirt.height, bottom+6)
+    patch = np.array(skirt.crop(box))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((patch[:, :, 3] > 0).astype(np.uint8))
+    if n <= 2:
+        return layers, {}
+    limit = min(48, int(stats[1:, 4].max() * .001))
+    if not limit:
+        return layers, {}
+    moves = {}
+    for k in np.flatnonzero(stats[1:, 4] <= limit)+1:
+        left, top, w, h, area = map(int, stats[k])
+        if max(w, h) > 14:
+            continue
+        l, t = max(0, left-6), max(0, top-6)
+        r, b = left+w+6, top+h+6
+        around = labels[t:b, l:r]
+        if np.any((around > 0) & (around != k)):
+            continue
+        mask = around == k
+        rgba = patch[t:b, l:r]
+        if not np.all(rgba[mask, 3] == 255):
+            continue
+        bounds = (box[0]+l, box[1]+t, box[0]+l+mask.shape[1], box[1]+t+mask.shape[0])
+        candidates = []
+        for name in names:
+            sleeve = layers.get(name)
+            if (sleeve is None or sleeve.mode != 'RGBA' or sleeve.size != skirt.size
+                    or (opacities or {}).get(name, 1.) != 1.):
+                continue
+            tile = np.array(sleeve.crop(bounds))
+            if tile[mask, 3].any():
+                continue
+            near = cv2.dilate(tile[:, :, 3], np.ones((5, 5), np.uint8))
+            if np.all(near[mask] == 255):
+                candidates.append((name, tile))
+        if len(candidates) != 1:
+            continue
+        name, tile = candidates[0]
+        if not moves:
+            layers = layers.copy()
+        if name not in moves:
+            layers[name] = layers[name].copy()
+        tile[mask] = rgba[mask]
+        rgba[mask] = 0
+        layers[name].paste(Image.fromarray(tile), bounds)
+        moves[name] = moves.get(name, 0) + area
+    if moves:
+        layers["clothes_bottom"] = skirt.copy()
+        layers["clothes_bottom"].paste(Image.fromarray(patch), box)
+    return layers, moves
+
+
+def prepare_shoulder_overlap(sleeve, torso, pivot):
+    """Fit the proximal rotation centre to the actual seam and add a buried cap.
+
+    Only write under fully opaque torso pixels. Existing sleeve art, semi-transparent
+    contours and separated limbs are never repainted. Work in a small joint crop.
+    """
+    bounds = sleeve.getbbox()
+    body = torso.getbbox()
+    if not bounds or not body or sleeve.size != torso.size:
+        return sleeve, pivot
+    x0, y0, x1, y1 = bounds
+    w, h = x1-x0, y1-y0
+    radius = int(min(.2 * w, .22 * h, .14 * (body[2]-body[0])))
+    if radius < 4 or not y0 <= pivot[1] < y0 + .6*h:
+        return sleeve, pivot
+    # Split-arm artwork has a narrow vertical contact strip near the socket.
+    # Keep an existing artist-painted overlap instead of moving its pivot.
+    import cv2
+    left, top = max(0, x0-radius-1), max(0, y0-radius-1)
+    box = (left, top, min(sleeve.width, x1+radius+1),
+           min(sleeve.height, y0+round(.6*h)+radius+1))
+    arm = np.array(sleeve.crop(box).convert("RGBA"))
+    cover = np.asarray(torso.crop(box).getchannel("A")) == 255
+    opaque = arm[:, :, 3] > 191
+    if not opaque.any() or not cover.any():
+        return sleeve, pivot
+    contact = opaque & (cv2.dilate(cover.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+    ys, xs = np.nonzero(contact)
+    valid = ys+top < y0+.54*h
+    xs, ys = xs[valid], ys[valid]
+    if len(xs) < radius or np.ptp(ys) < radius:
+        return sleeve, pivot
+    # Keep the original arm length and reach close to the posed illustration.
+    # Use the proximal end of the contact strip, not the armpit.
+    cx, cy = float(np.median(xs)), float(np.percentile(ys, 27))
+    if abs(cx+left-pivot[0]) > .45*w or abs(cy+top-pivot[1]) > .34*h:
+        return sleeve, pivot
+    y, x = np.ogrid[:cover.shape[0], :cover.shape[1]]
+    dist = np.hypot(x-cx, y-cy)
+    disk = dist <= radius
+    if np.count_nonzero(disk & opaque & cover) > .28 * disk.sum():
+        return sleeve, pivot
+    fill = disk & cover & (arm[:, :, 3] == 0)
+    if fill.sum() < .15 * disk.sum():
+        return sleeve, pivot
+    # Nearest sleeve colours only. A small inward sample avoids extending an
+    # antialiased edge across the interior of the joint.
+    margin = max(2, round(.26*radius))
+    interior = cv2.erode(opaque.astype(np.uint8), np.ones((2*margin+1,)*2, np.uint8))
+    seed = interior & (cv2.dilate(cover.astype(np.uint8), np.ones((2*margin+1,)*2, np.uint8)) == 0)
+    if not seed.any():
+        return sleeve, pivot
+    _, ids = cv2.distanceTransformWithLabels(1-seed, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    palette = np.zeros((ids.max()+1, 3), dtype=np.uint8)
+    palette[ids[seed != 0]] = arm[seed != 0, :3]
+    arm[fill, :3] = palette[ids[fill]]
+    arm[fill, 3] = np.rint(255 * np.clip(radius+.5-dist[fill], 0., 1.))
+    result = sleeve.copy()
+    result.paste(Image.fromarray(arm), (left, top))
+    return result, (pivot[0]+.43*(cx+left-pivot[0]), pivot[1]+.32*(cy+top-pivot[1]))
+
+
+def garment_attachment(accessory, skirt):
+    """Return the pinned length fraction for a generic waist ornament."""
+    a, s = accessory.getbbox(), skirt.getbbox()
+    if not a or not s or accessory.size != skirt.size:
+        return None
+    span = s[3] - s[1]
+    if a[1] < s[1] - .06*span or a[1] > s[3] or a[3] < s[3] + .08*span:
+        return None
+    left, top = max(a[0], s[0]), max(a[1], s[1])
+    right, bottom = min(a[2], s[2]), min(a[3], s[3])
+    if left >= right or top >= bottom:
+        return None
+    import cv2
+    box = left, top, right, bottom
+    strap = np.asarray(accessory.crop(box).getchannel("A")) > 127
+    garment = np.asarray(skirt.crop(box).getchannel("A"))
+    near = cv2.dilate(garment, np.ones((5, 5), np.uint8)) > 127
+    if np.count_nonzero(strap & near) < max(8, span*.12):
+        return None
+    return (s[3]-a[1]) / (a[3]-a[1])
+
+
 def prepare_knee_overlap(thigh, calf):
     """Blend the duplicated joint centre and round the hidden thigh cap."""
     box = calf.getbbox()

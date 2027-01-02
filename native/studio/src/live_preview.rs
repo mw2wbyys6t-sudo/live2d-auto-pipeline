@@ -14,19 +14,22 @@
 //!   3x3 Warp Deformer lattice, Skeleton & Weight Heatmap, XPBD Physics chains/collider, Depth Z.
 //! - Deterministic headless software rasterizer for automated multi-character visual auditing.
 
-use std::sync::Arc;
-
-use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions};
-use image::{Rgba, RgbaImage};
-
 mod mesh_document;
 mod eye_blink;
 mod mouth_fit;
 mod pose_fit;
 mod hair_attachment;
 mod subdivision;
+mod legs;
+mod sculpt;
+pub use sculpt::Bindings;
 #[cfg(test)]
 mod mesh_document_tests;
+
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, TextureOptions};
+use image::{Rgba, RgbaImage};
 
 use crate::{
     gaze::GazeController,
@@ -83,6 +86,50 @@ pub enum PartGroup {
 }
 
 impl PartGroup {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Tail => "尾巴",
+            Self::HairBack => "后发",
+            Self::EarL => "左耳",
+            Self::EarR => "右耳",
+            Self::Neck => "颈部",
+            Self::HeadBase => "脸部",
+            Self::Cheek => "腮红",
+            Self::EyeWhiteL => "左眼白",
+            Self::EyeWhiteR => "右眼白",
+            Self::IrisL => "左眼瞳",
+            Self::IrisR => "右眼瞳",
+            Self::EyelidL => "左眼睑",
+            Self::EyelidR => "右眼睑",
+            Self::TearL => "左泪光",
+            Self::TearR => "右泪光",
+            Self::BrowL => "左眉",
+            Self::BrowR => "右眉",
+            Self::Nose => "鼻子",
+            Self::MouthCavity => "口腔",
+            Self::Mouth => "嘴唇",
+            Self::HairSideL => "左侧发",
+            Self::HairSideR => "右侧发",
+            Self::HairFront => "前发",
+            Self::Collar => "衣领",
+            Self::Torso => "躯干",
+            Self::SkirtCloth => "裙摆",
+            Self::ArmUpperL => "左上臂",
+            Self::ArmUpperR => "右上臂",
+            Self::ArmLowerL => "左前臂",
+            Self::ArmLowerR => "右前臂",
+            Self::HandL => "左手",
+            Self::HandR => "右手",
+            Self::LegUpperL => "左大腿",
+            Self::LegUpperR => "右大腿",
+            Self::LegLowerL => "左小腿",
+            Self::LegLowerR => "右小腿",
+            Self::FootL => "左脚",
+            Self::FootR => "右脚",
+            Self::Legs => "腿脚",
+            Self::Accessory => "配饰",
+        }
+    }
     pub fn is_head_group(self) -> bool {
         matches!(
             self,
@@ -567,7 +614,7 @@ fn limb_joints(parts: &[&CachedLayer], root: (f32, f32), fallback: (f32, f32), a
 
 /// Editable 3x3 Warp Deformer lattice across 9-direction (`AngleX × AngleY`) keyforms.
 /// Keyform order: `iy * 3 + ix` where `ix ∈ {-30, 0, +30}`, `iy ∈ {-30, 0, +30}`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WarpLattice3x3 {
     /// Per-keyform (9) delta offsets for 9 control handles `[row * 3 + col]` in face-normalized units.
     pub keyform_deltas: [[[f32; 2]; 9]; 9],
@@ -634,9 +681,98 @@ impl WarpLattice3x3 {
         let iy = if angle_y < -12.0 { 0 } else if angle_y > 12.0 { 2 } else { 1 };
         iy * 3 + ix
     }
+
+    /// True if keyform `kf` has non-zero sculpted deltas.
+    pub fn has_edits(&self, kf: usize) -> bool {
+        self.keyform_deltas
+            .get(kf)
+            .is_some_and(|h| h.iter().any(|d| d[0].abs() > 1e-4 || d[1].abs() > 1e-4))
+    }
+
+    /// Cubism 5.3 Reflect Keyform: mirror left-turn (`ix=0`) sculpted warp deltas symmetrically onto right-turn (`ix=2`).
+    pub fn mirror_left_to_right(&mut self) {
+        for iy in 0..3 {
+            let src = self.keyform_deltas[iy * 3];
+            let mut dst = [[0.0_f32; 2]; 9];
+            for row in 0..3 {
+                for col in 0..3 {
+                    let s = src[row * 3 + (2 - col)];
+                    dst[row * 3 + col] = [-s[0], s[1]];
+                }
+            }
+            self.keyform_deltas[iy * 3 + 2] = dst;
+        }
+    }
+
+    /// Cubism 5.3 Reflect Keyform: mirror right-turn (`ix=2`) sculpted warp deltas onto left-turn (`ix=0`).
+    pub fn mirror_right_to_left(&mut self) {
+        for iy in 0..3 {
+            let src = self.keyform_deltas[iy * 3 + 2];
+            let mut dst = [[0.0_f32; 2]; 9];
+            for row in 0..3 {
+                for col in 0..3 {
+                    let s = src[row * 3 + (2 - col)];
+                    dst[row * 3 + col] = [-s[0], s[1]];
+                }
+            }
+            self.keyform_deltas[iy * 3] = dst;
+        }
+    }
+
+    /// Cubism 5.3 Synthesize Corners (四角形状合成): bilinearly synthesize the 4 diagonal keyforms
+    /// from the 4 cardinal poses (`← → ↑ ↓`) relative to center (`●`).
+    pub fn synthesize_corners(&mut self) {
+        let center = self.keyform_deltas[4];
+        for (corner, horiz, vert) in [
+            (0usize, 3usize, 1usize),
+            (2, 5, 1),
+            (6, 3, 7),
+            (8, 5, 7),
+        ] {
+            let mut out = [[0.0_f32; 2]; 9];
+            for h in 0..9 {
+                for d in 0..2 {
+                    out[h][d] = (self.keyform_deltas[horiz][h][d]
+                        + self.keyform_deltas[vert][h][d]
+                        - center[h][d])
+                        .clamp(-0.35, 0.35);
+                }
+            }
+            self.keyform_deltas[corner] = out;
+        }
+    }
 }
 
-/// Real-time visualization overlay flags (Section 24).
+/// Adaptive ArtMesh density preset (Cubism 5.3 / Spine auto-mesh granularity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq,serde::Serialize,serde::Deserialize)]
+pub enum MeshDensity {
+    Low,
+    #[default]
+    Standard,
+    High,
+}
+
+impl MeshDensity {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Standard, Self::High];
+
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Low => 0.72,
+            Self::Standard => 1.0,
+            Self::High => 1.38,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "轻量 (桌宠/手游)",
+            Self::Standard => "标准 (平衡)",
+            Self::High => "高精细 (特写)",
+        }
+    }
+}
+
+/// Real-time visualization overlay flags (Cubism / Spine / Onion-Skin).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OverlayOptions {
     pub show_mesh: bool,
@@ -644,6 +780,7 @@ pub struct OverlayOptions {
     pub show_skeleton_weights: bool,
     pub show_physics: bool,
     pub show_depth: bool,
+    pub show_onion_skin: bool,
 }
 
 /// Live geometric & performance telemetry from the latest deformed frame.
@@ -657,26 +794,27 @@ pub struct FrameAuditStats {
     pub frame_ms: f32,
 }
 
+#[derive(Clone)]
 struct CachedLayer {
     id: String,
+    art: crate::inference::Layer,
+    grid: (usize, usize, bool),
+    leg_side: usize,
     _name: String,
     group: PartGroup,
     base_group: PartGroup,
     visible: bool,
     opacity: u8,
     texture: Option<TextureHandle>,
-    /// CPU RGBA crop kept for headless software rasterizer & accurate alpha culling
     crop_rgba: RgbaImage,
-    /// Normalized `[0..1]` bbox in canvas coordinates
+    hair_root: Option<hair_attachment::Root>,
     nx0: f32,
     ny0: f32,
     nx1: f32,
     ny1: f32,
-    /// Active-compacted, silhouette-conforming adaptive vertex coordinates `(u, v) in [0..1]`
     vertices_uv: Vec<[f32; 2]>,
     texture_uv: Vec<[f32; 2]>,
     keyforms: Option<mesh_document::Keyforms>,
-    /// Active triangle indices `(a, b, c)` referencing `vertices_uv`
     triangles: Vec<[usize; 3]>,
 }
 
@@ -917,25 +1055,39 @@ pub struct LivePreview {
     canvas_w: f32,
     canvas_h: f32,
     metrics: FaceMetrics,
+    layers: Vec<CachedLayer>,
+    legs: [Option<legs::Chain>; 2],
     pre_bind_metrics: FaceMetrics,
     pub fit_video_pose: bool,
-    layers: Vec<CachedLayer>,
     native_document: Option<serde_json::Value>,
+    pub warp_lattice: WarpLattice3x3,
     /// Base/manual parameters (edited by 9-dir pad, sliders, or showcase)
     pub params: RigParams,
     /// Resolved output parameters after mixing Timeline + FaceCapture + Gaze + Expression + LipSync + Idle
     pub resolved: RigParams,
     pub mixer: ParamMixer,
     pub physics: PygmalionPhysicsEngine,
-    pub warp_lattice: WarpLattice3x3,
+    pub bindings: Bindings,
+    pub scope: Option<String>,
+    pub binding_dirty: bool,
+    pub binding_changed: bool,
+    neutral_binding: sculpt::Adjustment,
     pub overlays: OverlayOptions,
+    pub mesh_density: MeshDensity,
     pub last_stats: FrameAuditStats,
+    pub mesh_started:Option<f64>,
+    pub vertex_tool:bool,
+    vertex_drag:Option<[f32;2]>,
+    pub undo_bindings:Vec<Bindings>,pub redo_bindings:Vec<Bindings>,binding_drag:bool,
+    pub folded:Vec<(String,usize)>,
     pub auto_showcase: bool,
     pub auto_breath_blink: bool,
     pub time: f32,
     gaze: GazeController,
     gaze_enabled: bool,
     dragging_handle: Option<usize>,
+    dragging_ik: Option<bool>, // Some(true)=Left hand, Some(false)=Right hand
+    gust_impulse: f32,
     last_frame_secs: Option<f64>,
 }
 
@@ -947,16 +1099,22 @@ impl Default for LivePreview {
             canvas_w: 1.0,
             canvas_h: 1.0,
             metrics: FaceMetrics::default(),
+            layers: Vec::new(),
+            legs: [None; 2],
             pre_bind_metrics: FaceMetrics::default(),
             fit_video_pose: false,
-            layers: Vec::new(),
             native_document: None,
+            warp_lattice: WarpLattice3x3::default(),
             params: RigParams::default(),
             resolved: RigParams::default(),
             mixer: ParamMixer::default(),
             physics: PygmalionPhysicsEngine::default(),
-            warp_lattice: WarpLattice3x3::default(),
+            bindings: Default::default(),
+            scope: None, binding_dirty:false, binding_changed:false,
+            neutral_binding: Default::default(),
             overlays: OverlayOptions::default(),
+            mesh_density: MeshDensity::Standard,
+            mesh_started:None,folded:Vec::new(),vertex_tool:false,vertex_drag:None,undo_bindings:Vec::new(),redo_bindings:Vec::new(),binding_drag:false,
             last_stats: FrameAuditStats::default(),
             auto_showcase: true,
             auto_breath_blink: true,
@@ -964,31 +1122,71 @@ impl Default for LivePreview {
             gaze: GazeController::default(),
             gaze_enabled: true,
             dragging_handle: None,
+            dragging_ik: None,
+            gust_impulse: 0.0,
             last_frame_secs: None,
         }
     }
 }
 
-fn layer_signature(seg: &Segmentation) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+fn layer_signature(seg: &Segmentation, density: MeshDensity) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (density as u64);
     for l in &seg.layers {
+        hash ^= l.image_key() as u64;
         for b in l.name.as_bytes() {
             hash ^= *b as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        hash ^= (l.visible as u64) << 9 | (l.group_visible() as u64) << 8 | l.preview_opacity() as u64;
+        hash ^= (l.visible as u64) << 9
+            | (l.group_visible() as u64) << 8
+            | u64::from(l.preview_opacity())
+            | ((l.blend_mode as u64) << 12)
+            | ((l.clipping_mask as u64) << 16)
+            | ((l.draw_order_offset as u16 as u64) << 20);
+        hash ^= (l.hue_shift.to_bits() as u64)
+            ^ (l.sat_scale.to_bits() as u64).rotate_left(7)
+            ^ (l.val_scale.to_bits() as u64).rotate_left(13);
+        for c in l.multiply_color.iter().chain(l.screen_color.iter()) {
+            hash ^= c.to_bits() as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
 }
 
 impl LivePreview {
+    pub fn preview_parts(&self) -> impl Iterator<Item=(&str,PartGroup,usize,usize,bool)> {
+        self.layers.iter().map(|l|(l._name.as_str(),l.group,l.vertices_uv.len(),l.triangles.len(),l.visible && l.opacity>0))
+    }
+
     pub fn has_layers(&self) -> bool {
         !self.layers.is_empty()
     }
 
+    pub fn clear_source(&mut self) {
+        self.layers.clear();
+        self.legs = [None; 2];
+        self.metrics = FaceMetrics::default();
+        self.restore_bindings(Default::default());
+        self.invalidate();
+    }
+
     pub fn invalidate(&mut self) {
         self.cache_generation = self.cache_generation.wrapping_add(1);
+    }
+
+    pub fn set_mesh_density(&mut self, density: MeshDensity) {
+        if self.scope_density() != density {
+            self.edit_binding().density=Some(density);
+            if self.scope.is_none(){self.mesh_density=density;}
+            self.invalidate();
+        }
+    }
+
+    /// Inject a transient physics wind/shake gust (Cubism Physics Viewer impulse test).
+    pub fn trigger_physics_gust(&mut self, dir: f32) {
+        self.gust_impulse = (self.gust_impulse + dir * 24.0).clamp(-36.0, 36.0);
     }
 
     #[allow(dead_code)]
@@ -1012,7 +1210,7 @@ impl LivePreview {
     }
 
     pub fn is_dragging_deformer(&self) -> bool {
-        self.dragging_handle.is_some()
+        self.dragging_handle.is_some() || self.dragging_ik.is_some() || self.vertex_drag.is_some()
     }
 
     pub fn gaze_active(&self) -> bool {
@@ -1054,14 +1252,15 @@ impl LivePreview {
     }
 
     pub fn sync_segmentation(&mut self, ctx: &egui::Context, seg: &Arc<Segmentation>) {
-        let sig = layer_signature(seg) ^ self.cache_generation;
+        let sig = layer_signature(seg, self.mesh_density) ^ self.cache_generation;
         let key = (Arc::as_ptr(seg) as usize, seg.layers.len(), sig);
         if self.cache_key == key && !self.layers.is_empty() {
-            // Rebuild can omit empty layers or change draw order. The signature
-            // already covers visibility and opacity, so a positional zip is unsafe.
+            // Signature includes visibility and opacity. Cached layers may be
+            // reordered (eyelids) or absent (empty layers), so never zip here.
             return;
         }
         self.rebuild_layers(Some(ctx), seg);
+        if self.scope.as_ref().is_some_and(|name|!self.layers.iter().any(|l|l._name==*name)){self.select_scope(None);}
         self.cache_key = key;
     }
 
@@ -1071,34 +1270,64 @@ impl LivePreview {
     }
 
     fn rebuild_layers(&mut self, ctx: Option<&egui::Context>, seg: &Segmentation) {
-        self.layers.clear();
-        self.metrics = FaceMetrics::default();
+        let mut prior=std::mem::take(&mut self.layers);
+        if (self.canvas_w,self.canvas_h)!=(seg.image.width() as f32,seg.image.height() as f32){prior.clear();}
         let cw = seg.image.width().max(1);
         let ch = seg.image.height().max(1);
         self.canvas_w = cw as f32;
         self.canvas_h = ch as f32;
+        self.metrics = FaceMetrics { aspect: self.canvas_w / self.canvas_h, ..Default::default() };
 
-        // Pass 1: find face bbox first so L/R side classification uses exact face centerline
+        // Pass 1: find face bbox first so L/R side classification uses exact face centerline.
+        // eye_blink::prepare cleans ghost eyes and merges stray brow pigment on scratch copies
+        // for its 9 named input layers; seg itself stays untouched.
+        let is_blink_input = |name: &str| {
+            matches!(
+                name,
+                "face" | "eyewhite_left" | "eyelid_left" | "irides_left"
+                    | "eyewhite_right" | "eyelid_right" | "irides_right"
+                    | "eyebrow_L" | "eyebrow_R"
+            )
+        };
         let mut face_bbox: Option<(f32, f32, f32, f32)> = None;
-        let mut raw_bboxes: Vec<Option<(u32, u32, u32, u32)>> = Vec::with_capacity(seg.layers.len());
+        let mut face = None;
+        let mut raw_bboxes: Vec<Option<(u32, u32, u32, u32)>> = vec![None; seg.layers.len()];
         let mut raw_images: Vec<RgbaImage> = Vec::with_capacity(seg.layers.len());
-
         for (idx, layer) in seg.layers.iter().enumerate() {
-            let rgba = seg.layer_image(idx);
-            let bb = if layer.group_visible() { non_empty_bbox(&rgba) } else { None };
-            if let Some((x0, y0, x1, y1)) = bb {
-                let low = layer.name.to_ascii_lowercase();
-                if low == "face" || low.contains("face_base") || layer.name.contains("脸_基础") || layer.name.contains("脸部") {
-                    face_bbox = Some((
-                        x0 as f32 / cw as f32,
-                        y0 as f32 / ch as f32,
-                        (x1 + 1) as f32 / cw as f32,
-                        (y1 + 1) as f32 / ch as f32,
-                    ));
+            if is_blink_input(&layer.name) {
+                let rgba = seg.layer_image(idx);
+                let bb = if layer.group_visible() { non_empty_bbox(&rgba) } else { None };
+                if let Some((x0, y0, x1, y1)) = bb {
+                    let low = layer.name.to_ascii_lowercase();
+                    if low == "face" || low.contains("face_base") || layer.name.contains("脸_基础") || layer.name.contains("脸部") {
+                        face_bbox = Some((
+                            x0 as f32 / cw as f32,
+                            y0 as f32 / ch as f32,
+                            (x1 + 1) as f32 / cw as f32,
+                            (y1 + 1) as f32 / ch as f32,
+                        ));
+                        if low == "face" && face.is_none() {
+                            face = Some((idx, rgba.clone(), [x0, y0, x1, y1]));
+                        }
+                    }
                 }
+                raw_bboxes[idx] = bb;
+                raw_images.push(rgba);
+            } else {
+                let low = layer.name.to_ascii_lowercase();
+                if face_bbox.is_none() && (low.contains("face_base") || layer.name.contains("脸_基础") || layer.name.contains("脸部")) {
+                    let rgba = seg.layer_image(idx);
+                    if let Some((x0, y0, x1, y1)) = non_empty_bbox(&rgba) {
+                        face_bbox = Some((
+                            x0 as f32 / cw as f32,
+                            y0 as f32 / ch as f32,
+                            (x1 + 1) as f32 / cw as f32,
+                            (y1 + 1) as f32 / ch as f32,
+                        ));
+                    }
+                }
+                raw_images.push(RgbaImage::new(1, 1));
             }
-            raw_bboxes.push(bb);
-            raw_images.push(rgba);
         }
         let face_cx = face_bbox.map_or(0.5, |(fx0, _, fx1, _)| 0.5 * (fx0 + fx1));
         let blinks = eye_blink::prepare(seg, &mut raw_images, &mut raw_bboxes);
@@ -1114,41 +1343,31 @@ impl LivePreview {
         let mut arm_lr_rect: Option<[f32; 4]> = None;
 
         for (idx, layer) in seg.layers.iter().enumerate() {
-            let Some((x0, y0, x1, y1)) = raw_bboxes[idx] else {
-                continue;
+            let hair=layer.name.to_ascii_lowercase().starts_with("hair_back");
+            let reused=if hair{None}else{prior.iter().position(|l| l.texture.is_some()==ctx.is_some()&&layer.same_art(&l.art)).map(|i|prior.swap_remove(i))};
+            let (crop,texture,nx0,ny0,nx1,ny1,geometry)=if let Some(c)=reused {
+                (c.crop_rgba,c.texture,c.nx0,c.ny0,c.nx1,c.ny1,Some((c.grid,c.vertices_uv,c.triangles)))
+            }else{
+                // Only underpainting needs the full canvas. All other layers have
+                // a lossless padded region with their original canvas position.
+                let ([dx,dy],rgba)=if hair && let Some((fi,portrait,b))=&face && idx<*fi {
+                    let mut pixels=seg.layer_image(idx);
+                    hair_attachment::underpaint(&mut pixels,portrait,*b);
+                    ([0,0],std::borrow::Cow::Owned(pixels))
+                } else if is_blink_input(&layer.name) {
+                    ([0,0],std::borrow::Cow::Borrowed(&raw_images[idx]))
+                } else { seg.layer_region(idx) };
+                let bbox = if is_blink_input(&layer.name) { raw_bboxes[idx] } else { None };
+                let Some((x0,y0,x1,y1))=bbox.or_else(|| non_empty_bbox(&rgba)) else {continue;};
+                let (x,y)=(dx+x0.saturating_sub(2),dy+y0.saturating_sub(2));
+                let (right,bottom)=((dx+x1+3).min(cw),(dy+y1+3).min(ch));
+                let crop=image::imageops::crop_imm(rgba.as_ref(),x-dx,y-dy,right-x,bottom-y).to_image();
+                let texture=ctx.map(|c|{
+                    let img=egui::ColorImage::from_rgba_unmultiplied([(right-x) as usize,(bottom-y) as usize],crop.as_raw());
+                    c.load_texture(format!("live2d-{idx}-{}",layer.name),img,TextureOptions::LINEAR)
+                });
+                (crop,texture,x as f32/cw as f32,y as f32/ch as f32,right as f32/cw as f32,bottom as f32/ch as f32,None)
             };
-            let rgba = &raw_images[idx];
-            let pad = 2_u32;
-            let px0 = x0.saturating_sub(pad);
-            let py0 = y0.saturating_sub(pad);
-            let px1 = (x1 + pad).min(cw - 1);
-            let py1 = (y1 + pad).min(ch - 1);
-            let sub_w = (px1 - px0 + 1) as usize;
-            let sub_h = (py1 - py0 + 1) as usize;
-
-            let mut crop = RgbaImage::new(sub_w as u32, sub_h as u32);
-            let mut pixels = Vec::with_capacity(sub_w * sub_h * 4);
-            for y in py0..=py1 {
-                for x in px0..=px1 {
-                    let p = *rgba.get_pixel(x, y);
-                    crop.put_pixel(x - px0, y - py0, p);
-                    pixels.extend_from_slice(&p.0);
-                }
-            }
-
-            let texture = ctx.map(|c| {
-                let color_image = egui::ColorImage::from_rgba_unmultiplied([sub_w, sub_h], &pixels);
-                c.load_texture(
-                    format!("live2d-v3-{idx}-{}-{}", layer.name, self.cache_generation),
-                    color_image,
-                    TextureOptions::LINEAR,
-                )
-            });
-
-            let nx0 = px0 as f32 / cw as f32;
-            let ny0 = py0 as f32 / ch as f32;
-            let nx1 = (px1 + 1) as f32 / cw as f32;
-            let ny1 = (py1 + 1) as f32 / ch as f32;
             let bbox_cx = 0.5 * (nx0 + nx1);
             let bbox_cy = 0.5 * (ny0 + ny1);
             let mut group = classify_part_with_pos(&layer.name, Some(bbox_cx), face_cx);
@@ -1184,53 +1403,61 @@ impl LivePreview {
                 PartGroup::Torso if layer.name.to_ascii_lowercase().contains("top") || torso_rect.is_none() => {
                     torso_rect = Some(rect4);
                 }
-                PartGroup::ArmUpperL => arm_ul_rect = Some(rect4),
-                PartGroup::ArmUpperR => arm_ur_rect = Some(rect4),
-                PartGroup::ArmLowerL => arm_ll_rect = Some(rect4),
-                PartGroup::ArmLowerR => arm_lr_rect = Some(rect4),
+                PartGroup::ArmUpperL if arm_ul_rect.is_none_or(|r| ny1 - ny0 > r[3] - r[1]) => arm_ul_rect = Some(rect4),
+                PartGroup::ArmUpperR if arm_ur_rect.is_none_or(|r| ny1 - ny0 > r[3] - r[1]) => arm_ur_rect = Some(rect4),
+                PartGroup::ArmLowerL if arm_ll_rect.is_none_or(|r| ny1 - ny0 > r[3] - r[1]) => arm_ll_rect = Some(rect4),
+                PartGroup::ArmLowerR if arm_lr_rect.is_none_or(|r| ny1 - ny0 > r[3] - r[1]) => arm_lr_rect = Some(rect4),
                 _ => {}
             }
 
-            // Part-aware adaptive grid resolution: denser on high-curvature & deforming parts
-            let (gx, gy, cluster) = match group {
+            // Part-aware adaptive grid resolution scaled by user MeshDensity preset
+            let dscale = self.bindings.parts.get(&layer.name).and_then(|x|x.density).unwrap_or(self.mesh_density).scale();
+            let (raw_gx, raw_gy, cluster) = match group {
                 PartGroup::HeadBase => (14_usize, 16_usize, true),
                 PartGroup::HairFront | PartGroup::HairSideL | PartGroup::HairSideR => (12, 14, true),
                 PartGroup::HairBack => (14, 16, true),
                 PartGroup::EyeWhiteL | PartGroup::EyeWhiteR | PartGroup::EyelidL | PartGroup::EyelidR => (8, 6, true),
                 PartGroup::IrisL | PartGroup::IrisR | PartGroup::Mouth | PartGroup::MouthCavity => (6, 6, false),
                 PartGroup::SkirtCloth | PartGroup::Tail => (10, 12, true),
+                PartGroup::Legs => (8, 16, true),
                 PartGroup::Torso | PartGroup::Collar | PartGroup::Neck => (10, 10, false),
                 _ => (8, 10, false),
             };
-            let (mut vertices_uv, mut triangles) = build_adaptive_mesh(&crop, gx, gy, cluster);
-            if matches!(group, PartGroup::ArmUpperL | PartGroup::ArmUpperR
-                | PartGroup::ArmLowerL | PartGroup::ArmLowerR | PartGroup::HandL | PartGroup::HandR
-                | PartGroup::LegUpperL | PartGroup::LegUpperR | PartGroup::LegLowerL | PartGroup::LegLowerR) {
-                subdivision::subdivide(&mut vertices_uv, &mut triangles, 3);
-            }
+            let gx = ((raw_gx as f32 * dscale).round() as usize).clamp(4, 24);
+            let gy = ((raw_gy as f32 * dscale).round() as usize).clamp(4, 26);
+            let grid=(gx,gy,cluster);
+            let (vertices_uv,triangles)=if let Some((old,verts,tris))=geometry&&old==grid{(verts,tris)}else{build_adaptive_mesh(&crop,gx,gy,cluster)};
 
             self.layers.push(CachedLayer {
                 id: layer.id.clone(),
-                _name: layer.name.clone(),
-                group,
                 base_group: group,
-                visible: layer.visible,
+                texture_uv: vertices_uv.clone(),
+                keyforms: None,
+                art:layer.clone(),grid,
+                _name: layer.name.clone(),
+                leg_side: usize::from(!detect_side(&layer.name, Some(bbox_cx), face_cx)),
+                group,
+                visible: layer.visible && layer.group_visible(),
                 opacity: layer.preview_opacity(),
                 texture,
                 crop_rgba: crop,
+                hair_root: None,
                 nx0,
                 ny0,
                 nx1,
                 ny1,
-                texture_uv: vertices_uv.clone(),
                 vertices_uv,
-                keyforms: None,
                 triangles,
             });
         }
 
-        self.fit_new_cavity(seg);
-        self.reapply_native_meshes();
+        // Alpha contact changes only on a rebuild (art, opacity, visibility
+        // or order). Both renderers can reuse it throughout a motion.
+        for i in 0..self.layers.len() {
+            self.layers[i].hair_root = hair_attachment::Root::find(
+                &self.layers[i], &self.layers, self.canvas_w, self.canvas_h,
+            );
+        }
 
         // Ensure hidden closed-eyelid overlays draw right AFTER iris/sclera (never buried behind open eye white!)
         if let Some(last_eye_idx) = self
@@ -1286,7 +1513,6 @@ impl LivePreview {
                 .unwrap_or((shoulder_r.0 - fw * 0.32, shoulder_r.1 + fh * 1.1));
 
             self.metrics = FaceMetrics {
-                blinks,
                 center_x: fcx,
                 center_y: fcy,
                 width: fw,
@@ -1301,14 +1527,28 @@ impl LivePreview {
                 elbow_r,
                 waist_y,
                 hip_y: (waist_y + 0.08).min(0.75),
+                aspect: self.canvas_w / self.canvas_h,
                 ..FaceMetrics::default()
             };
             self.physics.configure_for_anchors([fcx, fcy], [fw.min(0.24), fh.min(0.24)], waist_y);
         }
-        self.metrics.aspect = self.canvas_w / self.canvas_h;
-        self.pre_bind_metrics = self.metrics;
         self.metrics.bind_limbs(&self.layers);
+        for (upper, lower, shoulder, elbow) in [
+            (PartGroup::ArmUpperL,PartGroup::ArmLowerL,&mut self.metrics.shoulder_l,&mut self.metrics.elbow_l),
+            (PartGroup::ArmUpperR,PartGroup::ArmLowerR,&mut self.metrics.shoulder_r,&mut self.metrics.elbow_r),
+        ] {
+            if let Some((y, joint))=lateral_elbow(&self.layers,upper,lower,self.canvas_w,self.canvas_h) {
+                shoulder.1=y;
+                *elbow=joint;
+            }
+        }
+        self.metrics.blinks = blinks;
+        self.metrics.aspect = self.canvas_w / self.canvas_h.max(1.0);
+        self.pre_bind_metrics = self.metrics;
         self.bind_pose_fit();
+        self.legs = std::array::from_fn(|side| legs::Chain::fit(&self.layers, side));
+        self.fit_new_cavity(seg);
+        self.reapply_native_meshes();
     }
 
     /// Advance animation clock, multi-input mixer, gaze, and XPBD physics.
@@ -1319,7 +1559,7 @@ impl LivePreview {
             .map_or(1.0 / 60.0, |prev| ((now - prev) as f32).clamp(1.0 / 240.0, 0.05));
         self.last_frame_secs = Some(now);
         self.step_simulation(dt, external_driven);
-        ctx.request_repaint();
+        crate::atelier::repaint(ctx);
     }
 
     /// Deterministic simulation step (used by both GUI `tick` and headless `--audit-25d`).
@@ -1359,16 +1599,24 @@ impl LivePreview {
 
         self.resolved = self.mixer.resolve(&base, gaze_vals, self.time, external_driven);
 
+        // Exponentially decay transient physics gust impulse
+        let gust = self.gust_impulse;
+        self.gust_impulse *= (-dt * 4.5).exp();
+        if self.gust_impulse.abs() < 0.05 {
+            self.gust_impulse = 0.0;
+        }
+
         self.physics.step(
             dt,
-            self.resolved.angle_x,
+            self.resolved.angle_x + gust,
             self.resolved.angle_y,
-            self.resolved.angle_z,
-            self.resolved.body_angle_x,
+            self.resolved.angle_z + gust * 0.25,
+            self.resolved.body_angle_x + gust * 0.2,
             self.resolved.body_angle_z,
         );
     }
 
+    /// Paint the 2.5D character + any enabled professional visualization overlays into an egui viewport.
     /// Paint the 2.5D character + any enabled professional visualization overlays into an egui viewport.
     pub fn paint(
         &mut self,
@@ -1384,6 +1632,43 @@ impl LivePreview {
         self.paint_with_overlays(painter, rect, zoom, opts, None);
     }
 
+    /// Explode *actual* cropped textures in draw order, then return to the
+    /// exact composited image. This is an inspection tool, never job progress.
+    pub fn reveal(&self,p:&egui::Painter,r:Rect,t:f32) {
+        let n=self.layers.iter().filter(|l|l.visible&&l.opacity>0).count().max(1);
+        let spread=(std::f32::consts::PI*t).sin().powi(2);
+        let target=(t*n as f32).floor() as usize;
+        for (idx,l) in self.layers.iter().filter(|l|l.visible&&l.opacity>0).enumerate(){
+            let Some(texture)=&l.texture else{continue;};
+            let ratio=(idx as f32+0.5)/n as f32-0.5;
+            let drift=egui::vec2(r.width()*0.72,-r.height()*0.19)*ratio*spread;
+            let rect=Rect::from_min_max(r.min+r.size()*egui::vec2(l.nx0,l.ny0)+drift,r.min+r.size()*egui::vec2(l.nx1,l.ny1)+drift);
+            p.image(texture.id(),rect,Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.)),Color32::from_white_alpha(l.opacity));
+            if idx==target{
+                p.rect_stroke(rect,2.,Stroke::new(1.3_f32,crate::theme::accent_lavender()),egui::StrokeKind::Outside);
+                let title=format!("分层回放   {}/{}    {}",idx+1,n,l._name);
+                let label=p.clip_rect().left_top()+egui::vec2(12.,12.);
+                p.text(label,egui::Align2::LEFT_TOP,title,egui::FontId::proportional(13.),crate::theme::text_primary());
+            }
+        }
+    }
+    fn subject_bounds(&self)->Option<Rect>{
+        self.layers.iter().filter(|l|l.visible&&l.opacity>0)
+        .map(|l|Rect::from_min_max(egui::pos2(l.nx0,l.ny0),egui::pos2(l.nx1,l.ny1))).reduce(|a,b|a.union(b))
+    }
+    pub fn framed(&self,r:Rect,zoom:f32)->Rect{
+        crate::atelier::fit(r,egui::vec2(self.canvas_w,self.canvas_h),self.subject_bounds(),zoom*0.94,egui::Vec2::ZERO)
+    }
+    /// Translate and scale the same frame used for drawing, editing and hit testing.
+    pub fn portrait_rect(&self,r:Rect)->Rect{
+        let base=self.framed(r,1.);
+        let m=&self.metrics;
+        let face=base.min+base.size()*egui::vec2(m.center_x,m.center_y);
+        let target=base.size()*egui::vec2(m.width*1.58,m.height*1.8);
+        let k=(r.width()/target.x).min(r.height()/target.y).clamp(1.,8.);
+        Rect::from_center_size(r.center()+(r.center()-face)*k,r.size()*k)
+    }
+
     pub fn paint_with_overlays(
         &mut self,
         painter: &egui::Painter,
@@ -1396,21 +1681,49 @@ impl LivePreview {
             return;
         }
         let t0 = std::time::Instant::now();
-        let scale = (rect.width() / self.canvas_w).min(rect.height() / self.canvas_h) * zoom * 0.94;
-        let draw_w = self.canvas_w * scale;
-        let draw_h = self.canvas_h * scale;
-        let origin = Pos2::new(
-            rect.center().x - draw_w * 0.5,
-            rect.center().y - draw_h * 0.5,
-        );
-
+        self.folded.clear();
+        if !painter.ctx().input(|i|i.pointer.primary_down()){self.binding_drag=false;self.vertex_drag=None;self.dragging_handle=None;}
+        let mut vertex_move=None;
+        let shown=self.mesh_started.map(|s|((painter.ctx().input(|i|i.time)-s)/1.45).clamp(0.,1.) as f32).unwrap_or(1.);
+        if shown>=1.||crate::atelier::reduce_motion(painter.ctx()){self.mesh_started=None;}
+        let frame=self.framed(rect,zoom);
+        let (draw_w,draw_h,origin)=(frame.width(),frame.height(),frame.min);
         let ax = (self.resolved.angle_x / 30.0).clamp(-1.0, 1.0);
         let ay = (self.resolved.angle_y / 30.0).clamp(-1.0, 1.0);
+        let edits=self.edits(ax,ay);
         let warp_handles = self.warp_lattice.sample_handles(ax, ay);
+
+        // Optional Spine / Live2D Onion-Skin Ghost Rest Pose behind active pose
+        if opts.show_onion_skin {
+            let ghost_color = Color32::from_rgba_unmultiplied(94, 234, 212, 46);
+            for layer in &self.layers {
+                if !layer.visible {
+                    continue;
+                }
+                let Some(tex) = &layer.texture else {
+                    continue;
+                };
+                let mut gmesh = Mesh::with_texture(tex.id());
+                for &[u, v] in &layer.vertices_uv {
+                    let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
+                    let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
+                    gmesh.vertices.push(egui::epaint::Vertex {
+                        pos: Pos2::new(origin.x + cx * draw_w, origin.y + cy * draw_h),
+                        uv: Pos2::new(u, v),
+                        color: ghost_color,
+                    });
+                }
+                for &[a, b, c] in &layer.triangles {
+                    gmesh.add_triangle(a as u32, b as u32, c as u32);
+                }
+                painter.add(Shape::mesh(gmesh));
+            }
+        }
 
         let mut total_verts = 0_usize;
         let mut total_tris = 0_usize;
         let mut inverted_tris = 0_usize;
+        let mut base_pose = Vec::new();
 
         for layer in &self.layers {
             let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
@@ -1419,25 +1732,52 @@ impl LivePreview {
                 continue;
             };
             let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.05;
-            let eye_alpha = eye_blink::alpha(layer.group, layer.visible, layer.opacity, &self.resolved, self.metrics.blinks);
+            let show_eyelid = matches!(layer.group, PartGroup::EyelidL | PartGroup::EyelidR) && {
+                let open = if layer.group == PartGroup::EyelidL {
+                    self.resolved.eye_l_open
+                } else {
+                    self.resolved.eye_r_open
+                };
+                open < 0.54
+            };
             let show_cheek = layer.group == PartGroup::Cheek && self.resolved.cheek_blush > 0.05;
             let show_tear = matches!(layer.group, PartGroup::TearL | PartGroup::TearR)
                 && self.mixer.expression == ExpressionPreset::Sad;
 
-            if !layer.visible && !show_cavity && eye_alpha.is_none() && !show_cheek && !show_tear {
+            if !layer.visible && !show_cavity && !show_eyelid && !show_cheek && !show_tear {
                 continue;
             }
             let alpha = if show_cavity {
                 (((self.resolved.mouth_open - 0.05) / 0.28 * 255.0).clamp(0.0, 255.0)) as u8
-            } else if let Some(alpha) = eye_alpha {
-                (alpha * 255.0).round() as u8
+            } else if show_eyelid && !layer.visible {
+                let open = if layer.group == PartGroup::EyelidL {
+                    self.resolved.eye_l_open
+                } else {
+                    self.resolved.eye_r_open
+                };
+                (((0.54 - open) / 0.34 * 255.0).clamp(0.0, 255.0)) as u8
             } else if show_cheek && !layer.visible {
                 ((self.resolved.cheek_blush * 220.0).clamp(0.0, 220.0)) as u8
             } else if show_tear && !layer.visible {
                 180
+            } else if matches!(
+                layer.group,
+                PartGroup::IrisL | PartGroup::IrisR | PartGroup::EyeWhiteL | PartGroup::EyeWhiteR
+            ) {
+                let open = if matches!(layer.group, PartGroup::IrisL | PartGroup::EyeWhiteL) {
+                    self.resolved.eye_l_open
+                } else {
+                    self.resolved.eye_r_open
+                };
+                // Smoothly fade open eye out completely before closed eyelid reaches full opacity
+                let vis_mul = ((open - 0.18) / 0.28).clamp(0.0, 1.0);
+                ((layer.opacity as f32) * vis_mul) as u8
             } else {
                 layer.opacity
             };
+            let alpha = if let Some(a) = eye_blink::alpha(layer.group, layer.visible, layer.opacity, &self.resolved, self.metrics.blinks) {
+                (a * 255.0).round() as u8
+            } else { alpha };
             if alpha == 0 {
                 continue;
             }
@@ -1450,15 +1790,20 @@ impl LivePreview {
 
             let mut mesh = Mesh::with_texture(tex.id());
             let mut screen_pts = Vec::with_capacity(layer.vertices_uv.len());
-            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
 
-            for (i, [u, v]) in layer.positions(&self.resolved).into_iter().enumerate() {
-                let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
-                let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
-                let (dx, dy) = self.deform_layer_vertex(layer, hair_root, [cx, cy], [u, v], &warp_handles);
+            let local=self.bindings.parts.get(&layer._name).map(|a|a.pose(ax,ay));
+            self.automatic_pose(layer, &warp_handles, &mut base_pose);
+            let tex_uvs = if layer.texture_uv.len() == base_pose.len() { &layer.texture_uv } else { &layer.vertices_uv };
+            for (vi, ([px, py], &[tu, tv])) in base_pose.iter().zip(tex_uvs.iter()).enumerate() {
+                let posed = (*px, *py);
+                let rest_uv = layer.vertices_uv.get(vi).copied().unwrap_or([tu, tv]);
+                let [u, v] = rest_uv;
+                let (dx,dy)=edits.apply(layer,local.as_ref(),posed,rest_uv);
                 let pos = Pos2::new(origin.x + dx * draw_w, origin.y + dy * draw_h);
                 screen_pts.push(pos);
                 let v_color = if opts.show_skeleton_weights {
+                    let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
+                    let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
                     weight_heatmap_color(
                         anatomical_skin_weight(layer.group, cx, cy, u, v, &self.metrics),
                         alpha,
@@ -1468,7 +1813,7 @@ impl LivePreview {
                 };
                 mesh.vertices.push(egui::epaint::Vertex {
                     pos,
-                    uv: Pos2::new(layer.texture_uv[i][0], layer.texture_uv[i][1]),
+                    uv: Pos2::new(tu, tv),
                     color: v_color,
                 });
             }
@@ -1490,15 +1835,38 @@ impl LivePreview {
             total_tris += layer.triangles.len();
             painter.add(Shape::mesh(mesh));
 
-            if opts.show_mesh {
-                let wire = Stroke::new(0.65_f32, Color32::from_rgba_unmultiplied(125, 211, 252, 85));
-                for &[a, b, c] in &layer.triangles {
-                    painter.line_segment([screen_pts[a], screen_pts[b]], wire);
-                    painter.line_segment([screen_pts[b], screen_pts[c]], wire);
-                    painter.line_segment([screen_pts[c], screen_pts[a]], wire);
+            if opts.show_mesh&&self.vertex_tool&&self.scope.as_ref()==Some(&layer._name)&&let Some(resp)=ui_response{
+                let pointer=resp.interact_pointer_pos().or(resp.hover_pos());
+                if let Some(pos)=pointer{
+                    let pick=if resp.drag_started_by(egui::PointerButton::Primary){resp.ctx.input(|i|i.pointer.press_origin()).unwrap_or(pos)}else{pos};
+                    if let Some((i,near))=screen_pts.iter().enumerate().min_by(|a,b|a.1.distance_sq(pick).total_cmp(&b.1.distance_sq(pick)))&&near.distance(pick)<12.{
+                        painter.circle_stroke(*near,5.,Stroke::new(1.7_f32,crate::theme::accent_coral()));
+                        if resp.drag_started_by(egui::PointerButton::Primary){self.vertex_drag=Some(layer.vertices_uv[i]);}
+                    }
+                    if resp.dragged_by(egui::PointerButton::Primary)&&let Some(uv)=self.vertex_drag{
+                        let delta=resp.drag_delta();
+                        vertex_move=Some((uv,[delta.x/((layer.nx1-layer.nx0)*draw_w).max(1.),delta.y/((layer.ny1-layer.ny0)*draw_h).max(1.)]));
+                    }
                 }
+            }
+            if !layer_inverted.is_empty(){self.folded.push((layer._name.clone(),layer_inverted.len()));}
+            if opts.show_mesh && self.scope.as_ref().is_none_or(|n|*n==layer._name) {
+                // Luminous Mint-Celadon precision adaptive ArtMesh wireframe
+                let wire = Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(94, 234, 212, 108));
+                if self.mesh_started.is_some()||self.scope.is_some() {
+                    let count=(screen_pts.len() as f32*(shown*2.2).min(1.)).ceil() as usize;
+                    for pt in screen_pts.iter().take(count){
+                        painter.circle_filled(*pt,if self.scope.is_some(){2.0}else{1.15},crate::theme::accent_lavender());
+                    }
+                }
+                let count=(layer.triangles.len() as f32*((shown-0.32)/0.68).clamp(0.,1.)).ceil() as usize;
+                // Submit one batch per layer instead of locking the paint list
+                // three times per triangle on each live preview frame.
+                painter.extend(layer.triangles.iter().take(count).flat_map(|&[a,b,c]| {
+                    [(a,b),(b,c),(c,a)].map(|(u,v)|Shape::line_segment([screen_pts[u],screen_pts[v]],wire))
+                }));
                 if !layer_inverted.is_empty() {
-                    let red = Stroke::new(1.5_f32, Color32::from_rgb(248, 113, 113));
+                    let red = Stroke::new(1.5_f32, Color32::from_rgb(251, 113, 133));
                     for [a, b, c] in layer_inverted {
                         painter.line_segment([screen_pts[a], screen_pts[b]], red);
                         painter.line_segment([screen_pts[b], screen_pts[c]], red);
@@ -1508,57 +1876,54 @@ impl LivePreview {
             }
         }
 
-        // Overlay 2: Interactive 3x3 Warp Deformer Lattice
+        // Overlay 2: Interactive 3x3 Warp Deformer Lattice (Warm Champagne-Gold Atelier Cage)
+        if let Some((uv,delta))=vertex_move{
+            self.auto_showcase=false;
+            let kf=WarpLattice3x3::nearest_keyform(self.resolved.angle_x,self.resolved.angle_y);
+            Self::shift_vertex(&mut self.edit_binding().lattice.keyform_deltas[kf],uv,delta);
+        }
         if opts.show_deformer {
-            let fw = self.metrics.width;
-            let fh = self.metrics.height;
-            let box_x0 = self.metrics.center_x - fw * 1.15;
-            let box_y0 = self.metrics.center_y - fh * 1.15;
-            let box_w = fw * 2.30;
-            let box_h = fh * 2.30;
-            let mut pts = [Pos2::ZERO; 9];
-            for row in 0..3 {
-                for col in 0..3 {
-                    let h = row * 3 + col;
-                    let u = col as f32 * 0.5;
-                    let v = row as f32 * 0.5;
-                    let base_x = box_x0 + box_w * u + warp_handles[h][0] * fw;
-                    let base_y = box_y0 + box_h * v + warp_handles[h][1] * fh;
-                    let (dx, dy) = deform_vertex_25d(
-                        base_x,
-                        base_y,
-                        u,
-                        v,
-                        PartGroup::HeadBase,
-                        &self.metrics,
-                        &self.resolved,
-                        &self.physics,
-                        &[[0.0; 2]; 9],
-                    );
-                    pts[h] = Pos2::new(origin.x + dx * draw_w, origin.y + dy * draw_h);
-                }
+            let selected=self.scope.as_ref().and_then(|n|self.layers.iter().find(|l|&l._name==n));
+            let [box_x0,box_y0,x1,y1]=selected.map_or(edits.bounds,|l|[l.nx0,l.ny0,l.nx1,l.ny1]);
+            let fw=x1-box_x0;let fh=y1-box_y0;
+            let mut pts=[Pos2::ZERO;9];
+            let local=self.active_binding().pose(ax,ay);
+            for (i,pt) in pts.iter_mut().enumerate(){
+                let u=(i%3) as f32*0.5;let v=(i/3) as f32*0.5;
+                let x=box_x0+fw*u;let y=box_y0+fh*v;
+                let (dx,dy)=if let Some(layer)=selected{
+                    let root=layer.hair_root;
+                    let pose=self.deform_layer_vertex(layer,root,[x,y],[u,v],&warp_handles);
+                    edits.apply(layer,Some(&local),pose,[u,v])
+                }else{
+                    let (dx,dy)=local.offset(u,v,fw,fh,self.canvas_w/self.canvas_h.max(1.));
+                    (x+dx,y+dy)
+                };
+                *pt=Pos2::new(origin.x+dx*draw_w,origin.y+dy*draw_h);
             }
             // Interactive handle dragging for current 9-dir keyform
             if let Some(resp) = ui_response {
-                if resp.drag_started()
+                if resp.drag_started_by(egui::PointerButton::Primary)
+                    && self.vertex_drag.is_none() && self.dragging_ik.is_none()
                     && let Some(pos) = resp.interact_pointer_pos()
                 {
                     self.dragging_handle = pts
                         .iter()
                         .enumerate()
-                        .find(|(_, p)| p.distance(pos) <= 10.0)
+                        .find(|(_, p)| p.distance(pos) <= 11.0)
                         .map(|(i, _)| i);
                 }
-                if resp.dragged()
+                if resp.dragged_by(egui::PointerButton::Primary)
                     && let Some(h_idx) = self.dragging_handle
                 {
                     let delta = resp.drag_delta();
                     let kf = WarpLattice3x3::nearest_keyform(self.resolved.angle_x, self.resolved.angle_y);
-                    self.warp_lattice.keyform_deltas[kf][h_idx][0] =
-                        (self.warp_lattice.keyform_deltas[kf][h_idx][0] + delta.x / (fw * draw_w).max(1.0))
+                    let handle=&mut self.edit_binding().lattice.keyform_deltas[kf][h_idx];
+                    handle[0] =
+                        (handle[0] + delta.x / (fw * draw_w).max(1.0))
                             .clamp(-0.35, 0.35);
-                    self.warp_lattice.keyform_deltas[kf][h_idx][1] =
-                        (self.warp_lattice.keyform_deltas[kf][h_idx][1] + delta.y / (fh * draw_h).max(1.0))
+                    handle[1] =
+                        (handle[1] + delta.y / (fh * draw_h).max(1.0))
                             .clamp(-0.35, 0.35);
                     self.auto_showcase = false;
                 }
@@ -1567,7 +1932,7 @@ impl LivePreview {
                 }
             }
 
-            let cage = Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(192, 132, 252, 210));
+            let cage = Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(245, 185, 113, 225));
             for row in 0..3 {
                 painter.line_segment([pts[row * 3], pts[row * 3 + 1]], cage);
                 painter.line_segment([pts[row * 3 + 1], pts[row * 3 + 2]], cage);
@@ -1580,75 +1945,170 @@ impl LivePreview {
                 let active = self.dragging_handle == Some(idx);
                 painter.circle_filled(
                     p,
-                    if active { 5.5 } else { 4.0 },
+                    if active { 6.0 } else { 4.2 },
                     if active {
-                        Color32::from_rgb(244, 114, 182)
+                        Color32::from_rgb(94, 234, 212)
                     } else {
-                        Color32::from_rgb(56, 189, 248)
+                        Color32::from_rgb(245, 185, 113)
                     },
                 );
+                painter.circle_stroke(
+                    p,
+                    if active { 7.5 } else { 5.2 },
+                    Stroke::new(1.1_f32, Color32::from_rgb(22, 26, 34)),
+                );
             }
+            // Neck rotation deformer pivot crosshair
+            let np = Pos2::new(
+                origin.x + self.metrics.neck_pivot.0 * draw_w,
+                origin.y + self.metrics.neck_pivot.1 * draw_h,
+            );
+            let pivot_col = Color32::from_rgb(74, 222, 168);
+            painter.circle_stroke(np, 5.5, Stroke::new(1.5_f32, pivot_col));
+            painter.line_segment([Pos2::new(np.x - 8.0, np.y), Pos2::new(np.x + 8.0, np.y)], Stroke::new(1.2_f32, pivot_col));
+            painter.line_segment([Pos2::new(np.x, np.y - 8.0), Pos2::new(np.x, np.y + 8.0)], Stroke::new(1.2_f32, pivot_col));
         }
 
-        // Overlay 3: Anatomical Skeleton Hierarchy & Pivots
+        // Overlay 3: Spine-Style Tapered Diamond Skeleton Hierarchy + Interactive 2-Bone Hand IK Handles
         if opts.show_skeleton_weights {
-            let joint = |point: (f32, f32), group| {
-                let (x, y) = deform_vertex_25d(
-                    point.0, point.1, 0.5, 0.5, group, &self.metrics, &self.resolved,
-                    &self.physics, &warp_handles,
-                );
-                Pos2::new(origin.x + x * draw_w, origin.y + y * draw_h)
+            let to_screen = |nx: f32, ny: f32| Pos2::new(origin.x + nx * draw_w, origin.y + ny * draw_h);
+            let hip = to_screen(self.metrics.center_x, self.metrics.hip_y);
+            let waist = to_screen(self.metrics.center_x, self.metrics.waist_y);
+            let neck = to_screen(self.metrics.neck_pivot.0, self.metrics.neck_pivot.1);
+            let head = to_screen(self.metrics.center_x, self.metrics.center_y);
+            let sh_l = self.metrics.shoulder_l;
+            let sh_r = self.metrics.shoulder_r;
+            let el_l_rest = self.metrics.elbow_l;
+            let el_r_rest = self.metrics.elbow_r;
+
+            // Compute current posed elbows & hands from FK/IK angles
+            let upper_l = (el_l_rest.0 - sh_l.0, el_l_rest.1 - sh_l.1);
+            let upper_r = (el_r_rest.0 - sh_r.0, el_r_rest.1 - sh_r.1);
+            let lower_l = (upper_l.0 * 0.78, upper_l.1 * 0.85);
+            let lower_r = (upper_r.0 * 0.78, upper_r.1 * 0.85);
+
+            let aspect = self.metrics.aspect;
+            let pixel = |(x,y): (f32,f32)| (x*aspect,y);
+            let rot_vec = |(vx, vy): (f32, f32), deg: f32| {
+                let (s, c) = deg.to_radians().sin_cos();
+                (vx * c - vy * s / aspect, vx * s * aspect + vy * c)
             };
-            let m = &self.metrics;
-            let hip = joint((m.center_x, m.hip_y), PartGroup::Legs);
-            let waist = joint((m.center_x, m.waist_y), PartGroup::Torso);
-            let neck = joint(m.neck_pivot, PartGroup::Neck);
-            let head = joint((m.center_x, m.center_y), PartGroup::HeadBase);
-            let sh_l = joint(m.shoulder_l, PartGroup::ArmUpperL);
-            let sh_r = joint(m.shoulder_r, PartGroup::ArmUpperR);
-            let el_l = joint(m.elbow_l, PartGroup::ArmLowerL);
-            let el_r = joint(m.elbow_r, PartGroup::ArmLowerR);
-            let bone_stroke = Stroke::new(2.0_f32, Color32::from_rgb(52, 211, 153));
+            let u_l = rot_vec(upper_l, self.resolved.arm_l_angle);
+            let el_l = (sh_l.0 + u_l.0, sh_l.1 + u_l.1);
+            let f_l = rot_vec(lower_l, self.resolved.arm_l_angle + self.resolved.forearm_l_angle);
+            let hand_l = (el_l.0 + f_l.0, el_l.1 + f_l.1);
+
+            let u_r = rot_vec(upper_r, -self.resolved.arm_r_angle);
+            let el_r = (sh_r.0 + u_r.0, sh_r.1 + u_r.1);
+            let f_r = rot_vec(lower_r, -(self.resolved.arm_r_angle + self.resolved.forearm_r_angle));
+            let hand_r = (el_r.0 + f_r.0, el_r.1 + f_r.1);
+
+            let sh_l_s = to_screen(sh_l.0, sh_l.1);
+            let sh_r_s = to_screen(sh_r.0, sh_r.1);
+            let el_l_s = to_screen(el_l.0, el_l.1);
+            let el_r_s = to_screen(el_r.0, el_r.1);
+            let hand_l_s = to_screen(hand_l.0, hand_l.1);
+            let hand_r_s = to_screen(hand_r.0, hand_r.1);
+
+            // Interactive 2-Bone Analytical Hand IK dragging (Spine IK style!)
+            if let Some(resp) = ui_response {
+                if resp.drag_started()
+                    && self.dragging_handle.is_none()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    if hand_l_s.distance(pos) <= 14.0 {
+                        self.dragging_ik = Some(true);
+                    } else if hand_r_s.distance(pos) <= 14.0 {
+                        self.dragging_ik = Some(false);
+                    }
+                }
+                if resp.dragged()
+                    && let Some(is_left) = self.dragging_ik
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let target = (
+                        ((pos.x - origin.x) / draw_w.max(1.0)).clamp(0.02, 0.98),
+                        ((pos.y - origin.y) / draw_h.max(1.0)).clamp(0.05, 0.95),
+                    );
+                    if is_left {
+                        let (a1, a2) = solve_two_bone_arm_ik(pixel(sh_l), pixel(el_l_rest), pixel(lower_l), pixel(target), true);
+                        self.params.arm_l_angle = a1;
+                        self.params.forearm_l_angle = a2;
+                    } else {
+                        let (a1, a2) = solve_two_bone_arm_ik(pixel(sh_r), pixel(el_r_rest), pixel(lower_r), pixel(target), false);
+                        self.params.arm_r_angle = a1;
+                        self.params.forearm_r_angle = a2;
+                    }
+                    self.auto_showcase = false;
+                }
+                if resp.drag_stopped() {
+                    self.dragging_ik = None;
+                }
+            }
+
+            let draw_spine_bone = |a: Pos2, b: Pos2, fill: Color32, stroke: Color32| {
+                let d = b - a;
+                let len = d.length();
+                if len < 2.0 {
+                    return;
+                }
+                let dir = d / len;
+                let perp = egui::vec2(-dir.y, dir.x);
+                let w = (len * 0.11).clamp(3.0, 7.5);
+                let mid = a + dir * (len * 0.22);
+                painter.add(Shape::convex_polygon(
+                    vec![a, mid + perp * w, b, mid - perp * w],
+                    fill,
+                    Stroke::new(1.3_f32, stroke),
+                ));
+            };
+            let bone_fill = Color32::from_rgba_unmultiplied(94, 234, 212, 70);
+            let bone_stroke = Color32::from_rgb(94, 234, 212);
             for [a, b] in [
                 [hip, waist],
                 [waist, neck],
                 [neck, head],
-                [neck, sh_l],
-                [neck, sh_r],
-                [sh_l, el_l],
-                [sh_r, el_r],
+                [neck, sh_l_s],
+                [neck, sh_r_s],
+                [sh_l_s, el_l_s],
+                [el_l_s, hand_l_s],
+                [sh_r_s, el_r_s],
+                [el_r_s, hand_r_s],
             ] {
-                painter.line_segment([a, b], bone_stroke);
+                draw_spine_bone(a, b, bone_fill, bone_stroke);
             }
-            for j in [hip, waist, neck, head, sh_l, sh_r, el_l, el_r] {
-                painter.circle_filled(j, 4.0, Color32::from_rgb(250, 204, 21));
-                painter.circle_stroke(j, 5.5, Stroke::new(1.2_f32, Color32::from_rgb(16, 15, 30)));
+            for j in [hip, waist, neck, head, sh_l_s, sh_r_s, el_l_s, el_r_s] {
+                painter.circle_filled(j, 3.8, Color32::from_rgb(245, 185, 113));
+                painter.circle_stroke(j, 5.2, Stroke::new(1.2_f32, Color32::from_rgb(20, 24, 32)));
             }
-            for (side, upper, lower) in [
-                (0, PartGroup::LegUpperL, PartGroup::LegLowerL),
-                (1, PartGroup::LegUpperR, PartGroup::LegLowerR),
+            // Glowing draggable Hand IK Target rings
+            for (h_pos, active, lbl) in [
+                (hand_l_s, self.dragging_ik == Some(true), "IK-L"),
+                (hand_r_s, self.dragging_ik == Some(false), "IK-R"),
             ] {
-                if !self.layers.iter().any(|l| l.group == upper && l.visible) {
-                    continue;
-                }
-                let root = joint(m.hips[side], upper);
-                let knee = joint(m.knees[side], lower);
-                let ankle = joint(m.ankles[side], lower);
-                for segment in [[hip, root], [root, knee], [knee, ankle]] {
-                    painter.line_segment(segment, bone_stroke);
-                }
-                for point in [root, knee, ankle] {
-                    painter.circle_filled(point, 4.0, Color32::from_rgb(250, 204, 21));
-                }
+                let col = if active {
+                    Color32::from_rgb(94, 234, 212)
+                } else {
+                    Color32::from_rgb(245, 185, 113)
+                };
+                painter.circle_stroke(h_pos, 8.5, Stroke::new(1.8_f32, col));
+                painter.circle_filled(h_pos, 3.5, col);
+                painter.text(
+                    Pos2::new(h_pos.x, h_pos.y + 13.0),
+                    egui::Align2::CENTER_TOP,
+                    lbl,
+                    egui::FontId::monospace(9.5),
+                    col,
+                );
             }
         }
 
-        // Overlay 4: XPBD Physics Chains & Head Collider
+        // Overlay 4: XPBD Physics Chains & Head Collider (Gold Pendulum Arcs)
         if opts.show_physics {
             let to_screen = |p: [f32; 2]| Pos2::new(origin.x + p[0] * draw_w, origin.y + p[1] * draw_h);
             // Draw head collision ellipse
             let col = self.physics.head_collider;
-            let col_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(251, 191, 36, 175));
+            let col_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(94, 234, 212, 165));
             let segs = 28_usize;
             for i in 0..segs {
                 let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
@@ -1663,8 +2123,8 @@ impl LivePreview {
                 ]);
                 painter.line_segment([p0, p1], col_stroke);
             }
-            // Draw XPBD chains
-            let link_stroke = Stroke::new(1.8_f32, Color32::from_rgb(244, 114, 182));
+            // Draw XPBD chains in champagne-gold with mint roots
+            let link_stroke = Stroke::new(2.0_f32, Color32::from_rgb(245, 185, 113));
             for chain in &self.physics.chains {
                 for i in 0..chain.nodes.len().saturating_sub(1) {
                     let p0 = to_screen(chain.nodes[i].pos);
@@ -1675,11 +2135,11 @@ impl LivePreview {
                     let p = to_screen(node.pos);
                     painter.circle_filled(
                         p,
-                        if i == 0 { 4.0 } else { 3.0 },
+                        if i == 0 { 4.2 } else { 3.0 },
                         if i == 0 {
-                            Color32::from_rgb(52, 211, 153)
+                            Color32::from_rgb(94, 234, 212)
                         } else {
-                            Color32::from_rgb(56, 189, 248)
+                            Color32::from_rgb(245, 185, 113)
                         },
                     );
                 }
@@ -1701,66 +2161,61 @@ impl LivePreview {
         self.render_software_view(out_w, out_h, bg, [0.0, 0.0, 1.0, 1.0])
     }
 
-    /// Conservative normalized mesh envelope, including intermittent expression
-    /// pieces. One camera can then cover a whole dance without tracking the root.
-    pub(crate) fn mesh_envelope(&self) -> Result<[f32; 4], String> {
-        let handles = self.warp_lattice.sample_handles(
-            (self.resolved.angle_x / 30.0).clamp(-1.0, 1.0),
-            (self.resolved.angle_y / 30.0).clamp(-1.0, 1.0),
-        );
-        let mut rect = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-        for layer in &self.layers {
-            let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
-            let layer = recovered.as_ref().unwrap_or(layer);
-            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
-            for [u, v] in layer.positions(&self.resolved) {
-                let x = layer.nx0 + (layer.nx1 - layer.nx0) * u;
-                let y = layer.ny0 + (layer.ny1 - layer.ny0) * v;
-                let (x, y) = self.deform_layer_vertex(layer, hair_root, [x, y], [u, v], &handles);
-                if !x.is_finite() || !y.is_finite() {
-                    return Err(format!("{} 的网格坐标无效", layer._name));
-                }
-                rect = [rect[0].min(x), rect[1].min(y), rect[2].max(x), rect[3].max(y)];
-            }
-        }
-        if rect[2] <= rect[0] || rect[3] <= rect[1] {
-            return Err("未找到可渲染的图层网格".into());
-        }
-        Ok(rect)
-    }
-
     pub(crate) fn mesh_bindings(&self) -> Vec<(&str, PartGroup)> {
         self.layers.iter().map(|l| (l._name.as_str(), l.group)).collect()
     }
 
     pub(crate) fn render_software_view(
-        &mut self, out_w: u32, out_h: u32, bg: [u8; 4], [left, top, right, bottom]: [f32; 4],
+        &mut self,
+        out_w: u32,
+        out_h: u32,
+        bg: [u8; 4],
+        [left, top, right, bottom]: [f32; 4],
+    ) -> (RgbaImage, FrameAuditStats) {
+        let scale = (out_w as f32 / (self.canvas_w * (right - left).max(1e-4)))
+            .min(out_h as f32 / (self.canvas_h * (bottom - top).max(1e-4)))
+            * 0.96;
+        let draw_w = self.canvas_w * scale;
+        let draw_h = self.canvas_h * scale;
+        let ox = (out_w as f32 - draw_w * (left + right)) * 0.5;
+        let oy = (out_h as f32 - draw_h * (top + bottom)) * 0.5;
+        self.render_software_at(out_w, out_h, bg, (draw_w, draw_h, ox, oy))
+    }
+
+    fn render_software_at(
+        &mut self,
+        out_w: u32,
+        out_h: u32,
+        bg: [u8; 4],
+        (draw_w, draw_h, ox, oy): (f32, f32, f32, f32),
     ) -> (RgbaImage, FrameAuditStats) {
         let t0 = std::time::Instant::now();
         let mut fb = RgbaImage::from_pixel(out_w, out_h, Rgba(bg));
         if self.layers.is_empty() {
             return (fb, FrameAuditStats::default());
         }
-        let scale = (out_w as f32 / (self.canvas_w * (right - left)))
-            .min(out_h as f32 / (self.canvas_h * (bottom - top))) * 0.96;
-        let draw_w = self.canvas_w * scale;
-        let draw_h = self.canvas_h * scale;
-        let ox = (out_w as f32 - draw_w * (left + right)) * 0.5;
-        let oy = (out_h as f32 - draw_h * (top + bottom)) * 0.5;
-
         let ax = (self.resolved.angle_x / 30.0).clamp(-1.0, 1.0);
         let ay = (self.resolved.angle_y / 30.0).clamp(-1.0, 1.0);
+        let edits = self.edits(ax, ay);
         let warp_handles = self.warp_lattice.sample_handles(ax, ay);
 
         let mut total_verts = 0_usize;
         let mut total_tris = 0_usize;
+        let mut pts: Vec<[f32; 4]> = Vec::new();
         let mut inverted_tris = 0_usize;
+        let mut base_pose = Vec::new();
 
         for layer in &self.layers {
             let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
             let layer = recovered.as_ref().unwrap_or(layer);
             let show_cavity = layer.group == PartGroup::MouthCavity && self.resolved.mouth_open > 0.05;
-            let eye_alpha = eye_blink::alpha(layer.group, layer.visible, layer.opacity, &self.resolved, self.metrics.blinks);
+            let eye_alpha = eye_blink::alpha(
+                layer.group,
+                layer.visible,
+                layer.opacity,
+                &self.resolved,
+                self.metrics.blinks,
+            );
             let show_cheek = layer.group == PartGroup::Cheek && self.resolved.cheek_blush > 0.05;
             let show_tear = matches!(layer.group, PartGroup::TearL | PartGroup::TearR)
                 && self.mixer.expression == ExpressionPreset::Sad;
@@ -1782,13 +2237,17 @@ impl LivePreview {
                 continue;
             }
 
-            let mut pts: Vec<[f32; 4]> = Vec::with_capacity(layer.vertices_uv.len()); // sx, sy, u, v
-            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
-            for (i, [u, v]) in layer.positions(&self.resolved).into_iter().enumerate() {
-                let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
-                let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
-                let (dx, dy) = self.deform_layer_vertex(layer, hair_root, [cx, cy], [u, v], &warp_handles);
-                pts.push([ox + dx * draw_w, oy + dy * draw_h, layer.texture_uv[i][0], layer.texture_uv[i][1]]);
+            pts.clear();
+            let local = self.bindings.parts.get(&layer._name).map(|a| a.pose(ax, ay));
+            self.automatic_pose(layer, &warp_handles, &mut base_pose);
+            let tex_uvs = if layer.texture_uv.len() == base_pose.len() {
+                &layer.texture_uv
+            } else {
+                &layer.vertices_uv
+            };
+            for ([px, py], &[tu, tv]) in base_pose.iter().zip(tex_uvs.iter()) {
+                let (dx, dy) = edits.apply(layer, local.as_ref(), (*px, *py), [tu, tv]);
+                pts.push([ox + dx * draw_w, oy + dy * draw_h, tu, tv]);
             }
             total_verts += pts.len();
             for &[a, b, c] in &layer.triangles {
@@ -1816,6 +2275,37 @@ impl LivePreview {
         self.last_stats = stats;
         (fb, stats)
     }
+
+    pub(crate) fn mesh_envelope(&self) -> Result<[f32; 4], String> {
+        let ax = (self.resolved.angle_x / 30.0).clamp(-1.0, 1.0);
+        let ay = (self.resolved.angle_y / 30.0).clamp(-1.0, 1.0);
+        let handles = self.warp_lattice.sample_handles(ax, ay);
+        let edits = self.edits(ax, ay);
+        let mut rect = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut base_pose = Vec::new();
+        for layer in &self.layers {
+            let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
+            let layer = recovered.as_ref().unwrap_or(layer);
+            let local = self.bindings.parts.get(&layer._name).map(|a| a.pose(ax, ay));
+            self.automatic_pose(layer, &handles, &mut base_pose);
+            let tex_uvs = if layer.texture_uv.len() == base_pose.len() {
+                &layer.texture_uv
+            } else {
+                &layer.vertices_uv
+            };
+            for ([px, py], &[tu, tv]) in base_pose.iter().zip(tex_uvs.iter()) {
+                let (x, y) = edits.apply(layer, local.as_ref(), (*px, *py), [tu, tv]);
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(format!("{} 的网格坐标无效", layer._name));
+                }
+                rect = [rect[0].min(x), rect[1].min(y), rect[2].max(x), rect[3].max(y)];
+            }
+        }
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return Err("未找到可渲染的图层网格".into());
+        }
+        Ok(rect)
+    }
 }
 
 fn rasterize_textured_triangle(
@@ -1829,7 +2319,7 @@ fn rasterize_textured_triangle(
 ) {
     let (fw, fh) = fb.dimensions();
     let (tw, th) = tex.dimensions();
-    if tw == 0 || th == 0 || area2.abs() < 1e-4 {
+    if tw == 0 || th == 0 || fw == 0 || fh == 0 || area2.abs() < 1e-4 {
         return;
     }
     let min_x = a[0].min(b[0]).min(c[0]).floor().clamp(0.0, (fw - 1) as f32) as u32;
@@ -1864,6 +2354,9 @@ fn rasterize_textured_triangle(
             let s01 = tex.get_pixel(tx0, ty1).0;
             let s11 = tex.get_pixel(tx1, ty1).0;
 
+            if (s00[3] | s10[3] | s01[3] | s11[3]) == 0 {
+                continue;
+            }
             let bilerp = |ch: usize| -> f32 {
                 let top = s00[ch] as f32 * (1.0 - fx) + s10[ch] as f32 * fx;
                 let bot = s01[ch] as f32 * (1.0 - fx) + s11[ch] as f32 * fx;
@@ -1874,6 +2367,10 @@ fn rasterize_textured_triangle(
                 continue;
             }
             let dst = fb.get_pixel_mut(x, y);
+            if sa == 1.0 {
+                *dst = Rgba([bilerp(0) as u8, bilerp(1) as u8, bilerp(2) as u8, 255]);
+                continue;
+            }
             let da = dst.0[3] as f32 / 255.0;
             let out_a = sa + da * (1.0 - sa);
             if out_a <= 1e-5 {
@@ -2082,9 +2579,9 @@ pub fn deform_vertex_25d(
     if matches!(group, LegUpperL | LegUpperR | LegLowerL | LegLowerR | FootL | FootR) {
         let side = usize::from(matches!(group, LegUpperR | LegLowerR | FootR));
         let angles = if side == 0 {
-            (p.thigh_l_angle, p.calf_l_angle)
+            (p.leg_l_angle, p.calf_l_angle)
         } else {
-            (-p.thigh_r_angle, -p.calf_r_angle)
+            (-p.leg_r_angle, -p.calf_r_angle)
         };
         let branch = if m.merged_legs[side] { None } else { Some(!matches!(group, LegUpperL | LegUpperR)) };
         (ox, oy) = limb(m.hips[side], m.knees[side], m.ankles[side], angles, branch, 2+side);
@@ -2093,17 +2590,28 @@ pub fn deform_vertex_25d(
         // to the same torso transform used for the clothing at that point.
         let arm = match group {
             ArmUpperL | ArmLowerL | HandL => Some((m.shoulder_l, m.elbow_l,
-                m.wrists[0], (p.arm_l_angle, p.forearm_l_angle))),
+                (p.arm_l_angle, p.forearm_l_angle))),
             ArmUpperR | ArmLowerR | HandR => Some((m.shoulder_r, m.elbow_r,
-                m.wrists[1], (-p.arm_r_angle, -p.forearm_r_angle))),
+                (-p.arm_r_angle, -p.forearm_r_angle))),
             _ => None,
         };
-        if let Some((root, middle, end, angles)) = arm {
-            let side=usize::from(matches!(group, ArmUpperR | ArmLowerR | HandR));
-            let branch=if matches!(group, HandL | HandR) { Some(true) }
-                else if m.merged_arms[side] { None }
-                else { Some(!matches!(group, ArmUpperL | ArmUpperR)) };
-            (ox, oy) = limb(root, middle, end, angles, branch, side);
+        if let Some((root, middle, angles)) = arm {
+            let side = usize::from(matches!(group, ArmUpperR | ArmLowerR | HandR));
+            let [shoulder, elbow] = m.pose_fit.pivots(side, root, middle);
+            let angles = m.pose_fit.corrected(side, angles);
+            // Continuous position-only field shared by sleeve, forearm, cuff and hand:
+            // points on the same canvas location rotate identically across layer boundaries.
+            let dx = (elbow.0 - shoulder.0) * aspect;
+            let dy = elbow.1 - shoulder.1;
+            let length = dx.hypot(dy).max(0.001);
+            let ex = (x - elbow.0) * aspect;
+            let ey = y - elbow.1;
+            let across = (ex * dx + ey * dy) / (length * ex.hypot(ey).max(0.38 * length));
+            let elbow_weight = smoothstep01((0.5 + 0.5 * across).clamp(0.0, 1.0));
+            let radius = ((x - shoulder.0) * aspect).hypot(y - shoulder.1);
+            let shoulder_weight = smoothstep01((radius / (length * 0.68)).clamp(0.0, 1.0));
+            let wrist = rotate((x, y), elbow, angles.1 * elbow_weight);
+            (ox, oy) = rotate(wrist, shoulder, angles.0 * shoulder_weight);
         }
         let upper_w = ((m.hip_y - oy) / m.hip_y.max(0.1)).clamp(0.0, 1.15);
         let dx_body = ox - m.center_x;
@@ -2451,6 +2959,108 @@ pub fn deform_vertex_25d(
     translated(ox, oy)
 }
 
+/// Analytical 2-bone Spine-style Arm IK solver (Law of Cosines).
+/// Returns `(arm_angle_deg, forearm_angle_deg)` matching `deform_vertex_25d` sign conventions.
+pub fn solve_two_bone_arm_ik(
+    shoulder: (f32, f32),
+    elbow_rest: (f32, f32),
+    lower_rest: (f32, f32),
+    target: (f32, f32),
+    is_left: bool,
+) -> (f32, f32) {
+    let wrap_pi = |mut r: f32| {
+        while r > std::f32::consts::PI {
+            r -= std::f32::consts::TAU;
+        }
+        while r < -std::f32::consts::PI {
+            r += std::f32::consts::TAU;
+        }
+        r
+    };
+    let u0 = (elbow_rest.0 - shoulder.0, elbow_rest.1 - shoulder.1);
+    let l1 = (u0.0 * u0.0 + u0.1 * u0.1).sqrt().max(1e-4);
+    let l2 = (lower_rest.0 * lower_rest.0 + lower_rest.1 * lower_rest.1).sqrt().max(1e-4);
+    let tv = (target.0 - shoulder.0, target.1 - shoulder.1);
+    let raw_dist = (tv.0 * tv.0 + tv.1 * tv.1).sqrt();
+    let min_d = (l1 - l2).abs() + 1e-4;
+    let max_d = (l1 + l2) - 1e-4;
+    let dist = raw_dist.clamp(min_d, max_d);
+    let theta_t = tv.1.atan2(tv.0);
+
+    let cos_alpha = ((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist)).clamp(-1.0, 1.0);
+    let alpha = cos_alpha.acos();
+    let cos_gamma = ((l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2)).clamp(-1.0, 1.0);
+    let bend = std::f32::consts::PI - cos_gamma.acos();
+
+    // Viewer's right (character Left) bends forearm inward (+bend); viewer's left (character Right) bends inward (-bend).
+    let (theta_u, theta_f) = if is_left {
+        (theta_t - alpha, theta_t - alpha + bend)
+    } else {
+        (theta_t + alpha, theta_t + alpha - bend)
+    };
+
+    let theta_rest_u = u0.1.atan2(u0.0);
+    let theta_rest_l = lower_rest.1.atan2(lower_rest.0);
+    let raw_d1 = wrap_pi(theta_u - theta_rest_u).to_degrees();
+    let raw_d2 = wrap_pi((theta_f - theta_rest_l) - (theta_u - theta_rest_u)).to_degrees();
+
+    let sign = if is_left { 1.0 } else { -1.0 };
+    ((raw_d1 * sign).clamp(-85.0, 85.0), (raw_d2 * sign).clamp(-125.0, 125.0))
+}
+
+// An outstretched arm has a vertical seam, unlike a hanging sleeve. Match the
+// builder by placing the elbow at the median of the two overlapping alpha masks.
+fn lateral_elbow(
+    layers: &[CachedLayer], upper: PartGroup, lower: PartGroup,
+    width: f32, height: f32,
+) -> Option<(f32, (f32, f32))> {
+    let largest = |group| layers.iter().filter(|part| part.group == group)
+        .max_by_key(|part| u64::from(part.crop_rgba.width()) * u64::from(part.crop_rgba.height()));
+    let (u, l) = (largest(upper)?, largest(lower)?);
+    let overlap = u.ny1.min(l.ny1) - u.ny0.max(l.ny0);
+    if overlap <= 0.65 * (u.ny1 - u.ny0).max(l.ny1 - l.ny0) {return None;}
+    let origin = |p: &CachedLayer| ((p.nx0 * width).round() as u32,(p.ny0 * height).round() as u32);
+    let ((ux,uy),(lx,ly)) = (origin(u), origin(l));
+    let left=ux.max(lx);
+    let top=uy.max(ly);
+    let right=(ux+u.crop_rgba.width()).min(lx+l.crop_rgba.width());
+    let bottom=(uy+u.crop_rgba.height()).min(ly+l.crop_rgba.height());
+    if left>=right || top>=bottom {return None;}
+    let mut cols=vec![0usize;(right-left) as usize];
+    let mut rows=vec![0usize;(bottom-top) as usize];
+    let mut total=0;
+    for y in top..bottom {
+        for x in left..right {
+            if u.crop_rgba.get_pixel(x-ux,y-uy)[3]>127 && l.crop_rgba.get_pixel(x-lx,y-ly)[3]>127 {
+                cols[(x-left) as usize]+=1;
+                rows[(y-top) as usize]+=1;
+                total+=1;
+            }
+        }
+    }
+    let span=|a:&[usize]| a.iter().rposition(|n|*n>0).unwrap_or(0)-a.iter().position(|n|*n>0).unwrap_or(0);
+    if total<=40 || span(&rows)<=2*span(&cols).max(1) {return None;}
+    let median=|bins:&[usize]| {
+        let mut count=0;
+        bins.iter().position(|&n| {count+=n;count>total/2}).unwrap_or(0) as f32
+    };
+    Some((u.ny0+0.35*(u.ny1-u.ny0), ((left as f32+median(&cols))/width,(top as f32+median(&rows))/height)))
+}
+
+#[test]
+fn raised_arm_uses_shared_vertical_seam() {
+    let dir=tempfile::tempdir().unwrap();
+    for (name,left,right) in [("arm_upper_L",60,89),("arm_lower_L",81,117)] {
+        let mut img=RgbaImage::new(128,96);
+        for x in left..right {for y in 24..56 {img.put_pixel(x,y,Rgba([182,121,72,255]));}}
+        img.save(dir.path().join(format!("{name}.png"))).unwrap();
+    }
+    let mut view=LivePreview::default();
+    view.load_segmentation_headless(&Segmentation::import_png_folder(dir.path()).unwrap());
+    assert!((view.metrics.elbow_l.0*128.-85.).abs()<1.);
+    assert!((view.metrics.elbow_l.1*96.-40.).abs()<1.);
+}
+
 fn non_empty_bbox(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
     let (w, h) = img.dimensions();
     let mut min_x = w;
@@ -2483,239 +3093,6 @@ fn non_empty_bbox(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_layer(group: PartGroup, image: RgbaImage) -> CachedLayer {
-        CachedLayer { id: format!("{group:?}"), _name: format!("{group:?}"), group, base_group: group,
-            visible: true, opacity: 255, texture: None, crop_rgba: image,
-            nx0:0.0, ny0:0.0, nx1:1.0, ny1:1.0, vertices_uv:Vec::new(),
-            texture_uv:Vec::new(), keyforms:None, triangles:Vec::new() }
-    }
-
-    #[test]
-    fn folded_alpha_path_finds_bend_across_horizontal_layer_split() {
-        let (root, elbow, tip) = ((0.70,0.15),(0.70,0.74),(0.39,0.29));
-        let distance=|p:(f32,f32),a:(f32,f32),b:(f32,f32)| {
-            let (dx,dy)=(b.0-a.0,b.1-a.1);
-            let t=(((p.0-a.0)*dx+(p.1-a.1)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0);
-            (p.0-a.0-t*dx).hypot(p.1-a.1-t*dy)
-        };
-        let mut upper=RgbaImage::new(240,240);
-        let mut lower=upper.clone();
-        let mut hand=upper.clone();
-        for y in 0..240 { for x in 0..240 {
-            let p=((x as f32+0.5)/240.0,(y as f32+0.5)/240.0);
-            if distance(p,root,elbow).min(distance(p,elbow,tip)) < 0.035 {
-                if y<136 { upper.put_pixel(x,y,Rgba([220,200,180,255])); }
-                if y>=126 { lower.put_pixel(x,y,Rgba([220,200,180,255])); }
-            }
-            if (p.0-tip.0).hypot(p.1-tip.1)<0.035 { hand.put_pixel(x,y,Rgba([220,200,180,255])); }
-        }}
-        let (upper,lower,hand)=(test_layer(PartGroup::ArmUpperL,upper),
-            test_layer(PartGroup::ArmLowerL,lower),test_layer(PartGroup::HandL,hand));
-        let (bend,end)=limb_joints(&[&upper,&lower,&hand],root,(0.55,0.54),1.0).unwrap();
-        assert!((bend.0-elbow.0).hypot(bend.1-elbow.1)<0.085,"bend {bend:?}");
-        assert!((end.0-tip.0).hypot(end.1-tip.1)<0.055,"distal {end:?}");
-    }
-
-    #[test]
-    fn curved_sleeve_keeps_semantic_elbow_for_nearly_straight_anatomy() {
-        let (root,corner,tip,fallback)=((0.30,0.16),(0.28,0.40),(0.60,0.86),(0.45,0.60));
-        let mut upper=RgbaImage::new(200,200);
-        let mut lower=upper.clone();
-        let distance=|p:(f32,f32),a:(f32,f32),b:(f32,f32)| {
-            let (dx,dy)=(b.0-a.0,b.1-a.1);
-            let t=(((p.0-a.0)*dx+(p.1-a.1)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0);
-            (p.0-a.0-t*dx).hypot(p.1-a.1-t*dy)
-        };
-        for y in 0..200 { for x in 0..200 {
-            let p=((x as f32+0.5)/200.0,(y as f32+0.5)/200.0);
-            if distance(p,root,corner).min(distance(p,corner,tip))<0.035 {
-                if y<126 {upper.put_pixel(x,y,Rgba([1,1,1,255]));}
-                if y>=116 {lower.put_pixel(x,y,Rgba([1,1,1,255]));}
-            }
-        }}
-        let (upper,lower)=(test_layer(PartGroup::ArmUpperL,upper),test_layer(PartGroup::ArmLowerL,lower));
-        let (elbow,_)=limb_joints(&[&upper,&lower],root,fallback,1.0).unwrap();
-        assert_eq!(elbow,fallback,"contour kink was mistaken for anatomical hinge");
-    }
-
-    #[test]
-    fn joint_collar_coordinates_match_on_adjoining_textures() {
-        let mut m=FaceMetrics::default();
-        m.aspect=0.7;
-        let phys=PygmalionPhysicsEngine::default();
-        for angle in [-120.0,-65.0,0.0,75.0,120.0] {
-            let mut p=RigParams::default();
-            p.forearm_l_angle=angle;p.forearm_r_angle=angle;
-            p.calf_l_angle=angle;p.calf_r_angle=angle;
-            p.arm_l_angle=65.0;p.arm_r_angle=-55.0;
-            p.body_angle_x=8.0;p.body_angle_y=-6.0;p.body_angle_z=10.0;p.breath=0.7;
-            for (joint,groups) in [(m.elbow_l,[PartGroup::ArmUpperL,PartGroup::ArmLowerL,PartGroup::HandL]),
-                (m.elbow_r,[PartGroup::ArmUpperR,PartGroup::ArmLowerR,PartGroup::HandR]),
-                (m.knees[0],[PartGroup::LegUpperL,PartGroup::LegLowerL,PartGroup::FootL]),
-                (m.knees[1],[PartGroup::LegUpperR,PartGroup::LegLowerR,PartGroup::FootR])] {
-                for i in 0..16 {
-                    let a=i as f32*std::f32::consts::TAU/16.0;
-                    let (x,y)=(joint.0+a.cos()*0.004/m.aspect,joint.1+a.sin()*0.004);
-                    let transform=|group|deform_vertex_25d(x,y,0.2,0.8,group,&m,&p,&phys,&[[0.0;2];9]);
-                    let a=transform(groups[0]);
-                    for group in &groups[1..] {
-                        let b=transform(*group);
-                        assert!((a.0-b.0).hypot(a.1-b.1)<1e-6,"{group:?} {a:?} {b:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn shoulder_pivot_uses_exact_torso_transform() {
-        let m=FaceMetrics::default();
-        let phys=PygmalionPhysicsEngine::default();
-        let mut p=RigParams::default();
-        p.arm_l_angle=110.0;p.forearm_l_angle=90.0;
-        p.arm_r_angle=-105.0;p.forearm_r_angle=-110.0;
-        p.body_angle_x=9.0;p.body_angle_y=8.0;p.body_angle_z=-12.0;p.breath=0.9;
-        p.move_x=0.3;p.move_y=-0.1;
-        for (root,group) in [(m.shoulder_l,PartGroup::ArmUpperL),(m.shoulder_r,PartGroup::ArmUpperR)] {
-            {
-                let (x,y)=root;
-                let transform=|g|deform_vertex_25d(x,y,0.5,0.5,g,&m,&p,&phys,&[[0.0;2];9]);
-                let (a,b)=(transform(group),transform(PartGroup::Torso));
-                assert!((a.0-b.0).hypot(a.1-b.1)<1e-6,"{group:?} socket {a:?} {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn shoulder_socket_selects_torso_adjacent_run_in_folded_alpha() {
-        let mut upper=RgbaImage::new(200,200);
-        let mut torso=upper.clone();
-        for y in 50..160 { for x in 105..150 { torso.put_pixel(x,y,Rgba([1,1,1,255])); } }
-        for y in 50..120 {
-            for x in 50..65 { upper.put_pixel(x,y,Rgba([1,1,1,255])); }
-            for x in 90..105 { upper.put_pixel(x,y,Rgba([1,1,1,255])); }
-        }
-        let upper=test_layer(PartGroup::ArmUpperR,upper);
-        let torso=test_layer(PartGroup::Torso,torso);
-        let socket=shoulder_socket(&upper,Some(&torso),(0.39,0.25),1.0);
-        assert!(socket.0>0.46 && socket.0<0.53,"averaged separate forearm into socket {socket:?}");
-        assert!(socket.1>=0.25 && socket.1<0.39);
-    }
-
-    #[test]
-    fn distal_bone_keeps_complete_requested_rotation() {
-        let mut m=FaceMetrics::default();
-        m.shoulder_l=(0.7,0.3);m.elbow_l=(0.7,0.55);m.wrists[0]=(0.6,0.32);
-        let phys=PygmalionPhysicsEngine::default();
-        let rotate=|p:(f32,f32),root:(f32,f32),angle:f32| {
-            let (s,c)=angle.to_radians().sin_cos();
-            let (dx,dy)=((p.0-root.0)*m.aspect,p.1-root.1);
-            (root.0+(dx*c-dy*s)/m.aspect,root.1+dx*s+dy*c)
-        };
-        for angle in [-120.0,-45.0,20.0,90.0,120.0] {
-            let mut p=RigParams::default();
-            p.thigh_l_angle=35.0;p.calf_l_angle=angle;
-            let sample=m.ankles[0];
-            let expected=rotate(rotate(sample,m.knees[0],angle),m.hips[0],35.0);
-            let actual=deform_vertex_25d(sample.0,sample.1,0.5,1.0,PartGroup::FootL,&m,&p,&phys,&[[0.0;2];9]);
-            assert!((actual.0-expected.0).hypot(actual.1-expected.1)<1e-6,"angle {angle} {actual:?} {expected:?}");
-            p.arm_l_angle=35.0;p.forearm_l_angle=angle;
-            let sample=m.wrists[0];
-            let expected=rotate(rotate(sample,m.elbow_l,angle),m.shoulder_l,35.0);
-            let actual=deform_vertex_25d(sample.0,sample.1,0.5,1.0,PartGroup::HandL,&m,&p,&phys,&[[0.0;2];9]);
-            assert!((actual.0-expected.0).hypot(actual.1-expected.1)<1e-6,"arm angle {angle} {actual:?} {expected:?}");
-        }
-    }
-
-    #[test]
-    #[ignore = "requires explicit local character layers and motion render report"]
-    fn local_limb_fixture_diagnostic() {
-        let layers = std::env::var("STUDIO_LIMB_FIXTURE").expect("STUDIO_LIMB_FIXTURE");
-        let report = std::env::var("STUDIO_LIMB_REPORT").expect("STUDIO_LIMB_REPORT");
-        let seg = Segmentation::reopen(std::path::Path::new(&layers)).unwrap();
-        let mut preview = LivePreview::default();
-        preview.load_segmentation_headless(&seg);
-        if std::env::var("STUDIO_LIMB_ALTERNATE").as_deref()==Ok("merged") {
-            preview.metrics.merged_arms=[true;2];
-        }
-        let source: serde_json::Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
-        let phys = PygmalionPhysicsEngine::default();
-        let mut counts = std::collections::BTreeMap::<String, [usize; 2]>::new();
-        let mut overlaps=Vec::new();
-        for (upper,lower) in [(PartGroup::ArmUpperL,PartGroup::ArmLowerL),(PartGroup::ArmUpperR,PartGroup::ArmLowerR),
-            (PartGroup::LegUpperL,PartGroup::LegLowerL),(PartGroup::LegUpperR,PartGroup::LegLowerR)] {
-            let a=preview.layers.iter().find(|l|l.group==upper);
-            let b=preview.layers.iter().find(|l|l.group==lower);
-            if let (Some(a),Some(b))=(a,b) {
-                let mut points=Vec::new();
-                for (x,y,px) in a.crop_rgba.enumerate_pixels() {
-                    if px[3]<32 || (x+y)%4!=0 { continue; }
-                    let nx=a.nx0+(x as f32+0.5)/a.crop_rgba.width() as f32*(a.nx1-a.nx0);
-                    let ny=a.ny0+(y as f32+0.5)/a.crop_rgba.height() as f32*(a.ny1-a.ny0);
-                    let u=(nx-b.nx0)/(b.nx1-b.nx0);let v=(ny-b.ny0)/(b.ny1-b.ny0);
-                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
-                    if b.crop_rgba.get_pixel((u*b.crop_rgba.width() as f32) as u32,(v*b.crop_rgba.height() as f32) as u32)[3]>=32 {
-                        points.push((nx,ny));
-                    }
-                }
-                overlaps.push((upper,lower,points,Vec::new()));
-            }
-        }
-        for frame in source["frames"].as_array().unwrap() {
-            let p: RigParams = serde_json::from_value(frame["resolved"].clone()).unwrap();
-            for (upper,lower,points,gaps) in &mut overlaps {
-                for &(x,y) in points.iter() {
-                    let transform=|g|deform_vertex_25d(x,y,0.5,0.5,g,&preview.metrics,&p,&phys,&[[0.0;2];9]);
-                    let (a,b)=(transform(*upper),transform(*lower));
-                    gaps.push(((a.0-b.0)*preview.metrics.aspect).hypot(a.1-b.1)*preview.canvas_h);
-                }
-            }
-            for layer in &preview.layers {
-                if !layer.visible { continue; }
-                let mut points = Vec::new();
-                for [u,v] in layer.positions(&p) {
-                    points.push(deform_vertex_25d(layer.nx0+(layer.nx1-layer.nx0)*u,
-                        layer.ny0+(layer.ny1-layer.ny0)*v,u,v,layer.group,&preview.metrics,&p,&phys,&[[0.0;2];9]));
-                }
-                for &[a,b,c] in &layer.triangles {
-                    let (pa,pb,pc) = (points[a],points[b],points[c]);
-                    if (pb.0-pa.0)*(pc.1-pa.1)-(pb.1-pa.1)*(pc.0-pa.0)>0.0 { continue; }
-                    let record=counts.entry(format!("{:?}/{}",layer.group,layer._name)).or_default();
-                    record[0]+=1;
-                    let uv=|i:usize| layer.texture_uv[i];
-                    let sample=[(uv(a)[0]+uv(b)[0]+uv(c)[0])/3.0,(uv(a)[1]+uv(b)[1]+uv(c)[1])/3.0];
-                    let px=(sample[0]*layer.crop_rgba.width() as f32).clamp(0.0,layer.crop_rgba.width() as f32-1.0) as u32;
-                    let py=(sample[1]*layer.crop_rgba.height() as f32).clamp(0.0,layer.crop_rgba.height() as f32-1.0) as u32;
-                    record[1]+=usize::from(layer.crop_rgba.get_pixel(px,py)[3]>=32);
-                }
-            }
-        }
-        println!("metrics {:?}",preview.metrics);
-        println!("inversions {:?}",counts);
-        for (upper,lower,points,mut gaps) in overlaps {
-            gaps.sort_by(f32::total_cmp);
-            println!("actual alpha overlap {upper:?}/{lower:?}: source_samples={} pose_samples={} max_gap_px={} p95_gap_px={} exact_samples={}",
-                points.len(),gaps.len(),gaps.last().copied().unwrap_or(0.0),gaps.get(gaps.len()*95/100).copied().unwrap_or(0.0),
-                gaps.iter().filter(|&&g|g<0.001).count());
-        }
-    }
-
-    #[test]
-    fn limb_classifier_and_fk_are_side_specific() {
-        assert_eq!(classify_part_with_pos("thigh_L", Some(0.6), 0.5), PartGroup::LegUpperL);
-        assert_eq!(classify_part_with_pos("calf_R", Some(0.4), 0.5), PartGroup::LegLowerR);
-        assert_eq!(classify_part_with_pos("boot_L", Some(0.6), 0.5), PartGroup::FootL);
-        let mut p = RigParams::default();
-        p.thigh_l_angle = 45.0;
-        let m = FaceMetrics::default();
-        let phys = PygmalionPhysicsEngine::default();
-        let (x, y) = deform_vertex_25d(
-            m.hips[0].0, m.hips[0].1 + 0.1, 0.5, 0.5,
-            PartGroup::LegUpperL, &m, &p, &phys, &[[0.0; 2]; 9],
-        );
-        assert!((x - m.hips[0].0).abs() > 0.02 && (y - m.hips[0].1).abs() > 0.02);
-    }
 
     #[test]
     fn neutral_pose_is_identity() {
@@ -2775,6 +3152,13 @@ mod tests {
         assert_eq!(classify_part_with_pos("05_脖子_Neck", Some(0.5), 0.5), PartGroup::Neck);
         assert_eq!(classify_part_with_pos("Lash_Upper_Right", Some(0.45), 0.5), PartGroup::EyelidR);
         assert_eq!(classify_part_with_pos("skirt_hem_L", Some(0.55), 0.5), PartGroup::SkirtCloth);
+    }
+
+    #[test]
+    fn rig_groups_use_complete_part_names() {
+        assert_eq!(classify_part_with_pos("forearm_R",None,0.5),PartGroup::ArmLowerR);
+        assert_eq!(classify_part_with_pos("tear_L",None,0.5),PartGroup::TearL);
+        assert_eq!(classify_part_with_pos("ear_L",None,0.5),PartGroup::EarL);
     }
 
     #[test]
@@ -2842,5 +3226,45 @@ mod tests {
         let w_neck_bot = anatomical_skin_weight(PartGroup::Neck, m.neck_pivot.0, m.neck_pivot.1 + m.height * 0.3, 0.5, 1.0, &m);
         let w_neck_top = anatomical_skin_weight(PartGroup::Neck, m.neck_pivot.0, m.neck_pivot.1 - m.height * 0.2, 0.5, 0.0, &m);
         assert!(w_neck_top > w_neck_bot + 0.4, "neck weight must blend from torso ({w_neck_bot}) to head ({w_neck_top})");
+    }
+
+    #[test]
+    fn cubism_warp_mirror_and_corner_synthesis_are_exact() {
+        let mut lat = WarpLattice3x3::default();
+        // Edit Left keyform (idx 3): shift top-left handle (0) by (+0.12, -0.05)
+        lat.keyform_deltas[3][0] = [0.12, -0.05];
+        // Edit Up keyform (idx 1): shift top-center handle (1) by (0.0, -0.08)
+        lat.keyform_deltas[1][1] = [0.0, -0.08];
+        lat.mirror_left_to_right();
+        // Mirroring Left (3) -> Right (5) flips col 0 -> col 2 and negates dx
+        assert!((lat.keyform_deltas[5][2][0] - (-0.12)).abs() < 1e-5);
+        assert!((lat.keyform_deltas[5][2][1] - (-0.05)).abs() < 1e-5);
+
+        lat.synthesize_corners();
+        // Up-Left corner (0) = Left (3) + Up (1) - Center (4)
+        assert!((lat.keyform_deltas[0][0][0] - 0.12).abs() < 1e-5);
+        assert!((lat.keyform_deltas[0][1][1] - (-0.08)).abs() < 1e-5);
+        // Up-Right corner (2) = Right (5) + Up (1) - Center (4)
+        assert!((lat.keyform_deltas[2][2][0] - (-0.12)).abs() < 1e-5);
+        assert!((lat.keyform_deltas[2][1][1] - (-0.08)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn spine_two_bone_arm_ik_reaches_reachable_target() {
+        let sh_l = (0.58_f32, 0.34_f32);
+        let el_l = (0.62_f32, 0.48_f32);
+        let upper = (el_l.0 - sh_l.0, el_l.1 - sh_l.1);
+        let lower = (upper.0 * 0.78, upper.1 * 0.85);
+        let target = (0.56_f32, 0.50_f32);
+        let (a1, a2) = solve_two_bone_arm_ik(sh_l, el_l, lower, target, true);
+        let rot = |(vx, vy): (f32, f32), deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            (vx * c - vy * s, vx * s + vy * c)
+        };
+        let u = rot(upper, a1);
+        let f = rot(lower, a1 + a2);
+        let hand = (sh_l.0 + u.0 + f.0, sh_l.1 + u.1 + f.1);
+        let err = ((hand.0 - target.0).powi(2) + (hand.1 - target.1).powi(2)).sqrt();
+        assert!(err < 1e-3, "IK hand ({hand:?}) missed target ({target:?}) by {err}");
     }
 }

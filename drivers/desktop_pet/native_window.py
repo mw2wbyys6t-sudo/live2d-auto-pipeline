@@ -193,7 +193,7 @@ class NativePetWindow(DesktopPetWindow):
         get_style.argtypes = [w.HWND, ctypes.c_int]; get_style.restype = ctypes.c_ssize_t
         set_style = user32.SetWindowLongPtrW
         set_style.argtypes = [w.HWND, ctypes.c_int, ctypes.c_ssize_t]; set_style.restype = ctypes.c_ssize_t
-        ex_style = get_style(self.hwnd, -20) | 0x80000
+        ex_style = (get_style(self.hwnd, -20) | 0x80000 | 0x80) & ~0x40000
         if os.environ.get('PYGMALION_PET_CLICK_THROUGH') == '1':
             ex_style |= 0x20  # WS_EX_TRANSPARENT
         set_style(self.hwnd, -20, ex_style)
@@ -237,7 +237,8 @@ class NativePetWindow(DesktopPetWindow):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             descriptor = _PIXELFORMATDESCRIPTOR()
-            pixel_format = describe_pixel_format(dc, 1, ctypes.sizeof(descriptor),
+            gdi32.GetPixelFormat.argtypes = [wintypes.HDC]
+            pixel_format = describe_pixel_format(dc, gdi32.GetPixelFormat(dc), ctypes.sizeof(descriptor),
                                                  ctypes.byref(descriptor))
             if not pixel_format:
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -278,6 +279,8 @@ class NativePetWindow(DesktopPetWindow):
             raise ctypes.WinError(ctypes.get_last_error())
         nbytes = self.width * self.height * 4
         self._mem_dc = mem_dc
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
         self._dib = dib
         self._old_bmp = select_object(mem_dc, dib)
         self._gdi32 = gdi32
@@ -306,20 +309,30 @@ class NativePetWindow(DesktopPetWindow):
         self._read_format = None
         self._present_count = 0
 
-    def present(self):
-        """回读 GL 后台缓冲 → 拷进 top-down DIB → UpdateLayeredWindow 供帧。"""
+    def read_frame(self):
+        """Cache the pixel format, never the pixels of the previous frame."""
         gl = self._gl
         buf = ctypes.byref(self._read_buf)
-        if self._read_format is None:  # GL_BGRA 优先，驱动不支持则退回 GL_RGBA
-            gl.glReadPixels(0, 0, self.width, self.height,
-                            getattr(gl, 'GL_BGRA', 0x80E1), gl.GL_UNSIGNED_BYTE, buf)
-            error = gl.glGetError()
-            self._read_format = 0x80E1 if error in (None, 0) else 0x1908
+        if self._read_format != 0x1908:
+            try:
+                gl.glReadPixels(0, 0, self.width, self.height,
+                                getattr(gl, 'GL_BGRA', 0x80E1), gl.GL_UNSIGNED_BYTE, buf)
+                if self._read_format is None:
+                    self._read_format = 0x80E1 if gl.glGetError() in (None, 0) else 0x1908
+            except Exception:
+                if self._read_format is not None:
+                    raise
+                self._read_format = 0x1908
         if self._read_format == 0x1908:
             gl.glReadPixels(0, 0, self.width, self.height, gl.GL_RGBA,
                             gl.GL_UNSIGNED_BYTE, buf)
             self._read_np[...] = self._read_np[..., [2, 1, 0, 3]]  # RGBA→BGRA
         self._dib_np[:] = self._read_np[::-1]  # GL 自底向上 → 屏幕自顶向下
+        return self._dib_np
+
+    def present(self, *, pace=True):
+        """回读 GL 后台缓冲 → 拷进 top-down DIB → UpdateLayeredWindow 供帧。"""
+        self.read_frame()
         self._present_count += 1
         dump_dir = os.environ.get('NATIVE_PET_DEBUG_DUMP')
         if dump_dir and os.path.isdir(dump_dir) and self._present_count % 10 == 0:
@@ -337,7 +350,7 @@ class NativePetWindow(DesktopPetWindow):
                                     ctypes.byref(self._dib_size), self._mem_dc,
                                     ctypes.byref(src), 0, ctypes.byref(self._blend), 2):
             raise ctypes.WinError(ctypes.get_last_error())
-        if self._clock:
+        if pace and self._clock:
             self._clock.tick(self._fps)
 
     def close(self):
@@ -364,7 +377,7 @@ class NativePetWindow(DesktopPetWindow):
         from ctypes import wintypes as w
         move = ctypes.windll.user32.SetWindowPos
         move.argtypes = [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT]
-        if not move(self.hwnd, None, x, y, 0, 0, 0x0001 | 0x0004):
+        if not move(self.hwnd, None, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010):
             raise ctypes.WinError()
 
 
@@ -390,11 +403,12 @@ def _build_behavior_runtime(window):
 
         def button_down():
             # VK_LBUTTON；高位表示当前按下。
-            return bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+            # Never turn an unrelated desktop press into a drag.
+            return bool(window._dragging) and bool(user32.GetAsyncKeyState(0x01) & 0x8000)
 
         def screen():
-            return Rect(0, 0, int(user32.GetSystemMetrics(0)),
-                        int(user32.GetSystemMetrics(1)))
+            from drivers.desktop_pet.desktop_controls import monitor_bounds
+            return Rect(*monitor_bounds(window.hwnd)[1])
 
         def window_rect():
             box = wintypes.RECT()
@@ -420,7 +434,14 @@ def _build_behavior_runtime(window):
         return None
 
 
-def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False, studio_control=None):
+def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False,
+        studio_control=None, independent=False):
+    from drivers.desktop_pet.pet_session import PetSession
+    with PetSession(studio_control, manifest, independent) as session:
+        return _run(session, manifest, frames, expected_sha256, on_ready, behavior, studio_control)
+
+
+def _run(session, manifest, frames, expected_sha256, on_ready, behavior, studio_control):
     from drivers.live2d_runtime.studio_control import StudioControl
     control = StudioControl(studio_control)
     from drivers.live2d_runtime.native import CubismRenderer, validate_package, package_sha256
@@ -429,8 +450,8 @@ def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False,
     digest = package_sha256(manifest)
     if expected_sha256 and digest != expected_sha256:
         raise RuntimeError('Model changed after verification; launch rejected')
-    window = NativePetWindow(400, 500)
-    renderer = CubismRenderer(400, 500)
+    window = NativePetWindow(*session.size())
+    renderer = CubismRenderer(window.width, window.height)
     # 面捕参数来自后端 stdin 管道（JSON Lines）；后端未接入时该 feed 始终为空。
     feed = _ParamFeed()
     initialized = gl_ready = False
@@ -442,27 +463,41 @@ def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False,
         sdk.init(); initialized = True
         sdk.glInit(); gl_ready = True
         renderer.load_model(manifest)
+        session.attach(window, renderer)
         feed.start()
         runtime = _build_behavior_runtime(window) if behavior else None
         while window.is_running() and not control.stopped():
-            window.handle_events()
+            session.events(window, renderer)
             if not window.is_running(): break
             now = time.monotonic()
+            if session.sleeping(window, renderer, now, count) and not frames:
+                last_tick = now
+                time.sleep(.12)
+                continue
+            action = None
             if runtime is not None:
                 try:
-                    runtime.step(max(0.0, now - last_tick))
+                    action = runtime.step(min(.15, max(0.0, now - last_tick)))
                 except Exception as exc:
                     # 行为层出错只停用交互，不能让桌宠整体退出——后端在等 ready。
                     log.warning(f'行为层异常，已停用交互: {exc}')
                     runtime = None
             last_tick = now
             # 先写入参数再 Update/Draw，模型当帧即反映面捕姿态
-            _apply_params(renderer, feed.latest())
+            params = session.drive(window, renderer, action, now)
+            params.update(feed.latest() or {})
+            params.update(control.latest())
+            if params:
+                _apply_params(renderer, params)
             renderer._model.Update()
+            # Motion, expression and auto blink run in Update. Reapply only
+            # explicitly owned channels immediately before drawing the frame.
+            if session.priority:
+                _apply_params(renderer, session.priority)
             window.clear()
             renderer._model.Draw()
             renderer.frames_drawn += 1
-            window.present()
+            window.present(pace=False)
             count += 1
             if count == 1 and on_ready:
                 if package_sha256(manifest) != digest:
@@ -470,9 +505,15 @@ def run(manifest, frames=0, expected_sha256=None, on_ready=None, behavior=False,
                 on_ready({'event': 'ready', 'pid': os.getpid(), 'frames_drawn': count,
                           'package_sha256': digest, 'transparency': 'windows_per_pixel_alpha',
                           'visual_desktop_verified': False})
+            # Publish the actual submission before the frame limiter sleeps.
+            # Including the limiter would report a full frame of artificial delay.
+            session.heartbeat(window, time.monotonic(), count)
             if frames and count >= frames: break
+            if window._clock:
+                window._clock.tick(window._fps)
         return {'frames_drawn': count, 'transparency': 'windows_per_pixel_alpha', 'visual_desktop_verified': False}
     finally:
+        session.detach()
         renderer.close()
         if gl_ready: sdk.glRelease()
         if initialized: sdk.dispose()
@@ -489,6 +530,8 @@ if __name__ == '__main__':
     parser.add_argument('--behavior', action='store_true',
                         help='启用桌宠交互（拖拽/坐靠窗口/下落）；默认关闭')
     parser.add_argument('--studio-control')
+    parser.add_argument('--independent', action='store_true',
+                        help='Use an isolated persistent desktop session with native controls')
     parser.add_argument('--topmost', dest='topmost', action='store_true', default=True)
     parser.add_argument('--no-topmost', dest='topmost', action='store_false')
     parser.add_argument('--click-through', action='store_true', default=False,
@@ -502,4 +545,5 @@ if __name__ == '__main__':
     def ready(report):
         print('LIVE2D_PET=' + json.dumps(report), flush=True)
     print(json.dumps(run(args.manifest, args.frames, args.expected_sha256, ready,
-                         behavior=args.behavior, studio_control=args.studio_control)))
+                         behavior=args.behavior, studio_control=args.studio_control,
+                         independent=args.independent)))

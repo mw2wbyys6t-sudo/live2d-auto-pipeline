@@ -1,4 +1,13 @@
 Pygmalion Studio
+
+Local static vector input
+  resvg-py 0.6.0, MIT, Copyright (C) 2024 baseplate-admin
+  https://github.com/baseplate-admin/resvg-py
+  defusedxml 0.7.1, PSF License 2.0
+  https://github.com/tiran/defusedxml
+  Full notices accompany the embedded interpreter in each distribution's
+  .dist-info license directory or LICENSE file.
+
 Copyright (C) 2026 Pygmalion Studio Team
 
 本软件以 GNU Affero General Public License v3.0（AGPL-3.0）发布，完整许可
@@ -130,6 +139,18 @@ results are recorded in models/anime-head.json. Full MIT terms accompany the
 model in models/LICENSE-anime-head.txt. Upstream does not document the training
 dataset composition or its licensing. Head-crop predictions are coarse visible
 classes and require review, particularly for accessories and dark skin.
+
+Anime foreground segmentation by skytnt (anime-seg), Apache-2.0.
+https://huggingface.co/skytnt/anime-seg
+https://huggingface.co/skytnt/anime-seg/blob/main/isnetis.onnx
+The same ONNX weights are distributed as isnet-anime.onnx by rembg.
+https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx
+Bundled file models/rembg/isnet-anime.onnx, unmodified model bytes.
+SHA-256 f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99
+The Apache-2.0 license text below applies to this model. Studio uses local
+inference to estimate the foreground of illustrated characters. The mask
+does not identify individual body parts or recover missing anatomy. Review
+cropped subjects and complex scenes. Rights to images remain separate.
 
 SCHP human parsing · Peike Li et al., trained on LIP. ONNX conversion by pirocheto.
 https://huggingface.co/pirocheto/schp-lip-20 (MIT)

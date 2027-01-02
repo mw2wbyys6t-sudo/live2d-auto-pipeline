@@ -296,14 +296,16 @@ pub fn export(document: &Segmentation, folder: &Path) -> io::Result<PathBuf> {
     for (sequence, entry) in order.into_iter().enumerate() {
         let mut channels = None;
         let mut bounds = [0i32; 4];
-        let (name, opacity, visible, divider, pass) = match entry {
-            Record::Boundary => ("</Layer group>", 255, true, 3u32, false),
+        let (name, opacity, visible, divider, pass, blend_key, clip_flag) = match entry {
+            Record::Boundary => ("</Layer group>", 255, true, 3u32, false, *b"norm", 0u8),
             Record::Folder(g) => (
                 g.name.as_str(),
                 g.opacity,
                 g.visible,
                 if g.expanded { 1 } else { 2 },
                 g.pass_through,
+                *b"norm",
+                0u8,
             ),
             Record::Pixels(index) => {
                 let layer = &document.layers[index];
@@ -314,7 +316,7 @@ pub fn export(document: &Segmentation, folder: &Path) -> io::Result<PathBuf> {
                 if w > 0 && h > 0 {
                     channels = Some(encode_rgba_channels(&pixels)?);
                 }
-                (layer.name.as_str(), layer.opacity, layer.visible, 0, false)
+                (layer.name.as_str(), layer.opacity, layer.visible, 0, false, *layer.blend_mode.psd_key(), u8::from(layer.clipping_mask))
             }
         };
         if name.len() > 4096 || name.contains('\0') {
@@ -338,8 +340,9 @@ pub fn export(document: &Segmentation, folder: &Path) -> io::Result<PathBuf> {
             records.extend(channel_id.to_be_bytes());
             records.extend(len_u32.to_be_bytes());
         }
-        records.extend(b"8BIMnorm");
-        records.extend([opacity, 0, if visible { 0 } else { 2 }, 0]);
+        records.extend(b"8BIM");
+        records.extend(blend_key);
+        records.extend([opacity, clip_flag, if visible { 0 } else { 2 }, 0]);
 
         let ascii: Vec<u8> = name
             .chars()

@@ -5,7 +5,7 @@ use crate::{i18n::Lang, theme};
 const MIN_SHOW_SECS: f32 = 2.25;
 const LEAVE_SECS: f32 = 0.46;
 const SKIP_AFTER_SECS: f32 = 0.65;
-const ART_BYTES: &[u8] = include_bytes!("../assets/splash.jpg");
+const ART_BYTES: &[u8] = include_bytes!("../../../assets/icon/logo_1024.png");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SplashPhase {
@@ -320,108 +320,13 @@ impl SplashScreen {
         };
         painter.rect_filled(screen, 0.0, mul(base_bg, alpha));
 
-        // 2. Key artwork (full-bleed cinema in Dark Mode; framed showcase card in Light Mode)
-        let focal = if dark {
-            egui::pos2(screen.left() + screen.width() * 0.72, screen.top() + screen.height() * 0.45)
-        } else {
-            egui::pos2(screen.left() + screen.width() * 0.71, screen.center().y)
-        };
-
-        if let Some(tex) = &self.texture {
-            if dark {
-                let ts = tex.size_vec2();
-                let cover = (screen.width() / ts.x).max(screen.height() / ts.y) * zoom;
-                let draw_sz = ts * cover;
-                let art_rect = Rect::from_center_size(
-                    egui::pos2(screen.left() + screen.width() * 0.54, screen.center().y),
-                    draw_sz,
-                );
-                let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha).round() as u8);
-                painter.image(
-                    tex.id(),
-                    art_rect,
-                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    tint,
-                );
-
-                // Smooth left-side deep-indigo vignette so title & progress stay razor-sharp
-                let scrim_w = (screen.width() * 0.58).clamp(420.0, 780.0);
-                let steps = 40;
-                for i in 0..steps {
-                    let t0 = i as f32 / steps as f32;
-                    let t1 = (i + 1) as f32 / steps as f32;
-                    let strength = if t0 < 0.44 {
-                        0.86
-                    } else {
-                        let u = (t0 - 0.44) / 0.56;
-                        // Smooth cubic falloff prevents any visible vertical band
-                        let inv = 1.0 - u;
-                        0.86 * inv * inv * (1.0 + u)
-                    };
-                    let strip = Rect::from_min_max(
-                        egui::pos2(screen.left() + scrim_w * t0, screen.top()),
-                        egui::pos2(screen.left() + scrim_w * t1 + 1.0, screen.bottom()),
-                    );
-                    painter.rect_filled(
-                        strip,
-                        0.0,
-                        mul(Color32::from_rgba_unmultiplied(16, 14, 34, 255), strength * alpha),
-                    );
-                }
-
-                // Subtle bottom edge vignette
-                let bot_h = 84.0;
-                for i in 0..8 {
-                    let t0 = i as f32 / 8.0;
-                    let t1 = (i + 1) as f32 / 8.0;
-                    let strip = Rect::from_min_max(
-                        egui::pos2(screen.left(), screen.bottom() - bot_h * (1.0 - t0)),
-                        egui::pos2(screen.right(), screen.bottom() - bot_h * (1.0 - t1) + 1.0),
-                    );
-                    painter.rect_filled(
-                        strip,
-                        0.0,
-                        mul(Color32::from_rgba_unmultiplied(14, 12, 30, 255), t0 * 0.55 * alpha),
-                    );
-                }
-            } else {
-                // Light mode: crisp rounded showcase card with layered glow shadow
-                let avail_w = (screen.width() * 0.54).clamp(320.0, 740.0);
-                let avail_h = (screen.height() - 96.0).clamp(260.0, 560.0);
-                let ts = tex.size_vec2();
-                let scale = (avail_w / ts.x).min(avail_h / ts.y);
-                let card_sz = ts * scale;
-                let card_center = egui::pos2(screen.right() - card_sz.x * 0.5 - 48.0, screen.center().y);
-                let card_rect = Rect::from_center_size(card_center, card_sz);
-                // Soft pastel outer glow
-                for (expand, a) in [(18.0, 0.08), (10.0, 0.14), (4.0, 0.22)] {
-                    painter.rect_filled(
-                        card_rect.expand(expand),
-                        CornerRadius::same(22),
-                        mul(theme::accent_lavender(), a * alpha),
-                    );
-                }
-                painter.rect(
-                    card_rect.expand(2.0),
-                    CornerRadius::same(18),
-                    mul(Color32::from_rgb(20, 18, 39), alpha),
-                    Stroke::new(1.5_f32, mul(theme::border_strong(), alpha)),
-                    egui::StrokeKind::Outside,
-                );
-                let uv_pad = (1.0 - 1.0 / zoom.max(1.0)) * 0.5;
-                let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha).round() as u8);
-                painter.image(
-                    tex.id(),
-                    card_rect.shrink(3.0),
-                    Rect::from_min_max(
-                        egui::pos2(uv_pad, uv_pad),
-                        egui::pos2(1.0 - uv_pad, 1.0 - uv_pad),
-                    ),
-                    tint,
-                );
-            }
+        let focal=egui::pos2(screen.left()+screen.width()*0.735,screen.center().y);
+        if let Some(tex)=&self.texture{
+            let size=screen.width().min(screen.height()*1.38)*0.23*zoom;
+            let art=Rect::from_center_size(focal,Vec2::splat(size));
+            painter.rect_filled(art.expand(16.0),26.0,mul(Color32::from_rgb(245,247,249),alpha));
+            painter.image(tex.id(),art,Rect::from_min_max(Pos2::ZERO,egui::pos2(1.0,1.0)),mul(Color32::WHITE,alpha));
         }
-
         // 3. Subtle ambient breathing aurora rings & rotating orbital arcs (Live2D motif)
         let halo_base = if is_error {
             theme::status_err()
@@ -499,8 +404,8 @@ impl SplashScreen {
             // Eyebrow badges
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                pill(ui, "NATIVE WORKBENCH", mul(theme::accent_coral(), alpha), mul(theme::badge_coral_bg(), alpha));
-                pill(ui, "LIVE2D · 2.5D", mul(theme::accent_lavender(), alpha), mul(theme::accent_lavender_bg(), alpha));
+                pill(ui, "角色创作", mul(theme::accent_coral(), alpha), mul(theme::badge_coral_bg(), alpha));
+                pill(ui, "本地工作台", mul(theme::accent_lavender(), alpha), mul(theme::accent_lavender_bg(), alpha));
                 pill(
                     ui,
                     concat!("v", env!("CARGO_PKG_VERSION")),
@@ -541,8 +446,8 @@ impl SplashScreen {
             ui.add_space(14.0);
             ui.label(
                 RichText::new(lang.pick(
-                    "从单张立绘到可交互 Live2D 角色与智能桌宠",
-                    "From portrait art to interactive Live2D & desktop pets",
+                    "把你的灵感变成会动的角色",
+                    "Bring your characters to life",
                 ))
                 .size(13.5)
                 .color(mul(theme::text_secondary(), alpha)),

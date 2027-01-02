@@ -103,7 +103,7 @@ impl Default for SettingsCenter {
             output_dir: String::new(),
             diag_raw_json: String::new(),
             diag_status: String::new(),
-            feedback_subject: "[Pygmalion Studio v0.10.13] 问题反馈".into(),
+            feedback_subject: format!("[Pygmalion Studio v{}] 问题反馈", env!("CARGO_PKG_VERSION")),
             feedback_body: "操作系统：\n复现步骤：\n期望行为：\n实际表现：".into(),
             feedback_status: String::new(),
             loaded_settings: false,

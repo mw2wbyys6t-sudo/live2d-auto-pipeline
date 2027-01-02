@@ -101,11 +101,16 @@ def _analysis(root, output, source, previous, tier, *, manual_input=None):
         image = ImageOps.exif_transpose(original).convert("RGBA")
     if image.getchannel("A").getextrema()[1] <= 10:
         raise ValueError("Source image has no visible foreground pixels")
+    from core.segment_engine.svg_source import embedded, save_transport
+    art = embedded(image)
     work_canvas = {}
     if tier == "professional":
         from core.production.studio_layers import prepare_canvas
         image, work_canvas = prepare_canvas(image, root, manual_input)
     image.save(output / "source.png")
+    if art is not None and art.size != image.size:
+        art = None
+    save_transport(image, output / "source.png", art)
     return {"source": _relative(root, output / "source.png"), "width": image.width,
             "height": image.height, "source_sha256": sha256(source),
             **work_canvas,
@@ -123,9 +128,12 @@ def _layers(root, output, source, previous, tier):
     from core.segment_engine.semantic import SemanticSegmenter
     from core.workflow import WorkflowEngine
     from core.psd.creator import PSDCreator
-    image = Image.open(_previous(root, previous, "analysis", "source")).convert("RGBA")
+    source_file = _previous(root, previous, "analysis", "source")
+    with Image.open(source_file) as prepared:
+        image = prepared.convert("RGBA")
     detail = "standard" if tier == "fast" else "high"
-    result = SemanticSegmenter(device="cpu", model_type="isnet").layer(image, str(output), portrait_detail=detail)
+    result = SemanticSegmenter(device="cpu", model_type="isnet").layer(
+        image, str(output), portrait_detail=detail, studio_source=source_file)
     if result.get("success") is not True or not result.get("layers"):
         failure = result.get("error") or {"code": "no_segmented_layers",
                     "message": "Segmentation produced no visible layers"}
@@ -134,7 +142,8 @@ def _layers(root, output, source, previous, tier):
         raise ValueError(f"Layering failed ({failure.get('code', 'empty_layers')}): {failure.get('message', 'No visible layers')}")
     engine = WorkflowEngine.__new__(WorkflowEngine)
     engine.psd_creator = PSDCreator()
-    engine._export_layers(str(output), result, image)
+    with Image.open(result["preview_path"]) as reference:
+        engine._export_layers(str(output), result, reference.convert("RGBA"))
     manifest = _read(output / "layer_manifest.json")
     psd_path = output / "character.psd"
     psd = PSDImage.open(psd_path)
