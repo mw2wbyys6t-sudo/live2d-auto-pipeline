@@ -689,9 +689,31 @@ def release_copy_ignore(directory: str, names: list[str]) -> set[str]:
     parent = Path(directory)
     if any((parent / name).is_symlink() for name in names):
         raise ValueError("Symbolic links are not permitted in application sources")
-    return {name for name in names
-            if release_path_excluded(parent / name, Path(parent.parent.name, parent.name, name))
-            or (parent / name).is_file() and name.lower().endswith((".pyc", ".pyo"))}
+    try:
+        rel_dir = parent.resolve().relative_to(ROOT.resolve())
+    except (OSError, ValueError):
+        rel_dir = Path(parent.name)
+    ignored: set[str] = set()
+    for name in names:
+        path = parent / name
+        rel = rel_dir / name
+        # C++ 内核随包分发的是预编译并签名的 pygmalion_core.dll（位于安装根目录），
+        # app/ 里只需要 ctypes 桥接 .py；C++ 源码/头文件/CMake/third_party 属于开发期
+        # 构建输入，既非运行时依赖，也会触发 release_policy 的 application data 拒绝。
+        if rel.parts[:2] == ("core", "cpp_core"):
+            if len(rel.parts) >= 3 and rel.parts[2] in {
+                "src", "include", "third_party", "tests", "build", "__pycache__",
+            }:
+                ignored.add(name)
+                continue
+            if path.is_file() and (name == "CMakeLists.txt" or path.suffix.lower() != ".py"):
+                ignored.add(name)
+                continue
+        if release_path_excluded(path, Path(parent.parent.name, parent.name, name)) or (
+            path.is_file() and name.lower().endswith((".pyc", ".pyo"))
+        ):
+            ignored.add(name)
+    return ignored
 
 
 def prune_release_tree(root_dir: Path, dry: bool = False) -> int:
@@ -811,6 +833,33 @@ def copy_binary(src: Path, dest: Path, label: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest)
     print(f"    [bin ] {label} → {dest.name}  {human(dest.stat().st_size)}")
+
+
+def copy_cpp_core_dll(src: Path, dest_root: Path, record: dict) -> str:
+    """Stage the prebuilt C++17 core DLL at the bundle root (next to the shell).
+
+    Rejects missing files, symlinks and non-PE payloads without deleting the
+    caller's source file. Callers must Authenticode-sign the staged copy before
+    compiling the installer.
+    """
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"C++ core DLL missing or linked: {src}")
+    try:
+        with src.open("rb") as stream:
+            magic = stream.read(2)
+    except OSError as exc:
+        raise ValueError(f"C++ core DLL unreadable: {src}") from exc
+    if magic != b"MZ":
+        raise ValueError(f"C++ core DLL is not a Windows PE binary: {src}")
+    actual = sha256_file(src)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    dest = dest_root / "pygmalion_core.dll"
+    shutil.copy2(src, dest)
+    if sha256_file(dest) != actual:
+        raise ValueError("C++ core DLL copy verification failed")
+    record["pygmalion_core.dll"] = actual
+    print(f"    [dll ] pygmalion_core.dll {human(dest.stat().st_size)} (sha256 {actual[:12]}…)")
+    return actual
 
 
 def copy_pinned_resource(src: Path, dest: Path, expected: str, record: dict) -> None:
@@ -961,7 +1010,7 @@ def smoke_test(bundle: Path) -> dict:
     return {"ort_providers": providers}
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="装配原生 Windows 桌面安装包运行时资源目录",
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -973,10 +1022,12 @@ def main() -> int:
                     help="桌面依赖清单（默认 requirements.desktop.txt）")
     ap.add_argument("--go-exe", default=str(ROOT / "api" / "live2d-api.exe"),
                     help="Go 后端可执行文件")
-    ap.add_argument("--pose-landmarker", type=Path, help="本地固定版 MediaPipe 姿态模型")
     ap.add_argument("--face-tracker-exe",
                     default=str(_default_tracker_exe()),
                     help="原生面捕可执行文件（默认 C++ build/ 优先，Rust release/ 兜底）")
+    ap.add_argument("--cpp-core-dll", type=Path, default=None,
+                    help="已构建的 C++17 内核 pygmalion_core.dll 路径（默认自动探测 "
+                         "core/cpp_core/build/Release/pygmalion_core.dll）")
     ap.add_argument("--skip-python", action="store_true", help="复用已解压的 python/")
     ap.add_argument("--skip-wheels", action="store_true", help="跳过 wheel 下载/安装")
     ap.add_argument("--skip-app", action="store_true", help="跳过源码树复制")
@@ -995,7 +1046,11 @@ def main() -> int:
     ap.add_argument("--no-smoke-test", action="store_true", help="不跑随包解释器冒烟")
     ap.add_argument("--include-optional-models", action="store_true",
                     help="把 LaMa/SCHP/SAM2 可选大模型也装入基础包（默认不装，由应用内按需下载）")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
 
     dest = Path(args.dest)
     cache = Path(args.cache_dir)
@@ -1083,11 +1138,25 @@ def main() -> int:
 
     # ---- 4) 原生二进制 / DLL / 模型 ----
     print("[4/5] 原生二进制、ONNX Runtime、YuNet 模型")
+    staged_cpp_sha = None
     if args.skip_native:
         print("  [跳过] --skip-native")
     else:
         copy_binary(Path(args.go_exe), dest / "live2d-api.exe", "Go 后端")
         copy_binary(Path(args.face_tracker_exe), dest / "face_tracker.exe", "原生面捕")
+
+        cpp_dll = args.cpp_core_dll
+        if cpp_dll is None:
+            default_cpp = ROOT / "core" / "cpp_core" / "build" / "Release" / "pygmalion_core.dll"
+            cpp_dll = default_cpp if default_cpp.is_file() else None
+        staged_cpp_sha = None
+        if cpp_dll is not None:
+            try:
+                staged_cpp_sha = copy_cpp_core_dll(Path(cpp_dll), dest, record)
+            except ValueError as exc:
+                sys.exit(str(exc))
+        else:
+            print("    [info] 未提供 pygmalion_core.dll，Python/NumPy 回退可用")
 
         ort_zip = download_any(ONNXRUNTIME_URLS,
                                cache / ONNXRUNTIME_ARTIFACT,
@@ -1205,6 +1274,10 @@ def main() -> int:
         bundled_go = dest / "live2d-api.exe"
         if not bundled_go.is_file() or sha256_file(bundled_go) != go_sha256:
             raise ValueError("随包 Go 二进制与已校验的无头引擎构建不一致")
+        if staged_cpp_sha is not None:
+            bundled_cpp = dest / "pygmalion_core.dll"
+            if not bundled_cpp.is_file() or sha256_file(bundled_cpp) != staged_cpp_sha:
+                raise ValueError("随包 C++ 内核 DLL 在装配期间发生变化")
     except (OSError, ValueError) as exc:
         sys.exit(f"Pure-native engine gate FAILED: {exc}")
 

@@ -12,7 +12,6 @@ MODEL_HASHES = {
     "face_detection_yunet_2023mar.onnx": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     "pose_landmarker.task": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
     "face_landmarker.task": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
-    "pose_landmarker.task": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
     "rembg/isnet-anime.onnx": "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
 }
 OPTIONAL_MODEL_HASHES: dict[str, str] = {
@@ -56,7 +55,7 @@ OPTIONAL_MODEL_HASHES.update(ANIME_BODY_RESOURCE_HASHES)
 ROOT_FILES = {
     ".gitkeep", "LICENSE", "NOTICE", "BUILD-INFO.json", "release-manifest.json",
     "live2d-api.exe", "face_tracker.exe", "onnxruntime.dll",
-    "pygmalion-studio.exe",
+    "pygmalion_core.dll", "pygmalion-studio.exe",
 }
 APP_DIRS = {"core", "drivers", "live2d_builder", "llm_bridge", "prompts", "templates"}
 APP_FILES = {

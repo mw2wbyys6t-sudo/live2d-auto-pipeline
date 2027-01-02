@@ -181,6 +181,55 @@ class PruneReleaseTreeTests(unittest.TestCase):
         self.assertEqual({p.name for p in (target / "sam2").iterdir()}, set(hashes))
         self.assertTrue(private.is_file())
 
+    def test_cli_parser_has_no_duplicate_options_and_accepts_cpp_dll(self):
+        parser = bundle.build_parser()
+        args = parser.parse_args([
+            "--pose-landmarker", str(self.root / "pose.task"),
+            "--cpp-core-dll", str(self.root / "pygmalion_core.dll"),
+        ])
+        self.assertEqual(args.pose_landmarker, self.root / "pose.task")
+        self.assertEqual(args.cpp_core_dll, self.root / "pygmalion_core.dll")
+
+    def test_cpp_core_dll_copied_only_for_valid_pe_dll(self):
+        record = {}
+        bad = self.root / "fake.dll"
+        bad.write_bytes(b"not-a-pe")
+        with self.assertRaises(ValueError):
+            bundle.copy_cpp_core_dll(bad, self.root / "out_bad", record)
+        self.assertTrue(bad.is_file(), "拒绝的源文件不得被删除")
+        self.assertFalse((self.root / "out_bad" / "pygmalion_core.dll").exists())
+
+        with self.assertRaises(ValueError):
+            bundle.copy_cpp_core_dll(self.root / "missing.dll", self.root / "out_missing", record)
+
+        good = self.root / "pygmalion_core.dll"
+        good.write_bytes(b"MZ" + b"\x00" * 128)
+        bundle_root = self.root / "bundle"
+        bundle_root.mkdir()
+        bundle.copy_cpp_core_dll(good, bundle_root, record)
+        self.assertEqual((bundle_root / "pygmalion_core.dll").read_bytes(), b"MZ" + b"\x00" * 128)
+        self.assertIn("pygmalion_core.dll", record)
+
+        from scripts.release_policy import audit_release
+        report = audit_release(bundle_root, model_hashes={}, require_models=False)
+        self.assertEqual(report["status"], "passed")
+
+    def test_real_source_tree_prunes_cpp_sources_and_passes_release_audit(self):
+        from scripts.release_policy import audit_release
+        real_root = Path(bundle.__file__).resolve().parent.parent
+        release_root = self.root / "real_bundle"
+        with patch.object(bundle, "ROOT", real_root):
+            bundle.copy_app_tree(release_root / "app")
+        bundle.prune_release_tree(release_root)
+        bundle.prune_bytecode(release_root)
+        self.assertTrue((release_root / "app/core/cpp_core/bridge.py").is_file())
+        self.assertFalse((release_root / "app/core/cpp_core/CMakeLists.txt").exists())
+        self.assertFalse((release_root / "app/core/cpp_core/src").exists())
+        self.assertFalse((release_root / "app/core/cpp_core/include").exists())
+        self.assertFalse((release_root / "app/core/cpp_core/third_party").exists())
+        report = audit_release(release_root, model_hashes={}, require_models=False)
+        self.assertEqual(report["status"], "passed")
+
     def test_copy_app_tree_copies_nested_scripts_and_passes_audit(self):
         from scripts.release_policy import audit_release
         src_root = self.root / "repo"

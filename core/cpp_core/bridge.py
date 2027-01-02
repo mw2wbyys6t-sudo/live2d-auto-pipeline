@@ -57,6 +57,9 @@ def _candidate_paths() -> List[Path]:
         base / "build" / "pygmalion_core.dll",
         root / "bin" / "libpygmalion_core.so",
         root / "bin" / "pygmalion_core.dll",
+        # 安装包布局：<install>/app/core/cpp_core/bridge.py，DLL 放在安装根目录
+        # （与 pygmalion-studio.exe / onnxruntime.dll 同目录，便于代码签名与随包查找）。
+        base.parents[2] / "pygmalion_core.dll",
     ]
 
 
@@ -152,8 +155,8 @@ def _load() -> Optional[ctypes.CDLL]:
             _lib_path = path
             log.info(f"C++17 核心加速库已加载: {path}")
             return _lib
-        except OSError as exc:
-            log.warning(f"C++17 核心加载失败 ({path}): {exc}")
+        except (OSError, AttributeError) as exc:
+            log.warning(f"C++17 核心加载失败或缺少导出符号 ({path}): {exc}")
     return None
 
 

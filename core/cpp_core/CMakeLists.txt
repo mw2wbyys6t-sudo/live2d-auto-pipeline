@@ -15,6 +15,9 @@ target_include_directories(pygmalion_core PUBLIC
 )
 
 if (MSVC)
+    # 静态链接 MSVC 运行时（/MT），避免用户干净 Windows 机器缺少 vcruntime140/msvcp140 而加载失败。
+    set_target_properties(pygmalion_core PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(pygmalion_core PRIVATE /O2 /W4)
 else()
     target_compile_options(pygmalion_core PRIVATE -O3 -Wall -Wextra -Wpedantic -fPIC)
