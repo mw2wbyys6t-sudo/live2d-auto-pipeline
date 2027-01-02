@@ -1,5 +1,19 @@
 # 审计执行日志
 
+## 2027-01-03 · 主分支 README 全面精简（用户最新指令）
+
+- **任务与范围**：用户要求“现在将主分支的README的内容进行全面精简下”。只精简主分支中文主文档 `README.md`，`README.en.md` 保留为详细英文版（两文顶部已有双向链接，中文主 README 语言栏注明 `English（详细英文版）`），不改动任何业务源码与 CI。基线为 `main` `1be958c`。
+- **精简幅度**：由 **1,110 行 / 119,010 B** 精简至 **566 行 / 61,976 B**（行数减少 **49.0%**，字节减少 **47.9%**）。保留：定位对比表与三条交付路线 A/B/C 及 A/B/C/D 证据分级；13 项核心功能矩阵（含证据等级与真实限制）；工作台实拍、`atelier_layering_showcase.png`、`atelier_mesh_overlay.png`、`atelier_talk_motion.gif`、`boundary_hybrid_benchmark.png` 核心实测配图（其余已入库配图保留在 `docs/assets/readme/` 不删，精简正文不再堆叠）；核心实测指标、融合边界基准、测试/CI 全绿基线；2 张 Mermaid（算法总链、端到端工作流与部署闸门）；7 个精选算法小节（12 块公式 + 30 行内公式，突出自研边界并明确区分成熟组件）；数据契约、5 层架构与 5 个默认 `false` 门控；三条下载路径、逐字实测可跑的 4 组命令、MOSS 免费/付费区分、FAQ、客观限制/路线图/贡献/许可声明。
+- **线上 CI 与渲染闭环确认**：run `53328796782`（`5e910f4`）已整体 **success**（含 `Go API Build & Test` 修复项、`Python Checks (3.11/3.12)`、`Native Studio (Rust) Checks & Tests` 与 `Package Desktop Pet` 1m44s 全部 success；tag-only job 预期 skipped）。远端 `main` 首页 HTML 实测为 17 个 `js-display-math`、85 个 `js-inline-math`、`0` 个残留裸 `$`。
+- **精简过程中新增的真实运行发现（已据此修正 README 表述，未改源码）**：
+  1. **实验 `.moc3` 字节数**：磁盘实测 `Atelier.moc3` 为 **366,720 B**（`Atelier.model3.json` 为 16,819 B；草稿阶段曾出现 167,840 的误记，未写入仓库）。构建时 `cubism_runtime_ready: false` 的 `cubism_blocker` 原文是 `官方内核拒绝: 检查环境不可用: 未安装 live2d-py（执行: pip install live2d-py）`（环境缺探针，fail-closed 正确工作）。
+  2. **§6.2 命令逐字实测**（venv `/tmp/venv-readme` + `PYTHONPATH=/workspace`，输出到 `/tmp/readme_cmd_verify`，日志 `/tmp/readme_cmd_verify/s*.log`）：① `studio_segment_52.py --image ... --output ... --mode auto --boundary-refine clipper --export-psd` exit 0（产物为 `atelier-courier.psd`、`layers.json`、`summary.json` 等，**不存在 `composite.png`**，用 `psd_tools.PSDImage.open(...).composite().save(...)` 生成输入 PNG 验证 exit 0）；② `studio_build_deploy.py build` exit 0（动作文件名形如 `Atelier_talk_00.motion3.json`）；③ Rust `--import-psd FILE OUT` **在 `OUT` 父目录不存在时 exit 1**（`No such file or directory at path ".../pygmalion-XXXX"`），先 `mkdir -p OUT` 后 exit 0，且输出落在 `pygmalion-XXXX` 随机子目录，后续 `--audit-25d` 与 `--render-motion` 用 `find` 定位 `layers.json` 后均 exit 0。
+  3. **命令行桌宠包的真实性质**：`python -m core.workflow --input ... --deploy-desktop --output ...` 实测 exit 0，产物在 `<output>/pet_packages/live2d_pet/`。读 `pet_config.json` 与 `run_pet.py` 确认：它是 **pygame 贴图层桌宠脚本**（左键换表情、拖动移动、右键/ESC 退出），本次 `pet_config.json` 的 `layer_groups` 仅有 `body_static` 1 个纹理层（`generated_character.texture_00.png`），日志打印 `Loaded 1 layers, groups: ['body_static']`，动画靠整体摇摆/呼吸参数模拟，**不是驱动 `.moc3` 的网格模型桌宠**。`artifact_type="preparation_bundle"` 与 `deployment_blockers` 来自 `core/workflow.py:51` 的 `derive_deployment_status()`（判据为 `moc3.runtime_ready`、`rig_ready`、PSD 写出与层序问题），由 Python 工作流结果字典携带而非 CLI 末尾输出 JSON。README §2、§6.2、§6.4 已全部改为这一精确口径（原生悬浮桌宠标 A 推荐，CLI pygame 简化桌宠标 C）。
+- **精简版验证证据**：
+  - GitHub 官方认证接口 `gh api -X POST markdown` 渲染最终 `README.md`：`js-display-math` **12/12** 与源 TeX 多重集一致，`js-inline-math` **30/30** 一致，`highlight-source-mermaid` **2**，剥离 `code/pre/math-renderer` 后正文残留 `$` 为 **0**。中间曾因 `（$` 紧邻全角标点出现 7 个行内公式未识别（残留 14 个 `$`），已通过插入自然中文词隔开并逐一复验归零。GitHub 返回的 `<math-renderer>` 内部 TeX 经 KaTeX `throwOnError: true` + `strict` 统计：**0 错误、0 警告**。
+  - 链接/锚点/表格/图片校验（`github-slugger` + 文件存在性 + 未转义竖线计数）：`badLocal=[]`、`badAnchor=[]`、`badImg=[]`、`badTables=[]`，行尾空格 0，`APPEND_HERE` 无残留。
+  - Chrome headless（`/root/.cache/puppeteer/chrome/linux-160.0.8195.19/...`）加载本地 GitHub HTML + KaTeX 预览：Mermaid 客户端 `mermaid.min.js` 将 **2/2** `pre.mermaid` 渲染为 `<svg>`；截图 `/tmp/shot_condensed_top.png`、`/tmp/shot_condensed_s4.png` 目视检查通过。
+
 ## 2027-01-03（补充）· 线上 GitHub 真实数学解析器核验与兼容修复 + CI `go-build` 线上转绿确认
 
 - **上一轮提交与推送实况**：首次 SEM 提交时收到用户「提交代码」指令，平台侧已自动将当时暂存内容提交为 `5e910f48344956550596ab17ced2a84fe63ef26f`（`feat: update workspace`，作者 `mw2wbyys6t-sudo`）至平台分支 `trae/agent-Iv3tTX` 并推送到远端同名分支（平台自动行为，非本 agent 推送）。本 agent 随后将本地 `main` 快进至该提交并执行普通非 force `git push origin main:main`（`7d99fd4..5e910f4`），未 force、未动其他远端分支。
