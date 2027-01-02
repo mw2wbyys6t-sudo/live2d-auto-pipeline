@@ -372,19 +372,19 @@ flowchart LR
 **① 图层的数据契约**
 每个语义部件 $i$ 由 RGBA 纹理与二维掩码共同表示：
 
-$$L_i(x,y) = \bigl(C_i(x,y),\, M_i(x,y)\bigr), \qquad C_i(x,y) = I_{\text{src}}(x,y)\ \text{（非补全可见区直接取原图）}$$
+$$L\_i(x,y) = \bigl(C\_i(x,y),\thinspace M\_i(x,y)\bigr), \qquad C\_i(x,y) = I\_{\text{src}}(x,y)\ \text{（非补全可见区直接取原图）}$$
 
-经过遮挡归属仲裁后，可见区域的掩码满足**互斥覆盖**约束 $\sum_i M_i^{\text{vis}}(x,y) \le 1$，而补全层（隐藏背衬、关节延伸）在 z 序上位于前景层之后，保证形变位移时露出的仍是同角色的补全像素，而不是透明洞。
+经过遮挡归属仲裁后，可见区域的掩码满足**互斥覆盖**约束 $\sum\_i M\_i^{\text{vis}}(x,y) \le 1$，而补全层（隐藏背衬、关节延伸）在 z 序上位于前景层之后，保证形变位移时露出的仍是同角色的补全像素，而不是透明洞。
 
 **② 半透明边缘去白边（反混色）**
-插画导出与抠图边缘常混有白底像素（$8 < \alpha < 245$ 的羽化区）。若直接当成不透明色叠加，动起来会出现一圈白边。系统按 alpha 通道反解前景色（`a = α / 255`）：
+插画导出与抠图边缘常混有羽化白底像素（alpha 值满足 $8 < \alpha < 245$ 的像素）。若直接当成不透明色叠加，动起来会出现一圈白边。系统按 alpha 通道反解前景色（`a = α / 255`）：
 
-$$\hat{C}_{fg}(x,y) = \operatorname{clip}\!\left(\frac{C_{\text{obs}}(x,y) - (1-a)\,C_{\text{bg}}(x,y)}{\max(a,\,0.22)},\ 0,\ 255\right)$$
+$$\hat{C}\_{fg}(x,y) = \operatorname{clip}\negthinspace\left(\frac{C\_{\text{obs}}(x,y) - (1-a)\thinspace C\_{\text{bg}}(x,y)}{\max(a,\thinspace0.22)},\ 0,\ 255\right)$$
 
-分母下限 `0.22` 防止在接近全透明的像素处放大噪声。图层 `RGB` 从原图按**软 alpha** 裁切，而离散的几何布尔运算只处理二值掩码 $M_i$。
+分母下限 `0.22` 防止在接近全透明的像素处放大噪声。图层 `RGB` 从原图按**软 alpha** 裁切，而离散的几何布尔运算只处理二值掩码 $M\_i$。
 
 **③ 虹膜与睫毛的色度分离**
-暗色虹膜与黑色睫毛在亮度阈值下经常连成一团。`_chromatic_iris` 优先利用**色度（色相/饱和度对比）**区分蓝/绿/棕虹膜与低饱和深色睫毛；当饱和度不足时再回退到灰阶 Otsu 类阈值 $(P_{20}+P_{80})/2$ 策略，保证眼球转动时睫毛不被虹膜带着跑。
+暗色虹膜与黑色睫毛在亮度阈值下经常连成一团。`_chromatic_iris` 优先利用**色度（色相/饱和度对比）**区分蓝/绿/棕虹膜与低饱和深色睫毛；当饱和度不足时再回退到灰阶 Otsu 类阈值 $(P\_{20}+P\_{80})/2$ 策略，保证眼球转动时睫毛不被虹膜带着跑。
 
 **④ 运动感知的 Amodal 补全与三道守卫**
 被遮挡区域（如刘海下的额头、前臂后方的衣料、张口时的口腔内部）按后端补全：基础档走经典纹理/扩散填充与显式几何合成（关节圆端盖、眼睑弧度插值、口腔暗腔 `_synthesize_mouth_cavity`，静息不透明度置 `0.0`）；下载可选权重后可走 LaMa 或 SD1.5 Inpainting。任何补全像素入包前必须通过三道守卫：
@@ -432,40 +432,44 @@ $$\hat{C}_{fg}(x,y) = \operatorname{clip}\!\left(\frac{C_{\text{obs}}(x,y) - (1-
 离线模型构建核心在 `live2d_builder/mesh/generator.py` 的 `generate_combined_mesh`。设基础网格间距参数为 $s$，完整 8 个阶段为：
 
 1. **有效掩码提取**：取软 alpha $\alpha > 8$ 作为该部件几何覆盖区。
-2. **曲率轮廓布点**：沿轮廓计算相邻边夹角 $\theta$；当 $\cos\theta < 0.74$（即尖角 $\theta \gtrsim 42^\circ$）时，步长收紧为 $\max(4.0,\ 0.58\,s)$，保证尖角耳尖、发梢和衣领折角不被弦切。
+2. **曲率轮廓布点**：沿轮廓计算相邻边夹角 $\theta$；当 $\cos\theta < 0.74$（即尖角 $\theta \gtrsim 42^\circ$）时，步长收紧为 $\max(4.0,\ 0.58\thinspace s)$，保证尖角耳尖、发梢和衣领折角不被弦切。
 3. **解剖特征种子注入**（这是与通用三角剖分最大的不同）：
    - **脸部**：按脸部椭圆放 **6 点环**特征锚点，密度系数 `0.56`；
    - **四肢关节**：在肩/肘/髋/膝枢轴周围铺 **9 点扇环**种子，让关节旋转处三角形绕枢轴自然扇形展开；
-   - **发束 / 裙摆 / 手掌中轴**：提取中轴**脊线**种子；部件宽度 $\ge 2.2s$ 时加 $22\% / 78\%$ 宽度位置的双侧轨道点，防止横向拉伸时中间塌陷；
-   - **颈 / 领口铰链带**：在 $20\% / 50\% / 80\%$ 高度放三点铰链带；
+   - **发束 / 裙摆 / 手掌中轴**：提取中轴**脊线**种子；部件宽度 $\ge 2.2s$ 时加 22% / 78% 宽度位置的双侧轨道点，防止横向拉伸时中间塌陷；
+   - **颈 / 领口铰链带**：在 20% / 50% / 80% 高度放三点铰链带；
    - **纹理特征点**：用 OpenCV `goodFeaturesToTrack`（`qualityLevel=0.035`）补充纹理强对比点，让图案边角随网格走。
 4. **六边形错排晶格填充**：内部按行距 $\frac{\sqrt{3}}{2}s$ 交错铺六方晶格点，剔除离外轮廓距离 $< 0.25s$ 或离已布特征种子距离 $< 0.76s$ 的点，避免过近重复顶点。
 5. **三角化与合法性过滤**：Delaunay 剖分后，剔除跨不连通区域的桥接三角形（连通域检查）及凹口外填充率不足的虚假桥接面（填充率阈值 `0.30`），并用 `pg_filter_mesh_triangles` 保护内孔。
 6. **特殊面片与半权重 Laplacian 松弛**：
    - 面积 $\le 400\text{ px}$ 的小部件直接采用 **5×3 弧片面片**（15 顶点 / 16 三角形），以极低开销获得平滑弧面；
    - 其余网格跑最多 100 轮**半权重 Laplacian 松弛**（`pg_relax_interior`）。第 $k$ 轮内部顶点更新公式为：
-     $$p_i^{(k+1)} = p_i^{(k)} + w \left( \frac{1}{\lvert \mathcal{N}(i) \rvert} \sum_{j \in \mathcal{N}(i)} p_j^{(k)} - p_i^{(k)} \right), \quad w = 0.5$$
-     只有同时满足 ① 落在掩码 `inside_mask` 内（允许 `FILTER_PAD_PX` 微小外扩）② 所有关联三角形的**有向面积符号不变**且绝对值 $> \varepsilon$（不翻转、不塌缩）时才接受整批更新，边界点全程钉死不动。
+
+$$p\_i^{(k+1)} = p\_i^{(k)} + w \left( \frac{1}{\lvert \mathcal{N}(i) \rvert} \sum\_{j \in \mathcal{N}(i)} p\_j^{(k)} - p\_i^{(k)} \right), \quad w = 0.5$$
+
+只有同时满足 ① 落在掩码 `inside_mask` 内（允许 `FILTER_PAD_PX` 微小外扩）② 所有关联三角形的**有向面积符号不变**且绝对值 $> \varepsilon$（不翻转、不塌缩）时才接受整批更新，边界点全程钉死不动。
 7. **四轮完全覆盖修正（`complete_coverage`）**：
-   - 针状退化三角形用**归一化最小高** $h = 2A / L_{\max} < 0.5\text{ px}$ 识别并剔除，补入微面片；
+   - 针状退化三角形用**归一化最小高** $h = 2A / L\_{\max} < 0.5\text{ px}$ 识别并剔除，补入微面片；
    - 对**长宽比**超限且边长足够大的三角形做**红绿同步劈分（Red-Green Refinement）**，不产生破坏共形拓扑的悬挂节点（T 形缝）。定义长宽比为：
-     $$\mathrm{AR} = \frac{L_{\max}^2}{4\sqrt{3}\,A}$$
-     其中 $L_{\max}$ 为最长边、$A$ 为三角形面积（等边三角形时 $\mathrm{AR}=1$）。本实现触发阈值为 $\mathrm{AR} > 12.5$ 且 $L_{\max} > 6\text{ px}$（本轮实测最大 `12.16`）。
+
+$$\mathrm{AR} = \frac{L\_{\max}^2}{4\sqrt{3}\thinspace A}$$
+
+其中 $L\_{\max}$ 为最长边，字母 $A$ 为三角形面积（等边三角形时 $\mathrm{AR}=1$）。本实现触发阈值为 $\mathrm{AR} > 12.5$ 且 $L\_{\max} > 6\text{ px}$（本轮实测最大 `12.16`）。
 8. **解剖权重与 `topology_report`**：生成权重并输出每网格质量报告（顶点数、三角形数、未覆盖像素、非流形边、最大长宽比、UV 越界等）。
 
-> **另一条实时路径**：Rust 工作台实时预览中的 `build_adaptive_mesh`（`native/studio/src/live_preview.rs`）追求毫秒级重建：筛活跃格元（$\alpha > 3$）→ 用出现次数为 1 的边（`edge_count == 1`）识别网格边界 → 向外吸附轮廓（`1.5 px` 外边距，带面积不少于原面积 `55%` 的安全守卫）→ 2 轮权重 `0.35` 松弛。这解释了为什么实时预览的顶点数（4,472）与离线精构建（5,259）略有不同——**两者是面向不同场景的独立优化器，不互相冒充**。
+> **另一条实时路径**：Rust 工作台实时预览中的 `build_adaptive_mesh`（`native/studio/src/live_preview.rs`）追求毫秒级重建：筛活跃格元（alpha 值 $\alpha > 3$）→ 用出现次数为 1 的边（`edge_count == 1`）识别网格边界 → 向外吸附轮廓（`1.5 px` 外边距，带面积不少于原面积 `55%` 的安全守卫）→ 2 轮权重 `0.35` 松弛。这解释了为什么实时预览的顶点数（4,472）与离线精构建（5,259）略有不同——**两者是面向不同场景的独立优化器，不互相冒充**。
 
 ### 4.4 解剖学蒙皮、变形器树与 2.5D 头部投影
 
 **① 4 类解剖权重规则（基于 Hermite 平滑基）**
-顶点相对骨骼枢轴的归一化轴向坐标 $t \in [0,1]$ 先映射为三次 Hermite 平滑曲线 $s(t) = 3t^2 - 2t^3$（端点零导数，避免关节折角），再按部位选择规则生成主权重 $w_0$，最后做 **4 轮网格邻接扩散平滑**消除权重跳变：
+顶点相对骨骼枢轴的归一化轴向坐标 $t \in [0,1]$ 先映射为三次 Hermite 平滑曲线 $s(t) = 3t^2 - 2t^3$（端点零导数，避免关节折角），再按部位选择规则生成主权重 $w\_0$，最后做 **4 轮网格邻接扩散平滑**消除权重跳变：
 
 | 规则名称 | 适用部位 | 主权重曲线 / 公式 | 设计目的 |
 |---|---|---|---|
 | `owned_rigid` | 刚性小件（眼珠、发饰扣件等） | 主骨权重恒为 `1` | 保持小物件刚性轮廓，不被周围网格拉变形 |
-| `proximal_ring` | 肩关节、肘关节近端环 | $w_0 = 0.52 + 0.48\,s(t)$（距关节约 31% 过渡环内生效） | 关节起始段就有足够权重带动皮肤旋转，避免“脱节空转” |
-| `neck_hinge` | 颈部 / 头部铰链 | $w_0 = 0.20 + 0.80\,s(t)$ | 颈部上方逐渐跟随头部、下方柔和锚定躯干 |
-| `root_tip` | 发梢、裙摆、末端构件 | $w_0 = 0.12 + 0.88\,s(t)$ | 根部稳、末端灵，符合摆链振幅随长度递增的物理直觉 |
+| `proximal_ring` | 肩关节、肘关节近端环 | $w\_0 = 0.52 + 0.48\thinspace s(t)$（距关节约 31% 过渡环内生效） | 关节起始段就有足够权重带动皮肤旋转，避免“脱节空转” |
+| `neck_hinge` | 颈部 / 头部铰链 | $w\_0 = 0.20 + 0.80\thinspace s(t)$ | 颈部上方逐渐跟随头部、下方柔和锚定躯干 |
+| `root_tip` | 发梢、裙摆、末端构件 | $w\_0 = 0.12 + 0.88\thinspace s(t)$ | 根部稳、末端灵，符合摆链振幅随长度递增的物理直觉 |
 
 **② parent-first Warp + Rotation 变形器树**
 变形器按**父先子后（parent-first）**求值：先算父级旋转和平移带动子级局部坐标系，再叠加子级自身的 Warp 网格形变，与 Live2D 标准绑定语义对齐。典型结构（具体节点随部件存在性动态增减，本轮构建为 **25 个变形器**）：
@@ -488,47 +492,53 @@ flowchart TD
 > 前臂技术说明：代码仓库中仍保留旧版硬拆 `ForearmRotation` 相关实验代码，但它**未通过肘部接缝扫描，不作为交付路径**；正式导出走 `ElbowBend_L/R` 局部 warp 驱动 `ParamArmLB` / `ParamArmRB`。这就是为什么 README 不把前臂旋转描述成“已解决的大角度抬臂方案”。
 
 **③ 自研 2.5D 头部投影（`_head_transform`）**
-为了让 2D 立绘转头时产生近大远小的体积感而不是平面贴纸平移，头部变形器把二维偏移 $(dx, dy)$ 经视差深度 $z$ 与透视缩放 $p$ 投影（设绕水平轴转角 $\theta_x$、俯仰角 $\theta_y$、面内旋转角 $\theta_z$、焦距尺度 $D$、透视位移尺度 $S_x, S_y$，权重 $w$ 为该顶点受头部绑定影响的蒙皮权重）：
+为了让 2D 立绘转头时产生近大远小的体积感而不是平面贴纸平移，头部变形器把二维偏移 $(dx, dy)$ 经视差深度 $z$ 与透视缩放 $p$ 投影（设绕水平轴转角 $\theta\_x$、俯仰角 $\theta\_y$、面内旋转角 $\theta\_z$、焦距尺度 $D$、透视位移尺度 $S\_x, S\_y$，权重 $w$ 为该顶点受头部绑定影响的蒙皮权重）：
 
-$$z = -(dx \sin\theta_x - dy \sin\theta_y), \qquad p = 1 + \frac{z}{D}$$
+$$z = -(dx \sin\theta\_x - dy \sin\theta\_y), \qquad p = 1 + \frac{z}{D}$$
 
-$$t_x = c_x + dx\,(0.55 + 0.45\cos\theta_x)\,p + S_x\sin\theta_x$$
+$$t\_x = c\_x + dx\thinspace(0.55 + 0.45\cos\theta\_x)\thinspace p + S\_x\sin\theta\_x$$
 
-$$t_y = c_y + dy\,(0.65 + 0.35\cos\theta_y)\,p - S_y\sin\theta_y$$
+$$t\_y = c\_y + dy\thinspace(0.65 + 0.35\cos\theta\_y)\thinspace p - S\_y\sin\theta\_y$$
 
-$$q = (t_x,\ t_y), \qquad v' = v + w\bigl(R_z(\theta_z)(q - c) + c - v\bigr)$$
+$$q = (t\_x,\ t\_y), \qquad v' = v + w\bigl(R\_z(\theta\_z)(q - c) + c - v\bigr)$$
 
-其中 $c = (c_x, c_y)$ 为头部枢轴坐标，$p$ 为上式的透视缩放因子，$R_z(\theta_z)$ 为二维旋转矩阵，$v$ 为顶点原始坐标，$v'$ 为蒙皮权重 $w$ 混合后的最终位置。转头时还会对**远侧眼睛施加透视收窄**，模拟侧脸眼眶变窄的 2.5D 观感（单元测试见 `tests/unit/test_head_projection.py`）。
+其中 $c = (c\_x, c\_y)$ 为头部枢轴坐标， $p$ 为上式的透视缩放因子， $R\_z(\theta\_z)$ 为二维旋转矩阵， $v$ 为顶点原始坐标， $v'$ 为蒙皮权重 $w$ 混合后的最终位置。转头时还会对**远侧眼睛施加透视收窄**，模拟侧脸眼眶变窄的 2.5D 观感（单元测试见 `tests/unit/test_head_projection.py`）。
 
 ### 4.5 多通道参数融合、嘴部所有权与唇形同步公式
 
 **① 嘴部所有权：用插值仲裁替代 `max`（自研融合重点）**
 一个角色在直播时往往同时有：关键帧动作（timeline）、摄像头面捕（face）、TTS 说话口型（speech）和呼吸物理（physics）在写参数。普通求和或取 `max` 会导致两类事故：一是数值超界，二是“说话音频出现闭嘴停顿时，面捕或微笑预设的开口值把嘴顶开，闭不上嘴”。
 
-项目的解法是 C++ `pg_fuse_params` 与 Rust `param_mixer.rs` 共用的**语音活跃所有权插值**：设当前嘴部开口为 $\text{open}_{\text{cur}}$，语音时间线目标张口为 $\text{jaw}_{\text{tts}}$，语音活跃权重为 $w \in [0,1]$，则：
+项目的解法是 C++ `pg_fuse_params` 与 Rust `param_mixer.rs` 共用的**语音活跃所有权插值**：设当前嘴部开口为 $\text{open}\_{\text{cur}}$，语音时间线目标张口为 $\text{jaw}\_{\text{tts}}$，语音活跃权重为 $w \in [0,1]$，则：
 
-$$\text{open}_{\text{next}} = \text{open}_{\text{cur}} + (\text{jaw}_{\text{tts}} - \text{open}_{\text{cur}})\cdot w$$
+$$\text{open}\_{\text{next}} = \text{open}\_{\text{cur}} + (\text{jaw}\_{\text{tts}} - \text{open}\_{\text{cur}})\cdot w$$
 
-当 TTS 活跃（$w \to 1$）且音频静音（$\text{jaw}_{\text{tts}} \to 0$）时，嘴部被**拉向 0 真正闭合**；不说话时 $w \to 0$，交还控制权给面捕与表情。5 个元音权重同样按 `slot += (target - slot) * w` 插值，嘴型参数 `mouth_form` 则按 `param_mixer.rs` 中的软元音着色公式更新（`i, e, u, o` 为对应归一化共振峰频带软权重）：
+当 TTS 活跃（权重 $w \to 1$）且音频静音（目标张口 $\text{jaw}\_{\text{tts}} \to 0$）时，嘴部被**拉向 0 真正闭合**；不说话时 $w \to 0$，交还控制权给面捕与表情。5 个元音权重同样按 `slot += (target - slot) * w` 插值，嘴型参数 `mouth_form` 则按 `param_mixer.rs` 中的软元音着色公式更新（记 $m\_{\text{form}}$ 为 `mouth_form` 输出值，着色目标 $c\_{\text{vowel}}$ 由共振峰频带软权重 `i, e, u, o` 计算）：
 
-$$c_{\text{vowel}} = \operatorname{clamp}(0.72\,i + 0.5\,e - 0.7\,u - 0.54\,o,\ -1,\ 1)$$
+$$c\_{\text{vowel}} = \operatorname{clamp}(0.72\thinspace i + 0.5\thinspace e - 0.7\thinspace u - 0.54\thinspace o, \ -1, \ 1)$$
 
-$$\text{mouth\_form} \leftarrow \text{mouth\_form}\cdot(1 - 0.34\cdot w \cdot \text{jaw}) + c_{\text{vowel}}\cdot w$$
+$$m\_{\text{form}} \leftarrow m\_{\text{form}}\cdot(1 - 0.34\cdot w \cdot \text{jaw}) + c\_{\text{vowel}}\cdot w$$
 
 源码注释明确说明：“频谱元音是软提示，不是音素标签（soft cues, not phoneme labels）”——因此不会把一句连续语音硬切成五个离散口型，闭嘴停顿时的 `mouth_form` 也能随 $w\cdot\text{jaw}$ 项自然回落。
 
 **② 从语音波形到唇形时间线（`lip_sync.py` `extract_lip_sync_timeline`）**
 为了不依赖重型端到端深度学习音素模型、在本地零延迟工作，唇形提取分四步：
 
-1. **绝对采样索引切帧（零累计漂移）**：第 $k$ 帧的采样边界为 $e_k = \left\lfloor \frac{k \cdot f_s}{\text{fps}} \right\rfloor$，直接对原始 PCM 采样数组切窗，避免按浮点秒累加造成的每秒数毫秒漂移。
+1. **绝对采样索引切帧（零累计漂移）**：第 $k$ 帧的采样边界为 $e\_k = \left\lfloor \frac{k \cdot f\_s}{\text{fps}} \right\rfloor$，直接对原始 PCM 采样数组切窗，避免按浮点秒累加造成的每秒数毫秒漂移。
 2. **交流分量 RMS 能量**：窗内信号 $x$ 的交流有效值为
-   $$r = \sqrt{\max\bigl(\mathbb{E}[x^2] - (\mathbb{E}[x])^2,\ 0\bigr)}$$
-   减掉均值平方可抑制录音直流偏移。参考能量取窗序列的 **92 分位数**（抗爆音 outliers）并设下限：$r_{\text{ref}} = \max(0.004,\ P_{92}(r))$，噪声底 $n_0 = \max(0.001,\ 0.06 \cdot r_{\text{ref}})$。
+
+$$r = \sqrt{\max\bigl(\mathbb{E}[x^2] - (\mathbb{E}[x])^2,\ 0\bigr)}$$
+
+减掉均值平方可抑制录音直流偏移。参考能量取窗序列的 **92 分位数**（抗爆音 outliers）并设参考能量下限 $r\_{\text{ref}} = \max(0.004,\ P\_{92}(r))$，噪声底 $n\_0 = \max(0.001,\ 0.06 \cdot r\_{\text{ref}})$。
 3. **非线性张口映射**（指数 `0.72` 提升轻声辅音的开口灵敏度，同时截断在 1）：
-   $$u_k = \min\!\left(1,\ \left(\max\!\left(0,\ \frac{r_k - n_0}{r_{\text{ref}} - n_0}\right)\right)^{0.72}\right)$$
+
+$$u\_k = \min\negthinspace\left(1,\ \left(\max\negthinspace\left(0,\ \frac{r\_k - n\_0}{r\_{\text{ref}} - n\_0}\right)\right)^{0.72}\right)$$
+
 4. **非对称一阶包络平滑**（模拟下颌张开快、闭合稍缓的生理特性：attack `14 ms`、release `32 ms`）：
-   $$\alpha_{\text{atk}} = 1 - e^{-\frac{1}{0.014\cdot\text{fps}}}, \qquad \alpha_{\text{rel}} = 1 - e^{-\frac{1}{0.032\cdot\text{fps}}}$$
-   当 $u_k > y_{k-1}$ 用 $\alpha_{\text{atk}}$，否则用 $\alpha_{\text{rel}}$ 更新 $y_k = y_{k-1} + \alpha (u_k - y_{k-1})$。
+
+$$\alpha\_{\text{atk}} = 1 - e^{-\frac{1}{0.014\cdot\text{fps}}}, \qquad \alpha\_{\text{rel}} = 1 - e^{-\frac{1}{0.032\cdot\text{fps}}}$$
+
+当 $u\_k > y\_{k-1}$ 用 $\alpha\_{\text{atk}}$，否则用 $\alpha\_{\text{rel}}$ 更新 $y\_k = y\_{k-1} + \alpha (u\_k - y\_{k-1})$。
 
 同时通过短时傅里叶幅度谱在 **5 个互不重叠的 F1/F2 共振峰频带**统计能量分布，输出软元音权重映射到 `ParamMouthForm` / 元音参数：
 
@@ -541,22 +551,22 @@ $$\text{mouth\_form} \leftarrow \text{mouth\_form}\cdot(1 - 0.34\cdot w \cdot \t
 ### 4.6 XPBD 物理求解与面部捕捉映射
 
 **① XPBD 位置级约束求解（`native/studio/src/physics_engine.rs`）**
-发束、侧发、裙摆和配饰采用扩展位置动力学（XPBD）质点弹簧链。与传统显式弹簧在不同帧率下发散不同，XPBD 把材料刚度写进拉格朗日乘子。设时间步长为 $h$，拉伸柔度（compliance）默认 $\alpha_{\text{stretch}} = 0.0002$，无量纲柔度 $\tilde{\alpha} = \frac{\alpha_{\text{stretch}}}{\max(h^2,\ 10^{-8})}$。每个子步内执行 2 次 Gauss-Seidel 约束投影，对相邻质点 $i, i+1$（质量 $m_i$，逆质量 $w_i = 1/m_i$，静止长度 $L_{\text{rest}}$）：
+发束、侧发、裙摆和配饰采用扩展位置动力学（XPBD）质点弹簧链。与传统显式弹簧在不同帧率下发散不同，XPBD 把材料刚度写进拉格朗日乘子。设时间步长为 $h$，拉伸柔度（compliance）默认 $\alpha\_{\text{stretch}} = 0.0002$，无量纲柔度 $\tilde{\alpha} = \frac{\alpha\_{\text{stretch}}}{\max(h^2,\ 10^{-8})}$。每个子步内执行 2 次 Gauss-Seidel 约束投影，对相邻质点 $i, i+1$（质量 $m\_i$，逆质量 $w\_i = 1/m\_i$，静止长度 $L\_{\text{rest}}$）：
 
-$$C = \lVert p_{i+1} - p_i \rVert - L_{\text{rest}}, \qquad n = \frac{p_{i+1} - p_i}{\lVert p_{i+1} - p_i \rVert}$$
+$$C = \lVert p\_{i+1} - p\_i \rVert - L\_{\text{rest}}, \qquad n = \frac{p\_{i+1} - p\_i}{\lVert p\_{i+1} - p\_i \rVert}$$
 
-$$\Delta\lambda = \frac{-C}{w_i + w_{i+1} + \tilde{\alpha}}, \qquad p_i \leftarrow p_i - w_i\,\Delta\lambda\,n, \quad p_{i+1} \leftarrow p_{i+1} + w_{i+1}\,\Delta\lambda\,n$$
+$$\Delta\lambda = \frac{-C}{w\_i + w\_{i+1} + \tilde{\alpha}}, \qquad p\_i \leftarrow p\_i - w\_i\thinspace\Delta\lambda\thinspace n, \quad p\_{i+1} \leftarrow p\_{i+1} + w\_{i+1}\thinspace\Delta\lambda\thinspace n$$
 
 工程加固（全部在源码中开启）：
 - **速度阻尼与限速**：单步最大位移/速度增量钳制在 `2.5`，防止甩头瞬移把发丝甩断；
-- **渐增最大偏转包络**：链上第 $i$ 个节点（共 $n$ 个节点）的最大允许偏移被限制在 $\text{max\_deflection} \cdot \max\!\left(\frac{i}{n-1},\,0.25\right)$ 内，发根几乎不动、发尾可自由摆；
+- **渐增最大偏转包络**：记 $d\_{\max}$ 为代码参数 `max_deflection`，链上第 $i$ 个节点（共 $n$ 个节点）的最大允许偏移被限制在 $d\_{\max}\cdot\max\negthinspace\left(\frac{i}{n-1}, \thinspace 0.25\right)$ 内，发根几乎不动、发尾可自由摆；
 - **头部椭圆碰撞体**：发丝链节点与头部椭圆碰撞体做推离检测，避免头转动时头发穿进脸里；
 - **dt 尖峰保护**：切后台或卡顿时的大 $\Delta t$ 不直接代入积分（本轮 `dt=5s` 注入测试验证 3,600 帧 0 NaN）。
 
 **② 面部捕捉管线（`native/face_tracker` Rust 原生进程）**
 - **关键点与 BlendShape**：MediaPipe Face Landmarker 输出 468 个面部关键点 + 10 个虹膜点（共 **478 点**），在 `blendshapes.rs` 中由几何比值（眼裂高宽比、嘴角间距/张口比、眉尖-眼距、头部姿态估计）算出 **52 个 ARKit 标准 BlendShape 系数**。
 - **映射到 Live2D 参数**：`blendshapes_to_live2d` 将 BlendShape 组合映射为 `ParamAngleX/Y/Z`、`ParamEyeLOpen`/`ParamEyeROpen`、`ParamEyeBallX`/`ParamEyeBallY`、`ParamMouthOpenY`/`ParamMouthForm`、`ParamBrowLY`/`ParamBrowRY` 等；当关键点置信度不足时退化为 **5 点简化映射**。
-- **One-Euro 滤波防抖**：针对面捕抖动与延迟的经典矛盾，滤波截止频率随信号速度自适应提升 $f_c = f_{\min} + \beta \lvert \dot{\hat{x}} \rvert$：静止时低截止频率滤掉微抖，快速转头时高截止频率减少滞后。UI 提供平滑参数调节。面捕进程由工作台监管，**摄像头默认不开启**（`camera_local_consent=false`）。
+- **One-Euro 滤波防抖**：针对面捕抖动与延迟的经典矛盾，滤波截止频率随信号速度自适应提升 $f\_c = f\_{\min} + \beta \lvert \dot{\hat{x}} \rvert$：静止时低截止频率滤掉微抖，快速转头时高截止频率减少滞后。UI 提供平滑参数调节。面捕进程由工作台监管，**摄像头默认不开启**（`camera_local_consent=false`）。
 
 ### 4.7 面向 Live2D 的立绘可分层性评分（连接生图与分层的关键设计）
 
@@ -564,14 +574,15 @@ $$\Delta\lambda = \frac{-C}{w_i + w_{i+1} + \tilde{\alpha}}, \qquad p_i \leftarr
 
 1. **提示词解剖约束注入（`build_live2d_moss_prompt`）**：在角色描述后自动追加 Live2D 专用构图约束——正面平视视角、指定全身/半身/胸像构图、**双臂微张与躯干留隙**（方便拆手臂）、前/中/后发层次分明且不遮五官、领口/颈部/袖口边界清晰、纯色背景、单角色且无文字水印。配合 `--candidates N` 还能一次生成多张候选。
 2. **客观可分层性打分（`evaluate_live2d_layerability`）**：对生成图或导入图自动计算 5 项加权分：
-   $$S = w_{\text{bg}} + w_{\text{face}} + w_{\text{head}} + w_{\text{margin}} + 0.14\cdot\min\!\left(1,\ \frac{\mathrm{sym}}{0.78}\right)$$
+
+$$S = w\_{\text{bg}} + w\_{\text{face}} + w\_{\text{head}} + w\_{\text{margin}} + 0.14\cdot\min\negthinspace\left(1,\ \frac{\mathrm{sym}}{0.78}\right)$$
 
 | 分量 | 满分 | 判定条件与取值（严格对应源码分支） |
 |---|---|---|
-| 背景干净度 $w_{\text{bg}}$ | 0.28 | 背景类型为透明或纯色：得 `0.28`；否则前景置信度 $\ge 0.72$：得 `0.18`；更复杂背景：得 `0.08` |
-| 人脸可识别度 $w_{\text{face}}$ | 0.24 | 面部锚点置信度 $\ge 0.65$：得 `0.24`；否则得 `0.10` |
-| 头顶留白 $w_{\text{head}}$（硬门槛） | 0.20 | 头顶边距 `top_margin ≥ 0.025` 且上边缘未裁切（`head_ok=True`）：得 `0.20`；否则得 `0.05` |
-| 左右边距 $w_{\text{margin}}$ | 0.14 | 左右边距均 $\ge 0.02$（转头/摆臂不穿帮的安全余量）：得 `0.14`；否则得 `0.06` |
+| 背景干净度 $w\_{\text{bg}}$ | 0.28 | 背景类型为透明或纯色：得 `0.28`；否则前景置信度 $\ge 0.72$：得 `0.18`；更复杂背景：得 `0.08` |
+| 人脸可识别度 $w\_{\text{face}}$ | 0.24 | 面部锚点置信度 $\ge 0.65$：得 `0.24`；否则得 `0.10` |
+| 头顶留白 $w\_{\text{head}}$（硬门槛） | 0.20 | 头顶边距 `top_margin ≥ 0.025` 且上边缘未裁切（`head_ok=True`）：得 `0.20`；否则得 `0.05` |
+| 左右边距 $w\_{\text{margin}}$ | 0.14 | 左右边距均 $\ge 0.02$（转头/摆臂不穿帮的安全余量）：得 `0.14`；否则得 `0.06` |
 | 轮廓对称度项 | 0.14 | 以面部中垂线 `mid_x` 左右镜像的前景 IoU 对称度 $\mathrm{sym}$（`half ≤ 16px` 时取 0.5），对称越好越接近正面立绘 |
 
 最终判定 **`passed = (S ≥ 0.68 and head_ok)`**——注意 `head_ok` 是**双重硬门槛**：哪怕总分超过 0.68，只要头顶被裁切或贴边也一律不通过，并给出具体改进建议（例如“头顶距画布上沿过近，建议增加顶部留白”）。`scripts/studio_build_deploy.py preflight` 即暴露了前置适用性检查入口。

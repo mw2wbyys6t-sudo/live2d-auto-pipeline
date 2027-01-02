@@ -15,7 +15,7 @@
 3. **无权重 `self_split` 复杂姿态需人工复核（C）**：53 层 SVG 分层 `review_required: true`（肘部 `gap95`、单侧臂/手、后发分束）；CLI 桌宠工作流另报 `eyebrow:L/R` 未达 `rig_ready`。
 4. **模型权重未内置与主观/长时验收未完成（B）**：Kokoro TTS 与 OpenVoice V2 克隆权重不随基础包内置（需 `scripts/download_models.py` 下载），本轮未真声试听或转换试听（对应 2 项单测按设计 skip）；面捕长时真人直播与多画风主观精度未做硬件联调（B）。2–3px 极细丝 `clipper` 召回（0.853）略低于 `opencv`（0.865）且单件耗时更高（A 已量化）。
 5. **工程与发版既有未决项不变（B / C / D）**：Windows 真机签名/安装/在线升级仍需证书密钥与正式 tag 验收（B，本轮不打 tag 不发 Release）；eframe 0.38 未迁移（D）；FF-1 8 处历史反向依赖仍 warn-only（C）；FOSSA 免费计划历史 Flagged/Denied 不宣称零问题；`docs/` 下 `ARCHITECTURE.md`/`FAQ.md`/`LIMITATIONS.md`/`ROADMAP.md` 等仍残留早期 WebView 文案（C，已列入 README 路线图 P1 并在 README 底部声明优先级）。
-6. **CI 线上绿灯待推送后核验**：本地已验证修复后 `go test ./...` 通过，但 GitHub Actions 远端新 run 结果须在本次非 force 推送 `main` 后回读确认，确认前不预写为远端已通过。
+6. **CI 线上绿灯核验进展（A）**：推送 `main` 后的 run `53328796782` 已回读确认 `Go API Build & Test`、`Python Checks (3.11)`、`Python Checks (3.12)`、`Native Studio (Rust) Checks & Tests` 全部 **success**（`go-build` 缺 `requests`/`cryptography` 红灯已线上消除）。`Build Windows Pure-Native Installer` 与 `Create Release` 在非 tag 下按设计 skipped；首次回读时 `Package Desktop Pet` 仍在运行，下次执行时回读补记。另线上 GitHub `/markdown` 核验发现的列表内缩进 `$$`、CommonMark 吃 `\,`/`\!` 转义、全角标点后 `$` 下划线斜体误配对问题已在补充提交中修复，并经 GitHub 认证 API + KaTeX 严格模式复验 0 错误 0 警告。
 
 ## 2027-01-02 · 分支归一、MOSS 密钥、融合分层与签名更新链路问题状态
 

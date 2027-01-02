@@ -366,19 +366,19 @@ flowchart LR
 **1) Layer data contract**
 Each semantic part $i$ is represented by an RGBA texture and a 2D mask:
 
-$$L_i(x,y) = \bigl(C_i(x,y),\, M_i(x,y)\bigr), \qquad C_i(x,y) = I_{\text{src}}(x,y)\ \text{(non-completed visible pixels come straight from source)}$$
+$$L\_i(x,y) = \bigl(C\_i(x,y),\thinspace M\_i(x,y)\bigr), \qquad C\_i(x,y) = I\_{\text{src}}(x,y)\ \text{(non-completed visible pixels come straight from source)}$$
 
-After occlusion-ownership arbitration, visible masks satisfy **mutually exclusive coverage** $\sum_i M_i^{\text{vis}}(x,y) \le 1$. Completed backing layers sit *behind* foreground layers in z-order, so when a part moves, what gets revealed underneath is completed pixels of the same character, not transparent holes.
+After occlusion-ownership arbitration, visible masks satisfy **mutually exclusive coverage** $\sum\_i M\_i^{\text{vis}}(x,y) \le 1$. Completed backing layers sit *behind* foreground layers in z-order, so when a part moves, what gets revealed underneath is completed pixels of the same character, not transparent holes.
 
 **2) Semi-transparent edge decontamination (un-premultiplying white fringes)**
 Illustration exports and cutouts often blend foreground edges with a white background in feathered pixels ($8 < \alpha < 245$). Composited directly, a character shows a white halo once it moves. We recover the foreground color from alpha (`a = α / 255`):
 
-$$\hat{C}_{fg}(x,y) = \operatorname{clip}\!\left(\frac{C_{\text{obs}}(x,y) - (1-a)\,C_{\text{bg}}(x,y)}{\max(a,\,0.22)},\ 0,\ 255\right)$$
+$$\hat{C}\_{fg}(x,y) = \operatorname{clip}\negthinspace\left(\frac{C\_{\text{obs}}(x,y) - (1-a)\thinspace C\_{\text{bg}}(x,y)}{\max(a,\thinspace0.22)},\ 0,\ 255\right)$$
 
-The denominator floor `0.22` prevents noise amplification on near-transparent pixels. Layer RGB is cut from source **soft alpha**, while discrete geometric booleans operate only on binary masks $M_i$.
+The denominator floor `0.22` prevents noise amplification on near-transparent pixels. Layer RGB is cut from source **soft alpha**, while discrete geometric booleans operate only on binary masks $M\_i$.
 
 **3) Chromatic separation of iris vs. eyelashes**
-Dark irises and black eyelashes often merge under a brightness threshold. `_chromatic_iris` prefers **chromaticity (hue/saturation contrast)** to separate blue/green/brown irises from low-saturation dark lashes, falling back to a grayscale Otsu-style threshold $(P_{20}+P_{80})/2$ when saturation is insufficient — so eyelashes do not travel with the iris when the eyes move.
+Dark irises and black eyelashes often merge under a brightness threshold. `_chromatic_iris` prefers **chromaticity (hue/saturation contrast)** to separate blue/green/brown irises from low-saturation dark lashes, falling back to a grayscale Otsu-style threshold $(P\_{20}+P\_{80})/2$ when saturation is insufficient — so eyelashes do not travel with the iris when the eyes move.
 
 **4) Motion-aware Amodal completion and three guards**
 Occluded regions (forehead behind bangs, clothing behind forearms, inner mouth cavity) are filled by backend: the default tier uses classical texture/diffusion fill plus explicit geometric synthesis (joint round caps, eyelid curvature interpolation, dark mouth cavity `_synthesize_mouth_cavity` with resting opacity `0.0`); optional weights enable LaMa or SD1.5 Inpainting. Every completed pixel must pass three guards before entering the package:
@@ -427,12 +427,12 @@ Engineering notes: Clipper2 **1.5.4** (**BSL-1.0**) is vendored in `core/cpp_cor
 Offline model meshing lives in `generate_combined_mesh` (`live2d_builder/mesh/generator.py`). Let the base spacing parameter be $s$. The eight stages are:
 
 1. **Active mask extraction**: soft alpha $\alpha > 8$ defines the part's geometric coverage region.
-2. **Curvature-aware contour placement**: for adjacent contour edge angle $\theta$, when $\cos\theta < 0.74$ (sharp corners, $\theta \gtrsim 42^\circ$), step size tightens to $\max(4.0,\ 0.58\,s)$ so ear tips, hair tips, and collar folds are not chord-cut.
+2. **Curvature-aware contour placement**: for adjacent contour edge angle $\theta$, when $\cos\theta < 0.74$ (sharp corners, $\theta \gtrsim 42^\circ$), step size tightens to $\max(4.0,\ 0.58\thinspace s)$ so ear tips, hair tips, and collar folds are not chord-cut.
 3. **Anatomical feature seed injection** (what separates this from generic triangulation):
    - **Face**: a **6-point ring** of anchors on the face ellipse (density factor `0.56`);
    - **Limb joints**: a **9-point fan ring** around shoulder/elbow/hip/knee pivots so triangles fan naturally around the rotation center;
-   - **Hair strands / skirt / palms**: centerline **ridge** seeds; when part width $\ge 2.2s$, bilateral rail points at $22\% / 78\%$ of width prevent mid-strip collapse under stretch;
-   - **Neck / collar hinge band**: a three-point hinge band at $20\% / 50\% / 80\%$ of height;
+   - **Hair strands / skirt / palms**: centerline **ridge** seeds; when part width $\ge 2.2s$, bilateral rail points at 22% / 78% of width prevent mid-strip collapse under stretch;
+   - **Neck / collar hinge band**: a three-point hinge band at 20% / 50% / 80% of height;
    - **Texture features**: OpenCV `goodFeaturesToTrack` (`qualityLevel=0.035`) adds high-contrast corners so printed motifs move with the mesh.
 4. **Hexagonal staggered lattice fill**: interior points on a hexagonal lattice with row spacing $\frac{\sqrt{3}}{2}s$, rejecting points closer than $0.25s$ to the outer contour or closer than $0.76s$ to existing feature seeds.
 5. **Triangulation and legality filtering**: Delaunay triangulation, removal of bridge triangles spanning disconnected components and false bridge faces with concavity fill ratio below `0.30`, plus `pg_filter_mesh_triangles` to protect interior holes.
@@ -440,17 +440,17 @@ Offline model meshing lives in `generate_combined_mesh` (`live2d_builder/mesh/ge
    - Small parts with area $\le 400\text{ px}$ use a **5×3 curved patch** (15 vertices / 16 triangles) for smooth curvature at minimal vertex cost.
    - All other meshes run up to 100 iterations of **half-weight Laplacian relaxation** (`pg_relax_interior`). At iteration $k$, interior vertex $i$ updates by:
 
-   $$p_i^{(k+1)} = p_i^{(k)} + w \left( \frac{1}{\lvert \mathcal{N}(i) \rvert} \sum_{j \in \mathcal{N}(i)} p_j^{(k)} - p_i^{(k)} \right), \quad w = 0.5$$
+$$p\_i^{(k+1)} = p\_i^{(k)} + w \left( \frac{1}{\lvert \mathcal{N}(i) \rvert} \sum\_{j \in \mathcal{N}(i)} p\_j^{(k)} - p\_i^{(k)} \right), \quad w = 0.5$$
 
-   A batch update is accepted only if every moved vertex (1) stays inside `inside_mask` (allowing `FILTER_PAD_PX` slight padding) and (2) preserves the **signed orientation** of all incident triangles with absolute area $> \varepsilon$ (no inversions or collapses). Boundary vertices stay pinned.
+A batch update is accepted only if every moved vertex (1) stays inside `inside_mask` (allowing `FILTER_PAD_PX` slight padding) and (2) preserves the **signed orientation** of all incident triangles with absolute area $> \varepsilon$ (no inversions or collapses). Boundary vertices stay pinned.
 
 7. **Four coverage-completeness passes (`complete_coverage`)**:
-   - Needle-degenerate triangles with normalized minimum height $h = 2A / L_{\max} < 0.5\text{ px}$ are removed and replaced with micro-patches;
+   - Needle-degenerate triangles with normalized minimum height $h = 2A / L\_{\max} < 0.5\text{ px}$ are removed and replaced with micro-patches;
    - Triangles exceeding the **aspect ratio** limit with sufficiently long edges undergo **Red-Green Refinement** — conformal bisection that introduces no hanging nodes (T-junctions). Aspect ratio is defined as:
 
-   $$\mathrm{AR} = \frac{L_{\max}^2}{4\sqrt{3}\,A}$$
+$$\mathrm{AR} = \frac{L\_{\max}^2}{4\sqrt{3}\thinspace A}$$
 
-   where $L_{\max}$ is the longest edge and $A$ is triangle area ($\mathrm{AR}=1$ for an equilateral triangle). The trigger here is $\mathrm{AR} > 12.5$ and $L_{\max} > 6\text{ px}$ (our measured max was `12.16`).
+where $L\_{\max}$ is the longest edge and $A$ is triangle area ($\mathrm{AR}=1$ for an equilateral triangle). The trigger here is $\mathrm{AR} > 12.5$ and $L\_{\max} > 6\text{ px}$ (our measured max was `12.16`).
 8. **Anatomical weights and `topology_report`**: skinning weights are computed and a per-mesh quality report is emitted (vertex/triangle counts, uncovered pixels, non-manifold edges, max AR, UV overflow).
 
 > **The other real-time path**: `build_adaptive_mesh` in the Rust workbench (`native/studio/src/live_preview.rs`) is optimized for millisecond rebuilds: filter active cells ($\alpha > 3$) → find boundary edges with `edge_count == 1` → snap outward to the contour (`1.5 px` outer margin guarded by an area retention floor of `55%`) → 2 relaxation passes with weight `0.35`. That is why live preview has 4,472 vertices while offline build has 5,259: **they are two different optimizers for two different budgets, not the same algorithm pretending to be identical.**
@@ -458,14 +458,14 @@ Offline model meshing lives in `generate_combined_mesh` (`live2d_builder/mesh/ge
 ### 4.4 Anatomical Skinning, Deformer Trees, and 2.5D Head Projection
 
 **1) Four anatomical weight rules (cubic Hermite basis)**
-Normalized axial coordinate $t \in [0,1]$ relative to the bone pivot is first mapped through $s(t) = 3t^2 - 2t^3$ (zero slope at both ends, avoiding kinks at joints). Rule-specific primary weights $w_0$ are then smoothed by **4 passes of graph-adjacency diffusion**:
+Normalized axial coordinate $t \in [0,1]$ relative to the bone pivot is first mapped through $s(t) = 3t^2 - 2t^3$ (zero slope at both ends, avoiding kinks at joints). Rule-specific primary weights $w\_0$ are then smoothed by **4 passes of graph-adjacency diffusion**:
 
 | Rule | Applies to | Primary weight curve / formula | Why |
 |---|---|---|---|
 | `owned_rigid` | Rigid small parts (pupils, hair ornaments) | Primary bone weight fixed at `1` | Keeps rigid small parts from being stretched by neighboring meshes |
-| `proximal_ring` | Proximal shoulder / elbow rings | $w_0 = 0.52 + 0.48\,s(t)$ (active within ~31% transition band from joint) | Gives the joint root enough weight to rotate skin immediately — no detached spinning |
-| `neck_hinge` | Neck / head hinge | $w_0 = 0.20 + 0.80\,s(t)$ | Upper neck follows the head, lower neck stays anchored to the torso |
-| `root_tip` | Hair tips, skirt hems, terminal parts | $w_0 = 0.12 + 0.88\,s(t)$ | Stable root, responsive tip — matching chain amplitude increasing along length |
+| `proximal_ring` | Proximal shoulder / elbow rings | $w\_0 = 0.52 + 0.48\thinspace s(t)$ (active within ~31% transition band from joint) | Gives the joint root enough weight to rotate skin immediately — no detached spinning |
+| `neck_hinge` | Neck / head hinge | $w\_0 = 0.20 + 0.80\thinspace s(t)$ | Upper neck follows the head, lower neck stays anchored to the torso |
+| `root_tip` | Hair tips, skirt hems, terminal parts | $w\_0 = 0.12 + 0.88\thinspace s(t)$ | Stable root, responsive tip — matching chain amplitude increasing along length |
 
 **2) Parent-first Warp + Rotation deformer tree**
 Deformers evaluate **parent-first**: parent rotation and translation update the child local frame first, then the child's own Warp grid deforms vertices, matching Live2D binding semantics. Typical hierarchy (nodes appear/disappear dynamically with parts — **25 deformers** in our build):
@@ -488,53 +488,53 @@ flowchart TD
 > Forearm engineering note: legacy hard-split `ForearmRotation` experiment code still exists in the repository, but **it did not pass elbow seam scanning and is not the delivery path**. Production exports drive `ParamArmLB` / `ParamArmRB` via local `ElbowBend_L/R` warps. That is why we do not claim "large-angle raised arms are solved."
 
 **3) In-house 2.5D head projection (`_head_transform`)**
-To give head turns depth parallax instead of flat sticker sliding, the head transform projects 2D offsets $(dx, dy)$ with depth parallax $z$ and perspective scale $p$ (where $\theta_x$ is rotation about the horizontal axis, $\theta_y$ the pitch angle, $\theta_z$ the in-plane rotation angle, $D$ the focal scale, $S_x, S_y$ the perspective shift scales, and $w$ the vertex's head-binding skinning weight):
+To give head turns depth parallax instead of flat sticker sliding, the head transform projects 2D offsets $(dx, dy)$ with depth parallax $z$ and perspective scale $p$ (where $\theta\_x$ is rotation about the horizontal axis, $\theta\_y$ the pitch angle, $\theta\_z$ the in-plane rotation angle, $D$ the focal scale, $S\_x, S\_y$ the perspective shift scales, and $w$ the vertex's head-binding skinning weight):
 
-$$z = -(dx \sin\theta_x - dy \sin\theta_y), \qquad p = 1 + \frac{z}{D}$$
+$$z = -(dx \sin\theta\_x - dy \sin\theta\_y), \qquad p = 1 + \frac{z}{D}$$
 
-$$t_x = c_x + dx\,(0.55 + 0.45\cos\theta_x)\,p + S_x\sin\theta_x$$
+$$t\_x = c\_x + dx\thinspace(0.55 + 0.45\cos\theta\_x)\thinspace p + S\_x\sin\theta\_x$$
 
-$$t_y = c_y + dy\,(0.65 + 0.35\cos\theta_y)\,p - S_y\sin\theta_y$$
+$$t\_y = c\_y + dy\thinspace(0.65 + 0.35\cos\theta\_y)\thinspace p - S\_y\sin\theta\_y$$
 
-$$q = (t_x,\ t_y), \qquad v' = v + w\bigl(R_z(\theta_z)(q - c) + c - v\bigr)$$
+$$q = (t\_x,\ t\_y), \qquad v' = v + w\bigl(R\_z(\theta\_z)(q - c) + c - v\bigr)$$
 
-Here $c = (c_x, c_y)$ is the head pivot, $p$ is the perspective scale factor above, $R_z(\theta_z)$ is the 2D rotation matrix, and $v'$ is the final vertex position blended by skinning weight $w$. On head turns, the **far-side eye also undergoes perspective narrowing** to mimic orbital foreshortening (unit tests in `tests/unit/test_head_projection.py`).
+Here $c = (c\_x, c\_y)$ is the head pivot, $p$ is the perspective scale factor above, $R\_z(\theta\_z)$ is the 2D rotation matrix, and $v'$ is the final vertex position blended by skinning weight $w$. On head turns, the **far-side eye also undergoes perspective narrowing** to mimic orbital foreshortening (unit tests in `tests/unit/test_head_projection.py`).
 
 ### 4.5 Multi-Channel Parameter Fusion, Mouth Ownership, and Lip-Sync Math
 
 **1) Mouth ownership: interpolation instead of `max`**
 During a live session, timeline keyframes, webcam face tracking, TTS speech, and physics all write mouth parameters at once. Plain summation or `max` causes two classic failures: out-of-range values, and "when speech has a silent pause, face-tracking or a smile preset holds the mouth open so it cannot close."
 
-Our solution, shared by C++ `pg_fuse_params` and Rust `param_mixer.rs`, is **speech-active ownership interpolation**: given current openness $\text{open}_{\text{cur}}$, target TTS jaw $\text{jaw}_{\text{tts}}$, and speech-active weight $w \in [0,1]$:
+Our solution, shared by C++ `pg_fuse_params` and Rust `param_mixer.rs`, is **speech-active ownership interpolation**: given current openness $\text{open}\_{\text{cur}}$, target TTS jaw $\text{jaw}\_{\text{tts}}$, and speech-active weight $w \in [0,1]$:
 
-$$\text{open}_{\text{next}} = \text{open}_{\text{cur}} + (\text{jaw}_{\text{tts}} - \text{open}_{\text{cur}})\cdot w$$
+$$\text{open}\_{\text{next}} = \text{open}\_{\text{cur}} + (\text{jaw}\_{\text{tts}} - \text{open}\_{\text{cur}})\cdot w$$
 
-When TTS is active ($w \to 1$) and audio goes silent ($\text{jaw}_{\text{tts}} \to 0$), the mouth is **pulled toward 0 and actually closes**. When not speaking ($w \to 0$), control returns to face tracking and expressions. The 5 vowel weights also interpolate by `slot += (target - slot) * w`, while `mouth_form` follows `param_mixer.rs`'s soft-vowel coloring formula (`i, e, u, o` are normalized formant band soft weights):
+When TTS is active ($w \to 1$) and audio goes silent ($\text{jaw}\_{\text{tts}} \to 0$), the mouth is **pulled toward 0 and actually closes**. When not speaking ($w \to 0$), control returns to face tracking and expressions. The 5 vowel weights also interpolate by `slot += (target - slot) * w`, while `mouth_form` follows `param_mixer.rs`'s soft-vowel coloring formula (let $m\_{\text{form}}$ denote the `mouth_form` output and $c\_{\text{vowel}}$ the vowel target computed from formant band soft weights `i, e, u, o`):
 
-$$c_{\text{vowel}} = \operatorname{clamp}(0.72\,i + 0.5\,e - 0.7\,u - 0.54\,o,\ -1,\ 1)$$
+$$c\_{\text{vowel}} = \operatorname{clamp}(0.72\thinspace i + 0.5\thinspace e - 0.7\thinspace u - 0.54\thinspace o, \ -1, \ 1)$$
 
-$$\text{mouth\_form} \leftarrow \text{mouth\_form}\cdot(1 - 0.34\cdot w \cdot \text{jaw}) + c_{\text{vowel}}\cdot w$$
+$$m\_{\text{form}} \leftarrow m\_{\text{form}}\cdot(1 - 0.34\cdot w \cdot \text{jaw}) + c\_{\text{vowel}}\cdot w$$
 
 The source comment states this explicitly: *"soft cues, not phoneme labels."* Continuous speech is never hard-quantized into five discrete visemes, and `mouth_form` naturally relaxes during silent pauses through the $w\cdot\text{jaw}$ damping term.
 
 **2) From audio waveform to lip-sync timeline (`extract_lip_sync_timeline` in `lip_sync.py`)**
 To run locally without a heavy end-to-end phoneme neural network, lip extraction takes four steps:
 
-1. **Absolute sample-index windowing (zero accumulated drift)**: frame $k$ boundaries are $e_k = \left\lfloor \frac{k \cdot f_s}{\text{fps}} \right\rfloor$ sliced directly on the PCM array, avoiding millisecond-per-second drift from summing float seconds.
+1. **Absolute sample-index windowing (zero accumulated drift)**: frame $k$ boundaries are $e\_k = \left\lfloor \frac{k \cdot f\_s}{\text{fps}} \right\rfloor$ sliced directly on the PCM array, avoiding millisecond-per-second drift from summing float seconds.
 2. **AC RMS energy**: for window samples $x$, subtract DC offset via
 
-   $$r = \sqrt{\max\bigl(\mathbb{E}[x^2] - (\mathbb{E}[x])^2,\ 0\bigr)}$$
+$$r = \sqrt{\max\bigl(\mathbb{E}[x^2] - (\mathbb{E}[x])^2,\ 0\bigr)}$$
 
-   The reference level uses the robust **92nd percentile** (resisting click outliers) with a floor: $r_{\text{ref}} = \max(0.004,\ P_{92}(r))$, and noise floor $n_0 = \max(0.001,\ 0.06 \cdot r_{\text{ref}})$.
+The reference level uses the robust **92nd percentile** (resisting click outliers) with a floor: $r\_{\text{ref}} = \max(0.004,\ P\_{92}(r))$, and noise floor $n\_0 = \max(0.001,\ 0.06 \cdot r\_{\text{ref}})$.
 3. **Nonlinear mouth-open mapping** (exponent `0.72` boosts quiet-consonant sensitivity, clamped to 1):
 
-   $$u_k = \min\!\left(1,\ \left(\max\!\left(0,\ \frac{r_k - n_0}{r_{\text{ref}} - n_0}\right)\right)^{0.72}\right)$$
+$$u\_k = \min\negthinspace\left(1,\ \left(\max\negthinspace\left(0,\ \frac{r\_k - n\_0}{r\_{\text{ref}} - n\_0}\right)\right)^{0.72}\right)$$
 
 4. **Asymmetric first-order envelope smoothing** (jaw opens faster than it closes: attack `14 ms`, release `32 ms`):
 
-   $$\alpha_{\text{atk}} = 1 - e^{-\frac{1}{0.014\cdot\text{fps}}}, \qquad \alpha_{\text{rel}} = 1 - e^{-\frac{1}{0.032\cdot\text{fps}}}$$
+$$\alpha\_{\text{atk}} = 1 - e^{-\frac{1}{0.014\cdot\text{fps}}}, \qquad \alpha\_{\text{rel}} = 1 - e^{-\frac{1}{0.032\cdot\text{fps}}}$$
 
-   Using $\alpha_{\text{atk}}$ when $u_k > y_{k-1}$ and $\alpha_{\text{rel}}$ otherwise, $y_k = y_{k-1} + \alpha (u_k - y_{k-1})$.
+Using $\alpha\_{\text{atk}}$ when $u\_k > y\_{k-1}$ and $\alpha\_{\text{rel}}$ otherwise, $y\_k = y\_{k-1} + \alpha (u\_k - y\_{k-1})$.
 
 Meanwhile, short-time Fourier magnitude spectra are aggregated over **5 non-overlapping F1/F2 formant bands** into soft vowel weights mapped to `ParamMouthForm` / vowel parameters:
 
@@ -547,22 +547,22 @@ Meanwhile, short-time Fourier magnitude spectra are aggregated over **5 non-over
 ### 4.6 XPBD Physics and Facial Motion Capture Mapping
 
 **1) XPBD position-level constraints (`native/studio/src/physics_engine.rs`)**
-Hair locks, side locks, skirts, and accessories use Extended Position-Based Dynamics (XPBD) mass-spring chains. Unlike explicit springs that blow up at large timesteps, XPBD encodes material stiffness in Lagrange multipliers. With substep $h$, stretch compliance $\alpha_{\text{stretch}} = 0.0002$ by default, and dimensionless compliance $\tilde{\alpha} = \frac{\alpha_{\text{stretch}}}{\max(h^2,\ 10^{-8})}$. Each substep runs 2 Gauss-Seidel projections on adjacent nodes $i, i+1$ (inverse masses $w_i = 1/m_i$, rest length $L_{\text{rest}}$):
+Hair locks, side locks, skirts, and accessories use Extended Position-Based Dynamics (XPBD) mass-spring chains. Unlike explicit springs that blow up at large timesteps, XPBD encodes material stiffness in Lagrange multipliers. With substep $h$, stretch compliance $\alpha\_{\text{stretch}} = 0.0002$ by default, and dimensionless compliance $\tilde{\alpha} = \frac{\alpha\_{\text{stretch}}}{\max(h^2,\ 10^{-8})}$. Each substep runs 2 Gauss-Seidel projections on adjacent nodes $i, i+1$ (inverse masses $w\_i = 1/m\_i$, rest length $L\_{\text{rest}}$):
 
-$$C = \lVert p_{i+1} - p_i \rVert - L_{\text{rest}}, \qquad n = \frac{p_{i+1} - p_i}{\lVert p_{i+1} - p_i \rVert}$$
+$$C = \lVert p\_{i+1} - p\_i \rVert - L\_{\text{rest}}, \qquad n = \frac{p\_{i+1} - p\_i}{\lVert p\_{i+1} - p\_i \rVert}$$
 
-$$\Delta\lambda = \frac{-C}{w_i + w_{i+1} + \tilde{\alpha}}, \qquad p_i \leftarrow p_i - w_i\,\Delta\lambda\,n, \quad p_{i+1} \leftarrow p_{i+1} + w_{i+1}\,\Delta\lambda\,n$$
+$$\Delta\lambda = \frac{-C}{w\_i + w\_{i+1} + \tilde{\alpha}}, \qquad p\_i \leftarrow p\_i - w\_i\thinspace\Delta\lambda\thinspace n, \quad p\_{i+1} \leftarrow p\_{i+1} + w\_{i+1}\thinspace\Delta\lambda\thinspace n$$
 
 Stability hardening (all enabled in source):
 - **Velocity damping and step clamp**: per-step displacement/velocity increment is clamped to `2.5`, preventing whip-like hair explosions on sudden head snaps.
-- **Progressive deflection envelope**: node $i$ (of $n$ nodes) is capped at $\text{max\_deflection} \cdot \max\!\left(\frac{i}{n-1},\,0.25\right)$ — roots barely move, tips swing freely.
+- **Progressive deflection envelope**: let $d\_{\max}$ denote the code parameter `max_deflection`; node $i$ (of $n$ nodes) is capped at $d\_{\max}\cdot\max\negthinspace\left(\frac{i}{n-1}, \thinspace 0.25\right)$ — roots barely move, tips swing freely.
 - **Elliptical head collider**: chain nodes are pushed out of a head ellipse so hair does not sink into the face when turning.
 - **`dt` spike guard**: large frame gaps from tab-switching or stalls are not fed raw into integration (verified by 3,600 frames with `dt=5 s` injections and 0 NaNs).
 
 **2) Facial motion capture pipeline (`native/face_tracker` Rust process)**
 - **Landmarks & BlendShapes**: MediaPipe Face Landmarker outputs 468 facial landmarks + 10 iris points (**478 total**). `blendshapes.rs` computes **52 ARKit BlendShape coefficients** from geometric ratios (eye aspect ratio, mouth corner distance / jaw ratio, brow-eye distance, head pose).
 - **Live2D parameter mapping**: `blendshapes_to_live2d` maps BlendShape combinations to `ParamAngleX/Y/Z`, `ParamEyeLOpen`/`ParamEyeROpen`, `ParamEyeBallX`/`ParamEyeBallY`, `ParamMouthOpenY`/`ParamMouthForm`, `ParamBrowLY`/`ParamBrowRY`, etc., falling back to a **5-point simplified mapping** when landmark confidence is low.
-- **One-Euro filtering**: cutoff frequency adapts to signal speed, $f_c = f_{\min} + \beta \lvert \dot{\hat{x}} \rvert$: low cutoff when still (rejects micro-jitter), high cutoff during fast turns (minimizes lag). Smoothing is tunable in the UI. The face-tracker process is supervised by the workbench, and **the camera stays off by default** (`camera_local_consent=false`).
+- **One-Euro filtering**: cutoff frequency adapts to signal speed, $f\_c = f\_{\min} + \beta \lvert \dot{\hat{x}} \rvert$: low cutoff when still (rejects micro-jitter), high cutoff during fast turns (minimizes lag). Smoothing is tunable in the UI. The face-tracker process is supervised by the workbench, and **the camera stays off by default** (`camera_local_consent=false`).
 
 ### 4.7 Live2D Layerability Scoring (Bridging Image Generation and Layering)
 
@@ -571,14 +571,14 @@ Off-the-shelf text-to-image models love drawing pretty portraits with tilted fac
 1. **Prompt anatomical constraints (`build_live2d_moss_prompt`)**: appends Live2D-specific framing instructions to the character prompt — front-facing eye-level view, explicit full/half/bust framing, **arms slightly spread with clear armpit gaps**, separated front/mid/back hair layers not covering facial features, clean neckline/collar/cuff boundaries, solid background, single character, no text/watermarks. `--candidates N` generates multiple candidates to choose from.
 2. **Objective layerability scoring (`evaluate_live2d_layerability`)**: computes a weighted 5-term score on generated or imported images:
 
-   $$S = w_{\text{bg}} + w_{\text{face}} + w_{\text{head}} + w_{\text{margin}} + 0.14\cdot\min\!\left(1,\ \frac{\mathrm{sym}}{0.78}\right)$$
+$$S = w\_{\text{bg}} + w\_{\text{face}} + w\_{\text{head}} + w\_{\text{margin}} + 0.14\cdot\min\negthinspace\left(1,\ \frac{\mathrm{sym}}{0.78}\right)$$
 
 | Term | Max score | Exact source-code branch values |
 |---|---|---|
-| Background cleanliness $w_{\text{bg}}$ | 0.28 | Transparent or solid background: `0.28`; else foreground confidence $\ge 0.72$: `0.18`; else complex background: `0.08` |
-| Face detectability $w_{\text{face}}$ | 0.24 | Facial anchor confidence $\ge 0.65$: `0.24`; else `0.10` |
-| Headroom $w_{\text{head}}$ (hard gate) | 0.20 | `top_margin >= 0.025` AND top edge not clipped (`head_ok=True`): `0.20`; else `0.05` |
-| Left/right margins $w_{\text{margin}}$ | 0.14 | Both margins $\ge 0.02$ (safe room for head turns / arm motion): `0.14`; else `0.06` |
+| Background cleanliness $w\_{\text{bg}}$ | 0.28 | Transparent or solid background: `0.28`; else foreground confidence $\ge 0.72$: `0.18`; else complex background: `0.08` |
+| Face detectability $w\_{\text{face}}$ | 0.24 | Facial anchor confidence $\ge 0.65$: `0.24`; else `0.10` |
+| Headroom $w\_{\text{head}}$ (hard gate) | 0.20 | `top_margin >= 0.025` AND top edge not clipped (`head_ok=True`): `0.20`; else `0.05` |
+| Left/right margins $w\_{\text{margin}}$ | 0.14 | Both margins $\ge 0.02$ (safe room for head turns / arm motion): `0.14`; else `0.06` |
 | Contour symmetry term | 0.14 | Foreground mirror IoU `sym` left/right of facial centerline `mid_x` (`0.5` when `half <= 16px`); higher symmetry means closer to frontal |
 
 Final pass condition is **`passed = (S >= 0.68 and head_ok)`**. Note that `head_ok` is a **second hard gate**: even if $S \ge 0.68$, a cropped or touching top of the head fails, with concrete suggestions ("head too close to top edge; add headroom"). `scripts/studio_build_deploy.py preflight` exposes this check before running a build.

@@ -1,5 +1,22 @@
 # 审计执行日志
 
+## 2027-01-03（补充）· 线上 GitHub 真实数学解析器核验与兼容修复 + CI `go-build` 线上转绿确认
+
+- **上一轮提交与推送实况**：首次 SEM 提交时收到用户「提交代码」指令，平台侧已自动将当时暂存内容提交为 `5e910f48344956550596ab17ced2a84fe63ef26f`（`feat: update workspace`，作者 `mw2wbyys6t-sudo`）至平台分支 `trae/agent-Iv3tTX` 并推送到远端同名分支（平台自动行为，非本 agent 推送）。本 agent 随后将本地 `main` 快进至该提交并执行普通非 force `git push origin main:main`（`7d99fd4..5e910f4`），未 force、未动其他远端分支。
+- **线上文件可达性（A）**：`raw.githubusercontent.com` 上 `README.md`（119,010 B）、`README.en.md`（122,738 B）及 `docs/assets/readme/` 下 5 个配图文件全部 HTTP 200 且字节数与本地完全一致。
+- **线上 CI 结果（回读 run `53328796782`）**：`Go API Build & Test` **success**（`requests cryptography` 修复线上生效）、`Python Checks (3.11)` **success**、`Python Checks (3.12)` **success**、`Native Studio (Rust) Checks & Tests` **success**；`Build Windows Pure-Native Installer` 与 `Create Release` 按规则在非 tag 推送下 `skipped`（预期行为）。初次回读时 `Package Desktop Pet` 仍在运行（运行前先等待 Python checks 完成，前置依赖安装耗时较长），其最终结果在本次修复提交后一并回读。
+- **线上 GitHub 渲染深度核验发现的真实问题（本机 KaTeX 无法暴露）**：
+  - 通过 GitHub 官方服务端渲染接口 `POST https://api.github.com/markdown`（`mode=gfm`）渲染整份 README，发现 GitHub 使用前端 `<math-renderer class="js-display-math">` / `js-inline-math` 组件而非服务端 `<math>`：
+    1. 列表项内 **缩进单行 `$$...$$`** 有 6 个被当成 `js-inline-math` 而非 display math，且同段残留 `$$` 干扰后续 `$` 配对；
+    2. `<math-renderer>` 内部文本经过 CommonMark 内联转义处理，导致 **`\,`→`,`、`\!`→`!`（误变阶乘）、`\%`→`%`（误变 TeX 注释）**，若直接渲染会改变公式含义；
+    3. 部分行内 `$` 紧邻全角标点 `（`/`、`/`：`/`：` 或含多处 `_{` 下划线时触发 CommonMark `_` 斜体优先配对（产生 `<em>` 标签）。
+  - **兼容修复（仅改 `README.md`、`README.en.md` 数学表达写法，不改任何 TeX 数学语义）**：块公式统一移至列 0 独立成行且前后空行（列表后续编号由 GitHub 自动输出 `<ol start="N">` 保持连续）；TeX 子脚本 `_` 在 Markdown 源码写作 `\_`（经 CommonMark 还原为 `<math-renderer>` 内的纯 `_`），杜绝斜体抢配对；`\,`→`\thinspace`（并在后接字母时补空格终止宏名）、`\!`→`\negthinspace`；纯比例 `22% / 78%`、`20% / 50% / 80%` 改为普通文本；原 `\text{mouth\_form}` 与 `\text{max\_deflection}` 改用干净数学记号 `$m_{\text{form}}$`、`$d_{\max}$` 并在正文注明对应代码字段名；紧邻全角标点的 `$` 前用自然中文词语+空格隔开。
+- **修复后双文件端到端复验（A，基于 GitHub 官方认证 API `gh api -X POST markdown` + KaTeX 严格模式）**：
+  - `README.md`：`js-display-math` **17/17** 且与源公式多重集完全一致，`js-inline-math` **85/85** 且多重集完全一致，`highlight-source-mermaid` 块 **4/4**；正文（排除 `<pre>`/`<code>`/`<math-renderer>`）**0 个残留裸 `$`**；对 GitHub 返回的 `<math-renderer>` 内部 TeX 跑 KaTeX `throwOnError: true` + `strict` 回调统计：**0 错误、0 警告**。
+  - `README.en.md`：`js-display-math` **17/17** 多重集一致，`js-inline-math` **83/83** 多重集一致，`highlight-source-mermaid` **4/4**，正文 0 残留 `$`，KaTeX 严格校验 **0 错误、0 警告**。
+  - 相对链接、图片、锚点（`github-slugger`）、表格列数、行尾空格复查：两份文件 `badLocal/badAnchor/badImg/badTables` 全为 `[]`、`trailingWsCount=0`。
+  - 未认证 `/markdown` 接口在测试中出现一次 IP 频率限制（`API rate limit exceeded`），改用已认证 `gh api` 后两文件均 HTTP 200 完整渲染，不影响结果。
+
 ## 2027-01-03 · 主分支 README/README.en 全面重写、真实产物实验验收与 CI `go-build` 缺依赖修复
 
 ### 1. 范围、基线与环境
