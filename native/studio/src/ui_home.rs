@@ -47,6 +47,7 @@ pub(crate) fn enter(st:&mut Studio){
     }
 }
 pub fn rail(st:&mut Studio,ctx:&Context){
+    let lang = st.settings.lang;
     SidePanel::left("spaces").resizable(false).exact_width(83.)
     .frame(Frame::new().fill(theme::top_bar_bg()).inner_margin(Margin::symmetric(6,10)))
     .show(ctx,|ui|{
@@ -54,16 +55,17 @@ pub fn rail(st:&mut Studio,ctx:&Context){
             if logo(ui,st,48.).on_hover_text("返回待机，保留当前项目").clicked(){st.home=true;}
         });
         ui.add_space(20.);
-        if tool(ui,0,"创想工作区",!st.home&&!matches!(st.stage,Stage::Pet|Stage::Preview)&&!st.local_library){enter(st);}
-        if tool(ui,1,"项目库",st.local_library||st.library_hub.open){st.local_library=!st.local_library;if st.local_library{st.characters.open_library();}}
-        if tool(ui,2,"桌宠创作区",!st.home&&st.stage==Stage::Pet){st.home=false;st.stage=Stage::Pet;}
-        if tool(ui,3,"预览",!st.home&&st.stage==Stage::Preview){st.home=false;st.stage=Stage::Preview;}
+        if tool(ui,0,lang.pick3("创想工作区","Atelier","制作スタジオ"),!st.home&&!matches!(st.stage,Stage::Pet|Stage::Preview)&&!st.local_library){enter(st);}
+        if tool(ui,1,lang.pick3("项目库","Library","ライブラリ"),st.local_library||st.library_hub.open){st.local_library=!st.local_library;if st.local_library{st.characters.open_library();}}
+        if tool(ui,2,lang.pick3("桌宠创作区","Pet","デスクトップ"),!st.home&&st.stage==Stage::Pet){st.home=false;st.stage=Stage::Pet;}
+        if tool(ui,3,lang.pick3("预览","Preview","プレビュー"),!st.home&&st.stage==Stage::Preview){st.home=false;st.stage=Stage::Preview;}
         ui.with_layout(Layout::bottom_up(Align::Center),|ui|{
-            if tool(ui,4,"设置",st.compliance_open){st.settings_tab=SettingsTab::Engine;st.compliance_open=!st.compliance_open;}
+            if tool(ui,4,lang.pick3("设置","Settings","設定"),st.compliance_open){st.settings_tab=SettingsTab::Engine;st.compliance_open=!st.compliance_open;}
         });
     });
 }
 pub fn draw(st:&mut Studio,ctx:&Context,_busy:bool){
+    let lang = st.settings.lang;
     CentralPanel::default().frame(Frame::new().fill(theme::bg_canvas())).show(ctx,|ui|{
         let r=ui.max_rect();
         theme::draw_atelier_stage_bg(ui.painter(),r,true);
@@ -76,7 +78,7 @@ pub fn draw(st:&mut Studio,ctx:&Context,_busy:bool){
             ui.add_space(6.);
             ui.label(RichText::new(if ready{format!("{}   ·   已保留当前进度",st.active_character_name())}else{"从一张图开始，创造你的角色".into()}).color(theme::text_secondary()).size(15.));
             ui.add_space(28.);
-            if ui.add(theme::primary_button("新建角色").min_size(vec2(210.,44.))).clicked(){st.characters.new_dialog();}
+            if ui.add(theme::primary_button(lang.pick3("新建角色","New Character","新規キャラクター")).min_size(vec2(210.,44.))).clicked(){st.characters.new_dialog();}
             if ready&&ui.button("继续当前角色").clicked(){st.home=false;}
             ui.add_space(8.);
             if ui.link("打开项目库").clicked(){st.characters.open_library();st.local_library=true;}

@@ -164,6 +164,7 @@ impl Editor {
         self.set_ok(notice);
     }
 
+    #[allow(dead_code)]
     pub fn timeline_summary(&self) -> String {
         self.document.as_ref().map_or_else(||"导入动作或从视频提取曲线".into(), |doc|
             format!("{} 条轨道 · {:.2} / {:.2} s",doc["Curves"].as_array().map_or(0,Vec::len),
@@ -366,8 +367,7 @@ impl Editor {
         if let Some(seg) = segmentation {
             live_preview.sync_segmentation(ctx, seg);
         }
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
 
         // Left Panel: Motion File + Collapsible Video Retarget + Built-in Presets + Track Selector
         if !live_preview.has_layers(){self.view.focus=false;}
@@ -1278,8 +1278,7 @@ impl Editor {
         if !*open {
             return;
         }
-        let frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6))
+        let frame = theme::side_panel_frame()
             .inner_margin(Margin::symmetric(12, 8));
         crate::panel_layout::bottom(ctx,"motion-timeline-drawer",frame,|ui| {
                 let mut load_demo = false;

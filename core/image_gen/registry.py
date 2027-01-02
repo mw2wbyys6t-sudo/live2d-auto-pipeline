@@ -53,6 +53,15 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         probe_size=(512, 512),
     ),
     ProviderSpec(
+        name="moss",
+        display_name="MOSS（内置）",
+        local=False,
+        requires_key=True,
+        key_env="MOSS_API_KEY",
+        probe_size=(512, 512),
+        probe_note="测试会真实调用一次 MOSS（512×512），约消耗 4 积分",
+    ),
+    ProviderSpec(
         name="seedream",
         display_name="Seedream / 火山引擎 ARK",
         local=False,
@@ -78,13 +87,6 @@ PROVIDER_SPECS: Tuple[ProviderSpec, ...] = (
         key_env="OPENAI_API_KEY",
         probe_size=(1024, 1024),
         probe_note="测试会真实调用一次 OpenAI 兼容端点（1024×1024），按服务商计费",
-    ),
-    ProviderSpec(
-        name="pollinations",
-        display_name="Pollinations.ai（免密）",
-        local=False,
-        requires_key=False,
-        probe_size=(256, 256),
     ),
     ProviderSpec(
         name="local_placeholder",

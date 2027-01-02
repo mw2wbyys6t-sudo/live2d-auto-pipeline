@@ -863,6 +863,7 @@ class LayerComposer:
             # a part drawn in front of this one.
             occluded_by = occlusion_map.get(part, {}).get("occluded_by", [])
             occluded_mask = np.zeros((h, w), dtype=bool)
+            garment_unsupported_px = 0
             adjacent_region = self._dilate(mask, self.OCCLUSION_HARD_CUT_MARGIN)
             # 封闭洞可以深于贴边补画宽度，外部连通区域只能补到边界附近。
             enclosed = np.zeros_like(mask)
@@ -961,6 +962,7 @@ class LayerComposer:
                 from .garment_completion import supported_garment_fill
                 supported = supported_garment_fill(mask, occluded_mask, img_arr[..., 3])
                 domain_evidence["unsupported_pixels_excluded"] = int((occluded_mask & ~supported).sum())
+                garment_unsupported_px = domain_evidence["unsupported_pixels_excluded"]
                 occluded_mask = supported
 
             # 膨胀比守卫：见 AMODAL_MAX_EXPANSION 的说明。
@@ -1036,6 +1038,7 @@ class LayerComposer:
             # 遮挡区内凭空生成一个与可见主体完全断开的颜色块，静态图中很难
             # 发现，经过姿态变形后会变成明显的漂浮碎片。这里只清理补画的
             # 连通块，不触碰原画像素，并把清理面积记录到完成证据中。
+            isolated_completion_px = 0
             if completed and not portrait and not spine_postprocess:
                 layer_arr, isolated_completion_px = self._remove_isolated_completion(
                     layer_arr, mask, occluded_mask)
@@ -1047,10 +1050,14 @@ class LayerComposer:
                     completion_rejected = "未保留与原画相连的有效补画像素"
                     completion_method = None
                     completion_evidence = None
-                if isolated_completion_px:
-                    if completion_info is None:
-                        completion_info = {}
-                    completion_info["isolated_components_removed_px"] = int(isolated_completion_px)
+            # supported_garment_fill pre-filtered unsupported islands before
+            # completion; combine both counts so provenance never loses pixels
+            # that were proposed and then rejected.
+            removed_islands_px = int(isolated_completion_px + garment_unsupported_px)
+            if removed_islands_px and not spine_postprocess:
+                if completion_info is None:
+                    completion_info = {}
+                completion_info["isolated_components_removed_px"] = removed_islands_px
 
             if spine_postprocess:
                 locked = self._extract_layer(img_arr, soft_masks.get(part, mask))

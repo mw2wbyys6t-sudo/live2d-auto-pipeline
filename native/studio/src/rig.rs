@@ -766,8 +766,7 @@ impl Editor {
             self.start_models(ctx, port);
         }
         let idle = self.pending.is_none();
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
 
         // Left Panel: Live 2.5D Rig + One-Click Live2D Compile/QA + Deformer Hierarchy Tree
         if show_left {

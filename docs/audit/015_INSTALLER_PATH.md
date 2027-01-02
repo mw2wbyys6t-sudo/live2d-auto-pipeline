@@ -17,7 +17,7 @@ desktop/studio-preview.iss 使用 DefaultDirName={code:GetDefaultInstallDir}，�
 
 ~~~text
 normal => C:\Users\test\AppData\Local\Programs\Pygmalion Studio
-missing-local => C:\Users\Administrator\AppData\Local\Programs\Pygmalion Studio
+missing-local => C:\Users\example\AppData\Local\Programs\Pygmalion Studio
 missing-local-and-profile => C:\Temp\Pygmalion Studio
 empty-all => Pygmalion Studio
 ~~~
@@ -28,4 +28,4 @@ empty-all => Pygmalion Studio
 iscc.exe desktop\studio-preview.iss
 ~~~
 
-当前主机的只读检查显示 User Shell Folders\Local AppData 为 C:\Users\Administrator\AppData\Local，传统 Shell Folders 键没有该值。安装器因此依赖环境变量和用户目录回退，不要求写入或修复这两个注册表键。
+当前主机的只读检查显示 User Shell Folders\Local AppData 为 C:\Users\example\AppData\Local，传统 Shell Folders 键没有该值。安装器因此依赖环境变量和用户目录回退，不要求写入或修复这两个注册表键。

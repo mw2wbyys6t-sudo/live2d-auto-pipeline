@@ -575,6 +575,11 @@ impl Panel {
         self.compose.character = name;
     }
 
+    pub fn set_prompt(&mut self, prompt: String) {
+        self.request.prompt = prompt;
+    }
+
+    #[allow(dead_code)]
     pub fn is_generating(&self) -> bool {
         self.pending.is_some()
     }

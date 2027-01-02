@@ -1015,6 +1015,38 @@ class MeshGenerator:
                 np.asarray(mask).astype(np.uint8), np.ones((k, k), np.uint8))
         else:
             inside_mask = np.asarray(mask).astype(np.uint8)
+
+        # Optional C++17 fast path (exact algorithmic parity; falls back cleanly if unavailable)
+        try:
+            from core import cpp_core as _cpp_core
+            fixed_mask = np.zeros(n, dtype=np.uint8)
+            for idx in boundary:
+                fixed_mask[idx] = 1
+            cpp_res = _cpp_core.relax_interior(
+                verts, tris, inside_mask,
+                fixed_mask=fixed_mask,
+                max_iters=self.RELAX_ITERATIONS,
+                weight=self.RELAX_WEIGHT,
+                area_eps=self.DEGENERATE_AREA2_EPSILON,
+            )
+            if cpp_res is not None:
+                verts, _ = cpp_res
+                norm = verts.copy()
+                if mesh["width"] > 0 and mesh["height"] > 0:
+                    norm[:, 0] /= mesh["width"]
+                    norm[:, 1] /= mesh["height"]
+                else:
+                    norm = np.zeros_like(verts)
+                return {
+                    "vertices": verts,
+                    "vertices_norm": norm,
+                    "indices": indices,
+                    "width": mesh["width"],
+                    "height": mesh["height"],
+                }
+        except Exception:
+            pass
+
         mh, mw = inside_mask.shape
         nbr_list = [sorted(neighbors[i]) for i in interior]
 

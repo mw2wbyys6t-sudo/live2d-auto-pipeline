@@ -4,8 +4,8 @@
 
 ## ✨ 特性
 
-- 🎯 **多源图片生成**：SD WebUI (本地) + Pollinations.ai (在线)
-- 🔄 **智能降级**：SD WebUI 不可用时自动降级到 Pollinations
+- 🎯 **多源图片生成**：ComfyUI / SD WebUI (本地) + MOSS (内置云端)
+- 🔄 **智能降级**：本地引擎不可用时路由至 MOSS 或其他已配置云端引擎
 - 🎨 **PSD 分层规划**：自动创建 Live2D 兼容的分层结构
 - 🏆 **See-through 集成**：SIGGRAPH 2026 级别 AI 分层
 - 🔌 **Python 桥接**：与现有 Python 工具链无缝集成
@@ -214,8 +214,8 @@ GET /output/:filename
     └────────────────────┘  │  │ live2d_layer_*.py  │
                             │  └────────────────────┘
     ┌────────────────────┐  │
-    │ Pollinations.ai    │  │
-    │ (在线降级)         │  │
+    │ MOSS (内置云端)     │  │
+    │ moss-image-sft-1.0 │  │
     └────────────────────┘  │
                             │
               ┌─────────────▼─────────────┐
@@ -229,7 +229,7 @@ GET /output/:filename
 ### 测试图片生成
 
 ```bash
-# 使用 Pollinations（默认）
+# 使用 MOSS（内置默认）
 curl -X POST http://localhost:8080/api/generate \
   -H "Content-Type: application/json" \
   -d '{

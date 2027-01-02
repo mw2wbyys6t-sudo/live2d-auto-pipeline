@@ -839,6 +839,7 @@ impl Studio {
         if let Some(seg) = &self.segmentation
             && !seg.model_name.trim().is_empty()
             && seg.model_name != "self_split_52"
+            && seg.model_name != "universal_vlm_52"
         {
             return seg.model_name.clone();
         }
@@ -2892,6 +2893,9 @@ impl eframe::App for Studio {
             self.start_compile_current_layers(ctx, true);
         }
 
+        if !busy && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
+            self.characters.new_dialog();
+        }
         ui_home::library(self,ctx,busy);
         characters::draw_picker(self,ctx);
         if let Some(lib_action) = self.library_hub.draw_modal(ctx, port, self.settings.lang) {

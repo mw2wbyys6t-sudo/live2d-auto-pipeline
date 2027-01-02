@@ -35,6 +35,28 @@ def _edges(axes):
 
 def _folds(base, shapes, tri, axes):
     """Return failures per shape and per interpolation edge, normalized by rest area."""
+    try:
+        from core import cpp_core as _cpp_core
+        if _cpp_core.available():
+            edge_triples = list(_edges(axes))
+            edge_pairs = [(i, j) for i, j, _ in edge_triples]
+            pid_by_pair = {(i, j): pid for i, j, pid in edge_triples}
+            cap = max(4096, len(tri) * max(1, len(shapes) + len(edge_pairs)))
+            res = _cpp_core.audit_mesh_batch(
+                base, shapes, tri, edge_pairs, area_floor_ratio=1e-5, max_failures=cap
+            )
+            if res is not None:
+                summary, failures = res
+                total_expected = int(summary["keyform_fold_count"]) + int(summary["edge_fold_count"])
+                if len(failures) == total_expected:
+                    grouped: dict[tuple[int, int, str], list[int]] = {}
+                    for fa, fb, t_idx in failures:
+                        key = (fa, fa, '') if fa == fb else (fa, fb, pid_by_pair.get((fa, fb), ''))
+                        grouped.setdefault(key, []).append(t_idx)
+                    return {k: np.asarray(v, dtype=np.intp) for k, v in grouped.items()}
+    except Exception:
+        pass
+
     denom = _area(base, tri)
     signs = np.sign(denom)
     floor = np.abs(denom) * 1e-5

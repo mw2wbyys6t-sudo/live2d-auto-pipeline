@@ -91,7 +91,7 @@ func TestTestProviderRejectsBusyAndMissingName(t *testing.T) {
 	// 手动占住全局锁，验证并发保护（不会走到 bridge）。
 	svc.probeMu.Lock()
 	defer svc.probeMu.Unlock()
-	if _, err := svc.TestProvider(context.Background(), "pollinations"); !errors.Is(err, ErrProbeBusy) {
+	if _, err := svc.TestProvider(context.Background(), "moss"); !errors.Is(err, ErrProbeBusy) {
 		t.Fatalf("并发测试应返回 busy，got %v", err)
 	}
 }
@@ -111,7 +111,7 @@ func TestTestProviderRejectsUnknownProvider(t *testing.T) {
 	// 已知上游不得被误伤（占用锁后应走到 busy 分支，而非白名单拒绝）。
 	svc.probeMu.Lock()
 	defer svc.probeMu.Unlock()
-	if _, err := svc.TestProvider(context.Background(), "pollinations"); !errors.Is(err, ErrProbeBusy) {
+	if _, err := svc.TestProvider(context.Background(), "moss"); !errors.Is(err, ErrProbeBusy) {
 		t.Errorf("已知上游不应被白名单误伤，got %v", err)
 	}
 }

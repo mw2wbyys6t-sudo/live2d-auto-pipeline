@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::{io::Read, path::Path, time::Duration};
 
 use serde::Deserialize;
@@ -5,9 +7,9 @@ use serde_json::Value;
 
 use crate::{api, inference::Segmentation, legacy_projects, production};
 
-/// 与 Web 最新工作台一致的 Go/Python AI 分层方式。
+/// 与 Web 工作台兼容的 Go/Python 部件拆分方式。
 pub const METHODS: [(&str, &str, &str); 6] = [
-    ("semantic_auto", "AI 自动分层", "本地前景模型 + 人像解析 + 部件细分"),
+    ("semantic_auto", "智能拆分部件", "本地前景模型 + 人像解析 + 部件细分"),
     ("portrait_basic", "人像精拆 · 基础", "保留左右眼及四肢整体，快速核对轮廓"),
     ("portrait_standard", "人像精拆 · 标准", "拆分眼球、前后发和四肢关节"),
     ("portrait", "人像精拆 · 高精度", "细分瞳孔、高光、唇线、发束、衣领和袖口"),

@@ -284,3 +284,123 @@ def download_only(data, publish):
         raise ArtError("无法恢复当前用户的下载记录，未发起新的生图请求。") from None
     image, meta = ticket.finish(url, publish)
     return image, dict(meta, seed=ticket.data["seed"])
+
+
+class MossProvider:
+    """Built-in MOSS Image SFT provider adapter for ProviderRouter.
+
+    Reuses the strict single-shot transport in this module (no retries,
+    text-only request boundary, local recoverable receipt).
+    """
+
+    name = "moss"
+    display_name = "MOSS (moss-image-sft-1.0)"
+    requires_api_key = True
+    is_local = False
+    max_retries = 1
+    timeout = 600
+
+    def __init__(self, config=None):
+        self.config = config
+        self._on_progress = None
+
+    def set_progress_callback(self, callback):
+        self._on_progress = callback
+
+    def _report_progress(self, phase: str, percent: float):
+        if self._on_progress:
+            self._on_progress(phase, min(max(percent, 0), 100))
+
+    def _token(self) -> str:
+        return (os.environ.get("MOSS_API_KEY") or "").strip()
+
+    def is_available(self) -> bool:
+        return bool(self._token())
+
+    def get_setup_guide(self) -> str:
+        return "设置环境变量 MOSS_API_KEY（或在本机凭据管理中填写 MOSS 密钥）即可启用内置 MOSS 图像生成。"
+
+    def generate(
+        self,
+        prompt: str,
+        output_path: str,
+        width: int = 768,
+        height: int = 1024,
+        negative_prompt=None,
+        seed=None,
+        **kwargs,
+    ):
+        import secrets
+        from core.image_gen.base import GenerationError, GenerationResult
+
+        start = time.time()
+        token = self._token()
+        if not token:
+            raise GenerationError(
+                "尚未配置 MOSS_API_KEY，请在设置中填写 MOSS 密钥后重试。",
+                provider=self.name,
+                retryable=False,
+                code="missing_api_key",
+            )
+        w = int(width)
+        h = int(height)
+        try:
+            credits = quote(w, h)
+        except ArtError as exc:
+            raise GenerationError(str(exc), provider=self.name, retryable=False, code="invalid_size") from exc
+
+        actual_seed = int(seed) if seed is not None else secrets.randbelow(2**31)
+        out_path = Path(output_path).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        request_tag = hashlib.sha256(f"{time.time_ns()}:{actual_seed}:{out_path}".encode()).hexdigest()[:32]
+
+        payload = {
+            "engine": "moss",
+            "model": MODEL,
+            "endpoint": ENDPOINT,
+            "mode": "new",
+            "prompt": prompt,
+            "negative_prompt": negative_prompt or "",
+            "width": w,
+            "height": h,
+            "n": 1,
+            "prompt_enhance": False,
+            "send_prompt": bool(kwargs.get("send_prompt", False)),
+            "approved_credits": kwargs.get("approved_credits", credits),
+            "guidance": float(kwargs.get("guidance", 3.0)),
+            "token": token,
+            "request_tag": request_tag,
+            "art_root": str(out_path.parent),
+        }
+        if "steps" in kwargs and kwargs["steps"] is not None:
+            payload["steps"] = int(kwargs["steps"])
+
+        if not payload["send_prompt"]:
+            raise GenerationError(
+                "MOSS 调用需要显式确认发送文字并核对积分估算（send_prompt=True）。",
+                provider=self.name,
+                retryable=False,
+                code="consent_required",
+            )
+
+        self._report_progress("Generating (MOSS)", 15)
+        try:
+            image, meta = generate(payload, actual_seed, lambda phase: self._report_progress(f"MOSS: {phase}", 60))
+        except ArtError as exc:
+            raise GenerationError(str(exc), provider=self.name, retryable=False, code="moss_error") from exc
+
+        image.save(out_path, format="PNG")
+        self._report_progress("Done", 100)
+        return GenerationResult(
+            success=True,
+            image_path=str(out_path),
+            provider=self.name,
+            model=MODEL,
+            prompt=prompt,
+            width=w,
+            height=h,
+            seed=actual_seed,
+            elapsed_seconds=time.time() - start,
+            metadata=meta,
+        )
+

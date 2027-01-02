@@ -76,6 +76,8 @@ DEFAULT_HIDDEN_LAYERS = set(LayerComposer.REST_INVISIBLE_PARTS) | {
     "mouth_cavity",
 }
 
+SEGMENT_MODES = (*MODES, "professional_lined", "universal")
+
 
 def _is_hidden_part(name: str) -> bool:
     low = name.lower()
@@ -368,8 +370,11 @@ def normalize_portrait(path: Path, *, evidence=None, artwork=None) -> Image.Imag
 
 def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
                    mode: str = "auto", completion: str = "auto", *, guide_dir=None,
-                   records=None, detail="high", depth_map=None) -> Dict:
-    if mode not in (*MODES, "professional_lined"):
+                   records=None, detail="high", depth_map=None,
+                   vlm_backend="auto", vlm_model=None, vlm_url=None) -> Dict:
+    if mode == "legacy":
+        mode = "auto"
+    if mode not in SEGMENT_MODES:
         raise ValueError(f"Unknown segmentation mode: {mode}")
     if completion not in COMPLETION_STRATEGIES:
         raise ValueError(f"Unknown completion strategy: {completion}")
@@ -387,6 +392,8 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536,
                 extra["detail"] = detail
             if depth_map is not None:
                 extra["depth_map"] = depth_map
+            if mode == "universal":
+                extra.update(vlm_backend=vlm_backend, vlm_model=vlm_model, vlm_url=vlm_url)
             summary = _build_layers(image_path, stage, max_side, mode, completion, **extra)
             for fields in (summary, summary.get("commercial_pack", {})):
                 for key, value in list(fields.items()):
@@ -509,7 +516,8 @@ def _add_lining(stage: Path, entries: list, width: int, height: int, heights: di
 
 def _build_layers(image_path: Path, output_dir: Path, max_side: int,
                   mode: str, completion: str, *, guide_dir=None,
-                  detail: str = "high", depth_map=None) -> Dict:
+                  detail: str = "high", depth_map=None,
+                  vlm_backend: str = "auto", vlm_model=None, vlm_url=None) -> Dict:
     t0 = time.monotonic()
     image_path = Path(image_path).resolve(strict=True)
     if not image_path.is_file():
@@ -528,36 +536,90 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
     normalized = normalize_portrait(image_path, evidence=input_info, artwork=artwork)
     if not normalized.getchannel("A").getbbox():
         raise ValueError("原画完全透明，请选择一张可见的人物图片。")
-    fg_kwargs = {}
-    try:
-        params = inspect.signature(_ensure_transparent_foreground).parameters.values()
-        if any(p.name == "evidence" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
-            fg_kwargs["evidence"] = foreground
-    except (TypeError, ValueError):
-        pass
-    img, bg_pockets_removed = _ensure_transparent_foreground(normalized, **fg_kwargs)
     foreground["input"] = input_info
     if input_info["profile"] in {"unreadable", "oversized"}:
         foreground["review_required"] = True
         foreground["reason"] = (foreground.get("reason", "") + "色彩配置无法转换，请核对原画颜色。")
-    del normalized
-    orig_w, orig_h = img.size
+    orig_w, orig_h = normalized.size
     if mode == "fast":
         max_side = min(max_side, 768) if max_side > 0 else 768
+    work_source = normalized
     if max(orig_w, orig_h) > max_side > 0:
         scale = max_side / float(max(orig_w, orig_h))
         new_size = (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale))))
-        img = img.resize(new_size, Image.Resampling.LANCZOS)
-    width, height = img.size
+        work_source = normalized.resize(new_size, Image.Resampling.LANCZOS)
+    del normalized
 
-    segmenter = SelfSplitSegmenter()
+    understanding_dict = None
+    understanding_path = None
+    if mode == "universal":
+        from core.segment_engine.universal_layering import UniversalLayerSegmenter
+        u_seg = UniversalLayerSegmenter(
+            vlm_backend=vlm_backend, vlm_model=vlm_model, vlm_url=vlm_url,
+        )
+        raw_masks, understanding, cut_img, universal_report = u_seg.segment_with_understanding(work_source)
+        img, bg_pockets_removed = cut_img.convert("RGBA"), 0
+        if understanding.foreground.background_type == "flat_solid":
+            img, bg_pockets_removed = _remove_enclosed_bg_pockets(img)
+        foreground = {
+            "method": understanding.foreground.method,
+            "background_type": understanding.foreground.background_type,
+            "border_spread": understanding.foreground.border_spread,
+            "clipped_edges": understanding.foreground.clipped_edges,
+            "confidence": understanding.foreground.confidence,
+            "review_required": understanding.foreground.confidence < 0.60,
+            "reason": "; ".join(understanding.warnings) if understanding.warnings else "",
+            "input": input_info,
+        }
+        understanding_path = understanding.write_json(output_dir / "understanding.json")
+        understanding_dict = {
+            "backend": understanding.backend,
+            "vlm_model": understanding.vlm_model,
+            "vlm_grounded": understanding.vlm_grounded,
+            "fallback_reason": understanding.fallback_reason,
+            "art_style": understanding.style.art_style,
+            "style_confidence": understanding.style.confidence,
+            "framing": understanding.framing.framing,
+            "lighting_mood": understanding.lighting.lighting_mood,
+            "skin_type": understanding.palette.skin_type,
+            "foreground_method": understanding.foreground.method,
+            "background_type": understanding.foreground.background_type,
+            "strategy": understanding.layering_plan.get("strategy", ""),
+            "special_features": [str(x.get("kind", "")) for x in understanding.special_features],
+            "audit": (universal_report or {}).get("audit", {}),
+        }
+        segmenter_report = ((universal_report or {}).get("self_split_report") or {
+            "face_source": understanding.anchors.get("source", "unknown"),
+            "anchors": understanding.anchors,
+        })
+        segmenter = None
+        base = dict(raw_masks)
+        parsing = dict(segmenter_report) if isinstance(segmenter_report, dict) else {}
+        parsing["engine"] = "universal_vlm_52"
+        parsing["requested_mode"] = "universal"
+        parsing["universal"] = understanding_dict
+    else:
+        fg_kwargs = {}
+        try:
+            params = inspect.signature(_ensure_transparent_foreground).parameters.values()
+            if any(p.name == "evidence" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+                fg_kwargs["evidence"] = foreground
+        except (TypeError, ValueError):
+            pass
+        img, bg_pockets_removed = _ensure_transparent_foreground(work_source, **fg_kwargs)
+        foreground["input"] = input_info
+        segmenter = SelfSplitSegmenter()
+        base = segmenter.segment(img)
+        rgba_arr_tmp = np.asarray(img.convert("RGBA"))
+        raw_masks, parsing = refine(rgba_arr_tmp, base, "professional" if mode == "professional_lined" else mode)
+        segmenter_report = getattr(segmenter, "last_report", None) or {}
+
+    width, height = img.size
     rgba_arr = np.asarray(img.convert("RGBA"))
     lined = mode == "professional_lined"
-    base = segmenter.segment(img)
-    raw_masks, parsing = refine(rgba_arr, base, "professional" if lined else mode)
     from core.segment_engine.figure_fusion import fuse
     from core.segment_engine.scene_foreground import recover_truncated_clothing
-    raw_masks, fusion = fuse(img, raw_masks, getattr(segmenter, "last_report", None) or {})
+    raw_masks, fusion = fuse(img, raw_masks, segmenter_report)
     raw_masks = _ensure_hair_front_split(raw_masks)
     if raw_masks and "clipped_edges" in foreground:
         raw_masks = recover_truncated_clothing(raw_masks, rgba_arr, foreground)
@@ -741,6 +803,7 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
     manifest = {
         "model": parsing.get("engine", "self_split_52"),
         "parsing": parsing,
+        "understanding": understanding_dict,
         "foreground": foreground,
         "ownership": ownership,
         "fusion": fusion,
@@ -774,7 +837,7 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
     )
 
     elapsed = round(time.monotonic() - t0, 3)
-    face_source = str((segmenter.last_report or {}).get("face_source", "unknown"))
+    face_source = str((segmenter_report or {}).get("face_source", "unknown"))
     summary = {
         "fusion": fusion,
         "input": str(image_path),
@@ -782,8 +845,10 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
         "canvas": [width, height],
         "face_source": face_source,
         "foreground": foreground,
+        "understanding": understanding_dict,
+        "understanding_json": str(understanding_path) if understanding_path else None,
         "ownership": ownership,
-        "eye_recovery": (segmenter.last_report or {}).get("anchors", {}).get("eye_recovery"),
+        "eye_recovery": (segmenter_report or {}).get("anchors", {}).get("eye_recovery"),
         "layer_count": len(layers_entries),
         "group_count": hierarchy["group_count"],
         "parameter_group_count": len(cdi3["ParameterGroups"]),
@@ -831,14 +896,20 @@ def main() -> int:
     parser.add_argument("--guide-dir", type=Path, help="Optional registered decoder owner map")
     parser.add_argument("--output", required=True, help="Output directory for layers + layers.json")
     parser.add_argument("--max-side", type=int, default=1536, help="Max canvas side in pixels")
-    parser.add_argument("--mode", choices=(*MODES, "professional_lined"), default="auto")
+    parser.add_argument("--mode", choices=(*SEGMENT_MODES, "legacy"), default="auto",
+                        help="auto/fast/standard/professional/professional_lined or universal (visual-understanding guided)")
     parser.add_argument("--completion", choices=COMPLETION_STRATEGIES, default="auto",
                         help="Occluded-region completion strategy")
+    parser.add_argument("--vlm-backend", choices=("auto", "local", "ollama", "openai_compat"), default="auto")
+    parser.add_argument("--vlm-model", default=None)
+    parser.add_argument("--vlm-url", default=None)
     args = parser.parse_args()
     try:
         summary = run_segment_52(Path(args.image), Path(args.output), max_side=args.max_side,
                                  mode=args.mode, completion=args.completion,
-                                 **({"guide_dir": args.guide_dir} if args.guide_dir else {}))
+                                 **({"guide_dir": args.guide_dir} if args.guide_dir else {}),
+                                 **({"vlm_backend": args.vlm_backend, "vlm_model": args.vlm_model,
+                                     "vlm_url": args.vlm_url} if args.mode == "universal" else {}))
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     except Exception as exc:

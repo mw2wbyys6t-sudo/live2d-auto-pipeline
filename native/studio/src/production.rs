@@ -366,8 +366,7 @@ impl Panel {
         let mut command: Option<Command> = None;
         let mut request: Option<Request> = self.pending_open.take();
         let pending = self.pending.is_some();
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
 
         if show_left {
             crate::panel_layout::left(ctx,"production-left",panel_frame,|ui| {

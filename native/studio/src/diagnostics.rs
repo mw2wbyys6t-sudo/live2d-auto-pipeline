@@ -1,6 +1,6 @@
 use std::{io::Read, sync::mpsc, time::Duration};
 
-use eframe::egui::{self, Margin, RichText, Stroke};
+use eframe::egui::{self, Margin, RichText};
 
 use crate::{compatibility, desktop_probe::EnvProbe, runtime_tools::Tools, theme};
 
@@ -155,10 +155,7 @@ impl Diagnostics {
             self.auto_probed = true;
             self.fetch(ctx, port, "服务健康", "/api/health");
         }
-        let panel_frame = egui::Frame::new()
-            .fill(theme::bg_surface())
-            .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-            .inner_margin(Margin::same(10));
+        let panel_frame = theme::side_panel_frame();
 
         // Left: Live Service & Environment Probes
         crate::panel_layout::left(ctx,"diag-left",panel_frame,|ui| {

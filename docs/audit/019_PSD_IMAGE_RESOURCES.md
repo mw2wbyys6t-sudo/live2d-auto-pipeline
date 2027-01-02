@@ -31,11 +31,11 @@ Adobe PSD 规范允许图像资源段长度为零，并定义以 8BIM 开头的�
 
 正式写入器生成、供宿主复测的文件为
 
-    D:/codex1/2026-12-25/new-chat-4/acceptance/psd-host/Nova-writer-resolution.psd
+    ../acceptance/psd-host/Nova-writer-resolution.psd
 
 独立命名的 release 二进制为
 
-    D:/codex1/2026-12-25/new-chat-4/acceptance/psd-host/pygmalion-studio-psd-resource.exe
+    ../acceptance/psd-host/pygmalion-studio-psd-resource.exe
 
 二进制 SHA-256 为 `d4cfa8ad24a3556cd69d7dc3dd5e20bfeb84f61946b68c002c8fe803d5e2beeb`。相同目录中的 `writer-verification.json`、`resolution-only-probe.json` 与 `user-psd-resource-comparison.json` 保留比对结果。复现脚本亦在该私有目录内，未上传任何角色素材。
 

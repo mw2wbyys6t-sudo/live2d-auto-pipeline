@@ -4,8 +4,10 @@
 
 <h3 align="center">From Image to Living Character · 从一张静态立绘，到可实时驱动的 2.5D / Live2D 数字角色</h3>
 
+> **0.12.3 研发分支**　[源码、研究报告和实测图](docs/research/studio-0.12.3/README.md) · [验收记录与已知限制](docs/audit/037_STUDIO.md)
+
 <p align="center">
-  <a href="https://github.com/mw2wbyys6t-sudo/live2d-auto-pipeline/releases"><img src="https://img.shields.io/badge/version-0.10.12-ff5a8a?style=flat-square" alt="version"></a>
+  <a href="docs/research/studio-0.12.3/README.md"><img src="https://img.shields.io/badge/source-0.12.3-ff5a8a?style=flat-square" alt="version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-42e3d4?style=flat-square" alt="license"></a>
   <img src="https://img.shields.io/badge/Desktop-Rust%20%2F%20egui%20Pure--Native-a78bfa?style=flat-square" alt="rust">
   <img src="https://img.shields.io/badge/Core-Python%203.12%20%2B%20Go%201.26-38bdf8?style=flat-square" alt="stack">

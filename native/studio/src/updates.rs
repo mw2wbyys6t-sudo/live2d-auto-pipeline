@@ -133,6 +133,7 @@ fn verify(path: &Path, asset: &Asset) -> Result<File, String> {
 
 fn system_tool(name: &str) -> Result<Command, String> {
     let win = std::env::var_os("SystemRoot").ok_or("未找到 Windows 系统目录")?;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(PathBuf::from(win).join("System32").join(name));
     #[cfg(windows)]
     {

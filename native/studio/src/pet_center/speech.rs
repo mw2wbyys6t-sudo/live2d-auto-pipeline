@@ -107,13 +107,19 @@ impl Transport {
     }
 
     pub fn playing(&self) -> bool {
-        #[cfg(windows)] {self.device.is_some()}
-        #[cfg(not(windows))] {false}
+        #[cfg(windows)]
+        {
+            self.device.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            self.wave.is_some() && self.elapsed_at_start.is_some()
+        }
     }
 
     pub fn seek(&mut self, seconds:f32, volume:f32) -> Result<(),String> {
         let wave=self.wave.as_ref().ok_or("没有可播放的 WAV")?;
-        let frame=((seconds.max(0.)*wave.rate as f32) as usize).min(wave.frames()-1);
+        let frame=((seconds.max(0.)*wave.rate as f32) as usize).min(wave.frames().saturating_sub(1));
         self.gain=volume.clamp(0.,1.);
         self.position=frame as f32/wave.rate as f32;
         self.last=None;
@@ -123,7 +129,9 @@ impl Transport {
             self.device=Some(playback::Device::play(wave,frame,self.gain,self.paused)?);
             Ok(())
         }
-        #[cfg(not(windows))] {Err("当前平台不提供 Windows 播放时钟".into())}
+        #[cfg(not(windows))] {
+            Ok(())
+        }
     }
 
     pub fn toggle(&mut self) -> Result<(),String> {
@@ -132,6 +140,13 @@ impl Transport {
             output.pause(!self.paused)?;
             self.paused=!self.paused;
             self.last=None;
+        }
+        #[cfg(not(windows))] {
+            if !self.playing() {
+                return Err("没有正在播放的音频".into());
+            }
+            self.paused = !self.paused;
+            self.last = None;
         }
         Ok(())
     }
@@ -149,23 +164,41 @@ impl Transport {
     }
 
     pub fn update(&mut self, lip:&mut LipSyncPlayer, dt:f32, volume:f32, muted:bool) -> Result<(),String> {
-        #[cfg(windows)]
         if self.playing() {
-            let volume=if muted {0.} else {volume.clamp(0.,1.)};
-            if (volume-self.gain).abs()>0.0001 {self.seek(self.position,volume)?;}
-            let wave=self.wave.as_ref().ok_or("音频已释放")?;
-            let frame=self.device.as_mut().ok_or("播放设备不可用")?.frame()?;
-            self.position=frame as f32/wave.rate as f32;
-            lip.elapsed=self.position;
-            if frame >= wave.frames() {
-                self.stop(lip);
-                return Ok(());
+            let effective_vol = if muted { 0. } else { volume.clamp(0., 1.) };
+            #[cfg(windows)]
+            {
+                if (effective_vol - self.gain).abs() > 0.0001 {
+                    self.seek(self.position, effective_vol)?;
+                }
+                let wave = self.wave.as_ref().ok_or("音频已释放")?;
+                let frame = self.device.as_mut().ok_or("播放设备不可用")?.frame()?;
+                self.position = frame as f32 / wave.rate as f32;
+                lip.elapsed = self.position;
+                if frame >= wave.frames() {
+                    self.stop(lip);
+                    return Ok(());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                self.gain = effective_vol;
+                let total_sec = self.wave.as_ref().map_or(0., Wave::seconds);
+                if !self.paused {
+                    self.position = (self.position + dt.clamp(0., 0.1)).min(total_sec);
+                }
+                lip.elapsed = self.position;
+                if self.position >= total_sec - 1e-4 {
+                    self.stop(lip);
+                    return Ok(());
+                }
             }
             if self.paused || muted {
                 self.energy=0.;
                 lip.pose([0.;6]);
                 return Ok(());
             }
+            let wave = self.wave.as_ref().ok_or("音频已释放")?;
             self.energy=wave.rms(self.position);
             let settings=self.settings.valid();
             let mut values=lip.sample(self.position+settings.offset_ms/1000.);
@@ -239,6 +272,7 @@ impl PetCenterPanel {
     }
 
     pub(super) fn transport_ui(&mut self,ui:&mut egui::Ui,tools:&Tools) {
+        let _ = tools;
         let playing=self.transport.playing();
         if self.synth_pending && ui.small_button("取消本次播放").clicked(){
             self.stop_voice();

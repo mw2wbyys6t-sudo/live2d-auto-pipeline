@@ -2,7 +2,7 @@
 """
 Pygmalion Studio - 本地占位图 Provider（完全离线兜底）
 
-当所有云端 provider（Seedream/SenseNova/OpenAI/Pollinations）都不可用
+当所有云端 provider（MOSS/Seedream/SenseNova/OpenAI）都不可用
 （无 API Key 或断网）时，此 provider 保证「输入文本 → 产出图片」主链路
 依然可以走通。它产出一张**确定性**的立绘占位图（渐变背景 + 角色剪影 +
 提示词水印），并如实在 metadata 里标注 ``local_placeholder=True``，

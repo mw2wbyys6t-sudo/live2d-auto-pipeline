@@ -2,7 +2,7 @@
 
 Windows x64 · 2027-01-01 · `feat/spatial-floating-atelier`。在已有 Rust 原生工作台、Python 制作引擎和 Go 本机服务中增量开发。本文用 R 表示仓库同级的 `../acceptance/work36`。没有向远端推送代码、发布更新或上传角色。
 
-[离线作品总览](../../../Pygmalion-Examples-0.12.2/成果总览.html)　[实机界面与评价](../../../review36/index.html)　[打开工程](../../../Pygmalion-Examples-0.12.2/打开方法.txt)　[安装说明](../../../Pygmalion-Studio-0.12.2/安装说明.txt)
+离线作品总览（本地文件 `../../../Pygmalion-Examples-0.12.2/成果总览.html`）　[实机界面与评价](../../../review36/index.html)　打开工程（本地文件 `../../../Pygmalion-Examples-0.12.2/打开方法.txt`）　安装说明（本地文件 `../../../Pygmalion-Studio-0.12.2/安装说明.txt`）
 
 ## 体验路线与验收范围
 
@@ -47,8 +47,8 @@ R/candidate.log、R/reach-check 各自的 build_deploy_report.json 与 motion-ch
 
 | 自动制作样本 | 有大块分离的帧，旧 → 新 | 主体外像素累计，旧 → 新 | 新版最大独立块 |
 |---|---:|---:|---:|
-| [Demo](../../../Pygmalion-Examples-0.12.2/Demo-动作对照.mp4) | 471 → 0 | 379094 → 21 | 1 |
-| [Explorer](../../../Pygmalion-Examples-0.12.2/Explorer-动作对照.mp4) | 544 → 0 | 451193 → 752 | 6 |
+| Demo（本地文件 `../../../Pygmalion-Examples-0.12.2/Demo-动作对照.mp4`） | 471 → 0 | 379094 → 21 | 1 |
+| Explorer（本地文件 `../../../Pygmalion-Examples-0.12.2/Explorer-动作对照.mp4`） | 544 → 0 | 451193 → 752 | 6 |
 
 使用 R/record-portraits.py 运行 Cubism Core，按旧版相同的 0.82 缩放和偏移录制。R/encode-fix.py 核对两侧每帧参数、片段、序号一致，再并排编码为静音 H.264。两份视频各 612 帧、60 fps，均重新逐帧解码检查。固定镜头下 Demo 有 21 帧、Explorer 有 173 帧小碎片。软件复核使用自适应镜头，亚像素采样会造成零散像素计数差异。素材中的文字与引导线、肘部弯折、手指和发束补画仍可观察到瑕疵。统计仅反映连通性。
 
@@ -56,7 +56,7 @@ R/candidate.log、R/reach-check 各自的 build_deploy_report.json 与 motion-ch
 
 从 R 同级的 art36 测试存档读出实际保存的参考图和矩形，确认参考图和 035 的飞行员 PNG 像素完全相同。R/repaint.json 的衣袖重绘被内置检查阻止，退出 1，无成品。保留该记录，未绕过图像检查。R/patch2.json 用同一张参考图和选区绘制夹克布贴。随包 CPU 运行时、256 × 384、编号 42、设定 8 步、重绘强度 0.38、实际走 3 个采样步，183.45 秒。推理进程限额 1450 MiB。短采样上报 preview_off，未提供中间帧。结束时解码、合成、检查和保存全部成功。测试在第一份试装中完成，第二份只替换 Rust 编辑器的发束变形，安装清单相同，两个目录的随包文件均通过逐文件校验。
 
-[参考图和结果](../../../Pygmalion-Examples-0.12.2/实测画面/patch2-compare.png)　[实际成品](../../../Pygmalion-Examples-0.12.2/实测画面/patch2.png)。矩形范围 x ∈ [141,241)，y ∈ [173,334)。R/verify-patch2.py 逐像素验证，选区内变化 16071 个像素，框外 82204 个像素全部不变，见 R/patch2-result.json。结果改变了夹克纹理和口袋，但指定星形刺绣没有清晰出现。左手原有绘制问题仍在。此项只证明可实际生成和限定区域，不保证提示词细节全部还原。测试数据来自保存过的参考图和选区，未自动点击生产窗口完成所有交互。
+参考图和结果（本地文件 `../../../Pygmalion-Examples-0.12.2/实测画面/patch2-compare.png`）　实际成品（本地文件 `../../../Pygmalion-Examples-0.12.2/实测画面/patch2.png`）。矩形范围 x ∈ [141,241)，y ∈ [173,334)。R/verify-patch2.py 逐像素验证，选区内变化 16071 个像素，框外 82204 个像素全部不变，见 R/patch2-result.json。结果改变了夹克纹理和口袋，但指定星形刺绣没有清晰出现。左手原有绘制问题仍在。此项只证明可实际生成和限定区域，不保证提示词细节全部还原。测试数据来自保存过的参考图和选区，未自动点击生产窗口完成所有交互。
 
 ## 操作与性能
 
@@ -85,9 +85,9 @@ R/candidate.log、R/reach-check 各自的 build_deploy_report.json 与 motion-ch
 | PSD | 最终安装版导出并重导四个 PSD，图层数、顺序、尺寸和预乘 RGBA 全部一致，文件与交付的 PSD 逐字节一致 | R/psdfinal.log |
 | 预览 | 最终安装版直接读取交付项目的分层，和打包前发布模式渲染的 168 张 PNG 逐像素一致。核实内置更新公钥 | R/preview2.log、installed-views.log |
 | 界面 | 28 张原生截图与源文件完全相同。图册离线检查五档宽度，支持评价保存和导出。总览三种宽度验证工程、姿势、前后定位和播放速度、重绘成品 | R 同级 sleeve36/gallery-check.json，R/overview-test.log、overview-test/final-*.jpg |
-| Windows 安装 | Inno Setup 本地四文件包，隔离试装退出 0。发布清单覆盖 29976 个文件、4522267821 字节，第二次安装全部散列一致。另验桌面主程序与日常使用的图标、更新清单及四个安装分卷 | R/release2.log、inno2.log、install2.log、hashes2.log、[分卷摘要](../../../Pygmalion-Studio-0.12.2/SHA256SUMS.txt) |
+| Windows 安装 | Inno Setup 本地四文件包，隔离试装退出 0。发布清单覆盖 29976 个文件、4522267821 字节，第二次安装全部散列一致。另验桌面主程序与日常使用的图标、更新清单及四个安装分卷 | R/release2.log、inno2.log、install2.log、hashes2.log、[分卷摘要（本地文件 `../../../Pygmalion-Studio-0.12.2/SHA256SUMS.txt`） |
 
-首次打包后的原生检查发现 Demo 发束翻面，修正后重新编译、打包和试装。最终桌面主程序 SHA-256 为 `b742a794c8cf738c2c79817519f11a0b041be51977064ba5da947899cb2c92de`。安装引导程序 SHA-256 为 `3e85891143eaa47ac73691973cb89ba9b094e4de883a7825bfc910d2afe6a76e`。请用 [0.12.2 安装目录](../../../Pygmalion-Studio-0.12.2/) 内的四个同版文件，勿混用工作目录中的中间包。隔离试装指定 /StudioTest=1，跳过真实用户快捷方式和系统注册。快捷方式验证用临时目标。签名针对应用更新清单，未据此声称 Windows Authenticode 签名或跨机器在线升级通过。
+首次打包后的原生检查发现 Demo 发束翻面，修正后重新编译、打包和试装。最终桌面主程序 SHA-256 为 `b742a794c8cf738c2c79817519f11a0b041be51977064ba5da947899cb2c92de`。安装引导程序 SHA-256 为 `3e85891143eaa47ac73691973cb89ba9b094e4de883a7825bfc910d2afe6a76e`。请用 0.12.2 安装目录（本地文件 `../../../Pygmalion-Studio-0.12.2/`） 内的四个同版文件，勿混用工作目录中的中间包。隔离试装指定 /StudioTest=1，跳过真实用户快捷方式和系统注册。快捷方式验证用临时目标。签名针对应用更新清单，未据此声称 Windows Authenticode 签名或跨机器在线升级通过。
 
 ## 自研范围、限制与发布判断
 

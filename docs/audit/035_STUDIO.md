@@ -4,7 +4,7 @@
 
 **适用范围**　适合在本机制作、复核、修正和试用四份示例。前景裁切、手部、头发遮挡、极端动作、外部服务和发行环境仍需要分别确认。当前证据不足以承诺任意输入可全自动量产。
 
-[本地成果总览](../../../Pygmalion-Examples-0.12.1/成果总览.html)　[新界面与页面评价](../../../review35/index.html)　[高缩放前后对照](../../../review35/compare.html)　[安装方法](../../../Pygmalion-Studio-0.12.1/安装说明.txt)　[四份工程](../../../Pygmalion-Examples-0.12.1/打开方法.txt)
+本地成果总览（本地文件 `../../../Pygmalion-Examples-0.12.1/成果总览.html`）　[新界面与页面评价](../../../review35/index.html)　[高缩放前后对照](../../../review35/compare.html)　安装方法（本地文件 `../../../Pygmalion-Studio-0.12.1/安装说明.txt`）　四份工程（本地文件 `../../../Pygmalion-Examples-0.12.1/打开方法.txt`）
 
 ## 材料、复用与近期变化
 
@@ -39,7 +39,7 @@
 
 ## 动作证据与使用效率
 
-- [动作视频](../../../Pygmalion-Examples-0.12.1/肩部动作对照.mp4)按相同时间分别播放两版由相同固定图层生成的 Mascot。Cubism Core 两次输出各 612 帧，60 Hz，10.2 秒，曲线读数相同。按 Alpha ≥ 128 及八连通计算，出现主体外独立像素的帧数从 513 降为 1，残留帧有 3 像素。65 个静态姿势中指定抬手位置的肩部最小连通半径从 1 提高到 10 像素。阈值敏感性见动作专项。该视频是两次渲染并排，不含真人视频驱动或实时桌面录屏。重新从原图生成的交付工程与用于固定变量对比的历史分层有微小差异。
+- 动作视频（本地文件 `../../../Pygmalion-Examples-0.12.1/肩部动作对照.mp4`）按相同时间分别播放两版由相同固定图层生成的 Mascot。Cubism Core 两次输出各 612 帧，60 Hz，10.2 秒，曲线读数相同。按 Alpha ≥ 128 及八连通计算，出现主体外独立像素的帧数从 513 降为 1，残留帧有 3 像素。65 个静态姿势中指定抬手位置的肩部最小连通半径从 1 提高到 10 像素。阈值敏感性见动作专项。该视频是两次渲染并排，不含真人视频驱动或实时桌面录屏。重新从原图生成的交付工程与用于固定变量对比的历史分层有微小差异。
 - [界面图册](../../../review35/index.html)共 5 个状态 × 4 档，包含明暗主题、窄屏和高缩放。采集自原生测试副本的真实界面，脚本直接选择项目和部件。首次 1.5 倍缩放出现窗口顶部越界。限制外框并将正文单独分配区域后复拍，标题与关闭按钮重新可见。图册本地保存和导出评价的验证见 `../acceptance/foreground35/gallery-check.json`。不覆盖异构显示器跨屏迁移。
 - 原来要查成品某顶点涉及找到绑定清单、定位部件与顶点、查索引和骨名并对应纹理。现在可以从结果窗口直接打开，选择部件，悬停读值。已有模型可从查看菜单进入。生成历史也可复用实际编号。这里只对照必要操作，未做用户计时研究，不宣称节省固定百分比。
 
@@ -61,7 +61,7 @@ R/bench.py 使用 0.12.0 同一套已保存工程作为固定输入，交替运�
 ## 回归与交付
 
 - Windows 本地开发环境执行 `python -B -m pytest -q`，608 项通过，pygame 有一条弃用警告。新增两项逐帧复核单测，最终回归见 R/pytest-final.log。Go 在 api 目录下运行 `go test -mod=readonly -p 1 -tags nomsgpack -parallel 1 -count 1 ./...`，四个有测试的包通过，models 无测试，见 R/go-test.log。
-- 发行目录使用 scripts/stage_native_candidate.py 复用上一版依赖，重新打包程序和应用文件。R/inventory-final.log、stage.log、refresh.log。原生主程序通过 `cargo build --release --locked --offline -j 1 --manifest-path native/studio/Cargo.toml` 构建。R/release-b.log 中有 6 条未用代码警告。安装器通过 desktop/studio-preview.iss 编译，R/inno-b.log。四个文件共 4,551,355,011 字节。安装器 SHA-256 为 `cc2e7297fe3fa3518ddc372476ea24990bd1ece326d01e14835c4e690219de25`，全部分卷见[校验值](../../../Pygmalion-Studio-0.12.1/SHA256SUMS.txt)。
+- 发行目录使用 scripts/stage_native_candidate.py 复用上一版依赖，重新打包程序和应用文件。R/inventory-final.log、stage.log、refresh.log。原生主程序通过 `cargo build --release --locked --offline -j 1 --manifest-path native/studio/Cargo.toml` 构建。R/release-b.log 中有 6 条未用代码警告。安装器通过 desktop/studio-preview.iss 编译，R/inno-b.log。四个文件共 4,551,355,011 字节。安装器 SHA-256 为 `cc2e7297fe3fa3518ddc372476ea24990bd1ece326d01e14835c4e690219de25`，全部分卷见校验值（本地文件 `../../../Pygmalion-Studio-0.12.1/SHA256SUMS.txt`）。
 - Rust 运行 `cargo test -j 1 --config 'profile.test.package.pygmalion-native-studio.debug=false' --manifest-path native/studio/Cargo.toml --locked --offline -- --test-threads=2 --include-ignored --nocapture`，157 项全部通过，无忽略，含成品检查、临时快捷方式、真实角色、舞步和安装文件验证，见 R/native-production.log。原生边界检查覆盖 48 个 Rust、60 个 Go 文件及 5 个授权点。git diff --check 通过。
 - 最终安装器使用 /StudioTest=1 静默安装至 R/installed2，R/install-b.log 记录退出成功且无需重启。R/finalverify.py 与 R/installed-check.log 将主程序单独与发布编译件比对，摘要为 `ec8091518d42f9d7e99873843444c96dfbcab91465155fb130aa71324a53dd61`。资源清单 29,972 件、4,522,213,001 字节逐件核对，差异 0。安装主程序重开交付的 4 份工程图层，168 帧与制作输出解码 RGBA 全部一致。R/psd.log 和 R/psd-adjusted.log 包含全部 6 个工程的 PSD 导出、回读、逐层预乘像素及顺序检查。
 - R/upgrade.log 使用 0.12.0 原版更新器源码及其版本值。以隔离文件作为下载来源，核对请求的地址、清单签名、版本、四个安装文件的长度和摘要，成功暂存 0.12.1。R/native-production.log 另核对实际四个分卷与新程序。未联网发布、未执行覆盖用户安装的升级，未做异机验证。清单签名不代替 Windows Authenticode 代码签名，本地包未签署 Authenticode。
@@ -69,7 +69,7 @@ R/bench.py 使用 0.12.0 同一套已保存工程作为固定输入，交替运�
 
 ## 安装后再次检出断臂并复验
 
-四份自动工程均通过了拓扑、覆盖与曲线检查。用安装目录内的真实 Cubism Core 进行连续动作回放时，两个自动角色有明显手臂和饰物脱离。因此新增 [audit_native_motion.py](../../scripts/audit_native_motion.py) 和单元测试，脚本另随[样例复核目录](../../../Pygmalion-Examples-0.12.1/动作复核/说明.txt)交付。它是单独的验收工具，未集成到本次安装包的自动制作按钮。每次运行会写入独立目录，保留 JSON 和最坏帧供定位，空帧、静止、触边或显著独立区域均请求复核。检查脚本依赖随包 Python 和隐藏 OpenGL 画布，不调用摄像头或网络。
+四份自动工程均通过了拓扑、覆盖与曲线检查。用安装目录内的真实 Cubism Core 进行连续动作回放时，两个自动角色有明显手臂和饰物脱离。因此新增 [audit_native_motion.py](../../scripts/audit_native_motion.py) 和单元测试，脚本另随样例复核目录（本地文件 `../../../Pygmalion-Examples-0.12.1/动作复核/说明.txt`）交付。它是单独的验收工具，未集成到本次安装包的自动制作按钮。每次运行会写入独立目录，保留 JSON 和最坏帧供定位，空帧、静止、触边或显著独立区域均请求复核。检查脚本依赖随包 Python 和隐藏 OpenGL 画布，不调用摄像头或网络。
 
 **口径**　每套模型依次播放两次 dance 和一次 wave。60 Hz，共 612 帧。556 × 720，缩放 0.82，横向偏移 Nona 和 Explorer 为 0、Demo 为 -0.04、Mascot 为 -0.578，纵向偏移均为 -0.02。透明度至少 128 时取八连通区域。若最大主体以外存在至少一个面积达到 64 像素的区域，记为大块分离帧。此阈值用于提示，悬浮饰品可能是有意的。未检测到分离仍可能存在形态错误、遮挡或接缝。下表六套共 3,672 帧，无触边、空白或全程静止的动作。
 
@@ -82,9 +82,9 @@ R/bench.py 使用 0.12.0 同一套已保存工程作为固定输入，交替运�
 | Explorer 自动 | 571 | 544 | 1946 | 1432 |
 | Explorer 手工修订 | 109 | 0 | 11 | 10 |
 
-- [Demo 动作对照](../../../Pygmalion-Examples-0.12.1/Demo-动作对照.mp4)　原图带标注，分层混入文字和引导线。手工重新描边，把误分为袖口与独立配件的像素归回手腕、披发等部件，修补肩后和肘部重叠。42 个可编辑层，编译后 43 个网格、3,586 个带权顶点、31 个变形器。10 px 揭层最坏露底 1.14%。眼角及腿部仍有细标注，肘部仍需复核。证据在 `../acceptance/pet35/demo-fix/second` 和 Demosecond。
-- [Explorer 动作对照](../../../Pygmalion-Examples-0.12.1/Explorer-动作对照.mp4)　将袖口、手掌和胸前结饰重新划归各自部件，补足关节重叠，清理袖裙间的白底。修订后 40 个可编辑层，编译后 41 个网格、1,704 个带权顶点、28 个变形器。10 px 露底 5.32%，16 px 露底 9.07%，对原图覆盖率 98.92%。白底被移除使重组分数下降。证据在 `../acceptance/foreground35/explorer-fix/v2`、v2live、v2-peel.json。
-- 每份对照先确认两侧每一帧的曲线参数一致，再将 GL 帧并排编码，逐帧解码验收。保留 R/Demo-second-encode.log、R/Explorer-encode.log、R/audit、R/adjusted-audit。修订工程均调用原生保存并重新打开，82 张图层逐像素一致，恢复 18 条轨道的舞步，模型文件引用均通过。见 R/adjusted-fixture.log 与 R/adjusted.log。手工修订版单列在[修订工程目录](../../../Pygmalion-Examples-0.12.1/修订工程/)，保留原自动结果供对照。
+- Demo 动作对照（本地文件 `../../../Pygmalion-Examples-0.12.1/Demo-动作对照.mp4`）　原图带标注，分层混入文字和引导线。手工重新描边，把误分为袖口与独立配件的像素归回手腕、披发等部件，修补肩后和肘部重叠。42 个可编辑层，编译后 43 个网格、3,586 个带权顶点、31 个变形器。10 px 揭层最坏露底 1.14%。眼角及腿部仍有细标注，肘部仍需复核。证据在 `../acceptance/pet35/demo-fix/second` 和 Demosecond。
+- Explorer 动作对照（本地文件 `../../../Pygmalion-Examples-0.12.1/Explorer-动作对照.mp4`）　将袖口、手掌和胸前结饰重新划归各自部件，补足关节重叠，清理袖裙间的白底。修订后 40 个可编辑层，编译后 41 个网格、1,704 个带权顶点、28 个变形器。10 px 露底 5.32%，16 px 露底 9.07%，对原图覆盖率 98.92%。白底被移除使重组分数下降。证据在 `../acceptance/foreground35/explorer-fix/v2`、v2live、v2-peel.json。
+- 每份对照先确认两侧每一帧的曲线参数一致，再将 GL 帧并排编码，逐帧解码验收。保留 R/Demo-second-encode.log、R/Explorer-encode.log、R/audit、R/adjusted-audit。修订工程均调用原生保存并重新打开，82 张图层逐像素一致，恢复 18 条轨道的舞步，模型文件引用均通过。见 R/adjusted-fixture.log 与 R/adjusted.log。手工修订版单列在修订工程目录（本地文件 `../../../Pygmalion-Examples-0.12.1/修订工程/`），保留原自动结果供对照。
 
 ## 发布判断与仍需复核的范围
 

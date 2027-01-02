@@ -3,7 +3,7 @@
 Pygmalion Studio - Provider Router (Abstract Provider Registry)
 
 Automatically discovers and routes to the best available image provider.
-Priority: seedream > sensenova > pollinations (free fallback).
+Priority: local (comfyui/sd_webui) > moss (built-in) > seedream > sensenova > openai.
 """
 
 import os
@@ -21,10 +21,10 @@ log = get_logger("image_gen")
 class ProviderRouter:
     """Routes image generation to the best available provider.
 
-    Provider priority (configurable):
-    1. Seedream/ARK (high quality, if key available)
-    2. SenseNova (high quality, if key available)
-    3. Pollinations.ai (free, always available)
+    Provider priority (from registry.py):
+    1. Local engines (ComfyUI / SD WebUI)
+    2. MOSS (built-in default cloud engine, requires MOSS_API_KEY)
+    3. Seedream/ARK, SenseNova, OpenAI-compatible (if key available)
     """
 
     def __init__(self, config=None):
@@ -39,15 +39,15 @@ class ProviderRouter:
         """Register built-in providers."""
         from core.image_gen.comfyui import ComfyUIProvider
         from core.image_gen.local_placeholder import LocalPlaceholderProvider
+        from core.image_gen.moss import MossProvider
         from core.image_gen.openai_compat import OpenAICompatProvider
-        from core.image_gen.pollinations import PollinationsProvider
         from core.image_gen.sd_webui import SDWebUIProvider
         from core.image_gen.sensenova import SenseNovaProvider
         from core.image_gen.seedream import SeedreamProvider
         # 本地引擎优先：ComfyUI / SD WebUI（必须本机地址，见 local_http）。
         self.register_provider("comfyui", ComfyUIProvider)
         self.register_provider("sd_webui", SDWebUIProvider)
-        self.register_provider("pollinations", PollinationsProvider)
+        self.register_provider("moss", MossProvider)
         self.register_provider("sensenova", SenseNovaProvider)
         self.register_provider("seedream", SeedreamProvider)
         # OpenAI Images API 兼容端点（官方/one-api 等网关/本地自建），
@@ -55,7 +55,7 @@ class ProviderRouter:
         self.register_provider("openai", OpenAICompatProvider)
         # 离线占位图不参与正常优先级，但会在 auto_fallback=True 且所有真实引擎
         # 失败时接住主链路。结果带 local_placeholder 标记，界面和历史记录都能
-        # 明确告诉用户这不是 AI 生成图，同时保证安装后无密钥、断网也能继续做
+        # 明确告诉用户这不是真实生成图，同时保证安装后无密钥、断网也能继续做
         # 分层、PSD 和 Live2D 导出。
         self.register_provider("local_placeholder", LocalPlaceholderProvider)
 
@@ -208,7 +208,7 @@ class ProviderRouter:
         # 不能只说 "Last error: None"。
         if attempted == 0:
             raise GenerationError(
-                "还没有可用的图像引擎。请在「设置」里配置 Seedream / SenseNova / "
+                "还没有可用的图像引擎。请在「设置」里配置 MOSS / Seedream / SenseNova / "
                 "OpenAI 兼容端点的密钥，或在本机启动 ComfyUI / SD WebUI 后重试。",
                 provider="none",
                 retryable=False,

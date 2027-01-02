@@ -86,6 +86,53 @@ pub enum PartGroup {
 }
 
 impl PartGroup {
+    /// Parse an explicit persisted material binding name (PascalCase or snake_case).
+    pub fn from_binding_name(raw: &str) -> Option<Self> {
+        let key: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match key.as_str() {
+            "tail" => Some(Self::Tail),
+            "hairback" => Some(Self::HairBack),
+            "earl" => Some(Self::EarL),
+            "earr" => Some(Self::EarR),
+            "neck" => Some(Self::Neck),
+            "headbase" | "face" => Some(Self::HeadBase),
+            "cheek" => Some(Self::Cheek),
+            "eyewhitel" | "scleral" => Some(Self::EyeWhiteL),
+            "eyewhiter" | "sclerar" => Some(Self::EyeWhiteR),
+            "irisl" | "pupill" => Some(Self::IrisL),
+            "irisr" | "pupilr" => Some(Self::IrisR),
+            "eyelidl" => Some(Self::EyelidL),
+            "eyelidr" => Some(Self::EyelidR),
+            "tearl" => Some(Self::TearL),
+            "tearr" => Some(Self::TearR),
+            "browl" => Some(Self::BrowL),
+            "browr" => Some(Self::BrowR),
+            "nose" => Some(Self::Nose),
+            "mouthcavity" => Some(Self::MouthCavity),
+            "mouth" => Some(Self::Mouth),
+            "hairsidel" => Some(Self::HairSideL),
+            "hairsider" => Some(Self::HairSideR),
+            "hairfront" => Some(Self::HairFront),
+            "collar" => Some(Self::Collar),
+            "torso" => Some(Self::Torso),
+            "skirtcloth" | "skirt" => Some(Self::SkirtCloth),
+            "armupperl" => Some(Self::ArmUpperL),
+            "armupperr" => Some(Self::ArmUpperR),
+            "armlowerl" | "forearml" => Some(Self::ArmLowerL),
+            "armlowerr" | "forearmr" => Some(Self::ArmLowerR),
+            "handl" => Some(Self::HandL),
+            "handr" => Some(Self::HandR),
+            "legs" | "leg" => Some(Self::Legs),
+            "accessory" => Some(Self::Accessory),
+            _ => None,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Tail => "尾巴",
@@ -1370,8 +1417,17 @@ impl LivePreview {
             };
             let bbox_cx = 0.5 * (nx0 + nx1);
             let bbox_cy = 0.5 * (ny0 + ny1);
-            let mut group = classify_part_with_pos(&layer.name, Some(bbox_cx), face_cx);
-            if let Some((fx0, fy0, fx1, fy1)) = face_bbox {
+            let explicit_group = self
+                .bindings
+                .parts
+                .get(&layer.name)
+                .and_then(|adj| adj.binding.as_deref())
+                .and_then(PartGroup::from_binding_name);
+            let mut group = explicit_group
+                .unwrap_or_else(|| classify_part_with_pos(&layer.name, Some(bbox_cx), face_cx));
+            if explicit_group.is_none()
+                && let Some((fx0, fy0, fx1, fy1)) = face_bbox
+            {
                 let fw_est = (fx1 - fx0).max(0.06);
                 let fh_est = (fy1 - fy0).max(0.06);
                 // Body accessories (jacket straps, dress ruffles, capes below chin) belong to Torso, NOT Head!

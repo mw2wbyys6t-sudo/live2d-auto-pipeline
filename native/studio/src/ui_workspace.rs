@@ -99,6 +99,17 @@ pub fn draw_top_bar(studio:&mut Studio,ctx:&egui::Context,busy:bool){
    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
      ui.label(RichText::new(concat!("v",env!("CARGO_PKG_VERSION"))).size(11.).color(theme::text_muted()));
      if ui.small_button(if theme::is_dark(){"浅色"}else{"深色"}).on_hover_text("切换界面主题").clicked(){studio.settings.theme.toggle();theme::install_theme_mode(ctx,studio.settings.theme);studio.persist_settings();}
+     ui.separator();
+     for opt in crate::i18n::Lang::ALL.into_iter().rev() {
+       let selected = studio.settings.lang == opt;
+       if ui.selectable_label(selected, RichText::new(opt.code()).size(11.0))
+           .on_hover_text(opt.label())
+           .clicked()
+       {
+         studio.settings.lang = opt;
+         studio.persist_settings();
+       }
+     }
      if !studio.home{crate::atelier::menu(studio,ui);}
      if studio.characters.active().is_some(){
         if ui.small_button(&studio.characters.note).on_hover_text("保存当前角色   Ctrl+S").clicked()&&!busy{studio.save_role();}

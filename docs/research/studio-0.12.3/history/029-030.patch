@@ -1,0 +1,1383 @@
+diff --git a/core/production/pipeline.py b/core/production/pipeline.py
+index 7b501f6ad2303d990dfa2079e108cf00c0a9ded8..5f14675240f2e12b185bc020abcf93682432169b 100644
+--- a/core/production/pipeline.py
++++ b/core/production/pipeline.py
+@@ -274,7 +274,11 @@ def _rig(root, output, source, previous, tier):
+     # A stable internal name avoids invalid IDs and does not expose source paths.
+     name = "Character"
+     builder = Live2DBuilder(str(output), name)
+-    builder.build(layers, layer_opacity={item["id"]: item.get("rest_opacity", 1.0) if item.get("visible", True) else 0.
++    from core.segment_engine.body_grid import plan
++    grids = {item["id"]: item.get("body_grid") or plan(layers[item["id"]], item["id"])
++             for item in manifest["layers"]}
++    builder.build(layers, body_grids=grids,
++                  layer_opacity={item["id"]: item.get("rest_opacity", 1.0) if item.get("visible", True) else 0.
+                                         for item in manifest["layers"]},
+                   joints=_read(_previous(root, previous, "layers", "joints")),
+                   layer_order=manifest["draw_order"] if manifest.get("order_source") in ("manual", "studio_52") else None)
+diff --git a/core/production/studio_layers.py b/core/production/studio_layers.py
+index 47651f3c99b822573bd099a33eb511c70d4a077f..368b0f9561d69a33208135c721c10c8d345e42a5 100644
+--- a/core/production/studio_layers.py
++++ b/core/production/studio_layers.py
+@@ -72,7 +72,12 @@ def _generate(source, work, size, warnings):
+     if doc.get("canvas") != list(size) or result.get("layer_count") != len(doc["layers"]):
+         raise ValueError("精细分层的工作画布或部件数与输出不符")
+     visible = {item["name"] for item in doc["layers"] if item["visible"]}
+-    if {"clothes_top", "waistband"} <= visible:
++    if "completion_lining" in doc:
++        if not doc["completion_lining"].get("rest_composite_verified"):
++            raise ValueError("衬底缺少静态合成校验")
++    elif doc["parsing"].get("lining_skipped"):
++        warnings.append(doc["parsing"]["lining_skipped"])
++    elif {"clothes_top", "waistband"} <= visible:
+         # Reuse the single-image protection pass without performing inference twice.
+         # Its rest-composite checks run before it publishes any modified files.
+         try:
+@@ -246,7 +251,7 @@ def _export(source, output):
+     data = manifest.to_dict()
+     for entry, native in zip(data["layers"], doc["layers"]):
+         for key, value in native.items():
+-            if key.startswith("completion_") or key in {"review_required", "mouth_fit", "synthesized"}:
++            if key.startswith("completion_") or key in {"review_required", "mouth_fit", "synthesized", "body_grid"}:
+                 entry[key] = value
+     data.update(method=ENGINE, parsing=doc["parsing"],
+                 lining_applied="completion_lining" in doc, review_required=True,
+diff --git a/core/production/test_studio_layers.py b/core/production/test_studio_layers.py
+index cfa5d3637176ec1ee81d22bb3301a80088a73e27..5f560c9ffefa8b232f0876f2ee43762eef7a4f19 100644
+--- a/core/production/test_studio_layers.py
++++ b/core/production/test_studio_layers.py
+@@ -173,7 +173,9 @@ def test_professional_manual_reopen_keeps_opacity_visibility_and_edit_order(tmp_
+     class Captured(Exception):
+         pass
+ 
+-    def accept(self, layers, *, layer_opacity, layer_order, joints):
++    def accept(self, layers, *, layer_opacity, layer_order, joints, body_grids):
++        assert set(body_grids) == set(layers)
++        assert all(g["name"] == name for name, g in body_grids.items())
+         assert list(layers) == layer_order == ["face", "neck"]
+         assert layer_opacity == {"face": 0., "neck": .5}
+         raise Captured
+diff --git a/core/segment_engine/part_split.py b/core/segment_engine/part_split.py
+index 07908ccd202d7d4305b929d10fdb01e4fbd503f5..1686e4f541574841abf00fafa26718bd8569fd4a 100644
+--- a/core/segment_engine/part_split.py
++++ b/core/segment_engine/part_split.py
+@@ -1700,6 +1700,37 @@ def split_leg_segments(
+             f"{key} 按膝盖拆成 thigh_{side} / calf_{side}"
+             f"（{int(upper.sum())}px / {int(lower.sum())}px）")
+ 
++    # A small or foreshortened leg can still be rigged if its partner
++    # supplies a matching knee and the seam has continuous pixel support.
++    for side, other in (("L", "R"), ("R", "L")):
++        key = f"leg_{side}"
++        peer = f"calf_{other}"
++        if key not in result or peer not in result or f"thigh_{other}" not in result:
++            continue
++        if f"thigh_{side}" in result or f"calf_{side}" in result:
++            continue
++        source = np.asarray(result[key], dtype=bool)
++        rows = np.flatnonzero(source.any(axis=1))
++        peer_rows = np.flatnonzero(np.asarray(result[peer]).any(axis=1))
++        if not len(peer_rows) or len(rows) < 28 or np.any(np.diff(rows) > 1):
++            continue
++        top, height = int(rows[0]), len(rows)
++        if abs(int(peer_rows[0]) - (top + height / 2)) > .22 * height:
++            continue
++        cut = int(round(.65 * (top + height / 2) + .35 * peer_rows[0]))
++        if np.count_nonzero(source[cut-1] & source[cut]) < 4:
++            continue
++        upper = source.copy()
++        upper[cut:] = False
++        lower = source & ~upper
++        if min(upper.sum(), lower.sum()) < max(80, .2 * source.sum()):
++            continue
++        if not (_is_coherent(upper) and _is_coherent(lower)):
++            continue
++        del result[key]
++        result[f"thigh_{side}"], result[f"calf_{side}"] = upper, lower
++        warnings.append(f"{key} 参考对侧膝位分段，需复核膝缝 y={cut}")
++
+     return result, warnings
+ 
+ 
+diff --git a/core/segment_engine/test_brow_recovery.py b/core/segment_engine/test_brow_recovery.py
+index 67f3b18c625cad2a4a0200985feaa6f3edc695d5..9f04a9c3039f6d4cf4577a0ef2d9f8d2221caf33 100644
+--- a/core/segment_engine/test_brow_recovery.py
++++ b/core/segment_engine/test_brow_recovery.py
+@@ -175,9 +175,9 @@ def test_near_opaque_eye_takes_its_own_tone_and_preserves_shared_eye_cache(tmp_p
+ 
+ 
+ @pytest.mark.parametrize("mode,enabled", [
+-    ("fast", False), ("auto", False), ("professional", True), ("professional_lined", True),
++    ("fast", False), ("standard", False), ("auto", True), ("professional", True), ("professional_lined", True),
+ ])
+-def test_bridge_enables_only_professional_pair(mode, enabled, tmp_path, monkeypatch):
++def test_bridge_enables_brows_for_unified_and_professional_modes(mode, enabled, tmp_path, monkeypatch):
+     from scripts import studio_segment_52 as bridge
+ 
+     parts, rgba, _ = _portrait()
+diff --git a/live2d_builder/exporter/moc3_pipeline.py b/live2d_builder/exporter/moc3_pipeline.py
+index 2d77f5adf13cfa288cb3ce635bd379f5fffbc894..41921a7bc215b4ed27215097320208efe67a5f48 100644
+--- a/live2d_builder/exporter/moc3_pipeline.py
++++ b/live2d_builder/exporter/moc3_pipeline.py
+@@ -795,7 +795,10 @@ def resolve_membership(entries: List[Dict],
+     「以为被主干接住、其实没有」的头颈脱节 —— 所以这里把规则抽成一个函数，
+     ``_resolve_warp_members`` 也从它取数，不给第二份实现留生存空间。
+     """
+-    by_norm = {_norm(str(mid)): str(mid) for mid in mesh_ids}
++    ids = {str(mid) for mid in mesh_ids}
++    by_norm = {}
++    for mid in sorted(ids):
++        by_norm.setdefault(_norm(mid), mid)
+     taken: Dict[str, str] = {}
+     for entry in entries:
+         if str(entry.get("type")) not in ("warp", "rotation"):
+@@ -804,7 +807,7 @@ def resolve_membership(entries: List[Dict],
+         if not name:
+             continue
+         for target in entry.get("targets") or []:
+-            mesh_id = by_norm.get(_norm(str(target)))
++            mesh_id = str(target) if str(target) in ids else by_norm.get(_norm(str(target)))
+             if mesh_id is not None and mesh_id not in taken:
+                 taken[mesh_id] = name
+     return taken
+diff --git a/live2d_builder/pipeline.py b/live2d_builder/pipeline.py
+index 87e4077eeeeaea87c6669f58b6f872c3def7d1f6..e4e7b08caf0a1609d5aaf58782232201d53572cc 100644
+--- a/live2d_builder/pipeline.py
++++ b/live2d_builder/pipeline.py
+@@ -163,6 +163,7 @@ class Live2DBuilder:
+         joints: Optional[Dict[str, Dict]] = None,
+         postprocess: Optional[Dict[str, Any]] = None,
+         layer_order: Optional[List[str]] = None,
++        body_grids: Optional[Dict[str, Dict]] = None,
+     ) -> Dict[str, Any]:
+         """Run the full build pipeline.
+ 
+@@ -235,7 +236,8 @@ class Live2DBuilder:
+         # Step 1: Meshes
+         log.step(1, self.TOTAL_STEPS, "Generating meshes")
+         self._mesh_skipped: List[str] = []
+-        self._meshes = self._generate_meshes(layers)
++        self._body_grids = body_grids or {}
++        self._meshes = self._generate_meshes(layers, prepared=True)
+ 
+         # Step 2: UV layout
+         log.step(2, self.TOTAL_STEPS, "Laying out UVs")
+@@ -398,6 +400,8 @@ class Live2DBuilder:
+             "mesh_count": len(self._meshes),
+             # 有层却没有网格 = 成品缺一块 + model3.json 的 Parts 悬空引用。
+             # 以前只有 debug 行，验收页看不出来。
++            "shared_grid_layers": [n for n,m in self._meshes.items() if "body_grid" in m],
++            "fallback_binding_layers": self._deformer_tree.get("fallback_targets", []),
+             "mesh_skipped_layers": list(getattr(self, "_mesh_skipped", [])),
+             # 可见但不在网格内的像素（-1 = 未检查）；>0 的层在成片上是透明斑点。
+             "mesh_uncovered_pixels": {
+@@ -460,7 +464,7 @@ class Live2DBuilder:
+     # Pipeline stages
+     # ------------------------------------------------------------------
+ 
+-    def _generate_meshes(self, layers: Dict[str, Image.Image]) -> Dict[str, Dict]:
++    def _generate_meshes(self, layers: Dict[str, Image.Image], *, prepared=False) -> Dict[str, Dict]:
+         """Generate a Delaunay mesh per non-empty layer.
+ 
+         Uses the combined contour+grid mesh for best quality on organic
+@@ -482,7 +486,14 @@ class Live2DBuilder:
+                 skipped.append(f"{name}(非图像图层)")
+                 continue
+             try:
+-                if self._layer_opacity.get(name, 1.0) <= 0.0:
++                grid = getattr(self, "_body_grids", {}).get(name)
++                mesh = None
++                if grid:
++                    from core.segment_engine.body_grid import expand
++                    mesh = expand(layer, name, grid, prepared=prepared)
++                if mesh is not None:
++                    log.debug(f"Using shared Studio topology for {name}")
++                elif self._layer_opacity.get(name, 1.0) <= 0.0:
+                     mesh = self._patch_mesh(layer)
+                 else:
+                     # Densify expressive features at their native pixel scale.
+@@ -875,13 +886,31 @@ class Live2DBuilder:
+         layer_names: List[str],
+     ) -> Dict[str, Any]:
+         """Create warp/rotation deformers for hair, body, and eyes."""
+-        return self.deformers.build(
++        tree = self.deformers.build(
+             bone_tree,
+             meshes,
+             layer_names=layer_names,
+             joints=self._joints,
+         )
+ 
++        # Preserve anatomical chains. Attach unmatched foreground pieces to
++        # the same rotation used by the exporter, never double-bake BodyAngleZ.
++        from live2d_builder.exporter.moc3_pipeline import resolve_membership
++        owners = resolve_membership(tree["deformers"], meshes)
++        root = tree["by_name"].get("BodyRotationZ")
++        fallback = []
++        if root is not None:
++            for name in meshes:
++                if name in owners or name.lower() in {"background", "bg", "背景"}:
++                    continue
++                bone = bone_tree.get("layer_assignments", {}).get(name)
++                parent = tree["by_name"].get("HeadRotationZ") if bone in {"Head", "Face"} else None
++                parent = parent or root
++                parent["targets"].append(name)
++                fallback.append(name)
++        tree["fallback_targets"] = fallback
++        return tree
++
+     def _setup_parameters(self) -> Dict[str, Any]:
+         """Return the standard parameter set (28 Cubism4 params + 2 custom)."""
+         defaults = self.params.get_default_values()
+diff --git a/native/studio/src/inference.rs b/native/studio/src/inference.rs
+index c6951eb0be869cc1242b95a1c8b8f5161325b96a..9217e82b0aa4b72e6a05cb84d3be1edf967105b7 100644
+--- a/native/studio/src/inference.rs
++++ b/native/studio/src/inference.rs
+@@ -146,7 +146,7 @@ fn evidence_key(key: &str, document: bool) -> bool {
+     key.starts_with("completion_") || if document {
+         matches!(key, "parsing" | "standard_profile" | "generated_part_count" | "review_required")
+     } else {
+-        matches!(key, "completed" | "completed_pixels" | "filled_pixels" | "filled_count"
++        matches!(key, "body_grid" | "completed" | "completed_pixels" | "filled_pixels" | "filled_count"
+             | "synthesized" | "status" | "provenance" | "mouth_fit" | "split_limited" | "split_warnings"
+             | "review_required")
+     }
+@@ -177,6 +177,7 @@ fn checked_evidence(mut evidence: Evidence, document: bool) -> Result<Evidence>
+ }
+ 
+ fn changed_evidence(mut evidence: Evidence, status: &str, scope: &str) -> Evidence {
++    evidence.remove("body_grid");
+     evidence.insert("completion_evidence_status".into(), status.into());
+     evidence.insert("completion_evidence_scope".into(), scope.into());
+     evidence.insert("review_required".into(), true.into());
+diff --git a/native/studio/src/live_preview.rs b/native/studio/src/live_preview.rs
+index d493045355ca259d481684454e7e6ada058eda11..d3e7ed7fac33fc05995d87fb043a47f28ee813a2 100644
+--- a/native/studio/src/live_preview.rs
++++ b/native/studio/src/live_preview.rs
+@@ -20,6 +20,9 @@ use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle
+ use image::{Rgba, RgbaImage};
+ 
+ mod mesh_document;
++mod body_grid;
++mod area_guard;
++pub(crate) mod full_body;
+ mod eye_blink;
+ mod mouth_fit;
+ mod pose_fit;
+@@ -731,7 +734,7 @@ fn build_adaptive_mesh(
+             let mut has_alpha = false;
+             'scan: for y in py0..=py1 {
+                 for x in px0..=px1 {
+-                    if crop.get_pixel(x, y).0[3] > 3 {
++                    if crop.get_pixel(x, y).0[3] > 0 {
+                         has_alpha = true;
+                         break 'scan;
+                     }
+@@ -819,6 +822,7 @@ fn build_adaptive_mesh(
+     // 3. Silhouette-conforming outer boundary snap: pull purely-transparent outer vertices
+     // gently toward nearest opaque edge (+1.5px safety margin) while preserving >= 55% of each
+     // incident triangle's rest area so extreme 3D deformations never invert a thin corner.
++    let original = verts.clone();
+     let orig_areas: Vec<f32> = tris.iter().map(|&t| tri_area2_uv(&verts, t)).collect();
+     let cell_u = (1.0 / nx.max(1) as f32).min(0.18);
+     let cell_v = (1.0 / ny.max(1) as f32).min(0.18);
+@@ -907,6 +911,9 @@ fn build_adaptive_mesh(
+         }
+     }
+ 
++    if !full_body::covers(crop, &verts, &tris) {
++        return (original, tris);
++    }
+     (verts, tris)
+ }
+ 
+@@ -1101,7 +1108,16 @@ impl LivePreview {
+             raw_images.push(rgba);
+         }
+         let face_cx = face_bbox.map_or(0.5, |(fx0, _, fx1, _)| 0.5 * (fx0 + fx1));
++        let source_boxes = raw_bboxes.clone();
+         let blinks = eye_blink::prepare(seg, &mut raw_images, &mut raw_bboxes);
++        // Blink cleanup may remove stray pixels. Keep the original UV domain
++        // for the shared topology without restoring those pixels.
++        for ((layer, current), original) in seg.layers.iter().zip(&mut raw_bboxes).zip(source_boxes) {
++            if layer.evidence.contains_key("body_grid")
++                && let (Some((x,y,r,b)),Some((ox,oy,or,ob))) = (*current, original) {
++                *current = Some((x.min(ox),y.min(oy),r.max(or),b.max(ob)));
++            }
++        }
+ 
+         let mut eye_l_rect: Option<[f32; 4]> = None;
+         let mut eye_r_rect: Option<[f32; 4]> = None;
+@@ -1202,12 +1218,21 @@ impl LivePreview {
+                 PartGroup::Torso | PartGroup::Collar | PartGroup::Neck => (10, 10, false),
+                 _ => (8, 10, false),
+             };
+-            let (mut vertices_uv, mut triangles) = build_adaptive_mesh(&crop, gx, gy, cluster);
+-            if matches!(group, PartGroup::ArmUpperL | PartGroup::ArmUpperR
+-                | PartGroup::ArmLowerL | PartGroup::ArmLowerR | PartGroup::HandL | PartGroup::HandR
+-                | PartGroup::LegUpperL | PartGroup::LegUpperR | PartGroup::LegLowerL | PartGroup::LegLowerR) {
+-                subdivision::subdivide(&mut vertices_uv, &mut triangles, 3);
+-            }
++            let shared = layer.evidence.get("body_grid").and_then(|plan| {
++                let geometry = body_grid::decode(plan, &layer.name, &crop, px0, py0)?;
++                group = body_grid::binding(plan, group);
++                Some(geometry)
++            });
++            let (vertices_uv, triangles) = shared.unwrap_or_else(|| {
++                let (mut vertices_uv, mut triangles) = build_adaptive_mesh(&crop, gx, gy, cluster);
++                if matches!(group, PartGroup::ArmUpperL | PartGroup::ArmUpperR
++                    | PartGroup::ArmLowerL | PartGroup::ArmLowerR | PartGroup::HandL | PartGroup::HandR
++                    | PartGroup::LegUpperL | PartGroup::LegUpperR | PartGroup::LegLowerL | PartGroup::LegLowerR) {
++                    subdivision::subdivide(&mut vertices_uv, &mut triangles, 3);
++                }
++
++                (vertices_uv, triangles)
++            });
+ 
+             self.layers.push(CachedLayer {
+                 id: layer.id.clone(),
+@@ -1450,12 +1475,11 @@ impl LivePreview {
+ 
+             let mut mesh = Mesh::with_texture(tex.id());
+             let mut screen_pts = Vec::with_capacity(layer.vertices_uv.len());
+-            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
+-
+-            for (i, [u, v]) in layer.positions(&self.resolved).into_iter().enumerate() {
++            let guarded = self.guarded_positions(layer, &warp_handles);
++            for (i, [dx, dy]) in guarded.into_iter().enumerate() {
++                let [u,v] = layer.vertices_uv[i];
+                 let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
+                 let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
+-                let (dx, dy) = self.deform_layer_vertex(layer, hair_root, [cx, cy], [u, v], &warp_handles);
+                 let pos = Pos2::new(origin.x + dx * draw_w, origin.y + dy * draw_h);
+                 screen_pts.push(pos);
+                 let v_color = if opts.show_skeleton_weights {
+@@ -1712,11 +1736,7 @@ impl LivePreview {
+         for layer in &self.layers {
+             let recovered = eye_blink::recover_mesh(layer, self.metrics.blinks);
+             let layer = recovered.as_ref().unwrap_or(layer);
+-            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
+-            for [u, v] in layer.positions(&self.resolved) {
+-                let x = layer.nx0 + (layer.nx1 - layer.nx0) * u;
+-                let y = layer.ny0 + (layer.ny1 - layer.ny0) * v;
+-                let (x, y) = self.deform_layer_vertex(layer, hair_root, [x, y], [u, v], &handles);
++            for [x,y] in self.guarded_positions(layer, &handles) {
+                 if !x.is_finite() || !y.is_finite() {
+                     return Err(format!("{} 的网格坐标无效", layer._name));
+                 }
+@@ -1783,11 +1803,7 @@ impl LivePreview {
+             }
+ 
+             let mut pts: Vec<[f32; 4]> = Vec::with_capacity(layer.vertices_uv.len()); // sx, sy, u, v
+-            let hair_root = hair_attachment::Root::find(layer, &self.layers, self.canvas_w, self.canvas_h);
+-            for (i, [u, v]) in layer.positions(&self.resolved).into_iter().enumerate() {
+-                let cx = layer.nx0 + (layer.nx1 - layer.nx0) * u;
+-                let cy = layer.ny0 + (layer.ny1 - layer.ny0) * v;
+-                let (dx, dy) = self.deform_layer_vertex(layer, hair_root, [cx, cy], [u, v], &warp_handles);
++            for (i,[dx,dy]) in self.guarded_positions(layer, &warp_handles).into_iter().enumerate() {
+                 pts.push([ox + dx * draw_w, oy + dy * draw_h, layer.texture_uv[i][0], layer.texture_uv[i][1]]);
+             }
+             total_verts += pts.len();
+@@ -2460,7 +2476,7 @@ fn non_empty_bbox(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+     let mut found = false;
+     for y in 0..h {
+         for x in 0..w {
+-            if img.get_pixel(x, y).0[3] > 4 {
++            if img.get_pixel(x, y).0[3] > 0 {
+                 found = true;
+                 if x < min_x {
+                     min_x = x;
+diff --git a/native/studio/src/live_preview/mesh_document.rs b/native/studio/src/live_preview/mesh_document.rs
+index e888f3562e3e0528c1d19ccee6652fd966b2acbf..b2de68be2fe4723f1a7ceb118b575726c9eff739 100644
+--- a/native/studio/src/live_preview/mesh_document.rs
++++ b/native/studio/src/live_preview/mesh_document.rs
+@@ -153,6 +153,7 @@ impl LivePreview {
+             json!({"id":l.id,"name":l._name,"vertices":vertices,"uvs":uvs,"indices":indices,
+                 "keyforms":keyforms,"binding":format!("{:?}",l.group),"opacity":1.0})
+         }).collect();
++        let deformers = super::full_body::grids(&meshes);
+         json!({"format":"pygmalion-native-mesh","version":1,
+             "canvas":{"width":self.canvas_w,"height":self.canvas_h},"meshes":meshes,
+             "parameters":[
+@@ -166,7 +167,7 @@ impl LivePreview {
+                 {"id":"ParamArmRA","min":-135,"max":135,"default":0},
+                 {"id":"ParamLegLA","min":-90,"max":90,"default":0},
+                 {"id":"ParamLegRA","min":-90,"max":90,"default":0}
+-            ],"deformers":[]})
++            ],"deformers":deformers})
+     }
+ 
+     pub fn install_native_mesh_document(&mut self, doc: Value) -> Result<(),String> {
+diff --git a/native/studio/src/production.rs b/native/studio/src/production.rs
+index b43cd4ba29b85fe7c5e1bf9c19ecc180207632c9..59c1bab70bea6d76dfb99f4c923d3a24f2356dbf 100644
+--- a/native/studio/src/production.rs
++++ b/native/studio/src/production.rs
+@@ -54,7 +54,7 @@ pub struct Options {
+ impl Default for Options {
+     fn default() -> Self {
+         Self {
+-            tier: "standard".into(),
++            tier: "professional".into(),
+             priority: 0,
+             max_retries: 0,
+             time_budget_seconds: 0.0,
+@@ -441,8 +441,8 @@ impl Panel {
+                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                 for (id, label, tip) in [
+                                     ("fast", "快速预览", "速度优先 · 适合大批量初筛"),
+-                                    ("standard", "标准交付", "平衡质量与耗时 · 默认推荐"),
+-                                    ("professional", "专业精修", "AI 部件细分与自动补画，适合需要继续编辑的角色"),
++                                    ("standard", "标准交付", "平衡质量与耗时"),
++                                    ("professional", "全身融合", "默认 · AI 细分、关节修复与自动补画"),
+                                 ] {
+                                     if theme::segmented_tab(ui, self.options.tier == id, label)
+                                         .on_hover_text(tip)
+diff --git a/native/studio/src/rig.rs b/native/studio/src/rig.rs
+index 8065c517edd2cf4cdefdacd2e8a9ec7b60ff8b7e..117b3964c5ab6f8a77a8c87cf15ed43d32311223 100644
+--- a/native/studio/src/rig.rs
++++ b/native/studio/src/rig.rs
+@@ -1012,7 +1012,7 @@ impl Editor {
+                         self.show_mesh = !self.show_mesh;
+                     }
+                     if ui
+-                        .selectable_label(self.show_deformer, "变形器")
++                        .selectable_label(self.show_deformer, "面部变形器")
+                         .on_hover_text("显示可拖拽 3×3 Warp 变形器控制网（9 方向独立精修）")
+                         .clicked()
+                     {
+@@ -1386,7 +1386,15 @@ impl Editor {
+             ui.add_space(6.0);
+         }
+ 
+-        if let Some(deformers) = state.document["deformers"]
++        if state.native {
++            theme::card_frame().show(ui, |ui| {
++                match crate::live_preview::full_body::editor(ui, &state.document, self.mesh, &mut self.deformer) {
++                    Ok(Some(doc)) => change = Some(Change::Document(doc, None)),
++                    Err(e) => pending_err = Some(e),
++                    _ => {}
++                }
++            });
++        } else if let Some(deformers) = state.document["deformers"]
+             .as_array()
+             .filter(|items| !items.is_empty())
+         {
+diff --git a/native/studio/src/ui_workspace.rs b/native/studio/src/ui_workspace.rs
+index 9d951996485e09b754691035e2b438e125c74480..12245e8420b386d5e93c20d9592c8d402f3ccc79 100644
+--- a/native/studio/src/ui_workspace.rs
++++ b/native/studio/src/ui_workspace.rs
+@@ -565,7 +565,7 @@ pub fn draw_create_layers_stage(studio: &mut Studio, ctx: &egui::Context, busy:
+                                 }
+                             } else {
+                                 let modes = [
+-                                    ("auto", lang.pick("自动 · 优先 AI", "Auto · AI first")),
++                                    ("auto", lang.pick("全身融合 · 自动", "Full body · Auto")),
+                                     ("fast", lang.pick("快速 · 768 px", "Fast · 768 px")),
+                                     ("standard", lang.pick("标准 · 本地细分", "Standard")),
+                                     ("professional", lang.pick("精细 · AI 部件", "Detailed · AI")),
+diff --git a/scripts/studio_segment_52.py b/scripts/studio_segment_52.py
+index 1303f60fa83a4260e6c8aa799fb9054339f6e144..f41841a60b6146ed8525997339b80a3f574acc94 100644
+--- a/scripts/studio_segment_52.py
++++ b/scripts/studio_segment_52.py
+@@ -342,6 +342,10 @@ def _publish_layers(stage: Path, output: Path, image_path: Path) -> None:
+     shutil.rmtree(backup)
+ 
+ 
++class LiningUnavailable(ValueError):
++    """The clothing pass declined the input before publishing any files."""
++
++
+ def _add_lining(stage: Path, entries: list, width: int, height: int, heights: dict):
+     """Finish the garment pass before creating any downstream hierarchy/graph."""
+     from scripts.studio_cloth_lining import build
+@@ -352,7 +356,7 @@ def _add_lining(stage: Path, entries: list, width: int, height: int, heights: di
+         try:
+             path = build(source, Path(work)/"result")
+         except ValueError as error:
+-            raise ValueError(f"动作防露缝未执行：{error}。可改选「精细 · AI 部件」。") from error
++            raise LiningUnavailable(f"动作防露缝未执行：{error}。可改选「精细 · AI 部件」。") from error
+         updated = json.loads(path.read_text(encoding="utf-8"))
+         for entry in updated["layers"]:
+             raster = path.parent / entry["file"]
+@@ -389,6 +393,17 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
+     rgba_arr = np.asarray(img.convert("RGBA"))
+     lined = mode == "professional_lined"
+     raw_masks, parsing = refine(rgba_arr, segmenter.segment(img), "professional" if lined else mode)
++    # Reuse the semantic pipeline's contour and material ownership pass
++    # when neural parsing is unavailable. Keep the original if coverage drops.
++    if mode == "auto" and parsing.get("fallback_reason") and raw_masks:
++        from core.segment_engine.visible_refinement import refine as refine_visible
++        foreground = rgba_arr[..., 3] > 8
++        if foreground.any():
++            candidate, evidence = refine_visible(raw_masks, rgba_arr, foreground, None, allow_prompts=False)
++            accepted = bool(candidate) and evidence["unowned_after"] <= evidence["unowned_before"]
++            if accepted:
++                raw_masks = candidate
++            parsing = {**parsing, "visible_refinement": {**evidence, "accepted": accepted}}
+     raw_masks = _ensure_hair_front_split(raw_masks)
+     raw_masks, eye_midline_clipped = sanitize_eye_midline(raw_masks)
+     raw_masks, mouth_clipped = sanitize_mouth_bounds(raw_masks)
+@@ -397,7 +412,7 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
+     # and the closed-eye shapes. A partial or ambiguous pair stays untouched.
+     brow_report = None
+     joint_report = None
+-    if mode in ("professional", "professional_lined"):
++    if mode in ("auto", "professional", "professional_lined"):
+         from core.segment_engine.brow_recovery import recover_brow_masks
+         from core.segment_engine.cartoon_joints import recover_cartoon_joints
+         from core.segment_engine.crossed_joints import recover_crossed_joints
+@@ -507,10 +522,18 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
+             hidden_parts.append(name)
+ 
+     spill_trimmed_px, trimmed_by_layer = _trim_visible_spill(img, output_dir, layers_entries)
+-    if lined:
+-        lining = _add_lining(output_dir, layers_entries, width, height, layer_heights)
+-        parsing = {**parsing, "requested_mode": mode, "base_mode": "professional",
+-                   "completion_lining": lining}
++    visible = {e["name"] for e in layers_entries if e["visible"]}
++    lining = None
++    if lined or (mode in ("auto", "professional") and {"clothes_top", "waistband"} <= visible):
++        try:
++            lining = _add_lining(output_dir, layers_entries, width, height, layer_heights)
++        except LiningUnavailable as exc:
++            if lined:
++                raise
++            parsing = {**parsing, "lining_skipped": str(exc)}
++        else:
++            parsing = {**parsing, "requested_mode": mode, "base_mode": "professional" if lined else mode,
++                       "completion_lining": lining}
+     hierarchy, cdi3 = build_standard_hierarchy_and_cdi3(layers_entries)
+     hierarchy_path, cdi3_path = write_standard_metadata(output_dir, hierarchy, cdi3)
+     runtime_pack = write_commercial_runtime_pack(
+@@ -521,8 +544,10 @@ def _build_layers(image_path: Path, output_dir: Path, max_side: int,
+     )
+ 
+     completion_summary = _completion_summary(layers_entries, completion)
+-    if lined:
++    if lining:
+         completion_summary.update(completion_lining=lining, review_required=True)
++    from core.segment_engine.body_grid import attach
++    attach(output_dir, layers_entries)
+     manifest = {
+         "model": parsing["engine"],
+         "parsing": parsing,
+diff --git a/core/production/test_full_body_bindings.py b/core/production/test_full_body_bindings.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..67102138230cf23b32839f309c664a1ba93fb4c2
+--- /dev/null
++++ b/core/production/test_full_body_bindings.py
+@@ -0,0 +1,19 @@
++from live2d_builder.exporter.moc3_pipeline import resolve_membership
++from live2d_builder.pipeline import Live2DBuilder
++
++
++def test_unmatched_foreground_inherits_body_and_keeps_original_chains(tmp_path):
++    builder = Live2DBuilder(str(tmp_path), "Character")
++    builder._joints = {}
++    meshes = {name: {} for name in ("clothes_top", "custom_pin", "custom_trim", "bg")}
++    tree = builder._setup_deformers({"layer_assignments": {}}, meshes, list(meshes))
++    owners = resolve_membership(tree["deformers"], meshes)
++    assert owners["clothes_top"] == "BodySway"
++    assert owners["custom_pin"] == owners["custom_trim"] == "BodyRotationZ"
++    assert "bg" not in owners
++    assert tree["fallback_targets"] == ["custom_pin", "custom_trim"]
++
++
++def test_numbered_duplicate_layers_keep_distinct_owners():
++    entries = [{"type": "warp", "name": name, "targets": [name]} for name in ("001_pin", "002_pin")]
++    assert resolve_membership(entries, ["001_pin", "002_pin"]) == {"001_pin": "001_pin", "002_pin": "002_pin"}
+diff --git a/core/segment_engine/body_grid.py b/core/segment_engine/body_grid.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8003940257051d0f38f566a3ef7e0cec73ce6024
+--- /dev/null
++++ b/core/segment_engine/body_grid.py
+@@ -0,0 +1,96 @@
++"""Portable alpha-adaptive topology for Studio and production delivery."""
++import numpy as np
++from PIL import Image
++
++
++def _stops(signal, pitch, minimum):
++    # Equal mass bins concentrate points near ink transitions. A positive
++    # floor prevents stretching smooth skin into a single long triangle.
++    length = len(signal)
++    count = min(length, 32, max(minimum, round(length / pitch)))
++    mass = 1 + 1.5 * np.minimum(signal / max(float(signal.mean()), 1e-6), 1)
++    cdf = np.r_[0., mass.cumsum()]
++    positions = np.interp(np.linspace(0, cdf[-1], count + 1), cdf, np.arange(length+1))
++    return np.unique(positions.round().astype(int))
++
++
++def plan(image, name, *, prepared=False):
++    # Match the texture domain used by Live2DBuilder. The source PNG stays
++    # untouched and the native crop already includes a two-pixel guard.
++    if not prepared:
++        from live2d_builder.mesh.edge_bleed import bleed_rgba
++        image = bleed_rgba(image)
++    alpha = image.getchannel("A")
++    box = alpha.getbbox()
++    if not box:
++        return None
++    x, y, right, bottom = box
++    crop = np.asarray(image.crop(box).convert("RGBA"), dtype=np.float32)
++    a = crop[:, :, 3] / 255
++    ink = crop[:, :, :3].mean(axis=2) * a / 255
++    feature = name.lower().startswith(("eye", "iris", "brow", "mouth", "lip", "hand"))
++    limb = name.lower().startswith(("thigh", "calf", "leg", "arm", "hand", "boot"))
++    pitch = max(2, max(a.shape) / (26 if limb else 16 if feature else 14))
++    def axis(dim):
++        edge = abs(np.diff(a, axis=dim, prepend=0)) + .5 * abs(np.diff(ink, axis=dim, prepend=0))
++        signal = edge.mean(axis=1-dim)
++        if limb and len(signal) == max(a.shape):
++            # Both ends can be a pivot on a rotated or mirrored limb.
++            t = np.linspace(-1, 1, len(signal))
++            signal += max(.05, signal.mean()) * t**6 * 3
++        return _stops(signal, pitch, 5 if feature else 3)
++    xs, ys = axis(1), axis(0)
++    rows = []
++    for j, (top, end) in enumerate(zip(ys, ys[1:])):
++        row = []
++        for i, (left, stop) in enumerate(zip(xs, xs[1:])):
++            if not a[max(0,top-1):end+1, max(0,left-1):stop+1].any():
++                row.append(".")
++                continue
++            # Choose the diagonal with the smaller discontinuity; alternate
++            # ties to avoid directional bias on flat regions.
++            p, q = a[top,left], a[top,stop-1]
++            r, s = a[end-1,left], a[end-1,stop-1]
++            d = abs(p-s) - abs(q-r)
++            row.append("a" if d < 0 or (d == 0 and (i+j)%2 == 0) else "b")
++        rows.append("".join(row))
++    from live2d_builder.bones.deformers import BoneHierarchy
++    bone, reason = BoneHierarchy().resolve_bone(name)
++    return {"v": 1, "x": (xs+x).tolist(), "y": (ys+y).tolist(), "rows": rows,
++            "bone": bone, "reason": reason, "name": name}
++
++
++def attach(folder, entries):
++    for item in entries:
++        with Image.open(folder / item["file"]) as image:
++            grid = plan(image, item["name"])
++        if grid:
++            item["body_grid"] = grid
++
++
++def expand(image, name, grid, *, prepared=False):
++    """Regenerate from pixels before accepting saved topology after edits."""
++    if not grid:
++        return None
++    current = plan(image, name, prepared=prepared)
++    if current != grid:
++        if not prepared or current is None:
++            return None
++        # Batch manual redraws replace auto geometry; user-authored native
++        # mesh documents are managed separately and are never overwritten.
++        grid = current
++    w, h = image.size
++    points, faces, index = [], [], {}
++    def vertex(i, j):
++        if (i,j) not in index:
++            index[i,j] = len(points)
++            points.append([grid["x"][i], grid["y"][j]])
++        return index[i,j]
++    for j, row in enumerate(grid["rows"]):
++        for i, code in enumerate(row):
++            if code == ".":
++                continue
++            a, b, c, d = vertex(i,j), vertex(i+1,j), vertex(i,j+1), vertex(i+1,j+1)
++            faces.extend([[a,b,d],[a,d,c]] if code=="a" else [[a,b,c],[b,d,c]])
++    return {"vertices": points, "indices": faces, "width": w, "height": h,
++            "vertices_norm": [[x/w,y/h] for x,y in points], "body_grid": grid}
+diff --git a/core/segment_engine/test_body_grid.py b/core/segment_engine/test_body_grid.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..86c2b46d466b9335400aa3cc5d127c51515ac90c
+--- /dev/null
++++ b/core/segment_engine/test_body_grid.py
+@@ -0,0 +1,51 @@
++import numpy as np
++from PIL import Image
++
++from core.segment_engine.body_grid import plan, expand
++from core.segment_engine.part_split import split_leg_segments
++from live2d_builder.mesh.generator import MeshGenerator
++
++
++def test_grid_preserves_thin_edges_and_rejects_stale_bounds():
++    im = Image.new("RGBA", (87, 131))
++    im.paste((100, 70, 30, 255), (12, 22, 34, 120))
++    im.putpixel((78, 124), (0, 0, 0, 1))
++    g = plan(im, "calf_R")
++    assert g["bone"] == "Calf_R"
++    mesh = expand(im, "calf_R", g)
++    assert MeshGenerator().uncovered_count(mesh, im) == 0
++    assert expand(im, "arm_L", g) is None
++    im.putpixel((0, 0), (0, 0, 0, 255))
++    assert expand(im, "calf_R", g) is None
++
++
++def test_peer_knee_support_does_not_force_a_cut_across_empty_rows():
++    small = np.zeros((100, 80), bool)
++    small[20:56, 10:24] = True
++    peer = np.zeros_like(small)
++    peer[14:66, 48:64] = True
++    original = {"leg_L": peer, "leg_R": small}
++    parts, warnings = split_leg_segments(original)
++    assert np.array_equal(parts["thigh_R"] | parts["calf_R"], small)
++    assert not (parts["thigh_R"] & parts["calf_R"]).any()
++    assert any("对侧" in w for w in warnings)
++    small[38] = False
++    parts, _ = split_leg_segments(original)
++    assert "leg_R" in parts
++
++
++def test_export_bleed_preserves_topology(tmp_path):
++    from live2d_builder.mesh.edge_bleed import bleed_rgba
++    from live2d_builder.pipeline import Live2DBuilder
++    image = Image.new("RGBA", (96, 128))
++    image.paste((140, 110, 140, 255), (17, 12, 59, 108))
++    grid = plan(image, "thigh_L")
++    assert grid["x"][0] == 16 and grid["y"][0] == 11
++    expected = expand(image, "thigh_L", grid)
++    builder = Live2DBuilder(str(tmp_path))
++    builder._body_grids = {"thigh_L": grid}
++    builder._mesh_uncovered = {}
++    actual = builder._generate_meshes({"thigh_L": bleed_rgba(image)}, prepared=True)["thigh_L"]
++    assert actual["indices"] == expected["indices"]
++    assert actual["vertices"] == expected["vertices"]
++    assert builder._mesh_uncovered == {"thigh_L": 0}
+diff --git a/native/studio/src/live_preview/area_guard.rs b/native/studio/src/live_preview/area_guard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..12429466d655155c12113707a85158a066d01ab6
+--- /dev/null
++++ b/native/studio/src/live_preview/area_guard.rs
+@@ -0,0 +1,109 @@
++//! Area constraints in canvas pixels. UVs and authored rest shapes stay intact.
++use super::{CachedLayer, LivePreview, hair_attachment};
++use eframe::egui::{Vec2, vec2};
++
++fn cross(a: Vec2, b: Vec2) -> f32 {
++    a.x * b.y - a.y * b.x
++}
++fn area(p: &[Vec2], [a, b, c]: [usize; 3]) -> f32 {
++    cross(p[b] - p[a], p[c] - p[a])
++}
++
++fn stabilize(p: &mut [Vec2], rest: &[Vec2], tris: &[[usize; 3]]) {
++    let valid = |pts: &[Vec2]| tris.iter().all(|&t| area(pts, t) > 0.005 * area(rest, t));
++    if valid(p) {
++        return;
++    }
++    // Project only vertices incident to compressed or inverted faces.
++    // The gradients sum to zero, preserving the triangle centroid.
++    for _ in 0..12 {
++        for &t @ [a, b, c] in tris {
++            let deficit = 0.025 * area(rest, t) - area(p, t);
++            if deficit <= 0.0 {
++                continue;
++            }
++            let g = [p[b] - p[c], p[c] - p[a], p[a] - p[b]].map(|v| vec2(v.y, -v.x));
++            let norm = g.iter().map(|v| v.length_sq()).sum::<f32>();
++            if norm < 1e-9 {
++                continue;
++            }
++            for (i, v) in t.into_iter().zip(g) {
++                p[i] += v * (deficit / norm);
++            }
++        }
++        if valid(p) {
++            return;
++        }
++    }
++    // A collapsed neighbourhood has no useful gradient. Fit a proper rotation
++    // to the whole part and retain as much nonrigid displacement as is safe.
++    let mean = |v: &[Vec2]| v.iter().fold(Vec2::ZERO, |sum, p| sum + *p) / v.len() as f32;
++    let (a, b) = (mean(rest), mean(p));
++    let mut rot = Vec2::ZERO;
++    for (&u, &v) in rest.iter().zip(p.iter()) {
++        rot += vec2((u - a).dot(v - b), cross(u - a, v - b));
++    }
++    rot = if rot.length_sq() > 1e-8 {
++        rot.normalized()
++    } else {
++        Vec2::X
++    };
++    let rigid: Vec<_> = rest
++        .iter()
++        .map(|&u| {
++            let d = u - a;
++            b + rot * d.x + vec2(-rot.y, rot.x) * d.y
++        })
++        .collect();
++    for _ in 0..8 {
++        for (v, r) in p.iter_mut().zip(&rigid) {
++            *v = (*v + *r) * 0.5;
++        }
++        if valid(p) {
++            return;
++        }
++    }
++    p.copy_from_slice(&rigid);
++}
++
++impl LivePreview {
++    pub(super) fn guarded_positions(
++        &self,
++        l: &CachedLayer,
++        handles: &[[f32; 2]; 9],
++    ) -> Vec<[f32; 2]> {
++        let root = hair_attachment::Root::find(l, &self.layers, self.canvas_w, self.canvas_h);
++        let canvas = vec2(self.canvas_w, self.canvas_h);
++        let to_canvas =
++            |[u, v]: [f32; 2]| [l.nx0 + (l.nx1 - l.nx0) * u, l.ny0 + (l.ny1 - l.ny0) * v];
++        let mut points: Vec<_> = l
++            .positions(&self.resolved)
++            .into_iter()
++            .map(|uv| {
++                let (x, y) = self.deform_layer_vertex(l, root, to_canvas(uv), uv, handles);
++                vec2(x, y) * canvas
++            })
++            .collect();
++        let rest: Vec<_> = l
++            .vertices_uv
++            .iter()
++            .map(|&v| Vec2::from(to_canvas(v)) * canvas)
++            .collect();
++        stabilize(&mut points, &rest, &l.triangles);
++        points.into_iter().map(|p| (p / canvas).into()).collect()
++    }
++}
++
++#[test]
++fn repairs_fold_and_collapse_without_changing_valid_pose() {
++    let rest = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::splat(1.)];
++    let tris = [[0, 1, 3], [0, 3, 2]];
++    let mut valid = rest.map(|p| p + Vec2::X);
++    let before = valid;
++    stabilize(&mut valid, &rest, &tris);
++    assert_eq!(valid, before);
++    for mut p in [[Vec2::ZERO, Vec2::X, Vec2::Y, -Vec2::X], [Vec2::ZERO; 4]] {
++        stabilize(&mut p, &rest, &tris);
++        assert!(tris.iter().all(|&t| area(&p, t) > 0.0));
++    }
++}
+diff --git a/native/studio/src/live_preview/body_grid.rs b/native/studio/src/live_preview/body_grid.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d7bd537e919ceba27eefbf51cb878431c4d6a02
+--- /dev/null
++++ b/native/studio/src/live_preview/body_grid.rs
+@@ -0,0 +1,122 @@
++//! Decode Studio's compact canvas grid. Invalid, stale or incomplete plans
++//! fall back to local triangulation without changing user-edited documents.
++use super::{PartGroup, full_body};
++use image::RgbaImage;
++use serde_json::Value;
++
++type Geometry = (Vec<[f32; 2]>, Vec<[usize; 3]>);
++
++pub(super) fn decode(
++    grid: &Value,
++    name: &str,
++    crop: &RgbaImage,
++    x: u32,
++    y: u32,
++) -> Option<Geometry> {
++    if grid["v"] != 1 || grid["name"] != name {
++        return None;
++    }
++    let axis = |key: &str, start: u32, size: u32| -> Option<Vec<f32>> {
++        let values = grid[key].as_array()?;
++        if !(2..=33).contains(&values.len()) {
++            return None;
++        }
++        let mut out = vec![];
++        for item in values {
++            let pos = item.as_u64()?.checked_sub(start as u64)?;
++            if pos > size as u64 {
++                return None;
++            }
++            let coord = pos as f32 / size as f32;
++            if out.last().is_some_and(|last| *last >= coord) {
++                return None;
++            }
++            out.push(coord);
++        }
++        Some(out)
++    };
++    let xs = axis("x", x, crop.width())?;
++    let ys = axis("y", y, crop.height())?;
++    let rows = grid["rows"].as_array()?;
++    if rows.len() + 1 != ys.len() {
++        return None;
++    }
++    let mut ids = vec![None; xs.len() * ys.len()];
++    let mut points = vec![];
++    let mut faces = vec![];
++    let mut vertex = |i: usize, j: usize| {
++        *ids[j * xs.len() + i].get_or_insert_with(|| {
++            points.push([xs[i], ys[j]]);
++            points.len() - 1
++        })
++    };
++    for (j, row) in rows.iter().enumerate() {
++        let row = row.as_str()?;
++        if row.len() + 1 != xs.len() {
++            return None;
++        }
++        for (i, code) in row.bytes().enumerate() {
++            if code == b'.' {
++                continue;
++            }
++            let [a, b, c, d] = [
++                vertex(i, j),
++                vertex(i + 1, j),
++                vertex(i, j + 1),
++                vertex(i + 1, j + 1),
++            ];
++            match code {
++                b'a' => faces.extend([[a, b, d], [a, d, c]]),
++                b'b' => faces.extend([[a, b, c], [b, d, c]]),
++                _ => return None,
++            }
++        }
++    }
++    if faces.is_empty() || !full_body::covers(crop, &points, &faces) {
++        return None;
++    }
++    Some((points, faces))
++}
++
++pub(super) fn binding(grid: &Value, group: PartGroup) -> PartGroup {
++    use PartGroup::*;
++    if !matches!(
++        group,
++        ArmUpperL
++            | ArmUpperR
++            | ArmLowerL
++            | ArmLowerR
++            | LegUpperL
++            | LegUpperR
++            | LegLowerL
++            | LegLowerR
++            | FootL
++            | FootR
++    ) {
++        return group;
++    }
++    match grid["bone"].as_str().unwrap_or("") {
++        "ArmBack_L" => ArmUpperL,
++        "ArmBack_R" => ArmUpperR,
++        "ForearmBack_L" => ArmLowerL,
++        "ForearmBack_R" => ArmLowerR,
++        "Leg_L" => LegUpperL,
++        "Leg_R" => LegUpperR,
++        "Calf_L" => LegLowerL,
++        "Calf_R" => LegLowerR,
++        "Foot_L" => FootL,
++        "Foot_R" => FootR,
++        _ => group,
++    }
++}
++
++#[test]
++fn stale_plan_rejected() {
++    let image = RgbaImage::from_pixel(10, 10, image::Rgba([255; 4]));
++    let mut g = serde_json::json!({"name":"test","v":1,"x":[0,5,10],"y":[0,10],"rows":["ab"]});
++    assert_eq!(decode(&g, "test", &image, 0, 0).unwrap().1.len(), 4);
++    g["rows"][0] = "a.".into();
++    assert!(decode(&g, "test", &image, 0, 0).is_none());
++    g["x"][1] = 12.into();
++    assert!(decode(&g, "test", &image, 0, 0).is_none());
++}
+diff --git a/native/studio/src/live_preview/full_body.rs b/native/studio/src/live_preview/full_body.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d861eb866fd906d83d2a00b6fd58e36d6ec3f83c
+--- /dev/null
++++ b/native/studio/src/live_preview/full_body.rs
+@@ -0,0 +1,387 @@
++//! Shared canvas-space cage and child cages. Edits are baked into the neutral
++//! mesh and all its poses, so CPU/GPU, undo and old project readers agree.
++use eframe::egui::{self, Color32, Pos2};
++use image::RgbaImage;
++use serde_json::{Value, json};
++
++pub(super) fn covers(img: &RgbaImage, v: &[[f32; 2]], tris: &[[usize; 3]]) -> bool {
++    let (w, h) = img.dimensions();
++    let mut hit = vec![false; w as usize * h as usize];
++    for tri in tris {
++        let [a, b, c] = tri.map(|i| [v[i][0] * w as f32, v[i][1] * h as f32]);
++        let lo = |i: usize| a[i].min(b[i]).min(c[i]).floor() as u32;
++        let hi = |i: usize| a[i].max(b[i]).max(c[i]).ceil() as u32;
++        for y in lo(1)..hi(1).min(h) {
++            for x in lo(0)..hi(0).min(w) {
++                let edge = |p: [f32; 2], q: [f32; 2]| {
++                    (q[0] - p[0]) * (y as f32 + 0.5 - p[1])
++                        - (q[1] - p[1]) * (x as f32 + 0.5 - p[0])
++                };
++                if edge(a, b) >= -0.0001 && edge(b, c) >= -0.0001 && edge(c, a) >= -0.0001 {
++                    hit[(y * w + x) as usize] = true;
++                }
++            }
++        }
++    }
++    img.pixels().zip(hit).all(|(p, h)| h || p[3] == 0)
++}
++
++fn point(v: &[Value]) -> Pos2 {
++    egui::pos2(v[0].as_f64().unwrap() as f32, v[1].as_f64().unwrap() as f32)
++}
++fn bounds(ms: &[Value]) -> egui::Rect {
++    let mut r = egui::Rect::NOTHING;
++    for m in ms {
++        for v in m["vertices"].as_array().unwrap().chunks_exact(2) {
++            r.extend_with(point(v));
++        }
++    }
++    r
++}
++fn shape(r: egui::Rect, root: bool) -> [usize; 2] {
++    let n = if root { 14.0 } else { 6.0 };
++    let step = r.width().max(r.height()).max(0.001) / n;
++    [r.width(), r.height()].map(|x| (x / step).ceil().max(if root { 6.0 } else { 2.0 }) as usize)
++}
++pub(super) fn grids(ms: &[Value]) -> Vec<Value> {
++    if ms.is_empty() {
++        return vec![];
++    }
++    let cage = |r: egui::Rect, target: Option<&str>| {
++        let [nx, ny] = shape(r, target.is_none());
++        json!({"id":target.map_or("body".to_owned(),|s|format!("part/{s}")),
++            "parent":target.map(|_|"body"),"target":target,"type":"bilinear_baked",
++            "bounds":[r.left(),r.top(),r.right(),r.bottom()],"columns":nx+1,"rows":ny+1})
++    };
++    let mut result = vec![cage(bounds(ms), None)];
++    result.extend(
++        ms.iter()
++            .map(|m| cage(bounds(std::slice::from_ref(m)), m["id"].as_str())),
++    );
++    result
++}
++fn scope(ms: &[Value], idx: usize) -> &[Value] {
++    if idx == 0 { ms } else { &ms[idx - 1..idx] }
++}
++fn warp(doc: &Value, idx: usize, knot: [usize; 2], delta: egui::Vec2) -> Result<Value, String> {
++    let ms = doc["meshes"].as_array().unwrap();
++    let r = bounds(scope(ms, idx));
++    let [nx, ny] = shape(r, idx == 0);
++    let mut out = doc.clone();
++    let mut moved = false;
++    for (i, m) in out["meshes"].as_array_mut().unwrap().iter_mut().enumerate() {
++        if idx != 0 && i + 1 != idx {
++            continue;
++        }
++        let weights: Vec<_> = m["vertices"]
++            .as_array()
++            .unwrap()
++            .chunks_exact(2)
++            .map(|v| {
++                let p = point(v) - r.min;
++                let hat = |t: f32, k: usize| (1.0 - (t - k as f32).abs()).max(0.0);
++                hat(p.x / r.width() * nx as f32, knot[0])
++                    * hat(p.y / r.height() * ny as f32, knot[1])
++            })
++            .collect();
++        let indices: Vec<_> = m["indices"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|i| i.as_u64().unwrap() as usize * 2)
++            .collect();
++        let mut apply = |frame: &mut Value| -> Result<(), String> {
++            let a = frame.as_array_mut().unwrap();
++            let areas = |a: &[Value]| {
++                indices
++                    .chunks_exact(3)
++                    .map(|t| {
++                        let [x, y, z] = [t[0], t[1], t[2]].map(|j| point(&a[j..]));
++                        (y.x - x.x) * (z.y - x.y) - (z.x - x.x) * (y.y - x.y)
++                    })
++                    .collect::<Vec<_>>()
++            };
++            let before = areas(a);
++            for (v, w) in a.chunks_exact_mut(2).zip(&weights) {
++                if *w <= 0.0 {
++                    continue;
++                }
++                moved = true;
++                for j in 0..2 {
++                    v[j] = (v[j].as_f64().unwrap() + (*w * delta[j]) as f64).into();
++                }
++            }
++            if before
++                .iter()
++                .zip(areas(a))
++                .any(|(b, a)| a * b <= 0.0 || a.abs() < 0.08 * b.abs())
++            {
++                return Err("拖动会翻转或压扁三角形，已保留原网格，请减小幅度".into());
++            }
++            Ok(())
++        };
++        apply(&mut m["vertices"])?;
++        if let Some(frames) = m
++            .get_mut("keyforms")
++            .and_then(|k| k.get_mut("vertices"))
++            .and_then(Value::as_array_mut)
++        {
++            for f in frames {
++                apply(f)?;
++            }
++        }
++    }
++    if !moved {
++        return Err("该点附近没有网格顶点".into());
++    }
++    out["deformers"] = json!(grids(out["meshes"].as_array().unwrap()));
++    super::LivePreview::validate_native_document(&out)?;
++    Ok(out)
++}
++
++pub(crate) fn editor(
++    ui: &mut egui::Ui,
++    doc: &Value,
++    mesh: usize,
++    idx: &mut usize,
++) -> Result<Option<Value>, String> {
++    let ms = doc["meshes"].as_array().unwrap();
++    if ms.is_empty() {
++        return Ok(None);
++    }
++    if *idx != 0 {
++        *idx = mesh + 1;
++    }
++    ui.horizontal(|ui| {
++        ui.selectable_value(idx, 0, "全身布点");
++        ui.selectable_value(idx, mesh + 1, "当前部件");
++    });
++    let selected = scope(ms, *idx);
++    let r = bounds(selected);
++    if !r.is_positive() {
++        return Ok(None);
++    }
++    let [nx, ny] = shape(r, *idx == 0);
++    ui.small(format!(
++        "{} 个网格 · {} × {} 控制点 · 拖动后松开应用",
++        selected.len(),
++        nx + 1,
++        ny + 1
++    ));
++    let (rect, response) = ui.allocate_exact_size(
++        egui::vec2(ui.available_width().max(60.0), 220.0),
++        egui::Sense::drag(),
++    );
++    let scale = ((rect.width() - 18.0) / r.width()).min((rect.height() - 18.0) / r.height());
++    let project = |p: Pos2| rect.center() + (p - r.center()) * scale;
++    let painter = ui.painter_at(rect);
++    if !ui.is_rect_visible(rect) {
++        return Ok(None);
++    }
++    // Thin the inspector drawing only. Warp always uses every vertex.
++    let stride = (selected
++        .iter()
++        .map(|m| m["vertices"].as_array().unwrap().len())
++        .sum::<usize>()
++        / 8000)
++        .max(1);
++    for m in selected {
++        for v in m["vertices"]
++            .as_array()
++            .unwrap()
++            .chunks_exact(2)
++            .step_by(stride)
++        {
++            painter.circle_filled(project(point(v)), 1.1, Color32::from_rgb(101, 181, 188));
++        }
++    }
++    let at = |x: usize, y: usize| {
++        project(r.lerp_inside(egui::vec2(x as f32 / nx as f32, y as f32 / ny as f32)))
++    };
++    let color = Color32::from_rgb(177, 146, 248);
++    let key = response.id.with(("cage", *idx));
++    if response.drag_started()
++        && let Some(p) = ui.input(|i| i.pointer.press_origin())
++    {
++        let mut best = 10.0;
++        let mut hit = None;
++        for y in 0..=ny {
++            for x in 0..=nx {
++                let d = at(x, y).distance(p);
++                if d < best {
++                    best = d;
++                    hit = Some(([x, y], at(x, y) - p));
++                }
++            }
++        }
++        ui.data_mut(|d| d.insert_temp(key, hit));
++    }
++    let drag = ui
++        .data(|d| d.get_temp::<Option<([usize; 2], egui::Vec2)>>(key))
++        .flatten();
++    let active = drag.map(|v| v.0);
++    let cursor = ui
++        .input(|i| i.pointer.latest_pos())
++        .zip(drag)
++        .map(|(p, (_, offset))| p + offset);
++    let pos = |x, y| {
++        if response.dragged() && active == Some([x, y]) {
++            cursor.unwrap_or(at(x, y))
++        } else {
++            at(x, y)
++        }
++    };
++    for y in 0..=ny {
++        for x in 0..=nx {
++            let p = pos(x, y);
++            if x > 0 {
++                painter.line_segment([pos(x - 1, y), p], (0.7, color));
++            }
++            if y > 0 {
++                painter.line_segment([pos(x, y - 1), p], (0.7, color));
++            }
++            painter.circle_filled(p, 2.6, color);
++        }
++    }
++    if response.drag_stopped()
++        && let (Some([x, y]), Some(p)) = (active, cursor)
++    {
++        return warp(doc, *idx, [x, y], (p - at(x, y)) / scale).map(Some);
++    }
++    Ok(None)
++}
++#[cfg(test)]
++mod tests {
++    use super::super::LivePreview;
++    use super::*;
++    use crate::inference::Segmentation;
++    #[test]
++    fn sparse_edges_are_covered() {
++        let mut img = RgbaImage::new(137, 351);
++        for (x, y) in [(0, 0), (136, 350), (43, 99), (133, 45), (0, 180)] {
++            img.put_pixel(x, y, image::Rgba([5, 7, 1, 1]));
++        }
++        for cluster in [true, false] {
++            let (v, t) = super::super::build_adaptive_mesh(&img, 16, 19, cluster);
++            assert!(covers(&img, &v, &t));
++        }
++    }
++    #[test]
++    fn parent_and_child_move_pixels_and_preserve_uvs() {
++        let dir = tempfile::tempdir().unwrap();
++        for name in ["arm", "skirt"] {
++            RgbaImage::from_pixel(50, 80, image::Rgba([200, 70, 60, 255]))
++                .save(dir.path().join(format!("{name}.png")))
++                .unwrap();
++        }
++        let seg = Segmentation::import_png_folder(dir.path()).unwrap();
++        let mut pv = LivePreview::default();
++        pv.load_segmentation_headless(&seg);
++        let mut doc = pv.native_mesh_document();
++        assert_eq!(doc["deformers"].as_array().unwrap().len(), 3);
++        let rest = doc["meshes"][0]["vertices"].clone();
++        doc["meshes"][0]["keyforms"] =
++            json!({"axes":[["ParamAngleX",[-30,30]]],"vertices":[rest,rest]});
++        let delta = egui::vec2(0.3, 0.3);
++        let child = warp(&doc, 1, [0, 0], delta).unwrap();
++        assert_ne!(child["meshes"][0]["vertices"], rest);
++        assert_eq!(
++            child["meshes"][0]["keyforms"]["vertices"][1],
++            child["meshes"][0]["vertices"]
++        );
++        assert_eq!(child["meshes"][1], doc["meshes"][1]);
++        assert!(warp(&doc, 1, [0, 0], delta * 500.0).is_err());
++        let all = warp(&doc, 0, [0, 0], delta).unwrap();
++        for i in 0..2 {
++            assert_ne!(all["meshes"][i]["vertices"], doc["meshes"][i]["vertices"]);
++            assert_eq!(all["meshes"][i]["uvs"], doc["meshes"][i]["uvs"]);
++        }
++        let before = pv.render_software_frame(200, 320, [0; 4]).0;
++        pv.install_native_mesh_document(all).unwrap();
++        assert_ne!(before, pv.render_software_frame(200, 320, [0; 4]).0);
++    }
++    #[test]
++    #[ignore = "requires STUDIO_LAYER_SAMPLES containing generated layers.json directories"]
++    fn verify_generated_characters() {
++        let mut count = 0;
++        for entry in std::fs::read_dir(std::env::var("STUDIO_LAYER_SAMPLES").unwrap()).unwrap() {
++            let path = entry.unwrap().path().join("layers.json");
++            if !path.exists() {
++                continue;
++            }
++            let seg = Segmentation::reopen(&path).unwrap();
++            let mut pv = LivePreview::default();
++            pv.load_segmentation_headless(&seg);
++            let doc = pv.native_mesh_document();
++            assert_eq!(
++                doc["deformers"].as_array().unwrap().len(),
++                pv.layers.len() + 1
++            );
++            assert!(!pv.layers.is_empty());
++            let reference = path.with_file_name("reference.json");
++            if reference.exists() {
++                let reference: Value =
++                    serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
++                assert_eq!(pv.layers.len(), reference.as_object().unwrap().len());
++                for l in &pv.layers {
++                    let pair = &reference[&l._name];
++                    assert_eq!(json!(l.triangles), pair[1], "{} topology", l._name);
++                    let points = pair[0].as_array().unwrap();
++                    assert_eq!(points.len(), l.vertices_uv.len());
++                    for (pt, uv) in points.iter().zip(&l.vertices_uv) {
++                        let x = (l.nx0 + uv[0] * (l.nx1 - l.nx0)) * pv.canvas_w as f32;
++                        let y = (l.ny0 + uv[1] * (l.ny1 - l.ny0)) * pv.canvas_h as f32;
++                        assert!((x - pt[0].as_f64().unwrap() as f32).abs() < 0.001);
++                        assert!((y - pt[1].as_f64().unwrap() as f32).abs() < 0.001);
++                    }
++                }
++            }
++            for l in &pv.layers {
++                assert!(
++                    covers(&l.crop_rgba, &l.texture_uv, &l.triangles),
++                    "{}",
++                    l.id
++                );
++            }
++            let mut edits = 0;
++            for (i, l) in pv.layers.iter().enumerate() {
++                let r = bounds(&doc["meshes"].as_array().unwrap()[i..=i]);
++                let [nx, ny] = shape(r, false);
++                let p = point(&doc["meshes"][i]["vertices"].as_array().unwrap()[..2]) - r.min;
++                let k = [
++                    (p.x / r.width() * nx as f32).round() as usize,
++                    (p.y / r.height() * ny as f32).round() as usize,
++                ];
++                let moved = warp(&doc, i + 1, k, egui::vec2(0.01, 0.01)).unwrap();
++                assert_ne!(
++                    moved["meshes"][i]["vertices"], doc["meshes"][i]["vertices"],
++                    "{}",
++                    l.id
++                );
++                edits += 1;
++            }
++            pv.install_native_mesh_document(doc).unwrap();
++            for t in [-1., -0.5, 0., 0.5, 1.] {
++                pv.resolved.angle_x = 30. * t;
++                pv.resolved.angle_y = -25. * t;
++                pv.resolved.arm_l_angle = 75. * t;
++                pv.resolved.forearm_r_angle = 65. * t;
++                pv.resolved.thigh_l_angle = 30. * t;
++                pv.resolved.calf_r_angle = 40. * t;
++                let (image, stats) = pv.render_software_frame(256, 384, [0; 4]);
++                assert_eq!(stats.inverted_triangles, 0);
++                assert!(image.pixels().any(|p| p[3] > 0));
++            }
++            println!(
++                "{} source={} meshes={} edited={} vertices={}",
++                path.display(),
++                seg.layers.len(),
++                pv.layers.len(),
++                edits,
++                pv.layers.iter().map(|l| l.vertices_uv.len()).sum::<usize>()
++            );
++            count += 1;
++        }
++        assert!(count > 0);
++    }
++}

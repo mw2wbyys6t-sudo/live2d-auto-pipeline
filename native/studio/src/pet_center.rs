@@ -25,6 +25,7 @@ use crate::{
 mod session;
 mod playback;
 mod speech;
+#[allow(unused_imports)]
 pub(crate) use session::stop_all as stop_all_hosts;
 pub const PET_STATES: [&str; 10] = [
     "idle", "walk", "sit", "pick", "drag", "fall", "stroke", "jump", "hide", "alarm",
@@ -1016,22 +1017,29 @@ impl PetCenterPanel {
                     self.status = format!("语音失败，未驱动口型 · {err}");
                     log.push(LogLevel::Warn, "VOICE", format!("语音合成失败：{err}"));
                 } else if let Some(mut sum) = summary {
-                    #[cfg(windows)]
-                    {
-                        self.stop_voice();
-                        sum.playback_note=if let Some(tl)=lip_sync {
-                            let volume=if self.muted {0.} else {self.volume};
-                            match self.transport.start(&mut self.lip_sync,&text,Path::new(&sum.wav_path),tl,volume) {
-                                Ok(()) if self.muted => "静音播放，嘴部闭合".into(),
-                                Ok(()) => "设备时钟同步".into(),
-                                Err(e) => format!("播放失败 · {e}"),
+                    self.stop_voice();
+                    sum.playback_note = if let Some(tl) = lip_sync {
+                        let volume = if self.muted { 0. } else { self.volume };
+                        match self.transport.start(
+                            &mut self.lip_sync,
+                            &text,
+                            Path::new(&sum.wav_path),
+                            tl,
+                            volume,
+                        ) {
+                            Ok(()) if self.muted => "静音播放，嘴部闭合".into(),
+                            Ok(()) => {
+                                if cfg!(windows) {
+                                    "设备时钟同步".into()
+                                } else {
+                                    "音频时钟口型同步".into()
+                                }
                             }
-                        } else {
-                            "缺少有效口型数据，已保留 WAV，未播放".into()
-                        };
-                    }
-                    #[cfg(not(windows))]
-                    {self.lip_sync.stop();}
+                            Err(e) => format!("播放失败 · {e}"),
+                        }
+                    } else {
+                        "缺少有效口型数据，已保留 WAV，未播放".into()
+                    };
                     let sim_str = match (sum.src_cosine, sum.cloned_cosine) {
                         (Some(s), Some(c)) => format!(" · 声纹相似度 {s:.2}→{c:.2}"),
                         _ => String::new(),
@@ -1273,8 +1281,7 @@ impl PetCenterPanel {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
 
         let active_count = self.instances.iter().filter(|p| p.active).count();
 
@@ -1542,7 +1549,7 @@ impl PetCenterPanel {
                         if theme::segmented_tab(
                             ui,
                             self.right_tab == PetRightTab::Voice,
-                            lang.pick("语音与口型", "Voice & lip sync"),
+                            lang.pick("角色语音", "Character Voice"),
                         )
                         .clicked()
                         {
@@ -1551,7 +1558,7 @@ impl PetCenterPanel {
                         if theme::segmented_tab(
                             ui,
                             self.right_tab == PetRightTab::Chat,
-                            lang.pick("AI 伴侣对话", "AI Companion Chat"),
+                            lang.pick("角色对话", "Character Chat"),
                         )
                         .clicked()
                         {

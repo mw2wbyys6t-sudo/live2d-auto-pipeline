@@ -131,6 +131,7 @@ fn send(id: &str, mut body: Value) -> Result<String, String> {
     Ok(token)
 }
 
+#[allow(dead_code)]
 pub(crate) fn stop_all() {
     let Some(ws) = WorkspaceLayout::default_root() else {
         return;

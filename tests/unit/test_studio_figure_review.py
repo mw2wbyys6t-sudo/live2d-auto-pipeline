@@ -77,7 +77,7 @@ def test_fusion_missing_weights_and_abstention_do_not_mutate(monkeypatch,tmp_pat
     image.paste((80,100,128,255),(38,20,157,321))
     parts={"face":np.asarray(image)[:,:,3]>0}
     out,meta=figure_fusion.fuse(image,parts,{})
-    assert out is parts and meta["reason"]=="no_head_weights"
+    assert out is parts and meta["reason"]=="no_local_weights"
     (tmp_path/"anime-head.onnx").write_bytes(b"unavailable")
     monkeypatch.setattr(figure_fusion,"_learned",lambda x:({}, {}, None))
     monkeypatch.setattr(figure_head,"locate",lambda *a:None)
@@ -285,7 +285,7 @@ def test_completion_ledger_matches_saved_alpha(tmp_path, monkeypatch, attached):
     rgba = np.full((*visible.shape, 4), 255, dtype=np.uint8)
     composer = LayerComposer(device="cpu")
     # Isolate the requested fill. A derived collar would add a second occluder.
-    monkeypatch.setattr(composer_module, "split_garment_details", lambda masks, size: (masks, []))
+    monkeypatch.setattr(composer_module, "split_garment_details", lambda masks, size, *args: (masks, []))
     monkeypatch.setattr(figure_contacts, "support_for", lambda *args: fill.copy())
     monkeypatch.setattr(composer.amodal, "complete", lambda *args, **kw: Image.fromarray(rgba))
     rows = composer.compose({"clothes_top": visible}, Image.fromarray(rgba), str(tmp_path))

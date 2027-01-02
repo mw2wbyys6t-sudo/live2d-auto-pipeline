@@ -592,8 +592,7 @@ impl FaceCapturePanel {
         // Motion curves remain in the editor. An old frame must not masquerade as tracking input.
         live_preview.set_timeline_frame(Vec::new());
         let has_signal = self.update_capture(ctx, live_preview, consent.camera_local_consent, true);
-        let panel_frame = theme::floating_island_frame()
-            .outer_margin(Margin::symmetric(8, 6));
+        let panel_frame = theme::side_panel_frame();
 
         if !live_preview.has_layers(){self.view.focus=false;}
         if show_left && !self.view.focus {

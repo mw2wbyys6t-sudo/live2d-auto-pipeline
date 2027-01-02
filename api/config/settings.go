@@ -47,12 +47,12 @@ type SenseNovaSettings struct {
 
 // GenerationSettings 生成默认值；候选数 1 表示关闭多候选择优。
 type GenerationSettings struct {
-	Width             int    `json:"width"`
-	Height            int    `json:"height"`
-	Candidates        int    `json:"candidates"`
-	PollinationsModel string `json:"pollinations_model"`
-	PollinationsSeed  int    `json:"pollinations_seed"`
-	Normalize         bool   `json:"normalize"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Candidates int    `json:"candidates"`
+	MossModel  string `json:"moss_model"`
+	MossSeed   int    `json:"moss_seed"`
+	Normalize  bool   `json:"normalize"`
 }
 
 // CustomProvider 为后续「自训专精模型」预留：名字/地址/模型名可先在设置页登记，
@@ -78,12 +78,12 @@ func DefaultImageSettings() ImageSettings {
 			SenseNova: SenseNovaSettings{BaseURL: "https://api.sensenova.cn/v1"},
 		},
 		Generation: GenerationSettings{
-			Width:             1024,
-			Height:            1536,
-			Candidates:        1,
-			PollinationsModel: "flux",
-			PollinationsSeed:  0,
-			Normalize:         true,
+			Width:      1024,
+			Height:     1536,
+			Candidates: 1,
+			MossModel:  "moss-image-sft-1.0",
+			MossSeed:   0,
+			Normalize:  true,
 		},
 		CustomProviders: []CustomProvider{},
 	}
