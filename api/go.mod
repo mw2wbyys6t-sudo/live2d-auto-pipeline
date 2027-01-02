@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	github.com/gin-contrib/gzip v1.2.11
-	github.com/gin-gonic/gin v1.12.0
+	github.com/gin-gonic/gin v1.13.0
 	golang.org/x/sys v0.50.0
 )
 
