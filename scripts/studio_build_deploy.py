@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -28,11 +29,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+if __name__ == "__main__":
+    # Leave memory for the isolated runtime verifier on low-memory Windows
+    # hosts. Respect explicit performance tuning from the calling environment.
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import numpy as np
 from PIL import Image
 
 from live2d_builder.pipeline import Live2DBuilder
-from scripts.studio_segment_52 import IGNORED_PNGS, _is_hidden_part, run_segment_52
+from scripts.studio_segment_52 import (
+    IGNORED_PNGS, _ensure_transparent_foreground, _is_hidden_part, run_segment_52,
+)
 
 
 def _emit(event: str, **payload: Any) -> None:
@@ -140,7 +148,7 @@ def run_preflight(image_path: Path) -> Dict[str, Any]:
     }
 
 
-def _load_layers_ordered(layers_dir: Path) -> Tuple[Dict[str, Image.Image], List[str], Dict[str, bool], Dict[str, float]]:
+def _ordered_layer_paths(layers_dir: Path) -> Tuple[Dict[str, Path], List[str], Dict[str, bool], Dict[str, float]]:
     """Load RGBA layers from a studio layers folder, honoring layers.json order/visibility/opacity."""
     layers_json = layers_dir / "layers.json"
     ordered_names: List[str] = []
@@ -154,13 +162,17 @@ def _load_layers_ordered(layers_dir: Path) -> Tuple[Dict[str, Image.Image], List
             name = str(entry.get("name") or "").strip()
             fname = str(entry.get("file") or f"{name}.png")
             fpath = layers_dir / fname
-            if name and fpath.is_file() and fpath.name.lower() not in IGNORED_PNGS:
+            if not name or name in file_map:
+                raise ValueError(f"图层名称为空或重复，请先重命名：{name}")
+            if fpath.resolve().parent != layers_dir.resolve() or not fpath.is_file():
+                raise ValueError(f"图层文件不在当前目录或已丢失：{fname}")
+            if fpath.name.lower() not in IGNORED_PNGS:
                 ordered_names.append(name)
                 file_map[name] = fpath
                 visibility[name] = bool(entry.get("visible", True))
                 opacities[name] = max(0.0, min(1.0, float(entry.get("opacity", 255)) / 255.0))
 
-    for png in sorted(layers_dir.glob("*.png")):
+    for png in ([] if layers_json.is_file() else sorted(layers_dir.glob("*.png"))):
         if png.name.lower() in IGNORED_PNGS:
             continue
         name = png.stem
@@ -170,6 +182,11 @@ def _load_layers_ordered(layers_dir: Path) -> Tuple[Dict[str, Image.Image], List
             visibility[name] = True
             opacities[name] = 1.0
 
+    return file_map, ordered_names, visibility, opacities
+
+
+def _load_layers_ordered(layers_dir: Path) -> Tuple[Dict[str, Image.Image], List[str], Dict[str, bool], Dict[str, float]]:
+    file_map, ordered_names, visibility, opacities = _ordered_layer_paths(layers_dir)
     layers: Dict[str, Image.Image] = {}
     canvas_size: Optional[Tuple[int, int]] = None
     for name in ordered_names:
@@ -189,9 +206,9 @@ def run_layer_qa(
     source_image: Optional[Path] = None,
     peel_shift_px: int = 10,
 ) -> Dict[str, Any]:
-    """Run LayerIR contract verification + Peel-Test (+10px) occlusion seam check."""
-    layers, ordered_names, visibility, opacities = _load_layers_ordered(layers_dir)
-    if not layers:
+    """Run LayerIR verification and a bidirectional occlusion seam check."""
+    files, ordered_names, visibility, opacities = _ordered_layer_paths(layers_dir)
+    if not files:
         return {
             "layer_count": 0,
             "visible_layer_count": 0,
@@ -200,103 +217,124 @@ def run_layer_qa(
             "recompose_psnr_db": None,
             "peel_test_shift_px": peel_shift_px,
             "peel_test_exposed_hole_ratio": 1.0,
+            "peel_test_left_exposed_hole_ratio": 1.0,
+            "peel_test_max_exposed_hole_ratio": 1.0,
             "peel_test_passed": False,
             "contract_passed": False,
             "issues": ["图层目录中未找到有效 PNG 图层"],
         }
 
-    first = next(iter(layers.values()))
-    w, h = first.size
+    if peel_shift_px <= 0:
+        raise ValueError("位移必须大于零")
+    with Image.open(files[ordered_names[0]]) as first:
+        w, h = first.size
+    # Keep a single premultiplied canvas. The original pass held all decoded
+    # layers plus several full float32 canvases and decoded every mask twice.
     composite = np.zeros((h, w, 4), dtype=np.float32)
     union_visible = np.zeros((h, w), dtype=bool)
+    front = np.zeros_like(union_visible)
+    support = np.zeros_like(union_visible)
     hidden_parts: List[str] = []
-
+    visible_count = 0
     for name in ordered_names:
         if _is_hidden_part(name):
             hidden_parts.append(name)
-        if not visibility.get(name, True):
+        if not visibility[name] or opacities[name] <= 0:
             continue
-        arr = np.array(layers[name], dtype=np.float32) / 255.0
-        a = np.clip(arr[:, :, 3:4] * opacities.get(name, 1.0), 0.0, 1.0)
-        union_visible |= a[:, :, 0] > 0.05
-        # Porter-Duff source-over compositing
-        dst_a = composite[:, :, 3:4]
-        out_a = a + dst_a * (1.0 - a)
-        safe_out_a = np.maximum(out_a, 1e-6)
-        out_rgb = (arr[:, :, :3] * a + composite[:, :, :3] * dst_a * (1.0 - a)) / safe_out_a
-        composite[:, :, :3] = np.where(out_a > 1e-6, out_rgb, 0.0)
-        composite[:, :, 3:4] = out_a
+        with Image.open(files[name]) as layer:
+            rgba = layer.convert("RGBA")
+            if rgba.size != (w, h):
+                rgba = rgba.resize((w, h), Image.Resampling.LANCZOS)
+        # Bound the transient float buffers by the actual part, not the canvas.
+        box = rgba.getbbox()
+        if box is None:
+            continue
+        visible_count += 1
+        x0, y0, x1, y1 = box
+        region = np.s_[y0:y1, x0:x1]
+        part = np.asarray(rgba.crop(box), dtype=np.float32)
+        a = part[:, :, 3:4] * (opacities[name] / 255.0)
+        solid = a[:, :, 0] > 16 / 255
+        union_visible[region] |= solid
+        target = front if any(k in name.lower() for k in ("hair_front", "bang", "hair_side", "sleeve")) else support
+        target[region] |= solid
+        dst = composite[region]
+        dst *= (1.0 - a)
+        dst[:, :, :3] += part[:, :, :3] * (a / 255.0)
+        dst[:, :, 3:4] += a
+        del part, a, rgba
+    composite[:, :, :3] /= np.maximum(composite[:, :, 3:4], 1e-6)
 
     # Compare recomposed visible stack against original portrait when provided
     recompose_psnr_db: Optional[float] = None
     coverage_ratio = 1.0
+    reference_kind = "unavailable"
+    raw_canvas_coverage = None
     if source_image is not None and source_image.is_file():
         with Image.open(source_image) as src_im:
             src_rgba = src_im.convert("RGBA")
+            reference_kind = "source_alpha"
+            # An opaque JPG has no ground-truth person mask. Compare the
+            # automatic stack to its input cutout, never to its own output.
+            # Retain the raw canvas coverage and flag this estimated reference.
+            manifest_path = layers_dir / "layers.json"
+            if (manifest_path.is_file()
+                    and json.loads(manifest_path.read_text(encoding="utf8")).get("model") == "self_split_52"
+                    and (np.asarray(src_rgba.getchannel("A")) > 250).mean() > .98):
+                raw_canvas_coverage = round(float(union_visible.mean()), 4)
+                src_rgba, _ = _ensure_transparent_foreground(src_rgba)
+                reference_kind = "estimated_input_silhouette"
             if src_rgba.size != (w, h):
                 src_rgba = src_rgba.resize((w, h), Image.Resampling.LANCZOS)
         src_arr = np.array(src_rgba, dtype=np.float32) / 255.0
         src_fg = src_arr[:, :, 3] > 0.08
+        coverage_ratio = 0.0
         if src_fg.any():
             coverage_ratio = float((union_visible & src_fg).sum()) / float(src_fg.sum())
             diff = (composite[:, :, :3] - src_arr[:, :, :3])[src_fg]
             mse = float(np.mean(diff * diff))
             recompose_psnr_db = round(60.0 if mse <= 1e-9 else 10.0 * math.log10(1.0 / mse), 2)
 
-    # Peel-test: shift top occluders (hair_front / bangs / upper sleeves) by +peel_shift_px
-    # and measure whether underlying silhouette stays covered without transparent tears.
-    occluder_keys = [
-        n for n in ordered_names
-        if visibility.get(n, True)
-        and any(k in n.lower() for k in ("hair_front", "bang", "hair_side", "sleeve"))
-    ]
-    base_alpha = composite[:, :, 3] > 0.08
-    if occluder_keys and base_alpha.any():
-        peeled = np.zeros((h, w), dtype=bool)
-        for name in ordered_names:
-            if not visibility.get(name, True):
-                continue
-            a = np.array(layers[name], dtype=np.uint8)[:, :, 3] > 16
-            if name in occluder_keys:
-                shifted = np.zeros_like(a)
-                if peel_shift_px < w:
-                    shifted[:, peel_shift_px:] = a[:, :-peel_shift_px]
-                a = shifted
-            peeled |= a
-        # Check holes opened strictly inside the original character silhouette
-        # where shifted occluder moved away from the original mask
-        occluder_orig = np.zeros((h, w), dtype=bool)
-        for name in occluder_keys:
-            occluder_orig |= np.array(layers[name], dtype=np.uint8)[:, :, 3] > 16
-        vacated = occluder_orig & base_alpha
-        if vacated.any():
-            exposed_holes = vacated & ~peeled
-            peel_hole_ratio = float(exposed_holes.sum()) / float(vacated.sum())
-        else:
-            peel_hole_ratio = 0.0
-    else:
-        peel_hole_ratio = 0.0
+    # Shift the union of moving occluders in each direction. Fixed support
+    # can be reused without loading the original images again.
+    def exposure(shift: int) -> float:
+        if not front.any():
+            return 0.0
+        exposed = front & ~support
+        if 0 < shift < w:
+            exposed[:, shift:] &= ~front[:, :-shift]
+        elif -w < shift < 0:
+            exposed[:, :shift] &= ~front[:, -shift:]
+        return float(exposed.sum()) / float(front.sum())
 
-    peel_test_passed = peel_hole_ratio <= 0.12
+    peel_hole_ratio = exposure(peel_shift_px)
+    left_ratio = exposure(-peel_shift_px)
+    peel_test_passed = max(peel_hole_ratio, left_ratio) <= 0.12
     issues: List[str] = []
     if coverage_ratio < 0.95:
         issues.append(f"图层覆盖率偏低 ({coverage_ratio * 100:.1f}% < 95%)")
+    if reference_kind == "estimated_input_silhouette":
+        issues.append("原图带背景，覆盖率以自动抠出的轮廓为准，请检查人物边缘")
     if len(hidden_parts) < 2:
         issues.append("隐藏补全件偏少（建议含后发/颈部/耳等隐藏层以防转头露缝）")
     if not peel_test_passed:
-        issues.append(f"揭层偏移 +{peel_shift_px}px 检测到 {peel_hole_ratio * 100:.1f}% 遮挡空洞，建议局部补全")
+        issues.append(f"揭层偏移 ±{peel_shift_px}px 检测到最多 {max(peel_hole_ratio, left_ratio) * 100:.1f}% 遮挡空洞，建议局部补全")
 
     return {
         "layer_count": len(ordered_names),
-        "visible_layer_count": sum(1 for n in ordered_names if visibility.get(n, True)),
+        "visible_layer_count": visible_count,
         "hidden_part_count": len(hidden_parts),
         "hidden_parts": hidden_parts,
         "coverage_ratio": round(coverage_ratio, 4),
+        "coverage_reference": reference_kind,
+        "raw_canvas_coverage": raw_canvas_coverage,
         "recompose_psnr_db": recompose_psnr_db,
         "peel_test_shift_px": peel_shift_px,
         "peel_test_exposed_hole_ratio": round(peel_hole_ratio, 4),
+        "peel_test_left_exposed_hole_ratio": round(left_ratio, 4),
+        "peel_test_max_exposed_hole_ratio": round(max(peel_hole_ratio, left_ratio), 4),
         "peel_test_passed": peel_test_passed,
-        "contract_passed": coverage_ratio >= 0.95 and len(ordered_names) >= 4,
+        "contract_passed": coverage_ratio >= 0.95 and len(ordered_names) >= 4 and bool(union_visible.any()),
         "issues": issues,
     }
 
@@ -508,6 +546,116 @@ def run_model_diff(dir_a: Path, dir_b: Path) -> Dict[str, Any]:
     }
 
 
+def audit_binding_coverage(path: Path) -> Dict[str, Any]:
+    """Read back the exported geometry instead of inferring rig coverage from counts.
+
+    A valid bust is still a valid model. Record articulated full-body coverage
+    separately, requiring both connected chains and actual weighted vertices.
+    """
+    if not path.is_file():
+        return {"available": False, "full_body": False, "faults": ["missing_bindings"]}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    params = {p["id"] for p in data.get("parameters", [])}
+    deformers = {d["id"]: d for d in data.get("deformers", [])}
+    required = {"face": "HeadRig", "clothes_top": "BodySway"}
+    for side in ("L", "R"):
+        for layer, target in (
+            ("arm_upper", "ArmRotation"), ("arm_lower", "ForearmRotation"),
+            ("hand", "ForearmRotation"), ("thigh", "LegRotation"),
+            ("calf", "LegLowerRotation"), ("boot", "LegLowerRotation"),
+        ):
+            required[f"{layer}_{side}"] = f"{target}_{side}"
+    faults, chains = [], {}
+    weighted_vertices = total_vertices = 0
+    for mesh in data.get("meshes", []):
+        name = mesh["id"]
+        count = len(mesh.get("vertices", [])) // 2
+        total_vertices += count
+        skin = mesh.get("skinning") or {}
+        weights = skin.get("weights", [])
+        bones = len(skin.get("bone_names", []))
+        valid = (count >= 3 and bones > 0 and len(weights) == count and all(
+            len(row) == bones and all(math.isfinite(x) and 0 <= x <= 1 for x in row)
+            and abs(sum(row) - 1) <= 1e-3 for row in weights))
+        if not valid:
+            faults.append({"layer": name, "reason": "vertex_weights"})
+        else:
+            weighted_vertices += count
+        chain = []
+        parent = mesh.get("deformer")
+        while parent:
+            if parent in chain or parent not in deformers:
+                faults.append({"layer": name, "reason": "broken_chain"})
+                valid = False
+                break
+            chain.append(parent)
+            d = deformers[parent]
+            axes = d.get("axes", [])
+            frames = d.get("grids") or d.get("keyforms") or []
+            if (not axes or any(pid not in params or len(set(keys)) < 2 for pid, keys in axes)
+                    or len(frames) != math.prod(len(keys) for _, keys in axes)
+                    or not any(frame != frames[0] for frame in frames[1:])):
+                faults.append({"layer": name, "reason": "inactive_deformer", "deformer": parent})
+                valid = False
+            parent = d.get("parent")
+        if not chain and not mesh.get("keyforms"):
+            faults.append({"layer": name, "reason": "no_driver"})
+            valid = False
+        if valid:
+            chains[name] = chain
+    missing = [n for n, deformer in required.items()
+               if deformer not in chains.get(n, [])]
+    return {
+        "available": True, "full_body": not missing and not faults,
+        "required_limb_and_body_meshes": required,
+        "missing_or_inactive": missing, "faults": faults, "chains": chains,
+        "vertex_count": total_vertices, "weighted_vertex_count": weighted_vertices,
+        "compiled_deformer_count": len(deformers),
+    }
+
+
+def _apply_foreground_review(layers: Path, audit: Dict[str, Any]) -> Dict[str, Any] | None:
+    """Preserve the source framing decision on both single-image and edited builds."""
+    path = layers / "layers.json"
+    if not path.is_file():
+        return None
+    review = json.loads(path.read_text(encoding="utf-8")).get("foreground")
+    if not isinstance(review, dict):
+        return None
+    if review.get("review_required") is True:
+        # Keep the independent rig result available to half-body creators.
+        audit["all_required_chains_present"] = bool(audit.get("full_body"))
+        audit["full_body"] = False
+        audit["source_review_required"] = True
+    return review
+
+
+def _checkpoint(directory: Path, step: int, label: str, layers: Path | None = None) -> None:
+    """A checkpoint is written only between stages, never during PNG or atlas writes."""
+    state = {"next_stage": step, "label": label, "updated": time.time(),
+             "layers": str(layers.resolve()) if step >= 3 and layers else None}
+    temporary = directory / "checkpoint.tmp"
+    temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(directory / "checkpoint.json")
+    received_pause = False
+    started = time.monotonic()
+    while True:
+        try:
+            control = json.loads((directory / "control.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            control = "run"
+        if control == "cancel" or time.monotonic()-started > 3600:
+            _emit("cancelled", step=step)
+            raise InterruptedError("已停止制作，素材和完成的图层仍保留")
+        if control != "pause":
+            break
+        if not received_pause:
+            _emit("stage", step=step, total=6, label="已暂停 · " + label)
+            received_pause = True
+        time.sleep(0.15)
+    _emit("stage", step=step, total=6, label=label)
+
+
 def run_build_deploy(
     output_dir: Path,
     character_name: str,
@@ -516,8 +664,12 @@ def run_build_deploy(
     atlas_size: int = 2048,
     max_side: int = 1536,
     stream_events: bool = True,
+    peel_shift_px: int = 10,
+    check_motion: bool = False,
 ) -> Dict[str, Any]:
     """Execute the full automated pipeline from portrait/layers to deployable Live2D model."""
+    if not 1 <= peel_shift_px <= 64:
+        raise ValueError("揭层偏移范围为 1–64 px")
     t0 = time.monotonic()
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in (character_name or "character")).strip("_") or "character"
@@ -528,11 +680,11 @@ def run_build_deploy(
     # Stage 1: Asset Pre-Flight
     if input_image is not None:
         if stream_events:
-            _emit("stage", step=1, total=6, label="素材适格性预检 (Live2D Pre-Flight)")
+            _checkpoint(output_dir, 1, "检查素材尺寸和人物位置")
         preflight = run_preflight(input_image)
     else:
         if stream_events:
-            _emit("stage", step=1, total=6, label="载入已有图层包 (跳过单图预检)")
+            _checkpoint(output_dir, 1, "载入已有图层包 (跳过单图预检)")
 
     # Stage 2: 52-slot Semantic Layering
     resolved_layers_dir = layers_dir if layers_dir is not None else (output_dir / "layers")
@@ -540,20 +692,20 @@ def run_build_deploy(
         if input_image is None:
             raise ValueError("Either --input or --layers must be provided")
         if stream_events:
-            _emit("stage", step=2, total=6, label="52 槽位语义分层与遮挡补全 (Layer Compiler)")
+            _checkpoint(output_dir, 2, "识别部件并补全遮挡区域")
         segment_summary = run_segment_52(input_image, resolved_layers_dir, max_side=max_side)
     else:
         if stream_events:
-            _emit("stage", step=2, total=6, label="复核用户精修图层目录")
+            _checkpoint(output_dir, 2, "复核用户精修图层目录")
 
     # Stage 3: LayerIR Contract + Peel-Test Occlusion QA
     if stream_events:
-        _emit("stage", step=3, total=6, label="LayerIR 契约检验与揭层 (+10px) 验缝")
-    layer_qa = run_layer_qa(resolved_layers_dir, source_image=input_image, peel_shift_px=10)
+        _checkpoint(output_dir, 3, f"图层验缝 · 偏移 {peel_shift_px} px", resolved_layers_dir)
+    layer_qa = run_layer_qa(resolved_layers_dir, source_image=input_image, peel_shift_px=peel_shift_px)
 
     # Stage 4: Live2DBuilder Auto-Mesh + Deformers + 60fps Physics + .moc3 Compile
     if stream_events:
-        _emit("stage", step=4, total=6, label="自适应网格自动布点 · 变形器绑定 · 60fps 物理与 .moc3 编译")
+        _checkpoint(output_dir, 4, "按部件布点并绑定全身动作", resolved_layers_dir)
     layers, ordered_names, visibility, opacities = _load_layers_ordered(resolved_layers_dir)
     if not layers:
         raise RuntimeError(f"No valid PNG layers found in {resolved_layers_dir}")
@@ -565,17 +717,25 @@ def run_build_deploy(
         atlas_size=atlas_size,
         mesh_full_coverage=True,
     )
+    # A fresh portrait must never inherit old edits from a reused output directory.
+    edits = None
+    if layers_dir is not None:
+        from live2d_builder.studio_bindings import load_studio_bindings
+        edits = load_studio_bindings(resolved_layers_dir, layers)
     build_res = builder.build(
         layers=layers,
-        layer_opacity=opacities,
+        layer_opacity={n: opacities[n] if visibility[n] else 0.0 for n in ordered_names},
         layer_order=ordered_names,
+        **({"studio_bindings": edits} if edits else {}),
     )
 
     # Stage 5: Runtime QA Verification (ModelValidator + motion3 count audit + UV/mask probe)
     if stream_events:
-        _emit("stage", step=5, total=6, label="运行时质检（拓扑 / 覆盖率 / motion3 / UV 探针）")
+        _checkpoint(output_dir, 5, "检查部件覆盖、动作与贴图", resolved_layers_dir)
     motion_audit = audit_motion3_counts(model_dir)
     uv_mask_probe = run_extreme_uv_and_mask_probe(model_dir)
+    binding_audit = audit_binding_coverage(model_dir / f"{safe_name}.bindings.json")
+    foreground = _apply_foreground_review(resolved_layers_dir, binding_audit)
 
     # Aggregate real geometry stats from builder meshes
     total_verts = 0
@@ -591,7 +751,7 @@ def run_build_deploy(
             arr_idx = np.asarray(idxs)
             total_tris += int(arr_idx.size // 3)
         q = mesh.get("quality") or {}
-        degenerate_tris += int(q.get("degenerate_count", 0))
+        degenerate_tris += int(q.get("degenerate", q.get("degenerate_count", 0)))
         nonmanifold_edges += int(q.get("nonmanifold_edges", 0))
         max_ar = max(max_ar, float(q.get("max_aspect_ratio", 0.0)))
 
@@ -616,6 +776,48 @@ def run_build_deploy(
     )
     vtube_json = model_dir / f"{safe_name}.vtube.json"
 
+    unchecked = [n for n in ordered_names if builder._mesh_uncovered.get(n, -1) < 0]
+    issues = []
+    for n in ordered_names:
+        quality = builder._meshes.get(n, {}).get("quality", {})
+        faults = [k for k in ("degenerate", "nonmanifold_edges", "duplicate_triangles",
+                              "invalid_weights", "uv_out_of_range") if quality.get(k, 0)]
+        if n not in builder._meshes:
+            faults.append("missing_mesh")
+        if n in unchecked:
+            faults.append("unchecked")
+        if builder._mesh_uncovered.get(n, 0) > 0:
+            faults.append("uncovered")
+        if n in build_meta.get("unbound_mesh_layers", []):
+            faults.append("unbound")
+        if faults:
+            issues.append({"layer": n, "faults": faults})
+
+    live_check = None
+    if check_motion:
+        if not (moc3_res.get("runtime_ready") and motion_audit.get("all_valid") and uv_mask_probe.get("passed")):
+            live_check = {"state": "unavailable", "reason": "model"}
+        else:
+            from drivers.live2d_runtime.motion_review import run_check
+
+            def on_frame(done: int, total: int, group: str) -> None:
+                if not stream_events:
+                    return
+                control_path = output_dir / "control.json"
+                if control_path.is_file() and json.loads(control_path.read_bytes()) == "cancel":
+                    _emit("cancelled", step=5)
+                    raise InterruptedError("已停止动作复核，制作结果仍保留")
+                clip = "舞步" if group == "dance" else "挥手"
+                _emit("stage", step=5, total=6, label=f"实机复核 · {clip}  {done} / {total} 帧")
+
+            if stream_events:
+                _checkpoint(output_dir, 5, "正在启动 Cubism 动作复核", resolved_layers_dir)
+            live_check = run_check(output_dir, model3_json, on_frame)
+            if live_check.get("state") == "passed" and (live_check.get("envelope") or {}).get("box"):
+                # Reuse the measured camera for this particular animated rig only.
+                from drivers.desktop_pet.pet_session import save_motion_view
+                live_check["saved_view"] = save_motion_view(model3_json, live_check)
+
     # Stage 6: Persist unified build & deploy report
     elapsed = round(time.monotonic() - t0, 2)
     report: Dict[str, Any] = {
@@ -632,7 +834,16 @@ def run_build_deploy(
         "moc3_written": bool(moc3_res.get("moc3_written")),
         "cubism_runtime_ready": bool(moc3_res.get("runtime_ready")),
         "cubism_blocker": moc3_res.get("blocker"),
-        "native_25d_ready": bool(len(layers) > 0 and uncovered_total == 0 and degenerate_tris == 0),
+        "mesh_issues": issues,
+        "binding_audit": binding_audit,
+        "foreground": foreground,
+        **({"studio_bindings": {
+            "density_scales": edits.scales,
+            "root_turn_degrees": edits.rigid_turn,
+            "adjusted_meshes": edits.applied,
+            "keyframed_meshes": edits.animated,
+        }} if edits else {}),
+        "native_25d_ready": bool(layers and not issues and len(layers) == len(builder._meshes)),
         "layer_count": len(layers),
         "mesh_count": len(builder._meshes),
         "total_vertices": total_verts,
@@ -649,17 +860,30 @@ def run_build_deploy(
         "validation_errors": list(build_meta.get("validation_errors") or []),
         "preflight": preflight,
         "segment_summary": segment_summary,
+        "motion_review": live_check,
         "layer_qa": layer_qa,
         "motion3_audit": motion_audit,
         "uv_mask_probe": uv_mask_probe,
     }
 
     report_path = output_dir / "build_deploy_report.json"
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     report["report_path"] = str(report_path)
+    report["dynamic_mesh_audit"] = build_meta.get("dynamic_mesh_audit")
+    try:
+        from core.segment_engine.graph_review import write_review
+        paths, names, visible, alpha = _ordered_layer_paths(resolved_layers_dir)
+        snapshot = [dict(name=n, file=paths[n].name, visible=visible[n], opacity=round(255*alpha[n]))
+                    for n in names]
+        report["character_graph"] = write_review(resolved_layers_dir,snapshot,output_dir,safe_name,report)
+    except (OSError,ValueError,TypeError,IndexError,KeyError,ImportError) as exc:
+        # Optional diagnostics must never discard a completed model.
+        report["character_graph"] = {"state":"unavailable","reason":type(exc).__name__}
+    temporary_report = report_path.with_suffix(".tmp")
+    temporary_report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary_report.replace(report_path)
 
     if stream_events:
-        _emit("stage", step=6, total=6, label="模型编译与质检完成，已就绪可一键部署")
+        _checkpoint(output_dir, 6, "质检报告已生成，正在核对交付文件", resolved_layers_dir)
         _emit("complete", report=report)
     return report
 
@@ -678,6 +902,8 @@ def main() -> int:
     p_build.add_argument("--name", default="character", help="Character name")
     p_build.add_argument("--atlas-size", type=int, default=2048, help="Target texture atlas size")
     p_build.add_argument("--max-side", type=int, default=1536, help="Max portrait side during layering")
+    p_build.add_argument("--peel-shift", type=int, default=10)
+    p_build.add_argument("--check-motion", action="store_true", help="Run native dance and wave checks on the compiled model")
     p_build.add_argument("--quiet", action="store_true", help="Print only final JSON report")
 
     p_diff = sub.add_parser("diff", help="Viewer-style Model Diff Checker for two built model dirs")
@@ -704,7 +930,7 @@ def main() -> int:
                         input_image=Path(args.input) if args.input else None,
                         layers_dir=Path(args.layers) if args.layers else None,
                         atlas_size=args.atlas_size,
-                        max_side=args.max_side,
+                        max_side=args.max_side, peel_shift_px=args.peel_shift, check_motion=args.check_motion,
                         stream_events=False,
                     )
                 print(json.dumps(report, ensure_ascii=False))
@@ -715,7 +941,7 @@ def main() -> int:
                     input_image=Path(args.input) if args.input else None,
                     layers_dir=Path(args.layers) if args.layers else None,
                     atlas_size=args.atlas_size,
-                    max_side=args.max_side,
+                    max_side=args.max_side, peel_shift_px=args.peel_shift, check_motion=args.check_motion,
                     stream_events=True,
                 )
             return 0

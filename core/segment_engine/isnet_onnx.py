@@ -120,7 +120,8 @@ def _is_isnet_family(name: str) -> bool:
 class OnnxForegroundModel:
     """DIS/ISNet 系前景模型的最小 ONNX 运行时。"""
 
-    def __init__(self, path: os.PathLike | str, providers: Optional[List[str]] = None) -> None:
+    def __init__(self, path: os.PathLike | str, providers: Optional[List[str]] = None,
+                 *, single_thread: bool = False) -> None:
         if not HAS_ORT:  # pragma: no cover
             raise RuntimeError("onnxruntime 未安装，无法运行本地前景模型")
         self.path = Path(path)
@@ -133,7 +134,13 @@ class OnnxForegroundModel:
                 if "CUDAExecutionProvider" in available
                 else ["CPUExecutionProvider"]
             )
-        self.session = ort.InferenceSession(str(self.path), providers=providers)
+        if single_thread:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = options.inter_op_num_threads = 1
+            options.enable_cpu_mem_arena = False
+            self.session = ort.InferenceSession(str(self.path), sess_options=options, providers=providers)
+        else:
+            self.session = ort.InferenceSession(str(self.path), providers=providers)
         self.input_name = self.session.get_inputs()[0].name
         shape = self.session.get_inputs()[0].shape
         # 动态维度按家族默认值兜底

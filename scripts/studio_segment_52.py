@@ -28,7 +28,7 @@ from PIL import Image
 import numpy as np
 
 from core.segment_engine.character_graph import build_character_graph, write_character_graph
-from core.segment_engine.composer import LayerComposer
+from core.segment_engine.composer import LayerComposer, finalize_layer_provenance
 from core.segment_engine.self_split import SelfSplitSegmenter
 from core.segment_engine.standard_hierarchy import (
     build_standard_hierarchy_and_cdi3,
@@ -68,7 +68,8 @@ DEFAULT_HIDDEN_LAYERS = set(LayerComposer.REST_INVISIBLE_PARTS) | {
 
 def _is_hidden_part(name: str) -> bool:
     low = name.lower()
-    return any(k in low for k in HIDDEN_KEYWORDS)
+    # "tear_left" and "headwear" are not hidden ears.
+    return any(k in low for k in HIDDEN_KEYWORDS if k != "ear") or "ear" in low.split("_")
 
 
 def _layer_sort_key(name: str, composed: Dict) -> tuple[int, int, str]:
@@ -117,6 +118,18 @@ def _remove_enclosed_bg_pockets(rgba: Image.Image) -> Tuple[Image.Image, int]:
     num, labels, stats, centroids = cv2.connectedComponentsWithStats(
         is_bg_like.astype(np.uint8), connectivity=4
     )
+    # A light sleeve inside a dark overcoat can be the same white as
+    # the background. Preserve the lining where its neighbour is the same
+    # material across a thin seam. A skin-coloured arm beside a contrasting
+    # shirt does not supply this evidence.
+    center = np.s_[fy0+round(.43*fg_h):fy0+round(.60*fg_h),
+                   max(0,round(fg_cx-.12*fg_w)):round(fg_cx+.12*fg_w)]
+    pale_torso = is_bg_like[center].size and is_bg_like[center].mean() > .32
+    if pale_torso:
+        interior = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 3)
+        cloth_ids = set(np.unique(labels[center])) - {0}
+        cloth = np.isin(labels, list(cloth_ids))
+        near_cloth = cv2.dilate(cloth.astype(np.uint8), np.ones((11,11), np.uint8)) > 0
     removed = 0
     for lbl in range(1, num):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
@@ -131,15 +144,26 @@ def _remove_enclosed_bg_pockets(rgba: Image.Image) -> Tuple[Image.Image, int]:
             continue
 
         comp_mask = labels == lbl
+        if (pale_torso and fy0+.29*fg_h < cy < fy0+.64*fg_h
+                and abs(cx-fg_cx) < .42*fg_w and np.median(interior[comp_mask]) > .020*fg_h
+                and (comp_mask & near_cloth).sum() >= max(2, .012*area)):
+            continue
         comp_rgb = rgb[comp_mask].astype(np.float32)
         mean_diff = float(np.abs(comp_rgb.mean(axis=0) - bg_rgb).max())
         std_rgb = float(comp_rgb.std())
-        if mean_diff <= 6.5 and std_rgb <= 3.6:
+        # Isolated slivers between a wrist and the torso can preserve the
+        # matte tint. Spatial noise must be measured per channel, otherwise
+        # an even, slightly warm background can be mistaken for a white sleeve.
+        aspect = max(stats[lbl,2:4])/max(1,min(stats[lbl,2:4]))
+        pocket = (aspect >= 1.7 and mean_diff <= 5 and
+                  np.sqrt(np.mean(np.var(comp_rgb,axis=0))) <= 3.8)
+        regular = mean_diff <= 6.5 and std_rgb <= 3.6
+        if regular or pocket:
             dil = cv2.dilate(comp_mask.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
             ring = dil & ~comp_mask & fg
             if ring.any():
                 ring_diff = float(np.percentile(diff[ring], 60))
-                if ring_diff >= 35.0:
+                if (regular and ring_diff >= 35.0) or (pocket and ring_diff >= 80.0):
                     alpha[comp_mask] = 0
                     removed += area
 
@@ -152,13 +176,29 @@ def _remove_enclosed_bg_pockets(rgba: Image.Image) -> Tuple[Image.Image, int]:
     return Image.fromarray(arr, "RGBA"), removed
 
 
-def _ensure_transparent_foreground(img: Image.Image) -> Tuple[Image.Image, int]:
+def _ensure_transparent_foreground(img: Image.Image, *, evidence=None) -> Tuple[Image.Image, int]:
+    from core.segment_engine.scene_foreground import scene_foreground
+
     rgba = img.convert("RGBA")
     alpha = np.asarray(rgba, dtype=np.uint8)[:, :, 3]
+    removed = 0
     if float((alpha > 250).mean()) > 0.98:
+        from core.segment_engine.motion_contacts import clean_dark_backdrop
+
         cut = cutout_by_silhouette(rgba).convert("RGBA")
-        return _remove_enclosed_bg_pockets(cut)
-    return rgba, 0
+        cut, removed = _remove_enclosed_bg_pockets(cut)
+        from core.segment_engine.scene_foreground import recover_matte_edges
+        cut, edge_stats = recover_matte_edges(rgba, cut)
+        cut, halo = clean_dark_backdrop(rgba, cut)
+        cut, info = scene_foreground(rgba, cut)
+        if info["method"] != "local_onnx" and edge_stats:
+            info["matte"] = edge_stats
+        removed = 0 if info["method"] == "local_onnx" else removed + halo
+    else:
+        cut, info = scene_foreground(rgba, rgba, transparent=True)
+    if evidence is not None:
+        evidence.update(info)
+    return cut, removed
 
 
 def _trim_visible_spill(img: Image.Image, output_dir: Path, entries: List[Dict]) -> Tuple[int, Dict[str, int]]:
@@ -224,7 +264,8 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
         raise FileNotFoundError(f"Input image not found: {image_path}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    img, bg_pockets_removed = _ensure_transparent_foreground(Image.open(image_path))
+    foreground = {}
+    img, bg_pockets_removed = _ensure_transparent_foreground(Image.open(image_path), evidence=foreground)
     orig_w, orig_h = img.size
     if max(orig_w, orig_h) > max_side > 0:
         scale = max_side / float(max(orig_w, orig_h))
@@ -233,7 +274,13 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     width, height = img.size
 
     segmenter = SelfSplitSegmenter()
-    raw_masks = _ensure_hair_front_split(segmenter.segment(img))
+    raw_masks = segmenter.segment(img)
+    from core.segment_engine.figure_fusion import fuse
+    raw_masks, fusion = fuse(img, raw_masks, segmenter.last_report or {})
+    raw_masks = _ensure_hair_front_split(raw_masks)
+    from core.segment_engine.scene_foreground import recover_truncated_clothing
+
+    raw_masks = recover_truncated_clothing(raw_masks, np.asarray(img), foreground)
     raw_masks, eye_midline_clipped = sanitize_eye_midline(raw_masks)
     raw_masks, mouth_clipped = sanitize_mouth_bounds(raw_masks)
     rgba_arr = np.asarray(img.convert("RGBA"))
@@ -264,10 +311,20 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
             if isinstance(composed, dict):
                 composed[s_key] = {"path": str(out_png), "visible": True, "opacity": 255}
 
-    png_map: Dict[str, Path] = {}
-    for p in sorted(output_dir.iterdir()):
-        if p.is_file() and p.suffix.lower() == ".png" and p.name.lower() not in IGNORED_PNGS:
-            png_map[p.stem] = p
+    # Only fresh automatic layers enter ownership repair. User-edited bundles
+    # bypass this entire function on rebuild; geometry is computed afterwards.
+    from core.segment_engine.arm_ownership import repair as repair_arms
+    from core.segment_engine.sleeve_ownership import repair as repair_sleeves
+
+    ownership = {
+        "arms": repair_arms(output_dir, rgba_arr, composed),
+        "sleeves": repair_sleeves(output_dir, rgba_arr, composed),
+    }
+
+    # A second run in an existing folder must not resurrect stale PNGs,
+    # particularly an old front fringe, or treat the input art as a layer.
+    png_map = {name: output_dir / f"{name}.png" for name in composed
+               if (output_dir / f"{name}.png").is_file()}
 
     if not png_map:
         raise RuntimeError("52-slot segmentation produced no layer PNGs")
@@ -323,6 +380,7 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
             hidden_parts.append(name)
 
     spill_trimmed_px, trimmed_by_layer = _trim_visible_spill(img, output_dir, layers_entries)
+    finalize_layer_provenance(output_dir, layers_entries, rgba_arr, ownership, trimmed_by_layer)
     hierarchy, cdi3 = build_standard_hierarchy_and_cdi3(layers_entries)
     hierarchy_path, cdi3_path = write_standard_metadata(output_dir, hierarchy, cdi3)
     runtime_pack = write_commercial_runtime_pack(
@@ -334,6 +392,9 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
 
     manifest = {
         "model": "self_split_52",
+        "foreground": foreground,
+        "ownership": ownership,
+        "fusion": fusion,
         "standard_profile": hierarchy["standard_profile"],
         "canvas": [width, height],
         "layers": layers_entries,
@@ -358,10 +419,14 @@ def run_segment_52(image_path: Path, output_dir: Path, max_side: int = 1536) -> 
     elapsed = round(time.monotonic() - t0, 3)
     face_source = str((segmenter.last_report or {}).get("face_source", "unknown"))
     summary = {
+        "fusion": fusion,
         "input": str(image_path),
         "original_size": [orig_w, orig_h],
         "canvas": [width, height],
         "face_source": face_source,
+        "foreground": foreground,
+        "ownership": ownership,
+        "eye_recovery": (segmenter.last_report or {}).get("anchors", {}).get("eye_recovery"),
         "layer_count": len(layers_entries),
         "group_count": hierarchy["group_count"],
         "parameter_group_count": len(cdi3["ParameterGroups"]),

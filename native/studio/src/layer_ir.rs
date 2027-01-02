@@ -144,8 +144,53 @@ pub struct RigManifest {
     pub layers: Vec<RigManifestLayer>,
 }
 
+/// Display generated part names without mutating the identifiers used for binding.
+pub(crate) fn part_title(name: &str) -> String {
+    let (base, index) = name.rsplit_once("_part_")
+        .filter(|(_,n)| !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit()))
+        .unwrap_or((name, ""));
+    let low = base.to_ascii_lowercase();
+    let (stem, side) = match low.rsplit_once('_') {
+        Some((stem, "l" | "left")) => (stem, "左"),
+        Some((stem, "r" | "right")) => (stem, "右"),
+        _ => (low.as_str(), ""),
+    };
+    let noun = match stem {
+        "hair_front"=>"刘海", "hair_back"=>"后发", "hair_side"=>"侧发",
+        "neck"=>"颈部", "neck_shadow"=>"颈部阴影", "collar"=>"衣领",
+        "face"=>"脸部", "face_shadow"=>"脸部阴影", "cheek"=>"腮红",
+        "eye_pupil"=>"瞳孔", "eye_highlight"=>"眼睛高光", "irides"|"iris"=>"虹膜",
+        "eyewhite"=>"眼白", "eyelid"=>"眼睑", "tear"=>"泪光", "eyebrow"=>"眉毛",
+        "mouth"=>"嘴唇", "mouth_cavity"=>"口腔", "clothes_top"=>"上衣",
+        "waistband"=>"腰带", "clothes_bottom"=>"下装", "accessories"=>"配饰",
+        "skirt_inner"=>"内裙", "skirt_hem"=>"裙边", "arm_upper"=>"上臂",
+        "arm_lower"=>"前臂", "arm"=>"手臂", "hand"=>"手", "cuff"=>"袖口",
+        "leg"=>"腿", "thigh"=>"大腿", "calf"=>"小腿", "boot"=>"靴子",
+        "sock"=>"袜子", "boot_cuff"=>"靴口", _=>return name.to_string(),
+    };
+    if index.is_empty(){format!("{side}{noun}")} else {format!("{side}{noun} · {index}")}
+}
+
+#[test]
+fn user_layer_names_stay_intact() {
+    assert_eq!(part_title("boot_cuff_L_part_03"),"左靴口 · 03");
+    assert_eq!(part_title("hair_back_right"),"右后发");
+    assert_eq!(part_title("自定义 hair_L"),"自定义 hair_L");
+}
+
 pub fn match_slot(name: &str) -> Option<&'static SlotSpec> {
     let low = name.to_lowercase();
+    let base = low.split("_part_").next().unwrap_or(&low);
+    let alias = match base {
+        "thigh_l"=>8,"thigh_r"=>9,"calf_l"|"sock_l"=>10,"calf_r"|"sock_r"=>11,
+        "boot_l"|"boot_cuff_l"=>12,"boot_r"|"boot_cuff_r"=>13,
+        "arm_lower_l"|"cuff_l"=>16, "arm_lower_r"|"cuff_r"=>17,
+        "hand_l"=>18,"hand_r"=>19,"eye_pupil_l"=>38,"eye_pupil_r"=>37,
+        "eye_highlight_l"=>40,"eye_highlight_r"=>39,
+        "eyebrow_l"=>46,"eyebrow_r"=>45,"hair_side_l"=>48,"hair_side_r"=>47,
+        _=>usize::MAX,
+    };
+    if let Some(spec) = SLOTS_52.get(alias) {return Some(spec);}
     if let Some(exact) = SLOTS_52.iter().find(|spec| {
         low == spec.name_cn.to_lowercase() || low == spec.name_en.to_lowercase()
     }) {
@@ -204,6 +249,7 @@ pub fn match_slot(name: &str) -> Option<&'static SlotSpec> {
     })
 }
 
+#[cfg(test)]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -211,6 +257,36 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+// An empty RGBA span only multiplies the running FNV checksum by
+// prime^bytes modulo 2^64. Skip the unloaded transparent margins while
+// preserving the exact checksum of the previous full-size buffer.
+fn canvas_checksum(img: &image::RgbaImage, [x,y]: [u32;2], [w,h]: [u32;2]) -> u64 {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash=0xcbf2_9ce4_8422_2325_u64;
+    if img.width()==0 || img.height()==0 {return hash.wrapping_mul(PRIME.wrapping_pow(w*h*4));}
+    let before=(y*w+x)*4;
+    let gap=(w-img.width())*4;
+    let after=((h-y-img.height())*w+(w-x-img.width()))*4;
+    hash=hash.wrapping_mul(PRIME.wrapping_pow(before));
+    let skip=PRIME.wrapping_pow(gap);
+    for (idx,row) in img.as_raw().chunks_exact(img.width() as usize*4).enumerate() {
+        if idx!=0 {hash=hash.wrapping_mul(skip);}
+        for &byte in row {hash=(hash ^ u64::from(byte)).wrapping_mul(PRIME);}
+    }
+    hash.wrapping_mul(PRIME.wrapping_pow(after))
+}
+
+#[test]
+fn tile_metadata_preserves_document_checksum() {
+    let src=image::RgbaImage::from_fn(17,13,|x,y|image::Rgba([x as u8,y as u8,125,if y==2{0}else{123}]));
+    for (x,y) in [(0,0),(18,1),(43,37),(11,37)] {
+        let mut full=image::RgbaImage::new(60,50);
+        image::imageops::replace(&mut full,&src,x.into(),y.into());
+        assert_eq!(canvas_checksum(&src,[x,y],[60,50]),fnv1a_64(full.as_raw()));
+    }
+    assert_eq!(canvas_checksum(&src,[0;2],[17,13]),fnv1a_64(src.as_raw()));
 }
 
 fn alpha_bounds(img: &image::RgbaImage) -> [u32; 4] {
@@ -247,7 +323,9 @@ pub fn build_layer_ir(seg: &Segmentation) -> LayerIrDocument {
         .map(|(idx, layer)| {
             let slot = match_slot(&layer.name);
             let is_hidden_part = slot.is_some_and(|s| s.is_hidden_part);
-            let rgba = seg.layer_image(idx);
+            let (at,rgba) = seg.layer_region(idx);
+            let mut bounds=alpha_bounds(&rgba);
+            if bounds[2]!=0 && bounds[3]!=0 {bounds[0]+=at[0]; bounds[1]+=at[1];}
             LayerIrLayer {
                 layer_id: format!("layer_{idx:03}"),
                 name: layer.name.clone(),
@@ -265,8 +343,8 @@ pub fn build_layer_ir(seg: &Segmentation) -> LayerIrDocument {
                 },
                 confidence: if is_hidden_part { 0.0 } else { 1.0 },
                 bleed_px: 0,
-                bounds: alpha_bounds(&rgba),
-                pixel_checksum_fnv64: format!("{:016x}", fnv1a_64(rgba.as_raw())),
+                bounds,
+                pixel_checksum_fnv64: format!("{:016x}", canvas_checksum(&rgba,at,[canvas_width,canvas_height])),
             }
         })
         .collect();

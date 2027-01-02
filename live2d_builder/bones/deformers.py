@@ -237,6 +237,9 @@ class BoneHierarchy:
         "clothes_inner": "Torso",
         "clothes_outer": "Torso",
         "clothes_top": "Torso",
+        "folded_hand_l": "Torso", "folded_hand_r": "Torso",
+        "tucked_sleeve_l": "Torso", "tucked_sleeve_r": "Torso",
+        "scarf_drape": "Torso",
         "topwear": "Torso",
         "outer_body": "Torso",
         "shirt_fold": "Torso",
@@ -1400,7 +1403,10 @@ class DeformerHierarchy:
          "parameters": ["ParamBodyAngleX", "ParamBodyAngleY",
                         "ParamBodySway", "ParamBreath"],
          "targets": ["clothes_top", "clothes_inner", "clothes_outer",
-                     "waistband", "waist", "chest", "body", "brooch"]},
+                     "waistband", "waist", "chest", "body", "brooch",
+                     # The elbow or wrist is hidden. These panels remain
+                     # editable, and follow torso motion without free IK.
+                     "folded_hand_L", "folded_hand_R", "tucked_sleeve_L", "tucked_sleeve_R"]},
         # 导出阶段把 clothes_top 沿 neck 下缘 + 12px 重叠裁成一个窄片，登记为
         # clothes_top_neck 并挂进这条带；原 clothes_top 的下片仍留在 BodySway。
         # 单独挂整件上衣曾让肩线跟头、与手臂撕开 112.4px；横向渐隐方案因为
@@ -1443,6 +1449,9 @@ class DeformerHierarchy:
          "targets": ["skirt_hem", "skirt_hem_L", "skirt_hem_R", "hem", "frill_hem"],
          "target_keywords": SKIRT_HEM_KEYWORDS},
         # 头饰/飘带：挂在头部外沿的碎件，头一转就甩，晚于头发回正。
+        {"name": "ScarfSwing", "parent": "Torso", "under": "BodySway",
+         "rows": 5, "cols": 3, "type": "warp", "profile": "hair_sway",
+         "parameters": ["ParamScarfSwing"], "targets": ["scarf_drape"]},
         {"name": "AccessorySwing", "parent": "Head", "under": "HeadRig",
          "rows": 2, "cols": 2,
          "type": "warp", "profile": "hair_sway",
@@ -1856,7 +1865,17 @@ class DeformerHierarchy:
                 return False
             ux0, uy0, ux1, uy1 = upper
             lx0, ly0, lx1, ly1 = lower
-            return (min(uy1, ly1) - max(uy0, ly0)) >= 6.0 and (min(ux1, lx1) - max(ux0, lx0)) > 0.0
+            # Small character canvases can end the upper arm at a 3–4 px
+            # antialiased elbow band. A fixed 6 px threshold silently routed
+            # those valid forearms through ``ShoulderLift`` and made
+            # ``ParamArm*B`` inert. Scale the minimum by the shorter segment
+            # while keeping a hard 3 px floor so a one-pixel touch cannot
+            # activate a rotation.
+            vertical_overlap = min(uy1, ly1) - max(uy0, ly0)
+            short_height = min(uy1 - uy0, ly1 - ly0)
+            min_overlap = max(3.0, min(6.0, 0.08 * short_height))
+            horizontal_overlap = min(ux1, lx1) - max(ux0, lx0)
+            return vertical_overlap >= min_overlap and horizontal_overlap > 0.0
 
         def _forearm_rotation_availability(spec: Dict) -> Tuple[bool, str, str]:
             side = str(spec.get("joint_side") or "")

@@ -103,7 +103,7 @@ impl Default for SettingsCenter {
             output_dir: String::new(),
             diag_raw_json: String::new(),
             diag_status: String::new(),
-            feedback_subject: "[Pygmalion Studio v0.10.12] 问题反馈".into(),
+            feedback_subject: format!("[Pygmalion Studio v{}] 问题反馈",env!("CARGO_PKG_VERSION")),
             feedback_body: "操作系统：\n复现步骤：\n期望行为：\n实际表现：".into(),
             feedback_status: String::new(),
             loaded_settings: false,
@@ -458,12 +458,12 @@ impl SettingsCenter {
             );
             ui.add_space(4.0);
             for step in [
-                "1. 创作与分层（Ctrl+1）：导入单张立绘或 PSD → 运行 52 槽位分层 / SAM 局部补画 → 导出 RLE PSD / LayerIR / 完整模型包。",
-                "2. 绑定与网格（Ctrl+2）：实时 2.5D 9 方向转头与 XPBD 物理预览，支持网格/变形器/骨骼权重编辑与半自动 Cubism 清单。",
-                "3. 动画与曲线（Ctrl+3）：编辑 .motion3.json 关键帧曲线，支持离线视频姿态动作重定向与实时 2.5D 联播。",
-                "4. 实时面捕（Ctrl+4）：100% 本机画面处理（零上传门禁），支持 One-Euro 平滑、一键录制 .motion3.json 并联动桌宠。",
-                "5. 桌宠中心（Ctrl+5）：多实例桌宠舞台、50 种内置离线神经音色（Kokoro v1.1）、OpenVoice V2 零样本克隆与 AI 角色流式对话。",
-                "6. 批量生产（Ctrl+6）：队列化多角色自动分层/绑定/质量检查与成本预算控制。",
+                "1. 创想工作区（Ctrl+1）　生成或导入素材，自动分层后，可逐层修补和继续拆分。",
+                "2. 绑定（Ctrl+2）　选择全身或单个部件，调整网格、旋转、弯曲和固定程度。",
+                "3. 动画（Ctrl+3）　编辑动作曲线，导入视频提取动作并同步预览。",
+                "4. 面捕（Ctrl+4）　校准表情，录制动作，用语音带动嘴型。摄像头画面在本机处理。",
+                "5. 桌宠创作区（Ctrl+5）　调试动作、合成语音和配置角色对话。扩展音色和克隆需另装模型。",
+                "6. 预览（Ctrl+6）　检查当前角色的表情、动作和变形效果。",
             ] {
                 ui.label(RichText::new(step).size(11.5).color(theme::text_secondary()));
             }
@@ -751,7 +751,7 @@ impl SettingsCenter {
 
 fn friendly_offline(err: &str) -> String {
     if err.to_ascii_lowercase().contains("connection refused") {
-        "本机核心 API 服务未启动（纯离线模式仍可使用本地分层、2.5D 绑定、50 音色与克隆）".into()
+        "本机核心 API 服务未启动（仍可使用本机分层、绑定与系统语音）".into()
     } else {
         err.to_owned()
     }

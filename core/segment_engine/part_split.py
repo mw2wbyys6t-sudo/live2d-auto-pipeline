@@ -909,6 +909,251 @@ def _edge_band(mask: np.ndarray, edge: str, ratio: float) -> Tuple[Optional[np.n
     return band, mask & ~band
 
 
+def recover_reaching_sleeves(parts, rgba):
+    """Isolate an outstretched palm before a vertical cuff/elbow cut.
+
+    Require an external, face-coloured hand component at shoulder level
+    connected to a broad sleeve. Detached strips below the sleeve belong
+    to the outfit, not to a rotating wrist. Uncertain poses stay untouched.
+    """
+    if not {"clothes_top", "face"} <= parts.keys():
+        return parts
+    ty, tx = np.nonzero(parts["clothes_top"])
+    fy, fx = np.nonzero(parts["face"])
+    if min(tx.size, fx.size) < 150 or parts["face"].dtype != bool:
+        return parts
+    center = float(np.median(tx))
+    scale = float(np.ptp(fx)) + 1
+    if scale < 32 or not .5*scale < np.ptp(ty) < 3*scale:
+        return parts
+    import cv2
+    rgb = rgba[:, :, :3]
+    skin = np.median(rgb[parts["face"]], axis=0)
+    result = dict(parts)
+    for side in ("L", "R"):
+        arm, hand = f"arm_{side}", f"hand_{side}"
+        upper, lower = f"arm_upper_{side}", f"arm_lower_{side}"
+        if arm not in parts or hand not in parts or upper in parts or lower in parts:
+            continue
+        if parts[arm].dtype != bool or parts[hand].dtype != bool:
+            continue
+        count, ids, stats, centers = cv2.connectedComponentsWithStats(parts[hand].astype(np.uint8))
+        if count < 3:
+            continue
+        # A mislabelled sash often dominates the hand mask. Only the
+        # outlying compact skin island should anchor a sideways reach.
+        for i in np.argsort(-stats[1:, 4])+1:
+            x, y, w, h, size = map(int, stats[i])
+            if size < max(80, .04*scale*scale):
+                break
+            cx, cy = centers[i]
+            sign = 1 if cx > center else -1
+            wrist = x if sign > 0 else x+w-1
+            if (not .45*scale <= w <= 1.45*scale or not .65 <= w/h <= 2.
+                    or not .2 < size/(w*h) < .85
+                    or abs(cx-center) < 1.55*scale
+                    or not ty.min()-.35*scale < cy < ty.max()+.1*scale
+                    or not .08*scale < sign*(wrist-(tx.max() if sign > 0 else tx.min())) < 1.2*scale):
+                continue
+            palm = ids == i
+            if np.linalg.norm(np.median(rgb[palm], axis=0)-skin) > 42:
+                continue
+            # Profile the sleeve moving from the wrist towards the torso.
+            # Stop once the section ceases to support an upper arm.
+            candidates = parts[arm] | parts[hand]
+            y0 = max(0, int(cy-.68*h))
+            y1 = min(candidates.shape[0], int(cy+1.02*h))
+            distances = np.arange(1, min(int(1.6*scale), int(abs(wrist-center))))
+            widths = candidates[y0:y1, wrist-sign*distances].sum(axis=0)
+            narrow = np.flatnonzero(widths < .32*h)
+            length = int(narrow[0]) if narrow.size else len(distances)
+            if length < .60*scale or np.median(widths[:length]) < .56*h:
+                continue
+            yy, xx = np.ogrid[:candidates.shape[0], :candidates.shape[1]]
+            along = (wrist-xx)*sign
+            # A small rim captures ink around fingertips. Do not expand
+            # into the cuff or consume other nearby isolated ornaments.
+            rim = cv2.dilate(palm.astype(np.uint8), np.ones((5, 5), np.uint8))
+            palm = (rim > 0) & candidates & (along <= 0)
+            # A slim finger may be disconnected by the wrist ink.
+            size_px = max(3, round(.16*w))
+            near = cv2.dilate(palm.astype(np.uint8), np.ones((size_px, size_px), np.uint8))
+            nearby = (near > 0) & candidates & (along <= 0)
+            palm[nearby] |= np.linalg.norm(rgb[nearby]-skin, axis=1) < 74
+            # Follow the rounded underside of the sleeve, excluding the
+            # long fabric and background below the forearm.
+            reach = (along >= -.43*w) & (along <= length)
+            edge = cy + .97*h - .52*h*((along-.12*length)/length)**2
+            sleeve = candidates & ~palm & reach & (yy >= y0) & (yy <= edge)
+            _, groups, areas, _ = cv2.connectedComponentsWithStats(sleeve.astype(np.uint8))
+            if len(areas) < 2:
+                continue
+            sleeve &= groups == 1 + np.argmax(areas[1:, 4])
+            split = int(.53*length)
+            a = sleeve & (along > split)
+            b = sleeve & (along <= split)
+            if min(a.sum(), b.sum()) < .12*scale**2:
+                continue
+            cap = max(2, int(.09*length))
+            shared = sleeve & (np.abs(along-split) <= cap) & (rgba[:, :, 3] == 255)
+            # Keep every source texel, with duplication limited to the
+            # opaque elbow overlap. Fragments remain attached to clothing.
+            trim = candidates & ~(palm | sleeve)
+            result["accessories"] = result.get("accessories", False) | trim
+            del result[arm]
+            result[upper], result[lower], result[hand] = a | shared, b | shared, palm
+            break
+    return result
+
+
+def _sleeve_edge(colors, expected, radius, side):
+    """Trace a continuous sleeve outline between shoulder and wrist."""
+    # Ignore alpha-only edges of the rough cutout. Reward ink gradients
+    # near the expected side and penalize jumps to unrelated detail.
+    strength = np.linalg.norm(np.diff(colors.astype(np.float32), axis=1), axis=2)
+    x = np.arange(strength.shape[1])
+    distance = (x[None, :] - expected[:, None]) / radius
+    scores = np.minimum(1., strength / 53.) - .55 * distance**2 + side * .10 * distance
+    scores[np.abs(distance) > 1.4] = -1e5
+    prior = scores[0]
+    back = np.zeros(scores.shape, dtype=np.int32)
+    offsets = np.arange(-3, 4)
+    previous = np.clip(x[None, :] + offsets[:, None], 0, len(x)-1)
+    cost = .055 * offsets[:, None]**2
+    for row in range(1, len(scores)):
+        links = prior[previous] - cost
+        best = links.argmax(axis=0)
+        back[row] = previous[best, x]
+        prior = scores[row] + links[best, x]
+    path = np.empty(len(scores), dtype=int)
+    path[-1] = prior.argmax()
+    for row in range(len(path)-1, 0, -1):
+        path[row-1] = back[row, path[row]]
+    support = np.mean(strength[np.arange(len(path)), path] > 17)
+    return path, support
+
+
+def recover_diagonal_sleeves(parts, rgba):
+    """Recover an oblique sleeve when cloth is mistaken for a hanging hand.
+
+    The endpoint must match the face palette and be surrounded by a
+    competing tail or trim mask, while a different strip labelled arm continues
+    below the fingertips. Require two supported ink paths to the shoulder.
+    """
+    corrected = set()
+    donors = ("hair_back", "clothes_top", "clothes_bottom", "accessories", "tail")
+    if not {"clothes_top", "face"} <= parts.keys() or not {"tail", "accessories"} & parts.keys():
+        return parts, corrected
+    if any(parts[key].dtype != bool for key in (*donors, "face") if key in parts):
+        return parts, corrected
+    ty, tx = np.nonzero(parts["clothes_top"])
+    fx = np.nonzero(parts["face"])[1]
+    if min(tx.size, fx.size) < 150:
+        return parts, corrected
+    scale = int(np.ptp(fx)) + 1
+    if scale < 45 or not .5*scale < np.ptp(ty) < 3*scale:
+        return parts, corrected
+    import cv2
+    face_x = np.median(fx)
+    skin = np.median(rgba[parts["face"], :3], axis=0)
+    result = dict(parts)
+    for side in ("L", "R"):
+        arm, hand = f"arm_{side}", f"hand_{side}"
+        if (arm not in parts or hand not in parts
+                or f"arm_upper_{side}" in parts or f"arm_lower_{side}" in parts
+                or parts[arm].dtype != bool or parts[hand].dtype != bool):
+            continue
+        count, ids, boxes, centers = cv2.connectedComponentsWithStats(parts[hand].astype(np.uint8))
+        if count < 5:
+            continue
+        hand_size, arm_size = parts[hand].sum(), parts[arm].sum()
+        for i in np.argsort(-boxes[1:, 4]) + 1:
+            x, y, w, h, size = map(int, boxes[i])
+            if size < max(80, .025*scale*scale):
+                break
+            cx, cy = centers[i]
+            if not (.26*scale <= w <= .85*scale and 1.05 < h/w < 2.4 and size < .60*hand_size
+                    and 1.3*scale < abs(cx-face_x) < 2.6*scale
+                    and 1.6*scale < cy-ty.min() < 3.9*scale):
+                continue
+            palm = ids == i
+            # Ink and palm creases may occupy half the hand. Require a
+            # substantial area of actual skin, even on the shaded side.
+            if np.mean(np.linalg.norm(rgba[palm, :3]-skin, axis=1) <= 38) < .30:
+                continue
+            rim = cv2.dilate(palm.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+            trim = parts.get("tail", False) | parts.get("accessories", False)
+            if (trim & rim).sum() < .10*size or parts[arm][y+h:].sum() < .15*arm_size:
+                continue
+            sign = np.sign(cx-face_x)
+            start = round(ty.min() + .33*scale)
+            stop = min(len(rgba), round(y + .12*scale))
+            if stop-start < 1.3*scale:
+                continue
+            wrist = np.median(np.nonzero(palm[y:y+max(3, h//4)])[1])
+            shoulder = face_x + sign*.49*scale
+            x0 = max(0, int(min(shoulder, wrist) - .82*scale))
+            x1 = min(rgba.shape[1], int(max(shoulder, wrist) + .82*scale))
+            crop = rgba[start:stop, x0:x1, :3]
+            t = np.linspace(0., 1., len(crop))
+            line = (1.-t)*shoulder + t*wrist - x0
+            # A tapered prior only defines the search region. The two
+            # paths themselves must follow visible edges over most rows.
+            half = np.interp(t, [0, .22, .55, .85, 1], [.08, .34, .32, .31, .19]) * scale
+            left, ls = _sleeve_edge(crop, line-half, .26*scale, -1)
+            right, rs = _sleeve_edge(crop, line+half, .26*scale, 1)
+            if min(ls, rs) < .55 or np.mean(right-left > .28*scale) < .76:
+                continue
+            candidates = parts[arm] | parts[hand]
+            for key in donors:
+                if key in result:
+                    candidates |= result[key]
+            # Recover shaded fingers only when connected to the palm.
+            box = np.s_[y:y+h+4, max(0, x-w//3):x+w+w//3]
+            matched = np.linalg.norm(rgba[box][:, :, :3].astype(float)-skin, axis=2) < 110
+            _, labels = cv2.connectedComponents((matched & candidates[box]).astype(np.uint8))
+            touches = np.unique(labels[palm[box]])
+            palm[box] |= np.isin(labels, touches[touches != 0])
+            palm = (cv2.dilate(palm.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & candidates
+            sleeve = np.zeros_like(palm)
+            xx = np.arange(x1-x0)
+            sleeve[start:stop, x0:x1] = (xx >= left[:, None]) & (xx <= right[:, None]+1)
+            sleeve &= candidates & ~palm
+            if (sleeve & parts[arm]).sum() < .10*sleeve.sum() or not np.any(sleeve & rim):
+                continue
+            active = palm | sleeve
+            trim = (parts[arm] | parts[hand]) & ~active
+            for key in donors:
+                if key in result:
+                    result[key] = result[key] & ~active
+            result["accessories"] = result.get("accessories", False) | trim
+            result[hand], result[arm] = palm, sleeve
+            corrected.add(side)
+            break
+    return result, corrected
+
+
+def overlap_sleeve_texture(parts, side, source, alpha):
+    """Extend a split sleeve behind its own opaque fabric at the elbow."""
+    upper, lower = f"arm_upper_{side}", f"arm_lower_{side}"
+    if upper not in parts or lower not in parts or source is None:
+        return
+    a, b = parts[upper], parts[lower]
+    if not a.any() or not b.any() or (a & b).any():
+        return
+    import cv2
+    ys, xs = np.nonzero(source)
+    if not len(ys):
+        return
+    roi = np.s_[ys.min():ys.max()+1, xs.min():xs.max()+1]
+    radius = max(2, round(.05 * np.ptp(ys)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1))
+    near = cv2.dilate(a[roi].astype(np.uint8), kernel)
+    shared = source[roi] & b[roi] & (near > 0) & (alpha[roi] == 255)
+    parts[upper] = a.copy()
+    parts[upper][roi] |= shared
+
+
 def split_garment_details(
     part_masks: Dict[str, np.ndarray],
     size: Tuple[int, int],
@@ -949,6 +1194,10 @@ def split_garment_details(
                 continue
 
             if base == "collar":
+                # A verified neckline takes precedence over a second
+                # horizontal strip across a shoulder, lapel or cape.
+                if "collar" in part_masks and np.any(part_masks["collar"]):
+                    continue
                 if not _is_coherent(band):
                     continue
                 face = part_masks.get("face")

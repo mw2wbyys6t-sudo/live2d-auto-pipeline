@@ -50,7 +50,10 @@ impl Tray {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                "stop-pet" => tools.stop_pet(),
+                "stop-pet" => {
+                    tools.stop_pet();
+                    crate::pet_center::stop_all_hosts();
+                }
                 "exit-studio" => {
                     self.exiting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);

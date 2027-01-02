@@ -121,6 +121,10 @@ STANDARD_CORE_PARAMETERS: List[Tuple[str, str, str]] = [
 def classify_hierarchy_node(name: str) -> Dict[str, str]:
     """Map a layer name to its commercial Live2D folder path and Chinese display name."""
     low = name.lower()
+    # "lower" is not a left-side marker and "forearm" is not an ear.
+    tokens = set(low.split("_"))
+    left = bool(tokens & {"l", "left"})
+    right = bool(tokens & {"r", "right"})
     if low == "underlay":
         return {"group_path": "系统/垫底层", "parent_part": "Root", "display_name": "垫底层"}
     if "hair_back" in low or "back_hair" in low or "scalp" in low:
@@ -128,16 +132,16 @@ def classify_hierarchy_node(name: str) -> Dict[str, str]:
     if "ahoge" in low:
         return {"group_path": "头/呆毛", "parent_part": "Part_HairFront", "display_name": "呆毛"}
     if "hair_side" in low or "side_hair" in low:
-        label = "左侧发" if ("_l" in low or "left" in low) else "右侧发"
+        label = "左侧发" if left else ("右侧发" if right else "侧发")
         return {"group_path": "头/侧发", "parent_part": "Part_HairSide", "display_name": label}
     if "hair_front" in low or "bang" in low or low == "hair":
         return {"group_path": "头/前发", "parent_part": "Part_HairFront", "display_name": name}
-    if "ear" in low and "wear" not in low and "tear" not in low:
+    if tokens & {"ear", "ears"}:
         return {"group_path": "头/耳朵", "parent_part": "Part_Ears", "display_name": name}
     if "eyebrow" in low or "brow" in low:
         return {"group_path": "头/五官/眉毛", "parent_part": "Part_Eyebrows", "display_name": name}
     if any(k in low for k in ("eyewhite", "eye_white", "irides", "iris", "pupil", "highlight", "eyelid", "eyelash", "eye_")):
-        side_cn = "左眼" if ("_l" in low or "left" in low) else ("右眼" if ("_r" in low or "right" in low) else "眼睛")
+        side_cn = "左眼" if left else ("右眼" if right else "眼睛")
         part_id = "Part_EyeL" if side_cn == "左眼" else ("Part_EyeR" if side_cn == "右眼" else "Part_Eyes")
         return {"group_path": f"头/五官/{side_cn}", "parent_part": part_id, "display_name": name}
     if "tear" in low or "sweat" in low or "effect" in low:
@@ -150,11 +154,11 @@ def classify_hierarchy_node(name: str) -> Dict[str, str]:
         return {"group_path": "头/五官/脸红", "parent_part": "Part_Cheek", "display_name": "脸红"}
     if "face_shadow" in low:
         return {"group_path": "头/脸/阴影", "parent_part": "Part_Face", "display_name": "脸阴影"}
-    if "face" in low or "head" in low:
+    if "face" in low or ("head" in low and "headwear" not in low):
         return {"group_path": "头/脸/脸底", "parent_part": "Part_Face", "display_name": "脸底"}
     if "neck_shadow" in low:
         return {"group_path": "身体/脖子/阴影", "parent_part": "Part_Neck", "display_name": "颈阴影"}
-    if "neck" in low:
+    if "neck" in low and "neckwear" not in low:
         return {"group_path": "身体/脖子/颈底", "parent_part": "Part_Neck", "display_name": "脖子"}
     if "collar" in low or "tie" in low or "brooch" in low or "neckwear" in low:
         return {"group_path": "身体/领子", "parent_part": "Part_Collar", "display_name": name}
@@ -164,12 +168,12 @@ def classify_hierarchy_node(name: str) -> Dict[str, str]:
         return {"group_path": "身体/裙子/裙后", "parent_part": "Part_Skirt", "display_name": "裙后片"}
     if "skirt" in low or "bottomwear" in low or "clothes_bottom" in low:
         return {"group_path": "身体/裙子/裙前", "parent_part": "Part_Skirt", "display_name": name}
-    if any(k in low for k in ("arm", "sleeve", "cuff", "hand")):
-        side_cn = "左臂" if ("_l" in low or "left" in low) else ("右臂" if ("_r" in low or "right" in low) else "手臂")
+    if any(k in low for k in ("arm", "sleeve", "cuff", "hand")) and "boot" not in low:
+        side_cn = "左臂" if left else ("右臂" if right else "手臂")
         part_id = "Part_ArmL" if side_cn == "左臂" else ("Part_ArmR" if side_cn == "右臂" else "Part_Arms")
         return {"group_path": f"身体/手臂/{side_cn}", "parent_part": part_id, "display_name": name}
     if any(k in low for k in ("leg", "thigh", "calf", "sock", "boot", "shoe", "foot")):
-        side_cn = "左腿" if ("_l" in low or "left" in low) else ("右腿" if ("_r" in low or "right" in low) else "腿")
+        side_cn = "左腿" if left else ("右腿" if right else "腿")
         part_id = "Part_LegL" if side_cn == "左腿" else ("Part_LegR" if side_cn == "右腿" else "Part_Legs")
         return {"group_path": f"身体/腿/{side_cn}", "parent_part": part_id, "display_name": name}
     if "tail" in low:
@@ -307,6 +311,297 @@ def sanitize_mouth_bounds(part_masks: Dict[str, np.ndarray]) -> Tuple[Dict[str, 
     return out, clipped_px
 
 
+def _recover_eye_inlets(parts: Dict[str, np.ndarray]) -> int:
+    """Recover eye holes connected to rear hair through a narrow temple.
+
+    The ordinary connected-component check misses these because the entire
+    rear strand is one large component. Only transfer enclosed pixels with
+    both vertical and horizontal support in the same eye socket. Never move
+    bangs, which can genuinely cover an eye.
+    """
+    back = parts.get("hair_back")
+    if back is None:
+        return 0
+    count = 0
+    for key in ("eyes_left", "eyes_right"):
+        eye = parts.get(key)
+        if eye is None:
+            continue
+        ys, xs = np.nonzero(eye)
+        if xs.size < 20:
+            continue
+        box = np.s_[ys.min():ys.max()+1, xs.min():xs.max()+1]
+        local = eye[box].astype(bool)
+        horizontal = (np.maximum.accumulate(local, axis=1)
+                      & np.maximum.accumulate(local[:, ::-1], axis=1)[:, ::-1])
+        vertical = (np.maximum.accumulate(local, axis=0)
+                    & np.maximum.accumulate(local[::-1], axis=0)[::-1])
+        # Allow a sloped outer eyelid one quarter of the eye width away
+        # from each row. Do not bridge between separate eyebrow/eye groups.
+        import cv2
+        tolerance = max(1, local.shape[0] // 4)
+        enclosed = cv2.dilate(horizontal.astype(np.uint8),
+                              np.ones((2 * tolerance + 1, 1), np.uint8))
+        # The outer lash can also slant by a few pixels towards the temple.
+        vertical = cv2.dilate(vertical.astype(np.uint8),
+                              np.ones((1, 2 * tolerance + 1), np.uint8))
+        add = back[box] & (vertical > 0) & (enclosed > 0)
+        if "hair_front" in parts:
+            add &= ~parts["hair_front"][box]
+        if 0 < add.sum() <= xs.size:
+            parts[key] = eye.copy()
+            parts[key][box] |= add
+            back = back.copy()
+            back[box] &= ~add
+            count += int(add.sum())
+    if count:
+        parts["hair_back"] = back
+    return count
+
+
+def _separate_collar(parts: Dict[str, np.ndarray], rgb: np.ndarray, luma: np.ndarray) -> int:
+    """Find the jaw contour when a saturated collar was mistaken for a neck.
+
+    Require a central, supported shadow boundary below the mouth, a distinct
+    collar palette and a contiguous strip of real skin. In uncertain cases
+    leave the original partition alone. This only changes pixel ownership.
+    """
+    if "collar" in parts or not {"face", "mouth", "neck"} <= parts.keys():
+        return 0
+    face, neck = parts["face"], parts["neck"]
+    fy, fx = np.nonzero(face)
+    my, mx = np.nonzero(parts["mouth"])
+    ny, nx = np.nonzero(neck)
+    if fy.size < 150 or my.size < 4 or ny.size < 100:
+        return 0
+    width = int(np.ptp(fx)) + 1
+    height = int(np.ptp(fy)) + 1
+    if width < 32 or np.ptp(nx) < 0.46 * width or np.median(ny) <= fy.max():
+        return 0
+    neck_chroma = np.ptp(rgb[neck], axis=1)
+    if np.median(neck_chroma) < max(60, np.median(np.ptp(rgb[face], axis=1)) + 30):
+        return 0
+    center = int(round(np.median(mx)))
+    radius = max(5, round(width * .22))
+    left, right = max(0, center-radius), min(face.shape[1], center+radius+1)
+    start = int(my.max()) + max(2, round(height * .05))
+    stop = int(fy.max()) - max(3, round(height * .045))
+    if stop <= start + 2:
+        return 0
+    top = np.s_[start-2:stop-2, left:right]
+    mid = np.s_[start:stop, left:right]
+    below = np.s_[start+2:stop+2, left:right]
+    # Look for a drop that persists beyond the dark ink of the contour.
+    drop = luma[top] - luma[mid]
+    supported = face[top] & face[mid] & face[below] & (luma[top] - luma[below] > 16)
+    score = np.where(supported, drop, 0)
+    xs = np.flatnonzero(score.max(axis=0) >= 30)
+    if xs.size < max(6, radius) or np.max(np.diff(xs)) > max(3, radius // 3):
+        return 0
+    line = score.argmax(axis=0)[xs] + start
+    if np.percentile(np.abs(np.diff(line)), 85) > max(3, round(height*.04)):
+        return 0
+    cols = np.arange(xs.min(), xs.max()+1)
+    boundary = np.interp(cols, xs, line)
+    strip = np.zeros_like(face)
+    rows = np.arange(start, fy.max()+1)[:, None]
+    src = face[start:fy.max()+1, left+cols]
+    strip[start:fy.max()+1, left+cols] = src & (rows > boundary)
+    if strip.sum() < max(60, .025 * fy.size) or strip.sum() > .28 * fy.size:
+        return 0
+    if np.median(np.ptp(rgb[strip], axis=1)) >= np.median(neck_chroma) - 15:
+        return 0
+    parts["face"] = face & ~strip
+    parts["neck"] = strip
+    parts["collar"] = neck
+    return int(strip.sum())
+
+
+def _recover_free_limbs(parts: Dict[str, np.ndarray]) -> Dict[str, int]:
+    """Recover limbs swallowed by same-coloured clothing in frontal drawings.
+
+    Only intervene when there are persistent gaps outside a central garment
+    or a long cleft rising from two independent shoes. No bilateral evidence
+    means no split (e.g. crossed legs, skirts covering the feet, bust crops).
+    Preserve the source partition, leaving elbow/knee cutting to part_split.
+    """
+    stats = {"leg_recovered_px": 0, "arm_recovered_px": 0}
+    if not {"face", "clothes_top", "clothes_bottom"} <= parts.keys():
+        return stats
+    bottom = parts["clothes_bottom"]
+    top = parts["clothes_top"]
+    rows, cols = np.nonzero(top)
+    if rows.size < 150 or not bottom.any():
+        return stats
+    center = int(np.median(cols))
+    yy, xx = np.ogrid[:top.shape[0], :top.shape[1]]
+    fg = np.zeros_like(top, dtype=bool)
+    for mask in parts.values():
+        fg |= mask
+    ys = np.flatnonzero(fg.any(axis=1))
+    h = int(ys[-1] - ys[0] + 1)
+    if h < 180 or abs(np.median(np.nonzero(bottom)[1])-center) > .08*h:
+        return stats
+    # Candidates must be connected through the lower half of the drawing.
+    # Work only on semantic body regions, never on hair, face or a prop.
+    allowed = {"clothes_bottom", "legs", "legwear", "footwear"}
+    feet = parts.get("footwear")
+    if feet is not None and feet.any():
+        lower = np.zeros_like(top, dtype=bool)
+        for key in allowed.intersection(parts):
+            lower |= parts[key]
+        foot_y = int(np.median(np.nonzero(feet)[0]))
+        foot_l, foot_r = feet[:, :center], feet[:, center:]
+        if (min(foot_l.sum(), foot_r.sum()) > .10 * feet.sum()
+                and foot_y > ys[0] + .75 * h):
+            # Trace the empty centre up from the ankles to the skirt hem.
+            half = max(1, round(.005 * h))
+            cross = lower[:, max(0, center-half):center+half+1].any(axis=1)
+            solid = np.flatnonzero(cross[:foot_y])
+            if solid.size:
+                split = int(solid[-1]) + 1
+                foot_rows = np.flatnonzero(feet.sum(axis=1) > max(3, h*.012))
+                feet_top = int(foot_rows[0]) if foot_rows.size else foot_y
+                gap = feet_top - split
+                widths = np.stack([lower[split:feet_top, :center].sum(axis=1),
+                                   lower[split:feet_top, center:].sum(axis=1)])
+                below = bottom & (yy >= split)
+                if (.12*h <= gap <= .45*h and below.sum() >= .13*bottom.sum()
+                        and split > ys[0] + .42*h
+                        and np.mean((widths > .012*h) & (widths < .18*h)) > .90):
+                    # Integrate tiny stocking/leg islands, preserving substantial
+                    # existing separately segmented stockings and footwear.
+                    reclaim = below.copy()
+                    if "legwear" in parts and parts["legwear"].sum() < .10 * below.sum():
+                        reclaim |= parts["legwear"] & (yy >= split)
+                    masked = (yy >= feet_top) & reclaim
+                    new_legs = (reclaim & ~masked) | parts.get("legs", False)
+                    if "legs" in parts:
+                        # Specks higher than the skirt are not leg anchors.
+                        new_legs &= yy >= split
+                        new_legs &= yy < feet_top
+                        masked |= parts["legs"] & (yy >= feet_top)
+                        bottom = bottom | (parts["legs"] & (yy < split))
+                    parts["clothes_bottom"] = bottom & ~reclaim
+                    parts["legs"] = new_legs
+                    parts["footwear"] = feet | masked
+                    if "legwear" in parts:
+                        parts["legwear"] = parts["legwear"] & ~reclaim
+                        if not parts["legwear"].any():
+                            parts.pop("legwear")
+                    stats["leg_recovered_px"] = int(below.sum())
+
+    if not {"arms", "hands"} <= parts.keys():
+        return stats
+    shoulder = int(rows.min())
+    active = {"arms", "hands", "accessories", "clothes_top", "clothes_bottom"}
+    body = np.zeros_like(top, dtype=bool)
+    for key in active.intersection(parts):
+        body |= parts[key]
+    limb = parts["arms"] | parts["hands"]
+    # Independent side gaps must start above the waist and run down to
+    # genuine hand material. Reject empty, bent-inward and one-sided poses.
+    bands = []
+    for side in (-1, 1):
+        flank = (xx-center)*side > 0
+        hand_y = np.nonzero(parts["hands"] & flank)[0]
+        if not hand_y.size:
+            return stats
+        end = int(np.percentile(hand_y, 99.8)) + 1
+        if not .20*h < end-shoulder < .48*h:
+            return stats
+        distances = np.arange(1, center+1 if side < 0 else top.shape[1]-center)
+        side_x = center + side * distances
+        samples = []
+        for y in range(shoulder, end):
+            on = np.flatnonzero(body[y, side_x])
+            if not on.size or on[0] > .012*h:
+                continue
+            gaps = np.flatnonzero(np.diff(on) >= max(3, round(.006*h)))
+            for g in gaps:
+                inner, outer = int(on[g]), int(on[g+1])
+                patch = side_x[on[g+1:]]
+                if (.03*h <= inner <= .19*h and outer < .24*h
+                        and .012*h < patch.size < .12*h and limb[y, patch].mean() > .28):
+                    samples.append((y, inner, outer, int(on[-1])))
+                    break
+        if len(samples) < .11*h:
+            return stats
+        trace = np.asarray(samples)
+        # A collar cutout can look like one apparent side gap. Only the
+        # longest sustained run may determine the inner arm boundary.
+        breaks = np.flatnonzero(np.diff(trace[:, 0]) > .04*h) + 1
+        trace = max(np.split(trace, breaks), key=len)
+        if len(trace) < .11*h:
+            return stats
+        if trace[0, 0] > shoulder+.20*h or trace[-1, 0] < end-.06*h:
+            return stats
+        # Extend the inside edge towards the shoulder following the local
+        # silhouette rather than splitting the whole torso along a straight line.
+        first = trace[0, 0]
+        tip = min(top.shape[0], end + round(.04*h))
+        mid = (trace[:, 1] + trace[:, 2]) * .5
+        boundary = np.interp(np.arange(shoulder, tip), trace[:, 0], mid)
+        outer = np.max(np.where(body[shoulder:first, side_x], distances, 0), axis=1)
+        width = np.median(trace[:max(4, len(trace)//5), 3]-mid[:max(4, len(trace)//5)])
+        taper = np.linspace(.20, 1., first-shoulder)
+        boundary[:first-shoulder] = np.maximum(mid[0]*.76, outer - taper*width)
+        band = np.zeros_like(top)
+        band[shoulder:tip] = body[shoulder:tip] & ((xx-center)*side > boundary[:, None])
+        area = int(band.sum())
+        if not area or (limb & band).sum() < .42 * area:
+            return stats
+        # The narrower transition following the sleeve is the wrist.
+        times = trace[:, 0]
+        candidates = np.flatnonzero((times > shoulder+.62*(end-shoulder)) &
+                                    (times < shoulder+.82*(end-shoulder)))
+        if not candidates.size:
+            return stats
+        spans = trace[:, 3] - trace[:, 2]
+        cut = int(times[candidates[np.argmin(spans[candidates])]])
+        bands.append((band, cut))
+    # A reliable current arm segmentation has no hand pixels high up the
+    # sleeve. Leave it alone even if the pose also meets the silhouette tests.
+    detached = bands[0][0] | bands[1][0]
+    hands = np.logical_or.reduce([band & (yy >= cut) for band, cut in bands])
+    if (parts["hands"] & detached & ~hands).sum() < .16 * parts["hands"].sum():
+        return stats
+    # Reassign only supported exterior patches. Central sleeve-coloured
+    # fragments (e.g. a ribbon) follow the torso rather than rotating away.
+    rescued = limb & ~detached & (yy >= shoulder) & (yy < max(cut for _, cut in bands))
+    for key in active:
+        if key in parts:
+            parts[key] = parts[key] & ~detached & ~rescued
+    parts["hands"] |= hands
+    parts["arms"] |= detached & ~hands
+    parts["clothes_top"] |= rescued
+    # Remaining trim attached to the skirt should not follow a head
+    # accessory deformer. Use measured contact, not a global y threshold.
+    import cv2
+    for key in ("accessories", "hands"):
+        if key not in parts:
+            continue
+        lower = parts["clothes_bottom"]
+        contact = cv2.dilate(lower.astype(np.uint8), np.ones((5, 5), np.uint8))
+        count, ids = cv2.connectedComponents(parts[key].astype(np.uint8))
+        sizes = np.bincount(ids.ravel(), minlength=count)
+        touches = np.bincount(ids[contact > 0], minlength=count)
+        candidates = (sizes > 0) & (touches >= .12*sizes)
+        if key == "hands":
+            # Never consume a real hand merely because it rests on the hem.
+            candidates &= sizes < .10 * sizes[1:].sum()
+            candidates[np.unique(ids[detached])] = False
+        attached = np.flatnonzero(candidates)
+        trim = np.isin(ids, attached[attached != 0])
+        parts[key] &= ~trim
+        parts["clothes_bottom"] |= trim
+    for key in active:
+        if key in parts and not parts[key].any():
+            parts.pop(key)
+    stats["arm_recovered_px"] = int((detached & ~limb).sum() + rescued.sum())
+    return stats
+
+
 def extract_standard_sublayers(
     part_masks: Dict[str, np.ndarray],
     rgba: np.ndarray,
@@ -331,6 +626,12 @@ def extract_standard_sublayers(
     h, w = rgba.shape[:2]
     rgb = rgba[:, :, :3].astype(np.float32)
     luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    stats["eye_recovered_px"] = _recover_eye_inlets(out)
+    stats["neck_recovered_px"] = _separate_collar(out, rgb, luma)
+    stats.update(_recover_free_limbs(out))
+    from .motion_contacts import repair_lower_contacts
+
+    stats.update(repair_lower_contacts(out, rgba))
 
     # 1. Split lateral side hair (hair_side_L / hair_side_R) from wide hair_front
     if not any("hair_side" in k.lower() for k in out) and "hair_front" in out:

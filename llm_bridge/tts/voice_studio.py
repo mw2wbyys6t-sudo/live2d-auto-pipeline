@@ -23,6 +23,7 @@ from llm_bridge.tts.lip_sync import (
 )
 from llm_bridge.tts.local_tts import (
     LocalNeuralTTSProvider,
+    get_voice_preset,
     list_builtin_presets,
     suggest_base_voice_for_f0,
 )
@@ -61,6 +62,7 @@ class VoiceStudioService:
         self.store = VoiceProfileStore(self.voices_dir)
 
     def status(self) -> Dict[str, Any]:
+        from . import system_voice
         tts_st = self.tts.status()
         clone_st = self.cloner.status()
         profiles = self.store.list_profiles()
@@ -68,6 +70,7 @@ class VoiceStudioService:
             "ok": True,
             "local_only": True,
             "tts": tts_st,
+            "system_tts_available": system_voice.available(),
             "voice_clone": {
                 "available": clone_st.available,
                 "model_dir": clone_st.model_dir,
@@ -246,12 +249,18 @@ class VoiceStudioService:
                     embedding_cosine_similarity(conv_se, target_se), 4
                 )
         else:
-            final_samples, final_sr, base_meta = self.tts.synthesize_array(
-                text,
-                voice=raw_voice,
-                speed=speed,
-            )
-            mode = "local_neural_tts"
+            from . import system_voice
+            preset = get_voice_preset(raw_voice)
+            if preset and not self.tts.is_available() and system_voice.available():
+                final_samples, final_sr, base_meta = system_voice.synthesize(text, preset, speed)
+                mode = "system_tts"
+            else:
+                final_samples, final_sr, base_meta = self.tts.synthesize_array(
+                    text,
+                    voice=raw_voice,
+                    speed=speed,
+                )
+                mode = "local_neural_tts"
             clone_info = {}
 
         out_path = save_wav_pcm16(output_wav, final_samples, final_sr)

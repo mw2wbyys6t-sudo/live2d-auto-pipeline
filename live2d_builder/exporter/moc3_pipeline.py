@@ -1112,6 +1112,13 @@ def _hair_sway_deform(points, rect, mesh_rect, values, options):
     width = max(1e-6, float(mesh_rect[2]) - float(mesh_rect[0]))
     top = float(mesh_rect[1])
     height = max(1e-6, float(mesh_rect[3]) - top)
+    if "pinned_fraction" in options:
+        # A single accessories sheet can contain several belt straps whose
+        # anchors sit at different heights. Only the free ends swing.
+        pinned = min(.96, max(0., float(options["pinned_fraction"])))
+        top += height * pinned
+        height *= 1-pinned
+        width = min(width, height)
     swing = values.get("swing", 0.0)
     out = []
     for x, y in points:
@@ -1329,6 +1336,11 @@ def _mouth_cavity_deform(points, rect, mesh_rect, values, options):
         rise = 0.0
         if options.get("thin_lip"):
             rise = min(2., max(0., top - (lip[1] + lip[3]) * .5))
+            if options.get("compact"):
+                # A 16px source smile should leave room for the chin even
+                # when opening fully on small faces.
+                width = min(width, .80 - .13 * openness)
+                rise += openness * min(1.2, .07 * (lip[2] - lip[0]))
         half = max(1e-6, (mesh_rect[2] - mesh_rect[0]) * .5)
         aligned = []
         for x, y in opened:
@@ -1340,6 +1352,10 @@ def _mouth_cavity_deform(points, rect, mesh_rect, values, options):
                 curve = .13 + .16 * side ** 2
                 curve += openness * (.11 + .15 * side ** 4)
                 lift = curve * (y - top)
+            if options.get("compact"):
+                lift += .26 * (y - top - lift)
+                # A slightly convex upper contour avoids a flat cut across the teeth.
+                lift += .085 * openness * half * (1. - side * side)
             aligned.append((lip_cx + (x - cx) * width, y - rise - lift))
         return _mouth_deform(aligned, rect, lip,
                              {**values, "open": 0.0}, options)
@@ -1619,6 +1635,15 @@ def _opacity_keyforms(name: str,
     静止时完全隐去不破坏原画，张嘴刚开始就清晰显露腔体/牙齿/舌头。
     """
     norm_name = _norm(name)
+    if (norm_name == "mouth" and layer_opacity and
+            float(layer_opacity.get("mouth_cavity", 1.0)) <= 0.01 and
+            "ParamMouthOpenY" in params_by_id and len(vertices) and
+            max(y for _, y in vertices) - min(y for _, y in vertices) <= 7):
+        # Retire a closed smile as the synthetic inner mouth appears. An
+        # authored open mouth, lip rim or model without a cavity stays intact.
+        return (("ParamMouthOpenY", (0., .08, .16, 1.)),), tuple(
+            KeyformShape(float(i), vertices, opacity=a)
+            for i, a in enumerate((1., 1., 0., 0.)))
     if norm_name == "mouth_cavity" and layer_opacity and float(layer_opacity.get(name, layer_opacity.get(norm_name, 1.0))) <= 0.01:
         param = params_by_id.get("ParamMouthOpenY")
         if param is None:
@@ -2203,6 +2228,7 @@ def build_deformers(specs: List[MeshSpec],
                     options["lip_rect"] = _rest_rect(lips)
                     if options["lip_rect"][3] - options["lip_rect"][1] <= 7:
                         options["thin_lip"] = True
+                        options["compact"] = options["lip_rect"][2] - options["lip_rect"][0] <= 24
                         n_cols = max(n_cols, 5)
                     n_cols = max(n_cols, 3)
             missing_elbow_pivot = False
@@ -2329,7 +2355,12 @@ def build_deformers(specs: List[MeshSpec],
                                                       parents, name)
                     grids = _guard_warp_keys(grids, _lattice(rect, n_cols, n_rows),
                                              n_cols, n_rows, guards,
-                                             minimum=.38 if profile=="neck_band" else .14)
+                                             # A sealed mouth deliberately compresses the
+                                             # inner surface almost to a line. Treating it
+                                             # as cloth restores height and shifts the jaw.
+                                             minimum=(.38 if profile == "neck_band" else
+                                                      .025 if profile == "mouth_cavity" and
+                                                      options.get("compact") else .14))
                 if not grids:
                     missing = [pid for pid in param_ids
                                if pid not in (parameters_by_id or {})]
@@ -3191,6 +3222,9 @@ def build_rig_spec(
         if weights.get("bone_names") and len(weights.get("weights", [])) == len(item.vertices):
             specs[i] = replace(item, skinning=weights)
     _add_projection(specs, deformer_specs, params_by_id)
+    edits = builder_result.get("studio_bindings")
+    if edits:
+        specs, deformer_specs = edits.wrap_turn(specs, deformer_specs, width, height)
     # Full-body motion needs a common translation. A pure translation warp
     # preserves the arm/leg rotations and can be edited as two standard axes.
     controls = {d.deformer_id for d in deformer_specs if d.is_keyformed}
@@ -3224,6 +3258,8 @@ def build_rig_spec(
         log.info(f"rotation 变形器为静态姿态（条目里没有参数绑定）：{static}")
 
     specs = _fade_closed_eyes(_attach_eye_clipping(specs), params_by_id)
+    if edits:
+        specs = edits.bake(specs, width, height, params_by_id, wrapped=True)
     return RigSpec(
         meshes=specs,
         parameters=params,
@@ -3537,6 +3573,14 @@ def compile_export_moc3(
     try:
         spec = build_rig_spec(builder_result, atlas_uvs)
         spec.validate()
+        from live2d_builder.mesh.dynamic_quality import inspect_rig
+        edited = getattr(builder_result.get("studio_bindings"), "applied", ())
+        spec, dynamic = inspect_rig(spec, protected=edited)
+        result["dynamic_mesh_audit"] = dynamic
+        if dynamic["repaired_forms"]:
+            log.info(f"局部修正并复核 {dynamic['repaired_forms']} 个变形关键形态")
+        if not dynamic["passed"]:
+            log.warning(f"变形几何待复核：{dynamic['issues'][:3]}")
     except UnsupportedRig as exc:
         result["blocker"] = str(exc)
         return result
@@ -3617,7 +3661,9 @@ def compile_export_moc3(
     else:
         result["physics_verified"] = None
 
-    result["runtime_ready"] = not result["dropped"]
+    result["runtime_ready"] = not result["dropped"] and dynamic["passed"]
+    if not dynamic["passed"]:
+        result["blocker"] = "动态网格未通过，请检查变形参数或减小局部偏移"
     if result["dropped"]:
         result["blocker"] = (
             f"部分变形器未编译（{result['deformers_uncompiled']}），"

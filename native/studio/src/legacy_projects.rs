@@ -340,7 +340,7 @@ pub fn snapshot(port: u16, id: &str, folder: &Path) -> Result<PathBuf> {
             show_source: imported.source.is_some(),
             zoom: 1.0,
             checkerboard: true,
-            model_manifest: None,
+            model_manifest: None,runtime_model:imported.model,motion:None,bindings:Default::default(),
         },
     )
 }

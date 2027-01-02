@@ -1,376 +1,176 @@
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::*;
+use crate::{Studio, Stage, PathAction, SettingsTab, theme,library_hub::LibraryTab};
 
-use crate::{PathAction, Stage, Studio, desktop_probe::EnvProbe, theme};
+fn logo(ui:&mut Ui,studio:&Studio,side:f32)->Response {
+    let (r,res)=ui.allocate_exact_size(Vec2::splat(side),Sense::click());
+    ui.painter().rect_filled(r,side*0.20,Color32::from_rgb(248,249,252));
+    if let Some(tex)=&studio.mascot {
+        ui.painter().image(tex.id(),r.shrink(side*0.06),Rect::from_min_max(Pos2::ZERO,pos2(1.,1.)),Color32::WHITE);
+    }
+    res
+}
 
-pub fn draw(studio: &mut Studio, ctx: &egui::Context, busy: bool) {
-    let mascot = studio.mascot.clone();
-    let frame = egui::Frame::new().fill(theme::bg_canvas());
+// Icons are drawn at the current display scale and do not depend on a symbol font.
+fn tool(ui:&mut Ui,index:usize,label:&str,selected:bool)->bool{
+    let (r,resp)=ui.allocate_exact_size(vec2(ui.available_width(),66.),Sense::click());
+    let p=ui.painter();
+    if selected||resp.hovered(){
+        p.rect_filled(r,10.,if selected{theme::palette().bg_active}else{theme::palette().bg_hover});
+    }
+    let ink=if selected||resp.hovered(){theme::accent_lavender()}else{theme::text_secondary()};
+    let c=pos2(r.center().x,r.top()+23.);
+    let a=|x,y| c+vec2(x,y);
+    let s=Stroke::new(1.7_f32,ink);
+    let path=|pts:&[(f32,f32)]|{p.add(Shape::line(pts.iter().map(|&(x,y)|a(x,y)).collect(),s));};
+    match index{
+        0=>{
+            path(&[(-11.,11.),(-8.,1.),(3.,-10.),(10.,-3.),(-1.,8.),(-11.,11.),(-4.,4.)]);
+            path(&[(-1.,-6.),(6.,1.)]);
+            path(&[(-11.,-8.),(-5.,-8.)]);path(&[(-8.,-11.),(-8.,-5.)]);
+            p.circle_filled(a(-4.,4.),1.7,ink);
+        },
+        1=>{path(&[(-11.,9.),(-11.,-9.),(-3.,-9.),(0.,-6.),(11.,-6.),(11.,9.),(-11.,9.)]);path(&[(-11.,-2.),(11.,-2.)]);},
+        2=>{path(&[(-10.,-1.),(-10.,-10.),(-4.,-6.),(4.,-6.),(10.,-10.),(10.,-1.),(11.,4.),(7.,9.),(0.,10.),(-7.,9.),(-11.,4.),(-10.,-1.)]);
+            for dx in [-4.,4.]{p.circle_filled(a(dx,1.),1.5,ink);}path(&[(-2.,5.),(0.,6.),(2.,5.)]);},
+        3=>{path(&[(-13.,0.),(-7.,-6.),(0.,-8.),(7.,-6.),(13.,0.),(7.,6.),(0.,8.),(-7.,6.),(-13.,0.)]);p.circle_stroke(c,4.,s);},
+        _=>{p.circle_stroke(c,8.5,s);p.circle_stroke(c,3.,s);for j in 0..8{let v=Vec2::angled(j as f32*std::f32::consts::FRAC_PI_4);p.line_segment([c+v*8.,c+v*12.],Stroke::new(3.0_f32,ink));}}
+    }
+    p.text(pos2(c.x,r.bottom()-15.),Align2::CENTER_CENTER,label,FontId::proportional(11.5),ink);
+    resp.on_hover_text(label).clicked()
+}
+pub(crate) fn enter(st:&mut Studio){
+    st.home=false;st.local_library=false;st.stage=st.atelier.previous.unwrap_or(Stage::Create);
+    if st.segmentation.is_none() && st.image.is_none(){
+        st.stage=Stage::Create;st.show_generator=true;
+        st.settings.show_right_panel=true;
+        st.settings.show_left_panel=true;
+    }
+}
+pub fn rail(st:&mut Studio,ctx:&Context){
+    SidePanel::left("spaces").resizable(false).exact_width(83.)
+    .frame(Frame::new().fill(theme::top_bar_bg()).inner_margin(Margin::symmetric(6,10)))
+    .show(ctx,|ui|{
+        ui.vertical_centered(|ui|{
+            if logo(ui,st,48.).on_hover_text("返回待机，保留当前项目").clicked(){st.home=true;}
+        });
+        ui.add_space(20.);
+        if tool(ui,0,"创想工作区",!st.home&&!matches!(st.stage,Stage::Pet|Stage::Preview)&&!st.local_library){enter(st);}
+        if tool(ui,1,"项目库",st.local_library||st.library_hub.open){st.local_library=!st.local_library;}
+        if tool(ui,2,"桌宠创作区",!st.home&&st.stage==Stage::Pet){st.home=false;st.stage=Stage::Pet;}
+        if tool(ui,3,"预览",!st.home&&st.stage==Stage::Preview){st.home=false;st.stage=Stage::Preview;}
+        ui.with_layout(Layout::bottom_up(Align::Center),|ui|{
+            if tool(ui,4,"设置",st.compliance_open){st.settings_tab=SettingsTab::Engine;st.compliance_open=!st.compliance_open;}
+        });
+    });
+}
+pub fn draw(st:&mut Studio,ctx:&Context,_busy:bool){
+    CentralPanel::default().frame(Frame::new().fill(theme::bg_canvas())).show(ctx,|ui|{
+        let r=ui.max_rect();
+        theme::draw_atelier_stage_bg(ui.painter(),r,true);
+        let ready=st.image.is_some()||st.segmentation.is_some();
+        ui.vertical_centered(|ui|{
+            ui.add_space((r.height()*0.47-148.).max(12.));
+            if logo(ui,st,108.).clicked(){enter(st)}
+            ui.add_space(20.);
+            ui.label(RichText::new("Pygmalion Studio").size(31.).strong());
+            ui.add_space(6.);
+            ui.label(RichText::new(if ready{format!("{}   ·   已保留当前进度",st.active_character_name())}else{"从一张图开始，创造你的角色".into()}).color(theme::text_secondary()).size(15.));
+            ui.add_space(28.);
+            if ui.add(theme::primary_button(if ready{"继续创作"}else{"进入创想工作区"}).min_size(vec2(210.,44.))).clicked(){enter(st)}
+            ui.add_space(10.);
+            if ui.link("打开项目库").clicked(){st.local_library=true;}
+            if !ready&&let Some(path)=st.recovery.path.clone()&&ui.link("恢复上次本地草稿").clicked(){st.apply_path(ctx,PathAction::OpenProject,path);}
+        });
+    });
+}
 
-    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        let canvas = ui.max_rect();
-
-        // Right-anchored mascot: seamless full-bleed blend in Dark Mode, crisp rounded showcase card in Light Mode.
-        if let Some(mascot) = &mascot {
-            let size = mascot.size_vec2();
-            if theme::is_dark() {
-                let scale = (canvas.height() / size.y).min(canvas.width() / size.x);
-                let draw_size = size * scale;
-                let right_x = canvas.right() - draw_size.x * 0.96;
-                let top_y = canvas.center().y - draw_size.y * 0.5;
-                let artwork = egui::Rect::from_min_size(egui::pos2(right_x, top_y), draw_size);
-                ui.painter().image(
-                    mascot.id(),
-                    artwork,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                let scrim_w = (canvas.width() * 0.52).clamp(380.0, 560.0);
-                let scrim_rect = egui::Rect::from_min_size(
-                    canvas.min,
-                    egui::vec2(scrim_w, canvas.height()),
-                );
-                let steps = 16;
-                for i in 0..steps {
-                    let t0 = i as f32 / steps as f32;
-                    let t1 = (i + 1) as f32 / steps as f32;
-                    let alpha = if t0 < 0.72 {
-                        238
-                    } else {
-                        let u = (t0 - 0.72) / 0.28;
-                        ((1.0 - u) * 238.0).clamp(0.0, 238.0) as u8
-                    };
-                    let strip = egui::Rect::from_min_max(
-                        egui::pos2(scrim_rect.left() + scrim_rect.width() * t0, scrim_rect.top()),
-                        egui::pos2(scrim_rect.left() + scrim_rect.width() * t1, scrim_rect.bottom()),
-                    );
-                    ui.painter().rect_filled(strip, 0.0, theme::scrim_color(alpha));
+pub fn library(st:&mut Studio,ctx:&Context,busy:bool){
+    if !st.local_library{return;}
+    let mut keep=true;
+    let mut close=false;
+    Window::new("项目库").id(Id::new("local_library")).open(&mut keep).anchor(Align2::CENTER_CENTER,Vec2::ZERO)
+    .collapsible(false).default_width(570.).vscroll(true).show(ctx,|ui|{
+        if st.segmentation.is_some() || st.image.is_some(){
+            ui.strong(format!("当前角色   ·   {}",st.active_character_name()));
+            ui.horizontal_wrapped(|ui| {
+                for (title,stage) in [("继续创作",Stage::Create),("调整桌宠",Stage::Pet),("预览角色",Stage::Preview)]{
+                    if ui.button(title).clicked(){if stage==Stage::Create{enter(st);}else{st.home=false;st.stage=stage;} close=true;}
                 }
-            } else {
-                let avail_w = (canvas.width() - 520.0).max(240.0);
-                let pad_y = 28.0;
-                let card_h = (canvas.height() - pad_y * 2.0).max(260.0);
-                let scale = (card_h / size.y).min((avail_w - 36.0) / size.x);
-                let draw_size = size * scale;
-                let card_rect = egui::Rect::from_min_size(
-                    egui::pos2(canvas.right() - draw_size.x - 36.0, canvas.center().y - draw_size.y * 0.5),
-                    draw_size,
-                );
-                ui.painter().rect(
-                    card_rect.expand(4.0),
-                    CornerRadius::same(18),
-                    Color32::from_rgb(19, 18, 40),
-                    Stroke::new(1.5_f32, theme::border_strong()),
-                    egui::StrokeKind::Outside,
-                );
-                ui.painter().rect_filled(card_rect, CornerRadius::same(14), Color32::from_rgb(19, 18, 40));
-                ui.painter().image(
-                    mascot.id(),
-                    card_rect.shrink(6.0),
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                if ui.add_enabled(!busy,Button::new("另存项目")).clicked(){st.choose_path(ctx,PathAction::SaveProject);close=true;}
+            });
+            ui.separator();
+        }
+        ui.horizontal(|ui|{
+            ui.strong("最近使用");
+            if ui.add_enabled(!busy,Button::new("打开本地项目…")).clicked(){st.choose_path(ctx,PathAction::OpenProject);close=true;}
+        });
+        if let Some(path)=st.recovery.path.clone(){
+            if ui.add_enabled(!busy,Button::new("打开最近的自动保存副本")).on_hover_text(path.display().to_string()).clicked(){st.apply_path(ctx,PathAction::OpenProject,path);close=true;}
+        }
+        if st.recent.is_empty(){ui.weak("打开图片或保存项目后，可以在这里找到它。");}
+        for item in st.recent.clone(){
+            let name=item.path.file_name().unwrap_or_default().to_string_lossy();
+            let name=if name.eq_ignore_ascii_case("project.json"){item.path.parent().and_then(|p|p.file_name()).map_or(name.clone(),|x|x.to_string_lossy())}else{name};
+            let exists=item.path.exists();
+            let title=if exists{name.into_owned()}else{format!("{name}    ·    文件已移动")};
+            if ui.add_enabled(!busy&&exists,Button::new(title).min_size(vec2(ui.available_width(),32.))).on_hover_text(item.path.display().to_string()).clicked(){
+                st.home=false;st.apply_path(ctx,item.action,item.path);close=true;break;
             }
         }
-
-        let left_margin = if canvas.width() >= 1040.0 { 52.0 } else { 28.0 };
-        let panel_w = (canvas.width() - left_margin * 2.0).clamp(340.0, 448.0);
-        let top_pad = ((canvas.height() - 560.0) * 0.42).max(20.0);
-
-        let hero_rect = egui::Rect::from_min_size(
-            egui::pos2(canvas.left() + left_margin, canvas.top() + top_pad),
-            egui::vec2(panel_w, (canvas.height() - top_pad - 20.0).max(240.0)),
-        );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(hero_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        theme::badge(
-                            ui,
-                            "SPATIAL ATELIER",
-                            theme::accent_cyan(),
-                            theme::accent_cyan_bg(),
-                        );
-                        theme::badge(
-                            ui,
-                            "PS · CUBISM 5.3 · SPINE",
-                            theme::accent_gold(),
-                            theme::accent_gold_bg(),
-                        );
-                    });
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Pygmalion Studio")
-                            .size(34.0)
-                            .strong()
-                            .color(theme::text_primary()),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("AI 语义分层 · PS 图层精修 · Cubism 9 轴变形 · Spine 曲线 IK · 直出透明桌宠")
-                            .size(13.0)
-                            .color(theme::text_secondary()),
-                    );
-                    ui.add_space(12.0);
-
-                    // Interactive 6-stage quick-jump workflow strip
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (i, (stage, zh, en)) in Stage::ALL.iter().enumerate() {
-                            if i > 0 {
-                                ui.label(RichText::new("›").size(11.0).color(theme::text_muted()));
-                            }
-                            let label = format!("{} {}", i + 1, studio.settings.lang.pick(zh, en));
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(label)
-                                            .size(11.5)
-                                            .color(theme::text_secondary()),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text(format!("Ctrl+{} · 直接进入该工作区", i + 1))
-                                .clicked()
-                            {
-                                studio.home = false;
-                                studio.stage = *stage;
-                            }
-                        }
-                    });
-                    ui.add_space(16.0);
-
-                    // Primary actions
-                    let btn_w = (panel_w - 10.0) * 0.5;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                theme::primary_btn("打开立绘", !busy).min_size(egui::vec2(btn_w, 42.0)),
-                            )
-                            .on_hover_text("Ctrl+O · 支持 PNG / JPEG / WebP，也可直接拖入窗口")
-                            .clicked()
-                        {
-                            studio.home = false;
-                            studio.choose_path(ctx, PathAction::Image);
-                        }
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                theme::outline_btn("作品与角色库", !busy)
-                                    .min_size(egui::vec2(btn_w, 42.0)),
-                            )
-                            .on_hover_text("统一浏览作品、角色资产与回收站")
-                            .clicked()
-                        {
-                            let port = studio.compatibility.port();
-                            studio.library_hub.open_tab(
-                                crate::library_hub::LibraryTab::Works,
-                                ctx,
-                                port,
-                            );
-                        }
-                    });
-                    ui.add_space(12.0);
-
-                    // Secondary import & resume card
-                    theme::elevated_card_frame(theme::card_tint(234))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("导入与恢复")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme::text_secondary()),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .small_button("⌘ 命令面板 (Ctrl+K)")
-                                            .on_hover_text("快速搜索并执行所有模式、文件与视图操作")
-                                            .clicked()
-                                        {
-                                            studio.command_palette.open();
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(6.0);
-                            let inner_w = (ui.available_width() - 8.0) * 0.5;
-                            let items = [
-                                ("打开本地项目", PathAction::OpenProject),
-                                ("打开已保存图层", PathAction::Reopen),
-                                ("导入 PSD", PathAction::ImportPsd),
-                                ("导入 PNG 目录", PathAction::ImportPng),
-                            ];
-                            for row in items.chunks(2) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    for &(label, action) in row {
-                                        if ui
-                                            .add_enabled(
-                                                !busy,
-                                                egui::Button::new(label)
-                                                    .min_size(egui::vec2(inner_w, 34.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            studio.home = false;
-                                            studio.choose_path(ctx, action);
-                                        }
-                                    }
-                                });
-                            }
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(
-                                    "提示：可将立绘 PNG、PSD、.motion3.json 或模型 ZIP 直接拖放至窗口任意位置导入",
-                                )
-                                .size(10.5)
-                                .color(theme::text_muted()),
-                            );
-                        });
-
-                    ui.add_space(12.0);
-
-                    // Recent projects or onboarding guide
-                    theme::elevated_card_frame(theme::card_tint(228))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("最近打开")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme::text_secondary()),
-                                );
-                                if !studio.recent.is_empty() {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{} 项", studio.recent.len()))
-                                                    .size(11.0)
-                                                    .color(theme::text_muted()),
-                                            );
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(4.0);
-                            if studio.recent.is_empty() {
-                                ui.label(
-                                    RichText::new(
-                                        "暂无最近记录。你可以直接打开一张立绘开始创作，或导入已有的分层 PSD / PNG 目录。",
-                                    )
-                                    .size(12.0)
-                                    .color(theme::text_muted()),
-                                );
-                            } else {
-                                egui::ScrollArea::vertical()
-                                    .max_height(136.0)
-                                    .show(ui, |ui| {
-                                        for entry in studio.recent.clone() {
-                                            let exists = entry.path.exists();
-                                            let title = entry
-                                                .path
-                                                .file_name()
-                                                .unwrap_or_default()
-                                                .to_string_lossy()
-                                                .into_owned();
-                                            let hover_path = entry.path.display().to_string();
-                                            let tag = entry.action.short_tag();
-                                            let row_bg = if exists {
-                                                theme::bg_elevated()
-                                            } else {
-                                                theme::status_warn_bg()
-                                            };
-                                            egui::Frame::new()
-                                                .fill(row_bg)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(Margin::symmetric(8, 5))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        theme::badge(
-                                                            ui,
-                                                            tag,
-                                                            theme::accent_lavender(),
-                                                            theme::accent_lavender_bg(),
-                                                        );
-                                                        let text_color = if exists {
-                                                            theme::text_primary()
-                                                        } else {
-                                                            theme::status_warn()
-                                                        };
-                                                        let resp = ui
-                                                            .add_enabled(
-                                                                !busy && exists,
-                                                                egui::Button::new(
-                                                                    RichText::new(title)
-                                                                        .color(text_color),
-                                                                )
-                                                                .frame(false),
-                                                            )
-                                                            .on_hover_text(if exists {
-                                                                hover_path
-                                                            } else {
-                                                                format!("文件不存在：{hover_path}")
-                                                            });
-                                                        if resp.clicked() {
-                                                            studio.apply_path(
-                                                                ctx,
-                                                                entry.action,
-                                                                entry.path,
-                                                            );
-                                                        }
-                                                    });
-                                                });
-                                        }
-                                    });
-                            }
-                        });
-
-                    ui.add_space(12.0);
-
-                    // Honest local environment readiness card
-                    let ort_ok = EnvProbe::runtime_found(&studio.runtime);
-                    let port = studio.compatibility.port();
-                    let api_ok = studio.env_probe.api_online;
-                    egui::Frame::new()
-                        .fill(theme::card_tint(224))
-                        .stroke(Stroke::new(1.0_f32, theme::border_subtle()))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                theme::status_pill(
-                                    ui,
-                                    Some(ort_ok),
-                                    if ort_ok {
-                                        "ONNX Runtime 已就绪"
-                                    } else {
-                                        "ONNX Runtime 未配置"
-                                    },
-                                );
-                                let api_label = match api_ok {
-                                    Some(true) => format!("兼容服务 :{port} 在线"),
-                                    Some(false) => format!("兼容服务 :{port} 离线"),
-                                    None => format!("正在检测 :{port}…"),
-                                };
-                                theme::status_pill(ui, api_ok, &api_label);
-                                if ui
-                                    .add(egui::Button::new(
-                                        RichText::new("刷新").size(11.0).color(theme::text_muted()),
-                                    ))
-                                    .clicked()
-                                {
-                                    studio.env_probe.request_refresh(ctx, port);
-                                }
-                            });
-                        });
-                });
+        ui.separator();
+        ui.horizontal_wrapped(|ui|{
+            for (name,tab) in [("作品",LibraryTab::Works),("角色",LibraryTab::Characters),("已存项目",LibraryTab::Projects),("回收站",LibraryTab::Trash)]{
+                if ui.button(name).clicked(){st.library_hub.open_tab(tab,ctx,st.compatibility.port());close=true;}
+            }
         });
+    });
+    st.local_library=keep&&!close;
+}
+
+pub fn preview(st:&mut Studio,ctx:&Context){
+    CentralPanel::default().show(ctx,|ui|{
+        ui.horizontal_wrapped(|ui|{
+            ui.strong("预览");
+            if st.segmentation.is_some(){
+                ui.label(st.active_character_name());
+                ui.checkbox(&mut st.live_preview.auto_showcase,"自动演示");
+                if ui.selectable_label(st.atelier.preview_face,"面部特写").clicked(){st.atelier.preview_face=!st.atelier.preview_face;st.atelier.preview_zoom=1.;st.atelier.preview_pan=Vec2::ZERO;}
+                if st.original_preview.is_some(){ui.toggle_value(&mut st.atelier.compare,"对照原图");}
+                if st.motion.has_document() && ui.button(if st.motion.is_playing(){"暂停动作"}else{"播放动作"}).clicked(){st.motion.toggle_play();}
+                if ui.button("调整桌宠").clicked(){st.stage=Stage::Pet;}
+                if ui.button(if st.floating_pet.open{"收起桌宠"}else{"放到桌面"}).clicked(){st.toggle_floating_desktop_pet(ctx);}
+            }
+            if ui.button("项目库").clicked(){st.local_library=true;}
+        });
+        ui.horizontal_wrapped(|ui|{
+            crate::atelier::backdrop_menu(st,ui);
+            if ui.small_button("适应").clicked(){st.atelier.preview_pan=Vec2::ZERO;st.atelier.preview_zoom=1.;st.atelier.preview_face=false;}
+            ui.weak("滚轮缩放    拖动平移    双击复位    F11 全屏");
+        });
+        let r=ui.available_rect_before_wrap();
+        let painter=ui.painter_at(r);
+        crate::atelier::background(&painter,r,st.settings.atelier.backdrop);
+        if st.segmentation.is_some()||st.original_preview.is_some(){
+            let resp=ui.interact(r,ui.id().with("pan"),Sense::click_and_drag());
+            let a=&mut st.atelier;
+            a.preview_zoom=if a.preview_zoom>0.{a.preview_zoom}else{1.};
+            crate::atelier::navigate(ctx,&resp,&mut a.preview_pan,&mut a.preview_zoom,true);
+            let view=r.shrink(8.);
+            if let Some(doc)=&st.segmentation{
+                st.live_preview.sync_segmentation(ctx,doc);
+                st.live_preview.tick(ctx,st.motion.is_playing());
+                let fit=if a.preview_face{st.live_preview.portrait_rect(view)}else{view};
+                let posed=Rect::from_center_size(view.center()+a.preview_pan+(fit.center()-view.center())*a.preview_zoom,fit.size()*a.preview_zoom);
+                st.live_preview.paint(&painter,posed,1.,false,false);
+                if a.compare&&let Some(tex)=&st.original_preview{
+                    crate::atelier::compare(ui,r,st.live_preview.framed(posed,1.),tex,&mut a.divider,true);
+                }
+            }else if let Some(tex)=&st.original_preview{
+                let frame=crate::atelier::fit(view,tex.size_vec2(),a.source_box,a.preview_zoom,a.preview_pan);
+                painter.image(tex.id(),frame,Rect::from_min_max(Pos2::ZERO,pos2(1.,1.)),Color32::WHITE);
+            }
+        }else{
+            ui.vertical_centered(|ui|{ui.add_space(r.height()*0.4);ui.heading("还没有可预览的角色");if ui.button("进入创想工作区").clicked(){enter(st);}});
+        }
     });
 }

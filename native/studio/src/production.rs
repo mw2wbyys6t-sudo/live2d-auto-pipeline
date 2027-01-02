@@ -457,14 +457,28 @@ impl Panel {
                                 );
                             });
                             ui.add_space(4.0);
-                            let can_submit = !pending && !busy && !self.sources.trim().is_empty();
+                            let count = parse_sources(&self.sources).len();
+                            let raw = self.sources.lines().filter(|l|!l.trim().is_empty()).count();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!("有效路径 {count} / 100"));
+                                if raw > count {
+                                    ui.small(format!("忽略重复或空项 {}",raw-count));
+                                }
+                                if ui.add_enabled(!busy && !pending && count>0,egui::Button::new("检查素材").small()).clicked() {
+                                    match check_sources(&parse_sources(&self.sources)) {
+                                        Ok(()) => { self.error.clear(); self.notice=format!("已检查 {count} 个文件的格式、尺寸及大小"); }
+                                        Err(e) => self.error=e,
+                                    }
+                                }
+                            });
+                            let can_submit = !pending && !busy && (1..=100).contains(&count);
                             if ui
                                 .add_enabled(
                                     can_submit,
                                     theme::primary_btn("提交生产任务", can_submit)
                                         .min_size(egui::vec2(ui.available_width(), 30.0)),
                                 )
-                                .on_disabled_hover_text("请先加入至少 1 张立绘图片路径")
+                                .on_disabled_hover_text("一次可提交 1–100 张不同的立绘")
                                 .clicked()
                             {
                                 command = Some(Command::Create);
@@ -1318,9 +1332,11 @@ fn draw_report(
 }
 
 fn parse_sources(text: &str) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
     text.lines()
-        .map(str::trim)
+        .map(|line|line.trim().trim_matches('"').trim())
         .filter(|line| !line.is_empty())
+        .filter(|line|seen.insert(if cfg!(windows){line.to_ascii_lowercase()}else{line.to_string()}))
         .map(PathBuf::from)
         .collect()
 }
@@ -1392,7 +1408,16 @@ fn fetch_report(port: u16, id: &str, relative: &str) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|error| format!("质量报告 JSON 无效：{error}"))
 }
 
-pub fn upload_source(port: u16, path: &Path) -> Result<String, String> {
+fn check_sources(paths:&[PathBuf])->Result<(),String>{
+    if !(1..=100).contains(&paths.len()){return Err("一次可提交 1–100 张图片".into());}
+    let mut failures=Vec::new();
+    for path in paths {
+        if let Err(error)=check_source(path){failures.push(format!("{} · {error}",path.display()));}
+    }
+    if failures.is_empty(){Ok(())}else{Err(format!("{} 个文件未通过检查，未提交。{}",failures.len(),failures.into_iter().take(3).collect::<Vec<_>>().join(" / ")))}
+}
+
+fn check_source(path:&Path)->Result<(),String>{
     let meta = std::fs::metadata(path).map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
     if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
         return Err("必须是最多 64 MiB 的普通图片文件".into());
@@ -1405,6 +1430,15 @@ pub fn upload_source(port: u16, path: &Path) -> Result<String, String> {
     if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp") {
         return Err("只接受 PNG、JPEG 或 WebP 图片".into());
     }
+    let (w,h)=image::image_dimensions(path).map_err(|_|"无法读取图片尺寸".to_owned())?;
+    if w.min(h)<64 || u64::from(w)*u64::from(h)>16_777_216 {
+        return Err(format!("尺寸 {w}×{h}，短边需至少 64 px，总像素不超过 16777216"));
+    }
+    Ok(())
+}
+
+pub fn upload_source(port: u16, path: &Path) -> Result<String, String> {
+    check_source(path)?;
     let form = ureq::unversioned::multipart::Form::new()
         .file("file", path)
         .map_err(|error| error.to_string())?;
@@ -1424,6 +1458,7 @@ pub fn create_jobs(port: u16, paths: &[PathBuf], options: &Options) -> Result<Cr
     if paths.is_empty() || paths.len() > 100 {
         return Err("一次可提交 1 到 100 张图片".into());
     }
+    check_sources(paths)?;
     let mut sources = Vec::with_capacity(paths.len());
     for path in paths {
         sources.push(upload_source(port, path)?);
@@ -1609,6 +1644,19 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    #[test]
+    fn batch_checks_all_inputs_before_upload() {
+        let paths=parse_sources("\"a.png\"\na.png\n b.png ");
+        assert_eq!(paths,vec![PathBuf::from("a.png"),PathBuf::from("b.png")]);
+        let dir=tempfile::tempdir().unwrap();
+        let good=dir.path().join("good.png");
+        image::RgbaImage::new(64,64).save(&good).unwrap();
+        let bad=dir.path().join("small.png");
+        image::RgbaImage::new(63,64).save(&bad).unwrap();
+        let err=create_jobs(1,&[good,bad],&Options::default()).err().unwrap();
+        assert!(err.contains("small.png") && err.contains("未提交"));
+    }
 
     #[test]
     fn options_reject_invalid_ranges() {

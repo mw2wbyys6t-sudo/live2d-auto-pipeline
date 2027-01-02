@@ -149,13 +149,13 @@ const COMMANDS: &[CommandSpec] = &[
         keywords: "stage mode pet voice tts clone chat 5 zhuochong yuyin",
     },
     CommandSpec {
-        action: PaletteAction::SwitchStage(Stage::Production),
+        action: PaletteAction::SwitchStage(Stage::Preview),
         cat_zh: "模式",
         cat_en: "Mode",
-        title_zh: "切换到「6 批量生产」",
-        title_en: "Switch to 6 Batch Production",
+        title_zh: "切换到「6 预览」",
+        title_en: "Switch to 6 Preview",
         shortcut: "Ctrl+6",
-        keywords: "stage mode production batch queue 6 piliang shengchan",
+        keywords: "stage preview 6 yulan",
     },
     CommandSpec {
         action: PaletteAction::GoHome,

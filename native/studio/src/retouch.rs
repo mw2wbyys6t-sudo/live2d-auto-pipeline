@@ -134,6 +134,7 @@ pub struct Panel {
     preview_revision: u64,
     revision: u64,
     zoom: f32,
+    bounds:Option<egui::Rect>,pan:Vec2,focus:bool,
     extract_name: String,
 }
 
@@ -152,6 +153,7 @@ impl Panel {
             layer_name,
             width,
             height,
+            bounds:crate::atelier::alpha_box(&base),pan:Vec2::ZERO,focus:true,
             base,
             source,
             show_source: false,
@@ -306,23 +308,20 @@ impl Panel {
         Some([x, y])
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, port: u16) -> Option<Action> {
+    pub fn show(&mut self, ui: &mut egui::Ui, port: u16) -> Option<Action> {
+        let ctx=&ui.ctx().clone();
         self.poll();
         self.ensure_preview(ctx);
         let mut open = self.open;
         let mut action: Option<Action> = None;
         let busy = self.busy();
-        if open {
-            theme::draw_modal_scrim(ctx);
-        }
-        egui::Window::new(format!("AI 精细选区与局部补画 · {}", self.layer_name))
-            .open(&mut open)
-            .collapsible(false)
-            .frame(theme::modal_window_frame())
-            .default_width(900.0)
-            .default_height(720.0)
-            .vscroll(true)
-            .show(ctx, |ui| {
+        ui.horizontal_wrapped(|ui|{
+            ui.strong(format!("局部精修  ·  {}",self.layer_name));
+            if ui.button("返回画布").clicked(){open=false;}
+        });
+        let width=(ui.available_width()*0.32).clamp(245.,340.);
+        egui::SidePanel::right("repair_panel").exact_width(width).show_inside(ui,|ui|{
+            egui::ScrollArea::vertical().id_salt("inline-repair").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for tool in [
                         Tool::Positive,
@@ -344,7 +343,7 @@ impl Panel {
                         self.revision += 1;
                     }
                     ui.add(
-                        egui::Slider::new(&mut self.zoom, 0.5..=3.0)
+                        egui::Slider::new(&mut self.zoom, 0.18..=12.)
                             .text("缩放")
                             .fixed_decimals(1),
                     );
@@ -670,31 +669,28 @@ impl Panel {
                 }
 
                 ui.add_space(4.0);
-                let preview = self.preview.clone();
-                let scale = {
-                    let width_scale = (ui.available_width() - 16.0).max(120.0) / self.width as f32;
-                    width_scale.min(1.0).max(0.05) * self.zoom
-                };
-                let size = Vec2::new(self.width as f32 * scale, self.height as f32 * scale);
+                });
+        });
+        ui.horizontal_wrapped(|ui|{
+            if ui.selectable_label(self.focus,"部件").clicked(){self.focus=true;self.pan=Vec2::ZERO;self.zoom=1.;}
+            if ui.selectable_label(!self.focus,"全图").clicked(){self.focus=false;self.pan=Vec2::ZERO;self.zoom=1.;}
+            ui.weak("滚轮缩放   中键平移");
+        });
+        let preview = self.preview.clone();
+        ui.scope(|ui|{
                 let mut brush_segment: Option<([f32; 2], [f32; 2])> = None;
                 let mut brush_ended = false;
                 let mut canvas_box_changed = false;
                 let mut canvas_box_finished = false;
-                egui::ScrollArea::both()
-                    .id_salt("retouch-canvas-scroll")
-                    .max_height(470.0)
-                    .show(ui, |ui| {
-                        let (outer, response) = ui.allocate_exact_size(
-                            size.max(egui::vec2(160.0, 120.0)),
-                            Sense::click_and_drag(),
-                        );
-                        let rect = egui::Rect::from_min_size(outer.min, size);
-                        let painter = ui.painter_at(rect);
-                        painter.rect_filled(
-                            rect,
-                            4.0,
-                            theme::viewport_bg(),
-                        );
+                ui.scope(|ui| {
+                        let (outer,response)=ui.allocate_exact_size(ui.available_size().max(egui::vec2(80.,100.)),Sense::click_and_drag());
+                        crate::atelier::navigate(ctx,&response,&mut self.pan,&mut self.zoom,false);
+                        let rect=crate::atelier::fit(outer.shrink(22.),Vec2::new(self.width as f32,self.height as f32),if self.focus{self.bounds}else{None},self.zoom,self.pan);
+                        let painter=ui.painter_at(outer);
+                        crate::atelier::background(&painter,outer,3);
+                        if matches!(self.tool,Tool::Brush|Tool::Erase)&&let Some(p)=response.hover_pos(){
+                            painter.circle_stroke(p,self.brush_radius*rect.width()/self.width as f32,Stroke::new(1.2_f32,theme::accent_lavender()));
+                        }
                         if let Some(texture) = &preview {
                             painter.image(
                                 texture.id(),
@@ -737,6 +733,7 @@ impl Panel {
                             );
                         }
                         if let Some(pointer) = response.interact_pointer_pos()
+                            && (rect.contains(pointer)||self.box_anchor.is_some()||self.brush_last.is_some())
                             && let Some(image_point) = self.image_coords(pointer, rect)
                         {
                             if response.clicked() {
@@ -761,7 +758,7 @@ impl Panel {
                                     Tool::Box => {}
                                 }
                             }
-                            if response.drag_started() {
+                            if response.drag_started_by(egui::PointerButton::Primary) {
                                 match self.tool {
                                     Tool::Box => {
                                         self.box_anchor = Some(image_point);
@@ -778,7 +775,7 @@ impl Panel {
                                     _ => {}
                                 }
                             }
-                            if response.dragged() {
+                            if response.dragged_by(egui::PointerButton::Primary) {
                                 match self.tool {
                                     Tool::Box => {
                                         if let Some(anchor) = self.box_anchor {
@@ -1203,8 +1200,29 @@ mod tests {
         let server = std::thread::spawn(move || {
             for index in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0u8; 65536];
-                let _ = stream.read(&mut buffer);
+                // Read through the end of each POST. A single recv can
+                // leave unread body bytes and reset the connection on Windows.
+                use std::io::{BufRead, BufReader};
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut input = BufReader::new(&stream);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(input.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((header, value)) = line.split_once(':')
+                        && header.eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let size = length.expect("mock expects a POST with Content-Length");
+                assert!(size <= 65536);
+                let mut request = vec![0; size];
+                input.read_exact(&mut request).unwrap();
+                assert!(serde_json::from_slice::<serde_json::Value>(&request).unwrap().is_object());
                 let body = if index == 0 {
                     serde_json::json!({"data":{"candidates":[{"id":0,"mask":mask_png,"predicted_iou":0.9,"pixels":4}],"performance":{"wall_seconds":0.1}}})
                 } else {
@@ -1216,7 +1234,7 @@ mod tests {
                     text.len(),
                     text
                 );
-                let _ = stream.write_all(response.as_bytes());
+                stream.write_all(response.as_bytes()).unwrap();
             }
         });
         let body = build_segment_body(

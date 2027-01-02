@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 # User-configured engines are loaded from the user data directory at runtime.
 MODEL_HASHES = {
     "face_detection_yunet_2023mar.onnx": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    "pose_landmarker.task": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
     "face_landmarker.task": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
     "rembg/isnet-anime.onnx": "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
     "schp.onnx": "871c9e209dc67d6be61c73dcc79cb49e638fcf5bbc35a19b4c7429eba0bfc046",
@@ -53,7 +54,10 @@ APP_FILES = {
     "requirements.desktop.txt",
     "scripts/studio_voice.py",
     "scripts/studio_segment_52.py",
+    "scripts/studio_build_deploy.py",
+    "scripts/audit_native_motion.py",
     "scripts/studio_video_retarget.py",
+    "scripts/face_video_tracker.py",
     "scripts/download_models.py",
     "scripts/windows/hashes.json",
 }

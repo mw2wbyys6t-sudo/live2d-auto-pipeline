@@ -128,8 +128,11 @@ def test_e2e_build_deploy_and_model_diff(tmp_path: Path) -> None:
         character_name="SynthTest",
         layers_dir=layers_dir,
         atlas_size=1024,
+        peel_shift_px=17,
         stream_events=False,
     )
+    assert report["layer_qa"]["peel_test_shift_px"] == 17
+    assert report["mesh_issues"] == []
     assert report["layer_count"] == 8
     assert report["mesh_count"] == 8
     assert report["total_vertices"] > 0
@@ -152,3 +155,35 @@ def test_e2e_build_deploy_and_model_diff(tmp_path: Path) -> None:
     diff_same = run_model_diff(model_dir, model_dir)
     assert diff_same["identical"] is True
     assert diff_same["parameter_diffs"] == []
+
+
+def test_manifest_controls_inventory_and_visibility(tmp_path):
+    import pytest
+    from scripts.studio_build_deploy import _load_layers_ordered
+    folder = tmp_path / "layers"
+    _draw_synthetic_layers(folder)
+    manifest = folder / "layers.json"
+    data = json.loads(manifest.read_text(encoding="utf8"))
+    data["layers"][0]["visible"] = False
+    first = data["layers"][0]
+    first["file"] = "000_numbered.png"
+    manifest.write_text(json.dumps(data), encoding="utf8")
+    with pytest.raises(ValueError, match="丢失"):
+        _load_layers_ordered(folder)
+    Image.new("RGBA", (32, 32)).save(folder / first["file"])
+    layers, order, visible, _ = _load_layers_ordered(folder)
+    assert len(layers) == len(order) == 8 and not visible[first["name"]]
+    assert "000_numbered" not in order
+
+
+def test_clipped_portrait_survives_rebuild_but_cannot_claim_full_body(tmp_path):
+    from scripts.studio_build_deploy import _apply_foreground_review
+
+    audit = {"full_body": True, "available": True, "faults": []}
+    assert _apply_foreground_review(tmp_path, audit) is None
+    assert audit["full_body"]
+    meta = {"method": "isnet", "review_required": True, "clipped_edges": ["bottom"]}
+    (tmp_path / "layers.json").write_text(json.dumps({"foreground": meta}), encoding="utf-8")
+    assert _apply_foreground_review(tmp_path, audit) == meta
+    assert audit["all_required_chains_present"]
+    assert not audit["full_body"] and not audit["faults"]

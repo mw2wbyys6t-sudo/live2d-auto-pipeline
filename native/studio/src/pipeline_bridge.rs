@@ -60,6 +60,10 @@ pub struct LayerQaReport {
     pub recompose_psnr_db: Option<f32>,
     pub peel_test_shift_px: u32,
     pub peel_test_exposed_hole_ratio: f32,
+    #[serde(default)]
+    pub peel_test_left_exposed_hole_ratio: f32,
+    #[serde(default)]
+    pub peel_test_max_exposed_hole_ratio: f32,
     pub peel_test_passed: bool,
     pub contract_passed: bool,
     #[serde(default)]
@@ -85,6 +89,10 @@ pub struct UvMaskProbeReport {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BuildDeployReport {
+    #[serde(default)] pub motion_review:Option<crate::motion_review::Report>,
+    #[serde(default)] pub foreground:Option<crate::inference::ForegroundReview>,
+    #[serde(default)] pub binding_audit:Option<BindingAudit>,
+    #[serde(default)] pub dynamic_mesh_audit:Option<DynamicAudit>,
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
@@ -104,6 +112,8 @@ pub struct BuildDeployReport {
     pub cubism_runtime_ready: bool,
     pub cubism_blocker: Option<String>,
     pub native_25d_ready: bool,
+    #[serde(default)]
+    pub mesh_issues: Vec<MeshIssue>,
     pub layer_count: usize,
     pub mesh_count: usize,
     pub total_vertices: usize,
@@ -124,6 +134,56 @@ pub struct BuildDeployReport {
     pub motion3_audit: Option<Motion3AuditReport>,
     pub uv_mask_probe: Option<UvMaskProbeReport>,
     pub report_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MeshIssue {
+    pub layer: String,
+    pub faults: Vec<String>,
+}
+
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+#[serde(default)]
+pub struct BindingAudit{
+    pub available:bool,pub full_body:bool,pub missing_or_inactive:Vec<String>,
+    pub weighted_vertex_count:usize,pub vertex_count:usize,
+    pub chains:std::collections::BTreeMap<String,Vec<String>>,
+    pub parameters_by_part:std::collections::BTreeMap<String,Vec<String>>,
+    pub physics_by_part:std::collections::BTreeMap<String,Vec<String>>,
+    pub completion_by_part:std::collections::BTreeMap<String,usize>,
+    pub faults:Vec<serde_json::Value>,
+}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+#[serde(default)]
+pub struct DynamicAudit{
+    pub checked_meshes:usize,pub checked_forms:usize,pub flipped_before:usize,pub flipped_after:usize,
+    pub repaired_forms:usize,pub unchecked_meshes:usize,pub issues:Vec<serde_json::Value>,pub passed:bool,
+}
+impl BuildDeployReport {
+    fn whole_character(&self) -> bool {
+        !self.foreground.as_ref().is_some_and(|f| f.review_required)
+            && self.binding_audit.as_ref().is_some_and(|a| a.available && a.full_body)
+    }
+
+    pub fn blockers(&self) -> Vec<&'static str> {
+        let mut faults = Vec::new();
+        if self.motion_review.as_ref().is_some_and(|m| !m.passed()){faults.push("实机动作复核");}
+        if self.layer_qa.as_ref().is_some_and(|q|!q.contract_passed||!q.peel_test_passed){faults.push("分层覆盖或接缝");}
+        if self.dynamic_mesh_audit.as_ref().is_some_and(|a|a.flipped_after>0){faults.push("动态网格翻面");}
+        if self.binding_audit.as_ref().is_some_and(|a|a.available&&!a.faults.is_empty()){faults.push("部件驱动链");}
+        if self.mesh_count == 0 || self.mesh_count != self.layer_count || !self.native_25d_ready
+            || !self.mesh_issues.is_empty() || self.uncovered_pixels_total > 0
+            || self.degenerate_triangles > 0 || self.nonmanifold_edges > 0 {
+            faults.push("网格或绑定");
+        }
+        if !self.validation_valid { faults.push("模型校验"); }
+        if !self.moc3_written || self.moc3_bytes == 0 || !self.cubism_runtime_ready {
+            faults.push("Cubism 运行时");
+        }
+        if !self.motion3_audit.as_ref().is_some_and(|m|m.all_valid) { faults.push("动作曲线"); }
+        if !self.uv_mask_probe.as_ref().is_some_and(|m|m.passed) { faults.push("贴图或引用"); }
+        faults
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -175,8 +235,14 @@ pub struct PipelineBridge {
     pub current_step: u8,
     pub total_steps: u8,
     pub progress_label: String,
+    pub active_revision:Option<PathBuf>,
+    pub control:&'static str,
+    pub full_body:bool,
+    pub check_motion:bool,
+    pub retryable:bool,
+    pub started:Option<std::time::Instant>,
     pub last_error: Option<String>,
-    pending_build: Option<(mpsc::Receiver<BuildProgress>, bool)>,
+    pending_build: Option<(mpsc::Receiver<BuildProgress>, bool, u64)>,
     pending_diff: Option<mpsc::Receiver<Result<ModelDiffReport, String>>>,
 }
 
@@ -197,6 +263,7 @@ impl Default for PipelineBridge {
             current_step: 0,
             total_steps: 6,
             progress_label: String::new(),
+            active_revision:None,control:"run",full_body:false,check_motion:false,retryable:false,started:None,
             last_error: None,
             pending_build: None,
             pending_diff: None,
@@ -205,6 +272,75 @@ impl Default for PipelineBridge {
 }
 
 impl PipelineBridge {
+    pub fn request(&mut self, command:&'static str){
+        if !self.is_building()||self.control=="cancel"||!matches!(command,"run"|"pause"|"cancel"){return;}
+        if let Some(dir)=&self.active_revision {
+            match workspace_store::write_json_atomic(&dir.join("control.json"),&command){
+                Ok(())=>self.control=command,
+                Err(e)=>self.last_error=Some(format!("未能发送任务指令，任务将保持原状态。{e}"))
+            }
+        }
+    }
+    pub fn recovery_layers(&self)->Option<PathBuf>{
+        let root=self.active_revision.as_ref()?;
+        let info:serde_json::Value=workspace_store::read_json(&root.join("checkpoint.json")).ok()?;
+        let path=PathBuf::from(info.get("layers")?.as_str()?).join("layers.json").canonicalize().ok()?;
+        if path.starts_with(root.canonicalize().ok()?)&&path.is_file(){Some(path)}else{None}
+    }
+    pub fn body_ok(&self)->bool{
+        !self.full_body || self.last_build.as_ref().is_some_and(BuildDeployReport::whole_character)
+    }
+    pub fn delivery_ready(&self) -> bool {
+        self.body_ok() && self.active_model3_json.is_some() && !self.is_dirty_since_build()
+            && !self.is_building() && self.last_build.is_some()
+    }
+
+    pub fn draw_readiness(&self, ui: &mut egui::Ui) {
+        let Some(r) = &self.last_build else { return; };
+        let message = if self.is_building() { "编译中 · 下方为上一版".to_owned() }
+            else if self.is_dirty_since_build() { "图层已更新 · 请重新编译".to_owned() }
+            else if self.delivery_ready() { "编译检查通过".to_owned() }
+            else { self.progress_label.clone() };
+        ui.colored_label(if self.delivery_ready() {crate::theme::status_ok()} else {crate::theme::status_warn()},message);
+        if let Some(check)=&r.motion_review{
+            ui.colored_label(if check.passed(){crate::theme::status_ok()}else{crate::theme::status_warn()},check.label());
+        }else{ui.weak("本次未做实机动作复核");}
+        if let Some(q) = &r.layer_qa && (!q.peel_test_passed || !q.contract_passed) {
+            ui.colored_label(crate::theme::status_warn(),"建议回到分层检查遮挡接缝与隐藏部件");
+        }
+        if let Some(q)=&r.layer_qa&&!q.peel_test_passed{
+            ui.small(format!("左右移动 {} px 后，最大露底 {:.1}%。回到分层，选中头发或服装后使用「查看接缝」并局部补画。",q.peel_test_shift_px,q.peel_test_max_exposed_hole_ratio*100.));
+        }
+        if let Some(fg)=r.foreground.as_ref().filter(|f|f.review_required) {
+            ui.colored_label(crate::theme::status_warn(), "请检查人物边界");
+            ui.small(&fg.reason);
+            ui.small("可继续编辑半身稿。全身模型请使用四肢完整、人物周围有留白的原图。");
+        }
+        if let Some(a)=&r.binding_audit{
+            ui.small(format!("已加权 {}/{} 顶点   ·   {} 条驱动链",a.weighted_vertex_count,a.vertex_count,a.chains.len()));
+            if !a.full_body && !r.foreground.as_ref().is_some_and(|f|f.review_required && a.missing_or_inactive.is_empty()) {
+                ui.colored_label(crate::theme::status_warn(),if self.full_body{"全身验收未通过"}else{"部分身体部件未驱动"}).on_hover_text(a.missing_or_inactive.join("、"));
+            }
+            ui.collapsing("部件驱动关系",|ui|{
+                egui::ScrollArea::vertical().id_salt("chain_list").max_height(160.).show(ui,|ui|{
+                    for (part,chain) in &a.chains {
+                        ui.small(format!("{}   →   {}",part,if chain.is_empty(){"独立关键形".to_owned()}else{chain.join(" → ")}))
+                            .on_hover_ui(|ui|{
+                                if let Some(p)=a.parameters_by_part.get(part){ui.label(format!("导出参数  {}",p.join(" · ")));}
+                                if let Some(p)=a.physics_by_part.get(part){ui.label(format!("物理输出  {}",p.join(" · ")));}
+                                if let Some(px)=a.completion_by_part.get(part){ui.label(format!("已核对的补画区域  {px} 像素"));}
+                            });
+                    }
+                });
+            });
+        }
+        if let Some(a)=&r.dynamic_mesh_audit{
+            ui.small(format!("抽检 {} 个关键形 · 修正 {} 个 · 剩余翻面 {} · 未测 {} 层",a.checked_forms,a.repaired_forms,a.flipped_after,a.unchecked_meshes));
+        }
+        if let Some(reason)=&r.cubism_blocker { ui.colored_label(crate::theme::status_warn(),reason); }
+        for error in r.validation_errors.iter().take(2) { ui.small(error); }
+    }
+
     pub fn is_building(&self) -> bool {
         self.pending_build.is_some()
     }
@@ -215,6 +351,22 @@ impl PipelineBridge {
 
     pub fn bump_layer_revision(&mut self) {
         self.layer_revision = self.layer_revision.wrapping_add(1);
+        self.layer_qa = None;
+    }
+
+    pub fn reset_input(&mut self) {
+        self.retryable=false;
+        if !self.is_building(){ self.active_revision=None; }
+        self.bump_layer_revision();
+        self.last_build = None;
+        self.preflight = None;
+        self.active_layers_dir = None;
+        self.active_model3_json = None;
+        self.active_model_dir = None;
+        self.previous_model_dir = None;
+        self.last_diff = None;
+        self.pending_diff = None;
+        self.progress_label.clear();
     }
 
     pub fn mark_layers_updated(&mut self, seg: &Segmentation, source_image: Option<&RgbaImage>) {
@@ -261,6 +413,7 @@ impl PipelineBridge {
         &mut self,
         ctx: &egui::Context,
         seg: Arc<Segmentation>,
+        bindings: &crate::live_preview::Bindings,
         character_name: String,
         python: String,
         repo_root: PathBuf,
@@ -276,6 +429,7 @@ impl PipelineBridge {
         let exported = seg
             .export(&staged_layers)
             .map_err(|e| format!("暂存当前编辑图层失败：{e}"))?;
+        bindings.save_for(&exported, &seg)?;
         self.active_layers_dir = Some(exported.clone());
         self.launch_python_build(
             ctx,
@@ -359,12 +513,18 @@ impl PipelineBridge {
             return Err(format!("未找到全流程构建脚本：{}", script.display()));
         }
         self.last_error = None;
-        self.current_step = 1;
+        self.active_revision=Some(out_dir.clone());
+        self.started=Some(std::time::Instant::now());
+        self.retryable=false;
+        self.control="run";
+        self.current_step = 0;
         self.total_steps = 6;
         self.progress_label = "正在启动 Live2D 全自动生产管线…".into();
 
         let (tx, rx) = mpsc::channel();
-        self.pending_build = Some((rx, jump_to_deploy));
+        self.pending_build = Some((rx, jump_to_deploy, self.layer_revision));
+        let check_motion = self.check_motion;
+        let shift = self.peel_shift_px.clamp(1,64);
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
@@ -379,6 +539,7 @@ impl PipelineBridge {
                 .arg("-u")
                 .arg(&script)
                 .arg("build")
+                .arg("--peel-shift").arg(shift.to_string())
                 .arg("--out")
                 .arg(&out_dir)
                 .arg("--name")
@@ -387,6 +548,7 @@ impl PipelineBridge {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
+            if check_motion {cmd.arg("--check-motion");}
             match &input {
                 BuildInput::Portrait(p) => {
                     cmd.arg("--input").arg(p);
@@ -517,7 +679,7 @@ impl PipelineBridge {
         let mut jump_to_deploy = false;
         let mut done = false;
 
-        if let Some((rx, jump)) = &self.pending_build {
+        if let Some((rx, jump, revision)) = &self.pending_build {
             jump_to_deploy = *jump;
             loop {
                 match rx.try_recv() {
@@ -527,7 +689,12 @@ impl PipelineBridge {
                         self.progress_label = label;
                     }
                     Ok(BuildProgress::Finished(report)) => {
-                        finished_report = Some(*report);
+                        if self.layer_revision == *revision {
+                            finished_report = Some(*report);
+                        } else {
+                            self.last_error = Some("编译期间素材已改变，保留当前编辑，请重新编译".into());
+                            self.progress_label.clear();
+                        }
                         done = true;
                         break;
                     }
@@ -551,22 +718,32 @@ impl PipelineBridge {
 
         if done {
             self.pending_build = None;
+            self.retryable=finished_report.is_none()||self.control=="cancel";
+            if self.control=="cancel"{
+                self.last_error=None;
+                self.progress_label="已停止制作，原工程未替换，可重试或恢复已完成图层".into();
+                return None;
+            }
         }
 
-        let report = finished_report?;
-        if let Some(prev) = self.active_model_dir.take() {
-            self.previous_model_dir = Some(prev);
+        let mut report = finished_report?;
+        if self.check_motion && report.motion_review.is_none() {
+            report.motion_review=Some(crate::motion_review::Report::missing());
         }
+
         let layers_path = PathBuf::from(&report.layers_dir);
         let model_dir = PathBuf::from(&report.model_dir);
         let model3 = PathBuf::from(&report.model3_json);
 
         let reopened_layers = if report.input_image.is_some() {
             let manifest = layers_path.join("layers.json");
-            if manifest.is_file() {
-                Segmentation::reopen(&manifest).ok()
-            } else {
-                None
+            match Segmentation::reopen(&manifest) {
+                Ok(seg) => Some(seg),
+                Err(e) => {
+                    self.last_error = Some(format!("编译后无法回读分层，已保留原工程：{e}"));
+                    self.progress_label.clear();
+                    return None;
+                }
             }
         } else {
             None
@@ -578,22 +755,35 @@ impl PipelineBridge {
         if let Some(lqa) = &report.layer_qa {
             self.layer_qa = Some(lqa.clone());
         }
+        self.previous_model_dir = self.active_model_dir.take();
+        self.last_diff = None;
+        self.pending_diff = None;
         self.active_layers_dir = Some(layers_path);
         self.active_model_dir = Some(model_dir);
-        self.active_model3_json = if model3.is_file() { Some(model3) } else { None };
+
         self.built_revision = self.layer_revision;
         self.current_step = 6;
         self.total_steps = 6;
-        self.progress_label = format!(
-            "编译就绪 · {} 层 / {} 顶点 / {} 面 · 0 漏覆盖",
-            report.layer_count, report.total_vertices, report.total_triangles
-        );
+        let mut failures = report.blockers();
+        if self.full_body && !report.whole_character() {
+            failures.push(if report.foreground.as_ref().is_some_and(|f| f.review_required) {
+                "人物边缘需复核"
+            } else { "全身绑定不完整" });
+        }
+        if !model3.is_file() || !report.moc3_path.as_ref().is_some_and(|p|Path::new(p).is_file()) {
+            failures.push("模型文件缺失");
+        }
+        let ready = failures.is_empty();
+        self.active_model3_json = ready.then_some(model3);
+        let status = if ready { "编译通过".to_string() } else { format!("待修复 · {}", failures.join("、")) };
+        self.progress_label = format!("{status} · {} 层 / {} 顶点 / 漏覆盖 {} px",
+            report.layer_count, report.total_vertices, report.uncovered_pixels_total);
         self.last_build = Some(report.clone());
 
         Some(CompletedBuild {
             report,
             reopened_layers,
-            jump_to_deploy,
+            jump_to_deploy: jump_to_deploy && ready,
         })
     }
 }
@@ -616,8 +806,12 @@ fn resolve_active_build_dir(character_name: &str) -> Result<PathBuf, String> {
     let root = workspace_store::WorkspaceLayout::default_root()
         .unwrap_or_else(|| std::env::temp_dir().join("pygmalion_workspace"));
     let ws = workspace_store::WorkspaceLayout::open(root).map_err(|e| e.to_string())?;
-    let dir = ws.project_dir(&format!("build_{slug}"))?;
-    Ok(dir)
+    let short: String = slug.chars().take(48).collect();
+    let parent = ws.project_dir(&format!("build_{short}"))?;
+    std::fs::create_dir_all(&parent).map_err(|e|e.to_string())?;
+    let version = tempfile::Builder::new().prefix("revision-").tempdir_in(parent)
+        .map_err(|e|e.to_string())?;
+    Ok(version.keep())
 }
 
 /// Instant pure-Rust Live2D modeling suitability pre-flight check (zero Python startup latency).
@@ -721,6 +915,16 @@ pub fn compute_preflight_fast(path: &Path, image: &RgbaImage) -> PreflightReport
 
     let resolution_ok = w.min(h) >= 512;
     let mut warnings = Vec::new();
+    if transparent_ratio<0.02&&w>2&&h>2{
+        let mut rim:Vec<[u8;3]>=Vec::with_capacity(2*(w+h) as usize);
+        let mut add=|x,y|{let p=image.get_pixel(x,y);rim.push([p[0],p[1],p[2]]);};
+        for x in 0..w {add(x,0);add(x,h-1);}
+        for y in 1..h-1{add(0,y);add(w-1,y);}
+        let mut med=[0;3];
+        for i in 0..3{rim.sort_unstable_by_key(|p|p[i]);med[i]=rim[rim.len()/2][i];}
+        let complex=rim.iter().filter(|p|(0..3).any(|k|p[k].abs_diff(med[k])>48)).count()*10>rim.len();
+        if complex{warnings.push("画面边缘有复杂背景或人物被裁切，建议先裁出完整角色或换透明底立绘，再检查分层。".into());}
+    }
     let mut recommendations = Vec::new();
     if !resolution_ok {
         warnings.push(format!("分辨率偏低 ({w}×{h})，建议 ≥512px"));
@@ -766,6 +970,8 @@ pub fn compute_layer_qa_fast(
         return LayerQaReport {
             peel_test_shift_px: peel_shift_px,
             peel_test_exposed_hole_ratio: 1.0,
+            peel_test_left_exposed_hole_ratio: 1.0,
+            peel_test_max_exposed_hole_ratio: 1.0,
             issues: vec!["当前尚无图层".into()],
             ..Default::default()
         };
@@ -775,13 +981,14 @@ pub fn compute_layer_qa_fast(
     let mut visible_count = 0usize;
     let mut union_alpha = vec![false; total];
     let mut occluder_orig = vec![false; total];
-    let mut peeled_union = vec![false; total];
+    let mut support = vec![false; total];
 
     let is_hidden_name = |name: &str| {
         let low = name.to_ascii_lowercase();
-        ["back", "后发", "neck", "颈", "ear", "耳", "inner", "cavity", "tongue", "teeth", "hidden"]
+        ["back", "后发", "neck", "颈", "耳", "inner", "口腔", "cavity", "tongue", "teeth", "under", "hidden", "隐藏"]
             .iter()
             .any(|k| low.contains(k))
+            || low.split('_').any(|token| token == "ear")
     };
     let is_occluder_name = |name: &str| {
         let low = name.to_ascii_lowercase();
@@ -795,32 +1002,28 @@ pub fn compute_layer_qa_fast(
         if is_hidden_name(&layer.name) {
             hidden_parts.push(layer.name.clone());
         }
-        if !layer.visible {
+        if !layer.visible || layer.opacity == 0 {
             continue;
         }
         visible_count += 1;
         let occluder = is_occluder_name(&layer.name);
-        let layer_img = seg.layer_image(layer_idx);
+        let ([left,top],layer_img) = seg.layer_region(layer_idx);
         let raw = layer_img.as_raw();
         let lw = layer_img.width() as usize;
         let lh = layer_img.height() as usize;
-        let max_y = lh.min(h as usize);
-        let max_x = lw.min(w as usize);
+        let max_y = lh.min(h.saturating_sub(top) as usize);
+        let max_x = lw.min(w.saturating_sub(left) as usize);
         for y in 0..max_y {
-            let row = y * (w as usize);
+            let row = (y + top as usize) * w as usize + left as usize;
             let lrow = y * lw;
             for x in 0..max_x {
                 let a = raw[(lrow + x) * 4 + 3];
-                if a > 16 {
+                if u32::from(a)*u32::from(layer.opacity) > 16*255 {
                     union_alpha[row + x] = true;
                     if occluder {
                         occluder_orig[row + x] = true;
-                        let sx = x + shift;
-                        if sx < (w as usize) {
-                            peeled_union[row + sx] = true;
-                        }
                     } else {
-                        peeled_union[row + x] = true;
+                        support[row + x] = true;
                     }
                 }
             }
@@ -870,21 +1073,27 @@ pub fn compute_layer_qa_fast(
     }
 
     let mut vacated = 0usize;
-    let mut exposed = 0usize;
+    let mut exposed_right = 0usize;
+    let mut exposed_left = 0usize;
     for idx in 0..total {
-        if occluder_orig[idx] && union_alpha[idx] {
+        if occluder_orig[idx] {
             vacated += 1;
-            if !peeled_union[idx] {
-                exposed += 1;
+            if !support[idx] {
+                // Inverse sample the moving mask within the current scanline.
+                let x = idx % w as usize;
+                if x < shift || !occluder_orig[idx - shift] {
+                    exposed_right += 1;
+                }
+                if shift >= w as usize - x || !occluder_orig[idx + shift] {
+                    exposed_left += 1;
+                }
             }
         }
     }
-    let peel_hole_ratio = if vacated > 0 {
-        exposed as f32 / vacated as f32
-    } else {
-        0.0
-    };
-    let peel_passed = peel_hole_ratio <= 0.12;
+    let peel_hole_ratio = exposed_right as f32 / vacated.max(1) as f32;
+    let left_ratio = exposed_left as f32 / vacated.max(1) as f32;
+    let worst_ratio = peel_hole_ratio.max(left_ratio);
+    let peel_passed = worst_ratio <= 0.12;
     let mut issues = Vec::new();
     if coverage_ratio < 0.95 {
         issues.push(format!("图层覆盖率 {:.1}% (<95%)", coverage_ratio * 100.0));
@@ -894,8 +1103,8 @@ pub fn compute_layer_qa_fast(
     }
     if !peel_passed {
         issues.push(format!(
-            "揭层 +{peel_shift_px}px 检测到 {:.1}% 遮挡空洞",
-            peel_hole_ratio * 100.0
+            "左右移 {peel_shift_px}px 最大缺口 {:.1}%",
+            worst_ratio * 100.0
         ));
     }
 
@@ -908,6 +1117,8 @@ pub fn compute_layer_qa_fast(
         recompose_psnr_db,
         peel_test_shift_px: peel_shift_px,
         peel_test_exposed_hole_ratio: peel_hole_ratio,
+        peel_test_left_exposed_hole_ratio: left_ratio,
+        peel_test_max_exposed_hole_ratio: worst_ratio,
         peel_test_passed: peel_passed,
         contract_passed: coverage_ratio >= 0.95 && seg.layers.len() >= 4,
         issues,
@@ -917,6 +1128,67 @@ pub fn compute_layer_qa_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "reads the generated report named by STUDIO_BUILD_REPORT"]
+    fn generated_report_and_layers_are_deployable() {
+        let file = std::env::var("STUDIO_BUILD_REPORT").unwrap();
+        let report: BuildDeployReport = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let mut bridge=PipelineBridge::default();
+        let (tx,rx)=mpsc::channel();
+        bridge.pending_build=Some((rx,true,0));
+        let expected=report.layer_count;
+        tx.send(BuildProgress::Finished(Box::new(report))).unwrap();
+        let complete=bridge.poll().unwrap();
+        assert!(complete.jump_to_deploy, "{}",bridge.progress_label);
+        assert!(bridge.delivery_ready());
+        assert_eq!(complete.reopened_layers.unwrap().layers.len(),expected);
+        bridge.bump_layer_revision();
+        assert!(!bridge.delivery_ready());
+    }
+
+    #[test]
+    fn source_boundary_and_rig_are_independent_checks() {
+        let mut report=BuildDeployReport::default();
+        report.binding_audit=Some(BindingAudit {available:true,full_body:true,..Default::default()});
+        assert!(report.whole_character());
+        report.foreground=Some(serde_json::from_str(r#"{"method":"isnet","review_required":true,"clipped_edges":["bottom"]}"#).unwrap());
+        assert!(!report.whole_character());
+        let mut bridge=PipelineBridge::default();
+        bridge.last_build=Some(report);
+        assert!(bridge.body_ok());
+        bridge.full_body=true;
+        assert!(!bridge.body_ok());
+    }
+
+    #[test]
+    fn edited_layers_reject_inflight_result() {
+        let mut bridge=PipelineBridge::default();
+        let (tx,rx)=mpsc::channel();
+        bridge.pending_build=Some((rx,true,bridge.layer_revision));
+        bridge.bump_layer_revision();
+        tx.send(BuildProgress::Finished(Box::default())).unwrap();
+        assert!(bridge.poll().is_none());
+        assert!(bridge.last_error.is_some());
+        assert!(bridge.last_build.is_none());
+    }
+
+    #[test]
+    fn gate_checks_geometry_even_after_validation() {
+        let mut report=BuildDeployReport {
+            layer_count:2,mesh_count:2,validation_valid:true,native_25d_ready:true,
+            cubism_runtime_ready:true,moc3_written:true,moc3_bytes:50,
+            motion3_audit:Some(Motion3AuditReport{all_valid:true,..Default::default()}),
+            uv_mask_probe:Some(UvMaskProbeReport{passed:true,..Default::default()}),
+            ..Default::default()
+        };
+        assert!(report.blockers().is_empty());
+        report.layer_qa=Some(LayerQaReport{contract_passed:true,peel_test_passed:false,..Default::default()});
+        assert!(report.blockers().contains(&"分层覆盖或接缝"));
+        report.layer_qa=None;
+        report.uncovered_pixels_total=2;
+        assert!(!report.blockers().is_empty());
+    }
 
     #[test]
     fn fast_preflight_measures_symmetric_portrait() {
@@ -932,6 +1204,47 @@ mod tests {
         assert!(!report.head_clipped);
         assert!(report.front_symmetry_score >= 99.0);
         assert!(report.overall_pass);
+    }
+
+    #[test]
+    fn left_only_opening_is_reported_without_counting_tears_as_ears() {
+        let mut seg = Segmentation {
+            image: RgbaImage::new(16, 8),
+            foreground: None,
+            model_name: "asymmetric".into(),
+            layers: Vec::new(),
+        };
+        let mut rear = RgbaImage::new(16, 8);
+        let mut front = rear.clone();
+        for y in 0..8 {
+            for x in 0..16 {
+                front.put_pixel(x, y, image::Rgba([50, 90, 110, 255]));
+                if x < 12 {
+                    rear.put_pixel(x, y, image::Rgba([200, 180, 140, 255]));
+                }
+            }
+        }
+        assert!(seg.insert_layer_image(0, "tear_left".into(), rear));
+        assert!(seg.insert_layer_image(1, "hair_front".into(), front));
+        let qa = compute_layer_qa_fast(&seg, None, 4);
+        assert_eq!(qa.hidden_part_count, 0);
+        assert_eq!(qa.peel_test_exposed_hole_ratio, 0.0);
+        assert_eq!(qa.peel_test_left_exposed_hole_ratio, 0.25);
+        assert_eq!(qa.peel_test_max_exposed_hole_ratio, 0.25);
+        assert!(!qa.peel_test_passed);
+    }
+
+    #[test]
+    fn requested_check_cannot_be_silently_skipped_or_auto_deployed() {
+        let mut bridge=PipelineBridge::default();
+        bridge.check_motion=true;
+        let (tx,rx)=mpsc::channel();
+        bridge.pending_build=Some((rx,true,0));
+        tx.send(BuildProgress::Finished(Box::default())).unwrap();
+        let complete=bridge.poll().unwrap();
+        assert!(complete.report.blockers().contains(&"实机动作复核"));
+        assert!(!complete.jump_to_deploy);
+        assert!(!bridge.delivery_ready());
     }
 
     #[test]
@@ -960,6 +1273,7 @@ mod tests {
         }
         let mut seg = Segmentation {
             image: RgbaImage::new(w, h),
+            foreground: None,
             model_name: "test".into(),
             layers: Vec::new(),
         };

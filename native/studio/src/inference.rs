@@ -105,6 +105,7 @@ impl BlendMode {
 pub struct Layer {
     pub name: String,
     pixels: std::sync::Arc<LayerPixels>,
+    pixel_origin: [u32; 2],
     pub visible: bool,
     pub opacity: u8,
     pub blend_mode: BlendMode,
@@ -120,9 +121,11 @@ pub struct Layer {
 
 impl Layer {
     fn from_pixels(name: String, pixels: LayerPixels, visible: bool, opacity: u8) -> Self {
+        let (pixel_origin, pixels) = tiles::pack(pixels);
         Self {
             name,
-            pixels: std::sync::Arc::new(pixels),
+            pixels,
+            pixel_origin,
             visible,
             opacity,
             blend_mode: BlendMode::Normal,
@@ -135,6 +138,18 @@ impl Layer {
             multiply_color: [1.0, 1.0, 1.0],
             screen_color: [0.0, 0.0, 0.0],
         }
+    }
+
+    pub(crate) fn image_key(&self)->usize {std::sync::Arc::as_ptr(&self.pixels) as usize}
+
+    // Hold the immutable Arc in the cache. Mask pixels additionally depend on the
+    // current canvas, so only fully materialized layers may reuse a texture.
+    pub(crate) fn same_art(&self,other:&Self)->bool {
+        matches!(&*self.pixels,LayerPixels::Rgba(_)) &&
+        std::sync::Arc::ptr_eq(&self.pixels,&other.pixels) && self.name==other.name &&
+        self.hue_shift==other.hue_shift && self.sat_scale==other.sat_scale &&
+        self.val_scale==other.val_scale && self.multiply_color==other.multiply_color &&
+        self.screen_color==other.screen_color
     }
 
     pub fn has_color_grade(&self) -> bool {
@@ -163,7 +178,22 @@ enum LayerPixels {
     Rgba(RgbaImage),
 }
 
+/// Foreground QA belongs to the artwork, including after a project round trip.
+/// A half portrait can be edited even when it cannot pass full-body delivery.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForegroundReview {
+    pub method: String,
+    pub review_required: bool,
+    pub clipped_edges: Vec<String>,
+    pub reason: String,
+    #[serde(flatten)]
+    details: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone)]
 pub struct Segmentation {
+    pub foreground: Option<ForegroundReview>,
     pub image: RgbaImage,
     pub model_name: String,
     pub layers: Vec<Layer>,
@@ -403,6 +433,7 @@ pub fn segment(
     }
     Ok(Segmentation {
         image,
+        foreground: None,
         model_name: manifest.name,
         layers,
     })
@@ -445,6 +476,8 @@ fn add_layer(
 
 #[derive(Serialize, Deserialize)]
 struct ExportManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    foreground: Option<ForegroundReview>,
     model: String,
     canvas: [u32; 2],
     layers: Vec<ExportLayer>,
@@ -618,30 +651,15 @@ fn blend_rgba_pixel(base: &mut image::Rgba<u8>, top: image::Rgba<u8>, mode: Blen
     base.0[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
 }
 
-impl Segmentation {
-    pub fn layer_image(&self, index: usize) -> RgbaImage {
-        let mut image = match self.layers[index].pixels.as_ref() {
-            LayerPixels::Mask(mask) => {
-                let mut img = self.image.clone();
-                for (pixel, &included) in img.pixels_mut().zip(mask) {
-                    if included == 0 {
-                        *pixel = image::Rgba([0, 0, 0, 0]);
-                    }
-                }
-                img
-            }
-            LayerPixels::Rgba(image) => image.clone(),
-        };
-        apply_layer_color_grade(&self.layers[index], &mut image);
-        image
-    }
+mod split;
+mod tiles;
 
-    /// Build a tight-cropped miniature artwork thumbnail (padded square RGBA) for the layer stack.
+impl Segmentation {
     pub fn layer_thumbnail(&self, index: usize, thumb_size: u32) -> RgbaImage {
-        let full = self.layer_image(index);
+        let (_, full) = self.layer_region(index);
         let (w, h) = full.dimensions();
         let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
-        let step = ((w.max(h)) / 256).max(1);
+        let step = 1_u32;
         let mut y = 0;
         while y < h {
             let mut x = 0;
@@ -664,7 +682,7 @@ impl Segmentation {
         let cy0 = y0.saturating_sub(pad);
         let cw = (x1.saturating_add(pad).min(w - 1) - cx0 + 1).max(1);
         let ch = (y1.saturating_add(pad).min(h - 1) - cy0 + 1).max(1);
-        let cropped = image::imageops::crop_imm(&full, cx0, cy0, cw, ch).to_image();
+        let cropped = image::imageops::crop_imm(full.as_ref(), cx0, cy0, cw, ch).to_image();
         let side = cw.max(ch);
         let mut square = RgbaImage::new(side, side);
         let ox = (side - cw) / 2;
@@ -680,7 +698,7 @@ impl Segmentation {
         let Some(layer) = self.layers.get_mut(index) else {
             return false;
         };
-        layer.pixels = std::sync::Arc::new(LayerPixels::Rgba(image));
+        (layer.pixel_origin, layer.pixels) = tiles::pack(LayerPixels::Rgba(image));
         true
     }
 
@@ -735,7 +753,7 @@ impl Segmentation {
     ) -> RgbaImage {
         let (w, h) = self.image.dimensions();
         let mut composite = RgbaImage::new(w, h);
-        let mut clip_base_alpha: Option<Vec<u8>> = None;
+        let mut clip_base: Option<&Layer> = None;
         let total_layers = self.layers.len().max(1);
 
         // Respect Cubism draw_order_offset stably when rendering
@@ -746,22 +764,9 @@ impl Segmentation {
 
         for index in order {
             let layer = &self.layers[index];
-            if !layer.visible {
-                if !layer.clipping_mask {
-                    clip_base_alpha = Some(vec![0; (w as usize).saturating_mul(h as usize)]);
-                }
-                continue;
-            }
-            let pixels = self.layer_image(index);
-            if !layer.clipping_mask {
-                let mut alpha_buf = Vec::with_capacity((w as usize).saturating_mul(h as usize));
-                for px in pixels.pixels() {
-                    alpha_buf.push(scale_alpha(px.0[3], layer.opacity));
-                }
-                clip_base_alpha = Some(alpha_buf);
-            }
-
-            // Compute interactive peel / 2.5D depth explode shift
+            if !layer.clipping_mask { clip_base = Some(layer); }
+            if !layer.visible || layer.opacity == 0 { continue; }
+            let ([left, top], pixels) = self.layer_region(index);
             let (dx, dy) = if explode_25d && peel_px.abs() > 0.25 {
                 let centered = (index as f32 / total_layers as f32) - 0.5;
                 ((centered * peel_px * 2.4).round() as i32, (-centered * peel_px * 0.65).round() as i32)
@@ -771,52 +776,22 @@ impl Segmentation {
                 (0, 0)
             };
 
-            if dx == 0 && dy == 0 {
-                let clip_ref = if layer.clipping_mask {
-                    clip_base_alpha.as_deref()
-                } else {
-                    None
-                };
-                for (i, (base, mut top)) in composite
-                    .pixels_mut()
-                    .zip(pixels.pixels().copied())
-                    .enumerate()
-                {
-                    top.0[3] = scale_alpha(top.0[3], layer.opacity);
-                    if let Some(mask) = clip_ref {
-                        top.0[3] = scale_alpha(top.0[3], mask[i]);
-                    }
-                    blend_rgba_pixel(base, top, layer.blend_mode);
+            // Clipping always samples the base at its unshifted canvas position,
+            // including when only the child is displaced for a seam check.
+            let clip = if layer.clipping_mask { clip_base } else { None };
+            for (x,y,src) in pixels.enumerate_pixels() {
+                if src[3] == 0 { continue; }
+                let nx = (left+x) as i64 + i64::from(dx);
+                let ny = (top+y) as i64 + i64::from(dy);
+                if nx<0 || ny<0 || nx>=i64::from(w) || ny>=i64::from(h) {continue;}
+                let (nx,ny)=(nx as u32,ny as u32);
+                let mut pixel=*src;
+                pixel[3] = scale_alpha(pixel[3],layer.opacity);
+                if let Some(mask)=clip {
+                    pixel[3]=scale_alpha(pixel[3],mask.alpha_at(&self.image,nx,ny));
                 }
-            } else {
-                let clip_ref = if layer.clipping_mask {
-                    clip_base_alpha.as_deref()
-                } else {
-                    None
-                };
-                for y in 0..h {
-                    let ny = y as i32 + dy;
-                    if ny < 0 || ny >= h as i32 {
-                        continue;
-                    }
-                    for x in 0..w {
-                        let nx = x as i32 + dx;
-                        if nx < 0 || nx >= w as i32 {
-                            continue;
-                        }
-                        let mut top = *pixels.get_pixel(x, y);
-                        top.0[3] = scale_alpha(top.0[3], layer.opacity);
-                        if let Some(mask) = clip_ref {
-                            let idx = (ny as usize) * (w as usize) + (nx as usize);
-                            if let Some(&m) = mask.get(idx) {
-                                top.0[3] = scale_alpha(top.0[3], m);
-                            }
-                        }
-                        if top.0[3] > 0 {
-                            let base = composite.get_pixel_mut(nx as u32, ny as u32);
-                            blend_rgba_pixel(base, top, layer.blend_mode);
-                        }
-                    }
+                if pixel[3]>0 {
+                    blend_rgba_pixel(composite.get_pixel_mut(nx,ny),pixel,layer.blend_mode);
                 }
             }
         }
@@ -884,6 +859,7 @@ impl Segmentation {
             }
             Ok(Self {
                 image: RgbaImage::new(width, height),
+                foreground: None,
                 model_name: path
                     .file_stem()
                     .unwrap_or_default()
@@ -940,6 +916,7 @@ impl Segmentation {
         let (width, height) = dimensions.ok_or("目录中没有 PNG 图层")?;
         Ok(Self {
             image: RgbaImage::new(width, height),
+            foreground: None,
             model_name: folder
                 .file_name()
                 .unwrap_or_default()
@@ -950,7 +927,6 @@ impl Segmentation {
     }
 
     pub fn reopen(path: &Path) -> Result<Self> {
-        use image::Pixel;
         let path = path.canonicalize()?;
         if path.metadata()?.len() > 1024 * 1024 {
             return Err("图层清单超过 1 MiB".into());
@@ -984,15 +960,16 @@ impl Segmentation {
             if rgba.dimensions() != (width, height) {
                 return Err(format!("图层 {} 与画布尺寸不一致", layer.name).into());
             }
-            for (base, top) in image.pixels_mut().zip(rgba.pixels()) {
-                base.blend(top);
-            }
             let mut l = Layer::from_pixels(
                 layer.name,
                 LayerPixels::Rgba(rgba),
                 layer.visible,
                 layer.opacity,
             );
+            if let LayerPixels::Rgba(tile) = l.pixels.as_ref() {
+                let [x, y] = l.pixel_origin;
+                image::imageops::overlay(&mut image, tile, x.into(), y.into());
+            }
             l.blend_mode = layer.blend_mode;
             l.clipping_mask = layer.clipping_mask;
             l.locked = layer.locked;
@@ -1006,6 +983,7 @@ impl Segmentation {
         }
         Ok(Self {
             image,
+            foreground: manifest.foreground,
             model_name: manifest.model,
             layers,
         })
@@ -1060,6 +1038,7 @@ impl Segmentation {
             .prefix("pygmalion-")
             .tempdir_in(parent)?;
         let mut manifest = ExportManifest {
+            foreground: self.foreground.clone(),
             model: self.model_name.clone(),
             canvas: [self.image.width(), self.image.height()],
             layers: Vec::with_capacity(self.layers.len()),
@@ -1156,6 +1135,7 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let original = Segmentation {
             image: RgbaImage::from_pixel(2, 1, image::Rgba([50, 100, 150, 200])),
+            foreground: None,
             model_name: "fixture".into(),
             layers: vec![
                 Layer::from_pixels("左".into(), LayerPixels::Mask(vec![1, 0]), true, 255),
@@ -1190,6 +1170,7 @@ mod tests {
         let top = RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]));
         let mut doc = Segmentation {
             image: RgbaImage::new(4, 4),
+            foreground: None,
             model_name: "ps-test".into(),
             layers: vec![
                 Layer::from_pixels("base".into(), LayerPixels::Rgba(base), true, 255),
