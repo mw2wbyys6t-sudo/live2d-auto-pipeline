@@ -1,6 +1,6 @@
 [package]
 name = "pygmalion-native-studio"
-version = "0.10.12"
+version = "0.12.4"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Native Pygmalion Studio workbench with local ONNX inference"
@@ -10,15 +10,17 @@ name = "pygmalion-studio"
 path = "src/main.rs"
 
 [dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+ring = "0.17.14"
 base64 = "0.23"
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-31", "load-dynamic", "std"] }
 psd = "0.3.5"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = {version = "1", features = ["float_roundtrip"]}
 tempfile = "3"
-ureq = { version = "3.5", default-features = false, features = ["multipart"] }
+ureq = { version = "3.5", default-features = false, features = ["multipart", "native-tls-no-default"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
@@ -30,4 +32,4 @@ debug = 0
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.25.1", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_Foundation", "Win32_Security"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Media_Audio"] }

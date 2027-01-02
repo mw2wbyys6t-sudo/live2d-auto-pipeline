@@ -74,6 +74,8 @@ jobs:
             core/segment_engine/test_segment_custom.py \
             core/segment_engine/test_api_segment_gate.py \
             llm_bridge/tts/test_voice_clone_and_tts.py \
+            tests/unit/test_system_voice_delivery.py \
+            scripts/test_native_delivery.py \
             scripts/test_release_policy.py \
             scripts/test_build_desktop_bundle_prune.py
 
@@ -269,6 +271,8 @@ jobs:
         run: cargo build --release
 
       - name: Build Pure-Native Studio Workbench (Rust/egui)
+        env:
+          PYGMALION_UPDATE_PUBLIC_KEY: ${{ vars.PYGMALION_UPDATE_PUBLIC_KEY }}
         run: cargo build --release --locked --manifest-path native/studio/Cargo.toml
 
       - name: Sign native binaries (no-op unless configured)
@@ -349,7 +353,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nsis-installer
-          path: dist/installer/*.exe
+          path: |
+            dist/installer/*.exe
+            dist/installer/*.bin
           if-no-files-found: error
           retention-days: 30
 
@@ -366,18 +372,32 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download NSIS installer
+      - name: Download native installer and numbered slices
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nsis-installer
           path: dist
 
+      - name: Set up Python for release signing
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install signing dependency
+        if: "!contains(github.ref_name, '-')"
+        run: python -m pip install "cryptography>=44,<52"
+
+      - name: Sign the complete stable installer set
+        if: "!contains(github.ref_name, '-')"
+        env:
+          PYGMALION_UPDATE_PUBLIC_KEY: ${{ vars.PYGMALION_UPDATE_PUBLIC_KEY }}
+          PYGMALION_UPDATE_PRIVATE_KEY: ${{ secrets.PYGMALION_UPDATE_PRIVATE_KEY }}
+        run: python scripts/windows/sign_update.py --tag "$GITHUB_REF_NAME" --dir dist
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
-        # 全量运行时安装包可能超过 GitHub Release 单附件 2GB 上限。此时不阻断
-        # 发布（Release 仍生成），安装包以 Actions 产物 nsis-installer 交付。
-        continue-on-error: true
         with:
           generate_release_notes: true
-          files: |
-            dist/**/*.exe
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: dist/*

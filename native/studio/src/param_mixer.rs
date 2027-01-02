@@ -57,6 +57,10 @@ pub struct RigParams {
     pub arm_r_angle: f32,
     pub forearm_l_angle: f32,
     pub forearm_r_angle: f32,
+    pub leg_l_angle: f32,
+    pub leg_r_angle: f32,
+    pub calf_l_angle: f32,
+    pub calf_r_angle: f32,
 }
 
 impl Default for RigParams {
@@ -99,6 +103,10 @@ impl Default for RigParams {
             arm_r_angle: 0.0,
             forearm_l_angle: 0.0,
             forearm_r_angle: 0.0,
+            leg_l_angle: 0.0,
+            leg_r_angle: 0.0,
+            calf_l_angle: 0.0,
+            calf_r_angle: 0.0,
         }
     }
 }
@@ -142,6 +150,10 @@ impl RigParams {
         self.arm_r_angle = self.arm_r_angle.clamp(-65.0, 65.0);
         self.forearm_l_angle = self.forearm_l_angle.clamp(-60.0, 60.0);
         self.forearm_r_angle = self.forearm_r_angle.clamp(-60.0, 60.0);
+        self.leg_l_angle = self.leg_l_angle.clamp(-40.0, 40.0);
+        self.leg_r_angle = self.leg_r_angle.clamp(-40.0, 40.0);
+        self.calf_l_angle = self.calf_l_angle.clamp(-55.0, 55.0);
+        self.calf_r_angle = self.calf_r_angle.clamp(-55.0, 55.0);
     }
 
     /// Apply a Live2D standard parameter ID/value pair (used by Timeline, FaceCapture, and external drivers).
@@ -186,6 +198,10 @@ impl RigParams {
             "ParamArmRA" => apply(&mut self.arm_r_angle, value),
             "ParamArmLB" => apply(&mut self.forearm_l_angle, value),
             "ParamArmRB" => apply(&mut self.forearm_r_angle, value),
+            "ParamLegLA" => apply(&mut self.leg_l_angle, value),
+            "ParamLegRA" => apply(&mut self.leg_r_angle, value),
+            "ParamLegLB" => apply(&mut self.calf_l_angle, value),
+            "ParamLegRB" => apply(&mut self.calf_r_angle, value),
             _ => {}
         }
     }
@@ -262,6 +278,10 @@ pub struct ParamMixer {
     pub timeline_blend: MixBlend,
     pub gaze_weight: f32,
     pub face_capture_weight: f32,
+    // 1 = speech owns articulation, 0 = defer to an available face signal.
+    pub speech_share: f32,
+    pub speech_envelope: f32,
+    pub face_confidence: Option<f32>,
     pub idle_breath_blink: bool,
     timeline_frame: Vec<(String, f32)>,
     face_frame: Option<Vec<(String, f32)>>,
@@ -277,6 +297,9 @@ impl Default for ParamMixer {
             timeline_blend: MixBlend::Replace,
             gaze_weight: 1.0,
             face_capture_weight: 1.0,
+            speech_share: 1.0,
+            speech_envelope: 1.0,
+            face_confidence: None,
             idle_breath_blink: true,
             timeline_frame: Vec::new(),
             face_frame: None,
@@ -295,6 +318,7 @@ impl ParamMixer {
     }
 
     pub fn set_face_capture_frame(&mut self, frame: Option<Vec<(String, f32)>>) {
+        if frame.is_none() { self.face_confidence = None; }
         self.face_frame = frame;
     }
 
@@ -302,7 +326,19 @@ impl ParamMixer {
         self.lip_sync = lip;
     }
 
-    /// Resolve final `RigParams` in official Live2D Cubism 12-step evaluation order:
+    pub fn has_face(&self) -> bool { self.face_frame.is_some() }
+
+    pub fn speech_weight(&self) -> f32 {
+        if !self.lip_sync.active { return 0.; }
+        let face = if self.face_frame.as_ref().is_some_and(|f|
+            f.iter().any(|(k,v)| k == "ParamMouthOpenY" && v.is_finite())) {
+            self.face_capture_weight.clamp(0.,1.) * self.face_confidence
+                .filter(|v| v.is_finite()).unwrap_or(1.).clamp(0.,1.)
+        } else {0.};
+        self.speech_envelope.clamp(0.,1.) * (1. - face*(1. - self.speech_share.clamp(0.,1.)))
+    }
+
+    /// Studio resolves the following channels in order:
     /// 1. Base/Manual pose
     /// 2. Timeline Motion (`MixBlend`: Replace / Add / Setup)
     /// 3. Real-time FaceCapture override
@@ -311,7 +347,7 @@ impl ParamMixer {
     /// 5. Expression Preset (additive on brows/smile/cheek, multiplicative on eye closure)
     /// 6. Gaze + Micro-saccade (smooth eye & gentle head/body follow)
     /// 7. Procedural Breath (additive wave)
-    /// 8. LipSync (max-blend mouth open + continuous 5-vowel AEIOU)
+    /// 8. Speech owns jaw and vowel slots, retaining an expression contribution on corners.
     pub fn resolve(
         &self,
         base: &RigParams,
@@ -447,24 +483,26 @@ impl ParamMixer {
             out.breath = (out.breath * 0.2 + breath_wave * 0.8).clamp(0.0, 1.0);
         }
 
-        // Step 8: LipSync (max-blend mouth open + continuous 5-vowel AEIOU)
-        if self.lip_sync.active {
-            out.mouth_open = out.mouth_open.max(self.lip_sync.mouth_open.clamp(0.0, 1.0));
-            if let Some([a, i, u, e, o]) = self.lip_sync.vowels {
-                out.vowel_a = out.vowel_a.max(a.clamp(0.0, 1.0));
-                out.vowel_i = out.vowel_i.max(i.clamp(0.0, 1.0));
-                out.vowel_u = out.vowel_u.max(u.clamp(0.0, 1.0));
-                out.vowel_e = out.vowel_e.max(e.clamp(0.0, 1.0));
-                out.vowel_o = out.vowel_o.max(o.clamp(0.0, 1.0));
-            } else {
-                match self.lip_sync.vowel {
-                    Some('A') => out.vowel_a = 1.0,
-                    Some('I') => out.vowel_i = 1.0,
-                    Some('U') => out.vowel_u = 1.0,
-                    Some('E') => out.vowel_e = 1.0,
-                    Some('O') => out.vowel_o = 1.0,
-                    _ => {}
-                }
+        // A closed phonation frame is a real target. A max blend would let
+        // the webcam, a smile preset or a dance curve hold the jaw open.
+        let w = self.speech_weight();
+        if w > 0. {
+            let jaw = self.lip_sync.mouth_open.clamp(0., 1.);
+            out.mouth_open += (jaw - out.mouth_open) * w;
+            let [a,i,u,e,o] = self.lip_sync.vowels.unwrap_or_else(|| {
+                ['A','I','U','E','O'].map(|c| if self.lip_sync.vowel == Some(c) {1.} else {0.})
+            }).map(|v| if jaw > 0.005 && v.is_finite() {v.clamp(0.,1.)} else {0.});
+            for (slot, target) in [
+                (&mut out.vowel_a, a), (&mut out.vowel_i, i), (&mut out.vowel_u, u),
+                (&mut out.vowel_e, e), (&mut out.vowel_o, o),
+            ] {
+                *slot += (target - *slot)*w;
+            }
+            // Spectral vowels are soft cues, not phoneme labels. A legacy
+            // single-vowel audition retains the full expression setting.
+            if self.lip_sync.vowels.is_some() {
+                let color = (0.72*i + 0.5*e - 0.7*u - 0.54*o).clamp(-1.,1.);
+                out.mouth_form = out.mouth_form * (1. - 0.34*w*jaw) + color*w;
             }
         }
 
@@ -568,6 +606,32 @@ mod tests {
         assert!((out.vowel_a - 0.52).abs() < 1e-4);
         assert!((out.vowel_i - 0.13).abs() < 1e-4);
         assert_eq!(out.vowel_o, 0.0);
+    }
+
+    #[test]
+    fn speech_closes_jaw_during_smile_and_preserves_captured_pose() {
+        let mut mixer = ParamMixer::default();
+        mixer.expression = ExpressionPreset::Smile;
+        mixer.set_timeline_frame(vec![("ParamMouthOpenY".into(),0.82)]);
+        mixer.set_face_capture_frame(Some(vec![("ParamMouthOpenY".into(),0.9),
+            ("ParamAngleX".into(),-17.),("ParamEyeLOpen".into(),0.12)]));
+        let base = RigParams::default();
+        let before = mixer.resolve(&base,None,0.,false);
+        mixer.set_lip_sync(LipSyncInput{active:true,vowels:Some([0.;5]),..Default::default()});
+        let out = mixer.resolve(&base,None,0.,false);
+        assert!(out.mouth_open < 0.001 && before.mouth_open > 0.8);
+        assert_eq!(out.angle_x,before.angle_x);
+        assert_eq!(out.eye_l_open,before.eye_l_open);
+        assert!(out.mouth_form>0.5);
+        mixer.speech_share=0.5;
+        assert!((mixer.resolve(&base,None,0.,false).mouth_open-0.45).abs()<0.001);
+        mixer.face_confidence=Some(0.2);
+        assert!((mixer.speech_weight()-0.9).abs()<0.001);
+        mixer.set_lip_sync(LipSyncInput::default());
+        assert_eq!(mixer.resolve(&base,None,0.,false).mouth_open,before.mouth_open);
+        mixer.set_face_capture_frame(None);
+        mixer.set_lip_sync(LipSyncInput{active:true,..Default::default()});
+        assert_eq!(mixer.speech_weight(),1.);
     }
 
     #[test]

@@ -475,7 +475,7 @@ class MeshGenerator:
         values = np.asarray(skin["weights"], float)
         if values.shape != (len(points), len(names)):
             raise ValueError(f"Invalid weight dimensions for {name}")
-        rigid = tag.startswith(("eye", "iris", "irides", "hand", "boot", "foot", "cuff", "mouth",
+        rigid = tag.startswith(("eye", "iris", "irides", "hand", "held_item", "boot", "foot", "cuff", "mouth",
                                 "lip", "teeth", "tongue", "nose", "tear", "brow", "ear", "collar"))
         bend = owned.startswith(("ArmBack_", "ForearmBack_", "Leg_", "Calf_"))
         flow = tag.startswith(("hair", "ribbon", "skirt", "tail", "wing", "clothes_bottom"))

@@ -12,6 +12,8 @@ use crate::{compliance::ConsentState, i18n::Lang, recent, theme::ThemeMode};
 #[serde(default)]
 pub struct AppSettings {
     pub lang: Lang,
+    pub panels: crate::panel_layout::Preferences,
+    pub atelier:crate::atelier::Preferences,
     pub theme: ThemeMode,
     pub consent: ConsentState,
     pub show_left_panel: bool,
@@ -26,6 +28,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             lang: Lang::Zh,
+            panels: Default::default(),
+            atelier: Default::default(),
             theme: ThemeMode::Dark,
             consent: ConsentState::default(),
             show_left_panel: true,

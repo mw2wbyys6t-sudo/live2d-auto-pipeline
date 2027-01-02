@@ -82,31 +82,31 @@ const DARK: Palette = Palette {
     // Brightened Spatial Floating Atelier: luminous fog-slate studio cyclorama
     // (lifted ~1.5 stops above deep obsidian for effortless visibility of dark hair & outlines)
     // with mint-celadon precision accents & warm champagne-gold AI/deformer highlights.
-    bg_canvas: Color32::from_rgb(28, 33, 42),
-    bg_surface: Color32::from_rgb(38, 44, 56),
-    bg_card: Color32::from_rgb(45, 52, 66),
+    bg_canvas: Color32::from_rgb(22, 24, 33),
+    bg_surface: Color32::from_rgb(30, 33, 45),
+    bg_card: Color32::from_rgb(38, 41, 55),
     bg_elevated: Color32::from_rgb(54, 62, 78),
     bg_hover: Color32::from_rgb(65, 74, 93),
-    bg_active: Color32::from_rgb(52, 82, 88),
+    bg_active: Color32::from_rgb(61, 57, 96),
     bg_disabled: Color32::from_rgb(41, 46, 58),
-    top_bar_bg: Color32::from_rgb(32, 37, 48),
-    status_bar_bg: Color32::from_rgb(26, 30, 39),
+    top_bar_bg: Color32::from_rgb(26, 28, 39),
+    status_bar_bg: Color32::from_rgb(23, 25, 36),
     viewport_bg: Color32::from_rgb(31, 37, 48),
     stage_glow: Color32::from_rgb(52, 62, 80),
     glass_fill: Color32::from_rgba_premultiplied(36, 42, 54, 236),
     border_subtle: Color32::from_rgb(64, 74, 94),
     border_strong: Color32::from_rgb(94, 108, 134),
     // Luminous Mint-Celadon primary studio CTA (with crisp dark slate ink)
-    accent_coral: Color32::from_rgb(94, 234, 212),
+    accent_coral: Color32::from_rgb(193, 175, 255),
     accent_coral_ink: Color32::from_rgb(16, 24, 30),
     // Refined Mint-Teal active accent (replaces harsh gamer purple)
-    accent_lavender: Color32::from_rgb(76, 214, 196),
-    accent_lavender_bg: Color32::from_rgb(35, 68, 72),
+    accent_lavender: Color32::from_rgb(188, 171, 255),
+    accent_lavender_bg: Color32::from_rgb(61, 52, 96),
     accent_cyan: Color32::from_rgb(103, 232, 249),
     // Warm Champagne-Gold for AI magic, Warp Deformer & One-Click Auto
     accent_gold: Color32::from_rgb(245, 185, 113),
     accent_gold_bg: Color32::from_rgb(72, 56, 36),
-    badge_coral_bg: Color32::from_rgb(34, 68, 66),
+    badge_coral_bg: Color32::from_rgb(59, 52, 87),
     badge_cyan_bg: Color32::from_rgb(28, 62, 76),
     text_primary: Color32::from_rgb(242, 246, 252),
     text_secondary: Color32::from_rgb(196, 206, 224),
@@ -118,7 +118,7 @@ const DARK: Palette = Palette {
     status_warn_bg: Color32::from_rgb(70, 54, 30),
     status_err: Color32::from_rgb(251, 113, 133),
     status_err_bg: Color32::from_rgb(78, 34, 44),
-    checker_a: Color32::from_rgb(38, 44, 56),
+    checker_a: Color32::from_rgb(30, 33, 45),
     checker_b: Color32::from_rgb(47, 54, 68),
     grid_line: Color32::from_rgb(46, 53, 68),
     grid_axis: Color32::from_rgb(80, 94, 118),
@@ -131,7 +131,7 @@ const LIGHT: Palette = Palette {
     bg_card: Color32::from_rgb(255, 255, 255),
     bg_elevated: Color32::from_rgb(238, 242, 248),
     bg_hover: Color32::from_rgb(226, 232, 242),
-    bg_active: Color32::from_rgb(209, 238, 234),
+    bg_active: Color32::from_rgb(226, 221, 247),
     bg_disabled: Color32::from_rgb(230, 234, 240),
     top_bar_bg: Color32::from_rgb(248, 250, 253),
     status_bar_bg: Color32::from_rgb(234, 238, 245),
@@ -140,14 +140,14 @@ const LIGHT: Palette = Palette {
     glass_fill: Color32::from_rgba_premultiplied(244, 247, 252, 242),
     border_subtle: Color32::from_rgb(206, 214, 226),
     border_strong: Color32::from_rgb(164, 177, 198),
-    accent_coral: Color32::from_rgb(15, 148, 136),
+    accent_coral: Color32::from_rgb(99, 74, 186),
     accent_coral_ink: Color32::from_rgb(255, 255, 255),
-    accent_lavender: Color32::from_rgb(17, 138, 128),
-    accent_lavender_bg: Color32::from_rgb(220, 246, 242),
+    accent_lavender: Color32::from_rgb(91, 67, 173),
+    accent_lavender_bg: Color32::from_rgb(232, 226, 253),
     accent_cyan: Color32::from_rgb(14, 124, 148),
     accent_gold: Color32::from_rgb(184, 118, 24),
     accent_gold_bg: Color32::from_rgb(252, 241, 220),
-    badge_coral_bg: Color32::from_rgb(218, 245, 240),
+    badge_coral_bg: Color32::from_rgb(235, 230, 255),
     badge_cyan_bg: Color32::from_rgb(220, 242, 247),
     text_primary: Color32::from_rgb(24, 31, 44),
     text_secondary: Color32::from_rgb(66, 77, 98),
@@ -257,6 +257,12 @@ pub fn install_theme(ctx: &egui::Context) {
 }
 
 pub fn install_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
+    // Select the same style slot as the studio palette before setting visuals.
+    // A late OS theme event must not switch only the widgets back to defaults.
+    ctx.set_theme(match mode {
+        ThemeMode::Dark => egui::Theme::Dark,
+        ThemeMode::Light => egui::Theme::Light,
+    });
     ACTIVE_THEME.store(
         match mode {
             ThemeMode::Dark => 0,
@@ -352,6 +358,25 @@ pub fn install_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
         style.spacing.window_margin = Margin::same(12);
         style.spacing.menu_margin = Margin::same(6);
     });
+}
+
+#[test]
+fn studio_theme_survives_late_system_theme() {
+    let ctx = egui::Context::default();
+    for (mode, system) in [
+        (ThemeMode::Dark, egui::Theme::Light),
+        (ThemeMode::Light, egui::Theme::Dark),
+        (ThemeMode::Dark, egui::Theme::Light),
+    ] {
+        install_theme_mode(&ctx, mode);
+        let expected = palette().text_primary;
+        let input = egui::RawInput { system_theme: Some(system), ..Default::default() };
+        let _ = ctx.run(input, |cx| {
+            let style = cx.style();
+            assert_eq!(style.visuals.dark_mode, mode.is_dark());
+            assert_eq!(style.visuals.override_text_color, Some(expected));
+        });
+    }
 }
 
 pub fn install_system_font(ctx: &egui::Context) {

@@ -120,7 +120,10 @@ class PruneReleaseTreeTests(unittest.TestCase):
         for required in (
             "scripts/studio_voice.py",
             "scripts/studio_segment_52.py",
+            "scripts/studio_build_deploy.py",
+            "scripts/audit_native_motion.py",
             "scripts/studio_video_retarget.py",
+            "scripts/face_video_tracker.py",
             "scripts/download_models.py",
             "scripts/windows/hashes.json",
         ):

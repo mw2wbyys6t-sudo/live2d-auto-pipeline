@@ -42,7 +42,7 @@ impl Tray {
         })
     }
 
-    pub fn update(&mut self, ctx: &egui::Context, tools: &mut crate::runtime_tools::Tools) {
+    pub fn update(&mut self, ctx: &egui::Context, tools: &mut crate::runtime_tools::Tools) -> (bool,bool) {
         for event in self.events.try_iter() {
             match event.id.0.as_str() {
                 "show-studio" => {
@@ -50,10 +50,13 @@ impl Tray {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                "stop-pet" => tools.stop_pet(),
+                "stop-pet" => {
+                    tools.stop_pet();
+                    crate::pet_center::stop_all_hosts();
+                }
                 "exit-studio" => {
                     self.exiting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+
                 }
                 _ => {}
             }
@@ -65,7 +68,9 @@ impl Tray {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return (true,false);
         }
+        (false,std::mem::take(&mut self.exiting))
     }
 
     pub fn options(&mut self, ui: &mut egui::Ui) {

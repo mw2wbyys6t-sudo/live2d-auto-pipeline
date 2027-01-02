@@ -34,6 +34,9 @@
 # - scipy>=1.15.3 / aiofiles>=25.1.0 / sounddevice>=0.5.6 / soundfile>=0.14.0
 # - edge-tts>=7.3.1 / websockets>=17.3
 Pillow>=13.0.0
+# Offline static SVG rendering and restricted XML parsing.
+resvg-py==0.6.0
+defusedxml==0.7.1
 numpy>=2.4.6
 requests>=2.34.2
 urllib3>=2.8.0

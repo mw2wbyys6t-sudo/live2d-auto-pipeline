@@ -329,6 +329,43 @@ impl Editor {
         }
     }
 
+    pub fn select_subject(pixels:RgbaImage)->Self {
+        let mut editor=Self::from_rgba(pixels,None);
+        editor.tool=Tool::Lasso;
+        editor
+    }
+
+    /// Convert a closed lasso into scan-line intervals. Unlike testing every
+    /// pixel against every edge, this stays practical on large portraits.
+    fn keep_selected(&mut self) {
+        if self.frame.wand_mask.is_none() && self.frame.selection.len()<3{return}
+        self.push_undo(self.frame.clone());
+        let points=&self.frame.selection;
+        let mut ends=Vec::new();
+        let w=self.frame.pixels.width() as usize;
+        for (j,row) in self.frame.pixels.rows_mut().enumerate(){
+            let y=j as f32+0.5;
+            ends.clear();
+            if points.len()>=3{
+                for (a,b) in points.iter().zip(points.iter().cycle().skip(1)){
+                    if (a.y>y)!=(b.y>y){ends.push(a.x+(b.x-a.x)*(y-a.y)/(b.y-a.y));}
+                }
+                ends.sort_by(f32::total_cmp);
+            }
+            let mut count=0;
+            for (x,px) in row.enumerate(){
+                while count<ends.len() && ends[count]<=x as f32+0.5{ count+=1; }
+                if (points.len()>=3&&count%2==0) || self.frame.wand_mask.as_ref()
+                    .is_some_and(|mask|mask.get(j*w+x).copied().unwrap_or(0)==0){
+                    *px=Rgba([0;4]);
+                }
+            }
+        }
+        self.frame.selection.clear();
+        self.frame.wand_mask=None;
+        self.dirty=true;
+    }
+
     fn crop(&mut self) {
         let bounds = Rect::from_points(&self.frame.selection);
         let x = bounds.left().floor().max(0.0) as u32;
@@ -420,6 +457,9 @@ impl Editor {
                         self.dirty = true;
                     }
                     let has_sel = !self.frame.selection.is_empty() || self.frame.wand_mask.is_some();
+                    if has_sel && ui.small_button("只保留选区").on_hover_text("保留圈内人物，圈外改为透明，可撤销").clicked(){
+                        self.keep_selected();
+                    }
                     if ui
                         .add_enabled(has_sel, egui::Button::new("清除选区像素").small())
                         .clicked()
@@ -459,7 +499,7 @@ impl Editor {
                     Tool::Eraser => "羽化橡皮平滑擦除边缘白边 · Esc 取消当前笔触",
                     Tool::Eyedropper => "点击画面任意位置吸取角色原色",
                     Tool::MagicWand => "点击杂色/背景一键连续选区，可调容差并点「清除选区像素」去底",
-                    Tool::Lasso => "拖拽圈选区域，用于局部绘制、擦除或裁剪",
+                    Tool::Lasso => "沿人物轮廓拖动，再点「只保留选区」。应用后可继续拆分。",
                     Tool::Move => "拖拽微调图层或选区内像素位置",
                     Tool::Crop => "拖拽框选矩形区域进行裁剪",
                 };
@@ -571,6 +611,18 @@ fn contains(selection: &[Pos2], point: Pos2) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn isolate_subject_matches_polygon_and_preserves_antialias_and_undo() {
+        let img=RgbaImage::from_pixel(12,10,Rgba([6,7,44,128]));
+        let mut ed=Editor::select_subject(img.clone());
+        let shape=vec![egui::pos2(1.,2.),egui::pos2(9.,1.),egui::pos2(4.,5.),egui::pos2(8.,9.),egui::pos2(1.,8.)];
+        ed.frame.selection=shape.clone();
+        ed.keep_selected();
+        for (x,y,p) in ed.png().enumerate_pixels(){
+            assert_eq!(p[3],if contains(&shape,egui::pos2(x as f32+0.5,y as f32+0.5)){128}else{0});
+        }
+        assert_eq!(ed.undo.pop().unwrap().pixels,img);
+    }
     #[test]
     fn alpha_lock_eyedropper_and_magic_wand_work() {
         let mut img = RgbaImage::from_pixel(8, 8, Rgba([0, 0, 0, 0]));

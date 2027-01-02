@@ -16,6 +16,9 @@ use serde_json::Value;
 
 use crate::{api, i18n::Lang, param_mixer::ExpressionPreset, theme, workspace_store};
 
+mod custom;
+mod local;
+
 pub const MAX_MEMORIES: usize = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +35,8 @@ struct PersistedPersona {
     memories: Vec<String>,
     include_memories: bool,
     proactive_enabled: bool,
+    #[serde(default)]
+    local_actions:bool,
 }
 
 enum StreamEvent {
@@ -62,6 +67,9 @@ pub struct CompanionChat {
     cancel_flag: Option<Arc<AtomicBool>>,
     rx: Option<mpsc::Receiver<StreamEvent>>,
     loaded_persona: bool,
+    service: custom::Service,
+    local_actions: bool,
+    pending_gesture: Option<String>,
 }
 
 impl Default for CompanionChat {
@@ -77,12 +85,15 @@ impl Default for CompanionChat {
             emotion: "smile".into(),
             input: String::new(),
             messages: Vec::new(),
-            status: "支持 SSE 流式角色对话、人设提示词与本地记忆（最多 20 条）".into(),
+            status: "可设置角色性格，添加最多 20 条记忆".into(),
             streaming_reply: String::new(),
             last_interaction: Instant::now(),
             cancel_flag: None,
             rx: None,
             loaded_persona: false,
+            service: Default::default(),
+            local_actions:false,
+            pending_gesture:None,
         }
     }
 }
@@ -117,6 +128,7 @@ impl CompanionChat {
             self.memories = saved.memories.into_iter().take(MAX_MEMORIES).collect();
             self.include_memories = saved.include_memories;
             self.proactive_enabled = saved.proactive_enabled;
+            self.local_actions=saved.local_actions;
         }
     }
 
@@ -129,6 +141,7 @@ impl CompanionChat {
             memories: self.memories.clone(),
             include_memories: self.include_memories,
             proactive_enabled: self.proactive_enabled,
+            local_actions:self.local_actions,
         };
         let _ = workspace_store::write_json_atomic(&path, &doc);
     }
@@ -164,14 +177,14 @@ impl CompanionChat {
                             });
                         }
                         self.streaming_reply.clear();
-                        self.status = "回复完成（可一键驱动本地离线 TTS 朗读）".into();
+                        self.status = "回复完成，可点击朗读".into();
                         self.last_interaction = Instant::now();
                         finished = true;
                     }
                     StreamEvent::Done(Err(err)) => {
                         self.streaming_reply.clear();
                         self.status = if err.to_ascii_lowercase().contains("connection refused") {
-                            "本机对话后端未连接（请确认 Go 核心在线并配置本地 Ollama / 兼容模型）".into()
+                            "本机对话服务未连接，请检查模型或选择自定义服务".into()
                         } else {
                             format!("对话请求失败：{err}")
                         };
@@ -200,6 +213,10 @@ impl CompanionChat {
         emotion_change
     }
 
+    pub(crate) fn cancel_for_switch(&mut self){
+        if let Some(flag)=self.cancel_flag.take(){flag.store(true,Ordering::Relaxed);}
+        self.rx=None;
+    }
     pub fn send_message(
         &mut self,
         ctx: &egui::Context,
@@ -211,6 +228,10 @@ impl CompanionChat {
         if trimmed.is_empty() || self.rx.is_some() {
             return;
         }
+        let service = match if self.local_actions { Ok(None) }else{self.service.request()} {
+            Ok(service) => service,
+            Err(err) => { self.status = err.to_string(); if !proactive{self.input=trimmed;}return; }
+        };
         if !proactive {
             self.messages.push(ChatMessage {
                 role: "user".into(),
@@ -220,8 +241,13 @@ impl CompanionChat {
         }
         self.streaming_reply.clear();
         self.last_interaction = Instant::now();
-        self.status = "正在流式生成回复…".into();
+        self.status = "正在生成回复…".into();
 
+        if self.local_actions {
+            self.local_reply(&trimmed,proactive);
+            ctx.request_repaint();
+            return;
+        }
         let mut system_prompt = self.persona_prompt.trim().to_owned();
         if self.include_memories && !self.memories.is_empty() {
             system_prompt.push_str("\n\n【角色记忆】\n");
@@ -255,7 +281,10 @@ impl CompanionChat {
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let result = stream_chat_request(port, payload, &cancel_worker, &tx, &ctx);
+            let result = match service {
+                Some(service) => service.reply(&payload, proactive, &cancel_worker),
+                None => stream_chat_request(port, payload, &cancel_worker, &tx, &ctx),
+            };
             let _ = tx.send(StreamEvent::Done(result));
             ctx.request_repaint();
         });
@@ -281,6 +310,14 @@ impl CompanionChat {
                 .color(theme::text_secondary()),
         );
         ui.add_space(4.0);
+
+        ui.add_enabled_ui(!busy, |ui|{
+            if ui.checkbox(&mut self.local_actions,"离线互动 · 规则回应，不联网").changed(){
+                self.persist_persona();
+            }
+            if self.local_actions {ui.small("试试「挥手」「跳舞」「你记得什么」");}
+            else {self.service.draw(ui);}
+        });
 
         // Quick emotion selector
         ui.horizontal_wrapped(|ui| {
@@ -373,11 +410,11 @@ impl CompanionChat {
                 let text = std::mem::take(&mut self.input);
                 self.send_message(ctx, port, text, false);
             }
-            if busy
-                && ui.button("停止生成").clicked()
-                && let Some(flag) = &self.cancel_flag
-            {
-                flag.store(true, Ordering::Relaxed);
+            if busy && ui.button("停止生成").clicked() {
+                if let Some(flag)=self.cancel_flag.take(){flag.store(true, Ordering::Relaxed);}
+                self.rx=None;
+                self.streaming_reply.clear();
+                self.status="已停止接收回复".into();
             }
             if ui
                 .add_enabled(!busy, egui::Button::new("立即打招呼").small())

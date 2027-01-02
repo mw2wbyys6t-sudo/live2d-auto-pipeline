@@ -19,6 +19,9 @@ from PIL import Image
 from core.logger import get_logger
 from core.segment_engine.composer import LayerComposer
 from live2d_builder.mesh.edge_bleed import EDGE_BLEED_PX, bleed_layers, soften_feature_margin, prepare_knee_overlap
+from live2d_builder.mesh.edge_bleed import (
+    garment_attachment, prepare_shoulder_overlap, reattach_sleeve_slivers,
+)
 from live2d_builder.mesh.generator import MeshGenerator
 from live2d_builder.mesh.uv_unwrapper import UVUnwrapper
 from live2d_builder.bones.deformers import (
@@ -95,6 +98,7 @@ class Live2DBuilder:
         self.exporter = Model3Exporter(max_atlas_size=atlas_size,
                                        rgb_padding=6 if self.spine_postprocess else 0)
         self.validator = ModelValidator()
+        self._garment_accessory = False
 
         # Build state (populated during build())
         self._meshes: Dict[str, Dict] = {}
@@ -163,6 +167,7 @@ class Live2DBuilder:
         joints: Optional[Dict[str, Dict]] = None,
         postprocess: Optional[Dict[str, Any]] = None,
         layer_order: Optional[List[str]] = None,
+        studio_bindings=None,
     ) -> Dict[str, Any]:
         """Run the full build pipeline.
 
@@ -208,7 +213,19 @@ class Live2DBuilder:
         # 每层沿轮廓外扩 1px：网格轮廓落在最外侧像素中心，不吃这一圈的话每个
         # 部件沿轮廓少画约 1px，相邻部件之间漏出背景 —— 实测躯干 477/506/833
         # 三行整行丢失，静止就是一条细亮缝，动画里随部件位移时隐时现。
+        if (layer_opacity and layer_opacity.get("mouth_cavity", 1.) <= .01
+                and {"mouth", "face", "mouth_cavity"} <= layers.keys()
+                and not {"lip_upper", "lip_lower", "teeth", "tongue", "mouth_inner"} & layers.keys()):
+            # Existing automatic projects may lack half a broken smile.
+            # Re-anchor in memory only. Do not rewrite editable textures.
+            from core.lip_stroke import recover_smile
+            rescued = recover_smile(layers)
+            if rescued:
+                layers = {**layers, **rescued}
         marks = {key: layers[key] for key in ("mouth", "nose") if key in layers}
+        slivers = {}
+        if not studio_bindings:
+            layers, slivers = reattach_sleeve_slivers(layers, layer_opacity)
         layers = bleed_layers(layers, EDGE_BLEED_PX)
         if self.spine_postprocess:
             from core.utils.image_utils import rgb_edge_padding
@@ -232,10 +249,29 @@ class Live2DBuilder:
             if state["enabled"] and state["pivot"] is not None
         })
 
+        # A backed sleeve must be drawn behind the shirt. Do not change
+        # user-edited vertices or infer over a deliberately translucent shirt.
+        order = list(layer_order) if layer_order is not None else list(layers)
+        shoulder_caps = {}
+        if (not studio_bindings and "clothes_top" in layers and "clothes_top" in order
+                and self._layer_opacity.get("clothes_top", 1.) >= 1.):
+            for side in ("L", "R"):
+                name, bone = f"arm_upper_{side}", f"ArmBack_{side}"
+                if (name not in layers or name not in order or bone not in self._joint_positions
+                        or order.index(name) > order.index("clothes_top")):
+                    continue
+                orig = layers[name]
+                layers[name], centre = prepare_shoulder_overlap(
+                    orig, layers["clothes_top"], self._joint_positions[bone])
+                if layers[name] is not orig:
+                    self._joint_positions[bone] = centre
+                    shoulder_caps[name] = centre
+
         # Step 1: Meshes
         log.step(1, self.TOTAL_STEPS, "Generating meshes")
         self._mesh_skipped: List[str] = []
-        self._meshes = self._generate_meshes(layers)
+        self._meshes = (self._generate_meshes(layers, studio_bindings.scales)
+                        if studio_bindings else self._generate_meshes(layers))
 
         # Step 2: UV layout
         log.step(2, self.TOTAL_STEPS, "Laying out UVs")
@@ -260,10 +296,27 @@ class Live2DBuilder:
         # Step 4: Deformers
         log.step(4, self.TOTAL_STEPS, "Setting up deformers")
         self._deformer_tree = self._setup_deformers(self._bone_tree, self._meshes, list(layers.keys()))
+        deformers = self._deformer_tree.get("by_name", {})
+        swing = deformers.get("AccessorySwing")
+        self._garment_accessory = False
+        if (swing and swing.get("targets") == ["accessories"] and "SkirtSway" in deformers
+                and "clothes_bottom" in layers and "accessories" in layers):
+            pinned = garment_attachment(layers["accessories"], layers["clothes_bottom"])
+            if pinned is not None:
+                swing.update(under="SkirtSway", parent="Skirt", pinned_fraction=pinned)
+                self._garment_accessory = True
 
         # Step 5: Parameters
         log.step(5, self.TOTAL_STEPS, "Configuring parameters")
         param_defs = self._setup_parameters()
+        if "scarf_drape" in self._meshes and "ScarfSwing" in deformers:
+            deformers["ScarfSwing"]["pinned_fraction"] = .16
+            pid = "ParamScarfSwing"
+            if pid not in param_defs["defaults"]:
+                param_defs["defaults"][pid] = 0.
+                param_defs["cubism_params"].append(
+                    {"Id":pid, "Value":0., "Min":-15., "Max":15.})
+                param_defs["count"] += 1
         if {"thigh_L", "thigh_R", "calf_L", "calf_R"} <= set(self._meshes):
             for pid in ("ParamMoveX", "ParamMoveY"):
                 if pid not in param_defs["defaults"]:
@@ -330,6 +383,8 @@ class Live2DBuilder:
             resolve_membership,
             summarize_for_meta,
         )
+        if studio_bindings:
+            builder_result["studio_bindings"] = studio_bindings
         moc3_result = compile_export_moc3(
             builder_result=builder_result,
             atlas_uvs=export_result.get("atlas_uvs", {}),
@@ -404,6 +459,10 @@ class Live2DBuilder:
                 name: n for name, n in sorted(self._mesh_uncovered.items()) if n != 0
             },
             "mesh_quality": {name: mesh["quality"] for name, mesh in self._meshes.items()},
+            "dynamic_mesh_audit": moc3_result.get("dynamic_mesh_audit"),
+            "shoulder_caps": shoulder_caps,
+            "reattached_sleeve_pixels": slivers,
+            "accessory_follows_garment": self._garment_accessory,
             "unbound_mesh_layers": unbound_layers,
             "expression_count": len(expr_list),
             "parameter_count": exported_param_count or len(param_defs),
@@ -460,7 +519,7 @@ class Live2DBuilder:
     # Pipeline stages
     # ------------------------------------------------------------------
 
-    def _generate_meshes(self, layers: Dict[str, Image.Image]) -> Dict[str, Dict]:
+    def _generate_meshes(self, layers: Dict[str, Image.Image], density_scales=None) -> Dict[str, Dict]:
         """Generate a Delaunay mesh per non-empty layer.
 
         Uses the combined contour+grid mesh for best quality on organic
@@ -482,8 +541,9 @@ class Live2DBuilder:
                 skipped.append(f"{name}(非图像图层)")
                 continue
             try:
+                scale = (density_scales or {}).get(name, 1.)
                 if self._layer_opacity.get(name, 1.0) <= 0.0:
-                    mesh = self._patch_mesh(layer)
+                    mesh = self._patch_mesh(layer, scale)
                 else:
                     # Densify expressive features at their native pixel scale.
                     fine = name.lower().startswith(("eye", "iris", "irides", "mouth", "lip", "brow"))
@@ -498,6 +558,9 @@ class Live2DBuilder:
                         divisions = 7 if hand else 10
                         step = min(step, max(3, max(right - left, bottom - top) // divisions))
                         edge = min(edge, max(2, step//2))
+                    if scale != 1.:
+                        step = max(2, round(step / scale))
+                        edge = max(1, round(edge / scale))
                     mesh = self.mesh_gen.generate_combined_mesh(
                         layer,
                         grid_spacing=step,
@@ -509,7 +572,7 @@ class Live2DBuilder:
                     # 轮廓网格失败（细长/极薄/低对比的层常见）时退回铺满 alpha
                     # 包围盒的规则网格 —— 比整层消失好：后者会在成品上留一个洞，
                     # 而且模型与贴图清单对不上。
-                    fallback = self._patch_mesh(layer)
+                    fallback = self._patch_mesh(layer, scale)
                     if len(fallback["vertices"]) >= 3 and len(fallback["indices"]) > 0:
                         mesh = fallback
                         log.warning(
@@ -555,7 +618,7 @@ class Live2DBuilder:
     PATCH_GRID_COLS = 4
     PATCH_GRID_ROWS = 3
 
-    def _patch_mesh(self, layer: Image.Image) -> Dict:
+    def _patch_mesh(self, layer: Image.Image, scale: float = 1.) -> Dict:
         """覆盖 alpha 包围盒的规则网格（不做轮廓裁剪，也不做 mask 剔除）。"""
         arr = np.array(layer.convert("RGBA"))
         alpha = arr[..., 3]
@@ -566,7 +629,7 @@ class Live2DBuilder:
                     "width": w, "height": h}
         x0, x1 = float(xs.min()), float(xs.max()) + 1.0
         y0, y1 = float(ys.min()), float(ys.max()) + 1.0
-        cols, rows = self.PATCH_GRID_COLS, self.PATCH_GRID_ROWS
+        cols, rows = round(self.PATCH_GRID_COLS * scale), round(self.PATCH_GRID_ROWS * scale)
 
         vertices: List[List[float]] = []
         for r in range(rows + 1):
@@ -741,6 +804,24 @@ class Live2DBuilder:
                 ex = _band_center_x((f"arm_lower_{side}", f"forearm_{side}"), ey, 6)
                 if ex is None:
                     ex = ((ux0 + ux1) / 2.0 + (lx0 + lx1) / 2.0) / 2.0
+                # A lateral sleeve shares a vertical strip across the
+                # elbow. The upper edge is not the center of that joint.
+                if (min(uy1, _ly1) - max(_uy0, ly0) > .65 * max(uy1-_uy0, _ly1-ly0)
+                        and f"arm_upper_{side}" in layers and f"arm_lower_{side}" in layers):
+                    u, l = (np.asarray(layers[f"arm_{part}_{side}"].getchannel("A")) > 127
+                            for part in ("upper", "lower"))
+                    ys, xs = np.nonzero(u & l)
+                    if len(xs) > 40 and np.ptp(ys) > 2 * max(1, np.ptp(xs)):
+                        ex, ey = float(np.median(xs)), float(np.median(ys))
+                        out[f"ArmBack_{side}"] = (sx, y0 + .35 * ah)
+                # An already bent arm may have its wrist above the elbow.
+                # This also works when reopening bare PNGs without joint metadata.
+                if all(f"{part}_{side}" in layers for part in ("arm_upper","arm_lower","hand")):
+                    from core.segment_engine.joint_seam import raised_elbow
+                    contact = raised_elbow(*(np.asarray(layers[f"{part}_{side}"].getchannel("A"))>127
+                                             for part in ("arm_upper","arm_lower","hand")))
+                    if contact is not None:
+                        (ex,ey),_ = contact
                 out[f"ForearmBack_{side}"] = (ex, ey)
             elif lower_arm is not None:
                 lx0, ly0, lx1, ly1 = lower_arm
@@ -921,7 +1002,12 @@ class Live2DBuilder:
         if skirt_layers:
             self.physics.build_skirt_physics(skirt_layers, layer_heights=layer_heights)
         if accessory_layers:
-            self.physics.build_accessory_physics(accessory_layers)
+            if self._garment_accessory:
+                self.physics.build_accessory_physics(accessory_layers, garment=True)
+            else:
+                self.physics.build_accessory_physics(accessory_layers)
+        if "scarf_drape" in layers:
+            self.physics.build_accessory_physics(["scarf_drape"], scarf=True)
         self.physics.build_ear_tail_physics(has_ears, has_tail)
 
         return self.physics.to_physics3_json()

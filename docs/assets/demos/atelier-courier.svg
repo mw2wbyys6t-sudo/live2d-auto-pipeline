@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="768" viewBox="0 0 512 768" stroke-linecap="round" stroke-linejoin="round">
+  <title>苍穹邮差 · Pygmalion Studio 矢量拆分示例</title>
+  <defs>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="#313159"/><stop offset="1" stop-color="#191d3e"/>
+    </linearGradient>
+    <linearGradient id="sea" x2=".15" y2="1">
+      <stop stop-color="#9ff4ec"/><stop offset=".54" stop-color="#55b8c6"/><stop offset="1" stop-color="#5665a6"/>
+    </linearGradient>
+    <linearGradient id="coat" x2=".18" y2="1">
+      <stop stop-color="#5362ad"/><stop offset="1" stop-color="#29305e"/>
+    </linearGradient>
+    <linearGradient id="gold" x2="0" y2="1">
+      <stop stop-color="#ffdf83"/><stop offset="1" stop-color="#ef8656"/>
+    </linearGradient>
+    <linearGradient id="skin" x2="0" y2="1">
+      <stop stop-color="#ffccb6"/><stop offset=".58" stop-color="#ffe5cf"/><stop offset="1" stop-color="#ffd1bc"/>
+    </linearGradient>
+    <path id="star" d="M0-9 Q1-1 8 0 Q1 1 0 9 Q-1 1-8 0 Q-1-1 0-9" fill="#fff9ce" stroke="none"/>
+    <clipPath id="fringe"><ellipse cx="256" cy="144" rx="109" ry="99"/></clipPath>
+  </defs>
+  <g stroke="#292546" stroke-width="4">
+    <g id="Hair_Back" fill="url(#sea)">
+      <path d="M161 116Q127 138 125 209Q125 254 94 273Q116 282 138 263L130 296Q163 290 180 275L184 310L235 257L318 294L322 267Q344 290 384 286Q366 275 364 241Q375 256 402 246Q379 227 379 180Q379 96 338 89Q288 30 216 55Z"/>
+      <path d="M160 194Q165 245 138 263M351 170Q340 233 364 255" fill="none" stroke="#37778d" stroke-width="3"/>
+    </g>
+    <g id="legs" fill="url(#ink)">
+      <path d="M178 444Q186 546 203 585L211 692L243 689L249 540L252 442Z"/>
+      <path d="M334 444Q326 546 309 585L301 692L269 689L263 540L260 442Z"/>
+      <path d="M199 528L211 597M312 531L300 599" fill="none" stroke="#767db3" stroke-width="4"/>
+    </g>
+    <g id="boots" fill="#393756">
+      <path d="M202 644L248 641L251 704L245 726L173 726Q163 703 205 688ZM310 644L264 641L261 704L267 726L339 726Q349 703 307 688Z"/>
+      <path d="M206 665L246 658M306 665L266 658" stroke="#f9bb6c" stroke-width="9"/>
+      <path d="M174 719H245M338 719H267" stroke="#918bb2" stroke-width="6"/>
+    </g>
+    <path id="neck" fill="url(#skin)" d="M229 201H283L289 280H223Z"/>
+    <g id="arm_R">
+      <path fill="url(#coat)" d="M191 274Q164 264 144 302L101 428Q92 454 119 461L134 457L196 339Z"/>
+      <path fill="#83ddd9" d="M106 415L146 428L137 454L96 441Z"/>
+      <path d="M118 401L148 313" stroke="#7c90d4" stroke-width="5"/>
+    </g>
+    <g id="arm_L" transform="translate(512 0) scale(-1 1)">
+      <path fill="url(#coat)" d="M191 274Q164 264 144 302L101 428Q92 454 119 461L134 457L196 339Z"/>
+      <path fill="#83ddd9" d="M106 415L146 428L137 454L96 441Z"/>
+      <path d="M118 401L148 313" stroke="#7c90d4" stroke-width="5"/>
+    </g>
+    <path id="hand_R" fill="url(#skin)" d="M104 444L131 453L124 474Q117 489 114 476Q112 501 103 496L94 491Q86 484 92 466Z"/>
+    <path id="hand_L" fill="url(#skin)" d="M408 444L381 453L388 474Q395 489 398 476Q400 501 409 496L418 491Q426 484 420 466Z"/>
+    <g data-name="下装">
+      <path fill="url(#ink)" d="M190 374H322L371 491Q320 518 256 510Q192 518 141 491Z"/>
+      <path fill="none" d="M152 481Q256 515 360 481" stroke="#7be6da" stroke-width="8"/>
+      <path fill="none" d="M213 413L192 479M245 404L239 486M275 404L282 486M302 414L321 479" stroke="#495183" stroke-width="5"/>
+    </g>
+    <g data-name="上衣">
+      <path fill="url(#coat)" d="M173 278L223 250H289L339 278L325 344L319 375L331 421L196 423L179 397L193 366Z"/>
+      <path fill="#ececfe" d="M211 262L256 367L301 262L264 289L251 294Z"/>
+      <path fill="#717eca" d="M204 259L188 304L217 312L208 323L255 370L226 266ZM308 259L324 304L295 312L304 323L257 370L286 266Z"/>
+      <path fill="#192344" d="M188 387Q257 395 324 387L329 407Q260 415 183 407Z"/>
+      <rect x="238" y="387" width="36" height="24" rx="5" fill="url(#gold)"/>
+      <circle cx="258" cy="375" r="6" fill="#ffe190"/>
+    </g>
+    <g id="neckwear">
+      <path fill="url(#gold)" d="M221 272L184 341L194 333L202 350L249 285L267 279L294 323L302 303L316 307L280 263Z"/>
+      <path fill="url(#gold)" d="M210 237L305 236Q319 266 285 277L251 290L207 274Q195 262 210 237Z"/>
+      <path d="M214 257L247 271L293 252" fill="none" stroke="#fff1ab" stroke-width="5"/>
+    </g>
+    <g id="face">
+      <path fill="url(#skin)" d="M163 126Q166 56 253 56Q348 59 350 138L341 186Q327 220 277 239Q256 248 235 239Q185 219 171 187Z"/>
+      <path d="M182 190L202 194M330 190L310 194" stroke="#ffada0" stroke-width="9" opacity=".7"/>
+    </g>
+    <g id="eyebrows" stroke="#454465" fill="none" stroke-width="5">
+      <path d="M187 136Q204 124 221 134M325 136Q308 124 291 134"/>
+    </g>
+    <g id="eye_R">
+      <path fill="#fffafa" d="M180 158Q199 136 225 158Q229 187 207 187Q185 187 180 158Z"/>
+      <ellipse id="iris_R" cx="205" cy="166" rx="14" ry="19" fill="url(#sea)"/>
+      <ellipse id="pupil_R" cx="205" cy="164" rx="7" ry="13" stroke="none" fill="#222547"/>
+      <circle id="eye_highlight_R" cx="210" cy="155" r="5" stroke="none" fill="#fff"/>
+      <path id="eyelash_R" d="M174 150L182 156Q203 137 226 157" stroke-width="6" fill="none"/>
+    </g>
+    <g id="eye_L" transform="translate(512 0) scale(-1 1)">
+      <path fill="#fffafa" d="M180 158Q199 136 225 158Q229 187 207 187Q185 187 180 158Z"/>
+      <ellipse id="iris_L" cx="205" cy="166" rx="14" ry="19" fill="url(#sea)"/>
+      <ellipse id="pupil_L" cx="205" cy="164" rx="7" ry="13" stroke="none" fill="#222547"/>
+      <circle id="eye_highlight_L" cx="210" cy="155" r="5" stroke="none" fill="#fff"/>
+      <path id="eyelash_L" d="M174 150L182 156Q203 137 226 157" stroke-width="6" fill="none"/>
+    </g>
+    <path id="nose" d="M254 181L258 184" stroke="#d88778" stroke-width="3"/>
+    <path id="mouth" d="M235 202Q256 212 277 202Q255 230 235 202Z" fill="#ec7b86" stroke="#863d58" stroke-width="3"/>
+    <g id="Hair_Front" fill="url(#sea)">
+      <path d="M154 178Q111 77 190 45Q224 22 268 31Q336 32 362 100Q377 143 344 188Q349 130 291 97L307 141Q259 122 241 76Q236 111 195 134Q205 121 199 105Q165 131 154 178Z"/>
+      <g clip-path="url(#fringe)" fill="none" stroke="#cefff8" stroke-width="9" opacity=".7">
+        <path d="M150 100Q165 76 187 68M207 62L213 60M279 57Q321 61 336 103"/>
+      </g>
+      <path d="M299 56L334 86M302 82L333 59" fill="none" stroke="#ffd976" stroke-width="6"/>
+      <use href="#star" transform="translate(318 73) scale(1.3)"/>
+    </g>
+    <g id="accessories" fill="url(#gold)">
+      <circle cx="300" cy="326" r="15"/><use href="#star" transform="translate(300 326)"/>
+    </g>
+  </g>
+</svg>

@@ -131,6 +131,10 @@ impl Drop for Process {
 }
 
 impl Tools {
+    pub(crate) fn clear_character(&mut self){
+        self.model.clear();self.motion.clear();self.parameters.clear();self.audio.clear();
+        self.text.clear();self.link_timeline=false;self.mouth=0.;self.log.clear();self.status.clear();
+    }
     pub fn python_executable(&self) -> &str {
         &self.python
     }

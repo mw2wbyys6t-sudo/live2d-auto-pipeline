@@ -179,7 +179,7 @@ pub fn decode_png_data_url(value: &str) -> Result<image::RgbaImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -225,9 +225,19 @@ mod tests {
         let server = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0u8; 4096];
-                let count = stream.read(&mut buffer).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..count]).to_string();
+                // Windows resets the socket if we close with an unread POST body.
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut request).unwrap() != 0);
+                    assert!(request.len() < 8192);
+                }
+                let length = request.to_ascii_lowercase().lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |v| v.parse::<usize>().unwrap());
+                assert!(length < 4096);
+                reader.read_exact(&mut vec![0; length]).unwrap();
                 seen_thread.lock().unwrap().push(request);
                 let body = "{\"success\":true}";
                 let response = format!(

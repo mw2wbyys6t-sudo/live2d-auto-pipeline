@@ -304,6 +304,11 @@ class SelfSplitSegmenter:
         # 五官补切：脸是一整块、没有被描线断开时，连通域法拿不到眼/嘴/眉，
         # 这里按锚点区域 + 局部色差把五官从脸里再切出来（见函数说明）。
         parts = _carve_face_features(parts, rgb, geometry, fg_mask)
+        if face_source == "head_band":
+            corrected = _recover_small_eye_pair(parts, rgb, geometry, fg_mask)
+            if corrected is not parts:
+                anchor_note = dict(anchor_note or {}, eye_recovery="bilateral_ink")
+                parts = corrected
         # 纯色无袖笼描线的针织衫/开衫：若外展袖管并入 clothes_top 导致侧臂缺失，沿腋下凹口切出衣袖。
         parts = _carve_uniform_sleeves(parts, fg_mask, geometry)
         # 边缘带归属合并后，从 accessories 中把完整的大尺寸远外侧兽尾轮廓提升为独立 tail 层。
@@ -1602,6 +1607,93 @@ def _carve_face_features(
             out[name] = remaining
         else:
             out.pop(name, None)
+    return out
+
+
+def _recover_small_eye_pair(
+    parts: Dict[str, np.ndarray], rgb: np.ndarray, geo: "_Geometry", fg: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """Recover paired ink regions when a small head-band estimate lands on cheeks.
+
+    Use the original pixels. An enlarged full silhouette can move elbows and
+    wrists. Do not replace asymmetric expressions or a confidently detected eye.
+    """
+    face = parts.get("face")
+    w, h = geo.face_w, geo.face_h
+    if face is None or not 24 <= w <= 64 or not 28 <= h <= 96 or face.sum() < 200:
+        return parts
+    lum = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    skin = float(np.percentile(lum[face], 75))
+    if skin < 160:
+        return parts
+    ink = (lum < min(145., skin * .55)) & fg
+    names = ("eyes_left", "eyes_right")
+    for name in names:
+        old = parts.get(name)
+        if old is not None and np.count_nonzero(old & ink) >= max(5, old.sum() * .18):
+            return parts
+
+    # Estimate a band independently on each side. Vertical hair strands have
+    # dark pixels but lack a broad, bounded maximum surrounded by lighter rows.
+    mid = round(geo.mid_x)
+    y0 = max(0, round(geo.eye_y - h * .45))
+    y1 = min(ink.shape[0], round(geo.eye_y + h * .21))
+    pair = []
+    for sign in (-1, 1):
+        a, b = sorted((mid + sign * round(w * .12), mid + sign * round(w * .61)))
+        if a < 0 or b > ink.shape[1] or y1 <= y0:
+            return parts
+        counts = ink[y0:y1, a:b].sum(axis=1)
+        lo = hi = int(np.argmax(counts))
+        if counts[lo] < .22 * w:
+            return parts
+        while lo and counts[lo - 1] >= w * .13:
+            lo -= 1
+        while hi + 1 < len(counts) and counts[hi + 1] >= w * .13:
+            hi += 1
+        if lo == 0 or hi == len(counts) - 1 or not w * .13 <= hi - lo + 1 <= w * .42:
+            return parts
+        top, bottom = y0 + lo, y0 + hi + 1
+        region = ink[top:bottom, a:b].astype(np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
+        best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        x, y, bw, bh, area = map(int, stats[best])
+        if area < w * w * .034 or not .18 * w <= bw <= .49 * w or bh < .13 * w:
+            return parts
+        contour = cv2.convexHull(cv2.findNonZero((labels == best).astype(np.uint8)))
+        filled = cv2.fillConvexPoly(np.zeros_like(region), contour, 1).astype(bool)
+        mask = np.zeros_like(face)
+        mask[top:bottom, a:b] = filled
+        if np.count_nonzero(mask & face) < .32 * mask.sum():
+            return parts
+        pair.append((mask, a + x + bw / 2, top + y + bh / 2))
+
+    (left, lx, ly), (right, rx, ry) = pair
+    if (abs(ly - ry) > w * .12 or abs((lx + rx) / 2 - mid) > w * .12
+            or not w * .37 <= rx - lx <= w * .89
+            or not .5 <= left.sum() / right.sum() <= 2.):
+        return parts
+    # Preserve the original partition exactly outside the eye correction.
+    hosts = ("face", "hair_front", "hair_back", *names)
+    allowed = np.zeros_like(face)
+    for key in hosts:
+        if key in parts:
+            allowed |= parts[key]
+    cut = left | right
+    if (cut & ~allowed).any():
+        return parts
+    out = dict(parts)
+    for name in names:
+        if name in parts:
+            out["face"] = out["face"] | parts[name]
+    for key in hosts[:3]:
+        if key in out:
+            kept = out[key] & ~cut
+            if kept.any():
+                out[key] = kept
+            else:
+                out.pop(key)
+    out.update(zip(names, (left, right)))
     return out
 
 

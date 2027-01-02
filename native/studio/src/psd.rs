@@ -129,11 +129,14 @@ pub fn export(document: &Segmentation, folder: &Path) -> io::Result<PathBuf> {
     let mut channel_bytes_total: u64 = 0;
 
     for (layer_idx, layer) in document.layers.iter().enumerate() {
-        let layer_img = document.layer_image(layer_idx);
+        // PSD layer rectangles are canvas-relative. Restrict PackBits to the
+        // stored art, preserving its invisible RGB and absolute registration.
+        let ([left,top], layer_img) = document.layer_region(layer_idx);
         let channels = encode_rgba_channels(&layer_img)?;
-        records.extend([0; 8]); // top, left
-        records.extend(height.to_be_bytes());
-        records.extend(width.to_be_bytes());
+        records.extend(top.to_be_bytes());
+        records.extend(left.to_be_bytes());
+        records.extend((top + layer_img.height()).to_be_bytes());
+        records.extend((left + layer_img.width()).to_be_bytes());
         records.extend(4u16.to_be_bytes());
         for (channel_id, ch) in [0i16, 1, 2, -1].into_iter().zip(&channels) {
             let len = ch.encoded_len()?;

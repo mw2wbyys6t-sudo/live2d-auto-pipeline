@@ -227,8 +227,13 @@ def extract_lip_sync_timeline(
     if arr.size == 0:
         return {"fps": fps, "duration_sec": 0.0, "frame_count": 0, "frames": []}
 
-    hop = max(1, int(round(sample_rate / float(fps))))
-    n_fft = 1024 if sample_rate >= 16000 else 512
+    if sample_rate < fps or not np.all(np.isfinite(arr)):
+        raise ValueError("采样率或音频样本无效")
+    # Recompute every interval from the absolute sample index. A fixed
+    # round(22050 / 60) hop drifts by ~82 ms per minute.
+    n_frames = (arr.size * fps + sample_rate - 1) // sample_rate
+    edges = np.minimum(arr.size, (np.arange(n_frames + 1, dtype=np.int64) * sample_rate) // fps)
+    n_fft = 1 << max(9, min(13, int(round(math.log2(sample_rate * .046)))))
     hann = np.hanning(n_fft).astype(np.float32)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
 
@@ -240,37 +245,39 @@ def extract_lip_sync_timeline(
     b4 = (freqs >= 1050.0) & (freqs < 1750.0)   # central F2 (A)
     b5 = (freqs >= 1750.0) & (freqs < 3200.0)   # front F2 (I, E)
 
-    n_frames = max(1, int(math.ceil(arr.size / float(hop))))
-    raw_rms = np.zeros(n_frames, dtype=np.float32)
-    for idx in range(n_frames):
-        s = idx * hop
-        seg = arr[s : s + hop]
-        if seg.size:
-            raw_rms[idx] = float(np.sqrt(np.mean(seg * seg)))
-
-    ref_rms = max(1e-4, float(np.percentile(raw_rms, 95)))
-    noise_floor = ref_rms * 0.08
+    # Local AC energy removes a DC offset. The absolute floor prevents a
+    # nearly silent recording from being normalized to full-scale jaw motion.
+    span = np.diff(edges)
+    means = np.add.reduceat(arr, edges[:-1], dtype=np.float64) / span
+    power = np.add.reduceat(arr * arr, edges[:-1], dtype=np.float64) / span
+    raw_rms = np.sqrt(np.maximum(power - means*means, 0.))
+    audible = raw_rms[raw_rms > .001]
+    ref_rms = max(.004, float(np.percentile(audible, 92)) if audible.size else .004)
+    noise_floor = max(.001, ref_rms * .06)
+    attack = 1. - math.exp(-1. / (.014 * fps))
+    release = 1. - math.exp(-1. / (.032 * fps))
+    blend = 1. - math.exp(-1. / (.023 * fps))
+    padded = np.pad(arr, (n_fft // 2, n_fft // 2))
 
     frames: List[Dict[str, float]] = []
     smooth_open = 0.0
     smooth_vowels = np.zeros(5, dtype=np.float32)
 
     for idx in range(n_frames):
-        center = idx * hop + hop // 2
-        s0 = max(0, center - n_fft // 2)
-        seg = arr[s0 : s0 + n_fft]
-        if seg.size < n_fft:
-            seg = np.pad(seg, (0, n_fft - seg.size))
+        center = (edges[idx] + edges[idx+1]) // 2
+        seg = padded[center:center + n_fft]
         mag = np.abs(np.fft.rfft(seg * hann))
         pwr = mag * mag
 
         norm_e = max(0.0, (float(raw_rms[idx]) - noise_floor) / max(1e-5, ref_rms - noise_floor))
         target_open = min(1.0, norm_e ** 0.72)
         # Fast attack, slightly smoother release for natural Live2D jaw motion
-        alpha = 0.62 if target_open >= smooth_open else 0.36
+        alpha = attack if target_open >= smooth_open else release
         smooth_open = smooth_open + (target_open - smooth_open) * alpha
 
-        if smooth_open > 0.05:
+        if target_open == 0. and smooth_open < .035:
+            smooth_open = 0.
+        if smooth_open > 0.05 and target_open > 0.:
             e1 = float(pwr[b1].sum())
             e2 = float(pwr[b2].sum())
             e3 = float(pwr[b3].sum())
@@ -301,11 +308,18 @@ def extract_lip_sync_timeline(
         else:
             target_v = np.zeros(5, dtype=np.float32)
 
-        smooth_vowels = smooth_vowels * 0.45 + target_v * 0.55
+        smooth_vowels += (target_v - smooth_vowels) * blend
+        if smooth_open == 0.:
+            smooth_vowels.fill(0.)
+        magnitude = float(smooth_vowels.sum())
+        if magnitude > smooth_open:
+            smooth_vowels *= smooth_open / max(magnitude, 1e-8)
         viseme = int(np.argmax(smooth_vowels)) if smooth_open > 0.06 else 0
         frames.append(
             {
-                "t": round(idx / float(fps), 4),
+                "t": round(int(edges[idx]) / float(sample_rate), 7),
+                "sample": int(edges[idx]),
+                "rms": round(float(raw_rms[idx]), 7),
                 "mouth_open": round(float(smooth_open), 4),
                 "viseme": viseme,
                 "a": round(float(smooth_vowels[0]), 4),
@@ -316,9 +330,21 @@ def extract_lip_sync_timeline(
             }
         )
 
+    # Offline PCM permits a sub-frame preview of the next sample. A bounded
+    # 8.3 ms look-ahead compensates part of the envelope delay without
+    # shifting the timebase or predicting phonemes.
+    lead = min(.5, fps / 120.)
+    for current, following in zip(frames, frames[1:]):
+        for key in ("mouth_open", "a", "i", "u", "e", "o"):
+            current[key] = round(current[key]*(1.-lead) + following[key]*lead, 4)
+        current["viseme"] = int(np.argmax([current[key] for key in "aiueo"]))
+
     return {
         "fps": fps,
-        "duration_sec": round(duration, 3),
+        "duration_sec": round(duration, 7),
+        "sample_rate": int(sample_rate),
+        "sample_count": int(arr.size),
+        "method": "pcm_rms_spectral_vowels",
         "frame_count": len(frames),
         "frames": frames,
     }

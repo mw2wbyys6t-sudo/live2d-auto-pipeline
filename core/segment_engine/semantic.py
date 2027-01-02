@@ -469,6 +469,7 @@ class SemanticSegmenter:
         orphan_assign: bool = False,
         underlay: bool = False,
         portrait_detail: str = "high",
+        studio_source: Optional[Path] = None,
     ) -> Dict:
         """Segment ``image`` into Live2D parts and export RGBA layer PNGs.
 
@@ -510,6 +511,11 @@ class SemanticSegmenter:
         t0 = time.time()
         if portrait_detail not in {"basic", "standard", "high"}:
             raise ValueError("portrait_detail must be basic, standard, or high")
+        if studio_source is not None:
+            if self.model_type != "isnet" or spine_postprocess or underlay or skeleton_evidence:
+                raise ValueError("Studio 自动拆分只接收未编辑原画。")
+            from scripts.studio_segment_52 import layer_result
+            return layer_result(studio_source, out, detail=portrait_detail, depth_map=depth_map)
         self._request_detail = portrait_detail
         try:
             masks = self.segment(image)

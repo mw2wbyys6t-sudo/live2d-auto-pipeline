@@ -18,6 +18,70 @@ pub enum EasingMode {
     Stepped,
 }
 
+/// Local viewport state shared by performance editors, independent of exported parameters.
+pub(crate) struct PerformanceView {
+    pan:egui::Vec2,
+    zoom:f32,
+    portrait:bool,
+    bg:u8,
+    pub focus:bool,
+    mesh:bool,
+    physics:bool,
+    onion:bool,
+}
+
+impl PerformanceView {
+    pub(crate) fn new(portrait:bool)->Self{
+        Self{pan:egui::Vec2::ZERO,zoom:1.,portrait,bg:0,focus:false,mesh:false,physics:false,onion:false}
+    }
+    fn reset(&mut self){
+        self.pan=egui::Vec2::ZERO;
+        self.zoom=1.;
+    }
+    pub(crate) fn draw(&mut self,ctx:&egui::Context,ui:&mut egui::Ui,live:&mut LivePreview,height:f32) {
+        if self.focus && ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.focus=false;}
+        ui.horizontal_wrapped(|ui|{
+            if ui.selectable_label(!self.portrait,"全身").clicked(){self.portrait=false;self.reset();}
+            if ui.selectable_label(self.portrait,"面部").clicked(){self.portrait=true;self.reset();}
+            if ui.small_button(format!("{:.0}%",self.zoom*100.)).on_hover_text("重置缩放与平移").clicked(){self.reset();}
+            ui.toggle_value(&mut self.onion,"洋葱皮").on_hover_text("叠加中性姿态对照当前位置");
+            ui.menu_button("显示",|ui|{
+                ui.checkbox(&mut self.mesh,"网格");
+                ui.checkbox(&mut self.physics,"物理链");
+                ui.separator();
+                for (i,label) in ["舞台","浅底","深底","棋盘"].iter().enumerate(){ui.selectable_value(&mut self.bg,i as u8,*label);}
+            });
+            let label=if self.focus{"退出专注"}else{"专注"};
+            ui.toggle_value(&mut self.focus,label).on_hover_text("隐藏两侧工具栏，按 Esc 退出");
+        });
+        let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),height.max(120.)),egui::Sense::click_and_drag());
+        crate::atelier::navigate(ctx,&response,&mut self.pan,&mut self.zoom,true);
+        let painter=ui.painter_at(rect);
+        crate::atelier::background(&painter,rect,self.bg);
+        let area=rect.shrink(6.);
+        let frame=if self.portrait{live.portrait_rect(area)}else{area};
+        // Scale the fitted portrait around the visible panel center, not the offscreen body center.
+        let target=egui::Rect::from_center_size(area.center()+(frame.center()-area.center())*self.zoom+self.pan,frame.size()*self.zoom);
+        live.paint_with_overlays(&painter,target,1.,OverlayOptions{
+            show_onion_skin:self.onion,show_mesh:self.mesh,show_physics:self.physics,..Default::default()
+        },None);
+        let stats=live.last_stats;
+        ui.horizontal_wrapped(|ui|{
+            ui.weak(format!("{} 层 · {} 顶点 · {} 物理链",stats.layer_count,stats.vertex_count,stats.active_physics_chains));
+            if stats.inverted_triangles>0{
+                ui.colored_label(theme::status_warn(),format!("{} 个翻面三角形",stats.inverted_triangles)).on_hover_text("请暂停后逐帧检查，再回绑定调整变形范围。");
+            }
+            ui.weak("滚轮缩放 · 拖动平移 · 双击复位");
+        });
+    }
+}
+
+fn step_time(current:f64,duration:f64,fps:f64,forward:bool)->f64{
+    let hz=if fps.is_finite()&&(1.0..=240.0).contains(&fps){fps}else{30.};
+    let frame=if forward{(current*hz+1e-8).floor()+1.}else{(current*hz-1e-8).ceil()-1.};
+    (frame/hz).clamp(0.,duration.max(0.))
+}
+
 pub struct Editor {
     path: String,
     track_search: String,
@@ -25,6 +89,7 @@ pub struct Editor {
     video_path: String,
     retarget_rx: Option<mpsc::Receiver<Result<(Value, String), String>>>,
     document: Option<Value>,
+    revision: u64,
     curve: usize,
     status: String,
     status_is_error: bool,
@@ -33,7 +98,7 @@ pub struct Editor {
     speed: f64,
     strength: f32,
     dopesheet_mode: bool,
-    show_onion_skin: bool,
+    view:PerformanceView,
     dragging_kf: Option<usize>,
 }
 
@@ -46,22 +111,41 @@ impl Default for Editor {
             video_path: String::new(),
             retarget_rx: None,
             document: None,
+            revision: 0,
             curve: 0,
-            status: "读取 .motion3.json，或点击「新建示范动作」/ 离线视频动作重定向".into(),
+            status: "打开 .motion3.json、载入示范动作，或从本地视频生成动作".into(),
             status_is_error: false,
             playhead: 0.0,
             playing: false,
             speed: 1.0,
             strength: 0.8,
             dopesheet_mode: false,
-            show_onion_skin: false,
+            view:PerformanceView::new(false),
             dragging_kf: None,
         }
     }
 }
 
 impl Editor {
+    pub(crate) fn has_pending_work(&self)->bool{self.retarget_rx.is_some()}
+    pub fn snapshot(&self)->Option<Value>{self.document.clone()}
+    pub fn revision(&self)->u64{self.revision}
+
+    pub fn restore_snapshot(&mut self,doc:Option<Value>){
+        if let Some(d)=doc.as_ref() && let Err(e)=validate(d){
+            self.set_err(format!("项目动作无效，已保留原动作。{e}"));
+            return;
+        }
+        self.retarget_rx=None;
+        self.curve=0;self.playhead=0.;self.playing=false;self.dragging_kf=None;
+        self.track_search.clear();self.path.clear();self.video_path.clear();self.view.reset();
+        self.document=doc;
+        self.revision=self.revision.wrapping_add(1);
+        self.set_ok(if self.document.is_some(){"已恢复项目动作"}else{"项目尚未添加动作"});
+    }
+
     pub fn load_document(&mut self, doc: Value, notice: impl Into<String>) {
+        self.revision=self.revision.wrapping_add(1);
         self.document = Some(doc);
         self.curve = 0;
         self.playhead = 0.0;
@@ -69,8 +153,28 @@ impl Editor {
         self.set_ok(notice);
     }
 
+    pub fn timeline_summary(&self) -> String {
+        self.document.as_ref().map_or_else(||"导入动作或从视频提取曲线".into(), |doc|
+            format!("{} 条轨道 · {:.2} / {:.2} s",doc["Curves"].as_array().map_or(0,Vec::len),
+                    self.playhead,doc["Meta"]["Duration"].as_f64().unwrap_or(0.)))
+    }
+
     pub fn has_document(&self) -> bool {
         self.document.is_some()
+    }
+
+    // Advance once per app frame, even if the curve editor and its drawer are hidden.
+    pub fn advance(&mut self,dt:f64){
+        if !self.playing||!dt.is_finite()||dt<=0.{return;}
+        let Some(doc)=&self.document else{self.playing=false;return;};
+        let Some(length)=doc["Meta"]["Duration"].as_f64().filter(|v|v.is_finite()&&*v>0.) else{
+            self.playing=false;return;
+        };
+        self.playhead+=dt.min(0.1)*self.speed;
+        if self.playhead>=length{
+            self.playing=doc["Meta"]["Loop"].as_bool().unwrap_or(true);
+            self.playhead=if self.playing{self.playhead%length}else{length};
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -112,7 +216,11 @@ impl Editor {
         };
         let current_val = sample(segments, &points, self.playhead).unwrap_or(0.0);
         match insert_keyframe(segments, duration, self.playhead, current_val) {
-            Ok(()) => self.set_ok(format!("已在 {:.3}s 插入关键帧（I）", self.playhead)),
+            Ok(()) => {
+                sync_motion3_meta_counts(doc);
+                self.revision=self.revision.wrapping_add(1);
+                self.set_ok(format!("已在 {:.3}s 插入关键帧（I）", self.playhead));
+            }
             Err(msg) => self.set_err(msg),
         }
     }
@@ -122,6 +230,7 @@ impl Editor {
         match load(path) {
             Ok(document) => {
                 let count = document["Curves"].as_array().map_or(0, Vec::len);
+                self.revision=self.revision.wrapping_add(1);
                 self.document = Some(document);
                 self.curve = 0;
                 self.playhead = 0.0;
@@ -166,6 +275,7 @@ impl Editor {
     }
 
     pub fn load_demo_motion(&mut self) {
+        self.revision=self.revision.wrapping_add(1);
         self.document = Some(sample_motion_document());
         self.curve = 0;
         self.playhead = 0.0;
@@ -178,12 +288,13 @@ impl Editor {
         validate(&document).map_err(|error| error.to_string())?;
         let curves = document["Curves"].as_array().map_or(0, Vec::len);
         let duration = document["Meta"]["Duration"].as_f64().unwrap_or(0.0);
+        self.revision=self.revision.wrapping_add(1);
         self.document = Some(document);
         self.curve = 0;
         self.playhead = 0.0;
         self.playing = false;
         self.set_ok(format!(
-            "已生成性能片段 · {kind} · {duration:.1}s · {curves} 条轨道（幅度 {:.0}%，可另存）",
+            "已生成动作 · {kind} · {duration:.1} 秒 · {curves} 条轨道（幅度 {:.0}%，可另存）",
             self.strength * 100.0
         ));
         Ok(())
@@ -214,7 +325,10 @@ impl Editor {
         live_preview: &mut LivePreview,
     ) {
         if let Some(rx) = &self.retarget_rx
-            && let Ok(result) = rx.try_recv()
+            && let Some(result)=match rx.try_recv(){
+                Ok(v)=>Some(v),Err(mpsc::TryRecvError::Empty)=>None,
+                Err(mpsc::TryRecvError::Disconnected)=>Some(Err("视频提取进程已断开，请重试。".into()))
+            }
         {
             self.retarget_rx = None;
             match result {
@@ -229,13 +343,10 @@ impl Editor {
             .outer_margin(Margin::symmetric(8, 6));
 
         // Left Panel: Motion File + Collapsible Video Retarget + Built-in Presets + Track Selector
-        if show_left {
-            egui::SidePanel::left("motion-left")
-                .default_width(244.0)
-                .min_width(216.0)
-                .max_width(276.0)
-                .frame(panel_frame)
-                .show(ctx, |ui| {
+        if !live_preview.has_layers(){self.view.focus=false;}
+        if show_left && !self.view.focus {
+            crate::panel_layout::left(ctx,"motion-left",panel_frame,|ui| {
+                    egui::ScrollArea::vertical().id_salt("motion_tools_scroll").show(ui,|ui|{
                     theme::card_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("动作文件").size(12.5).strong());
@@ -300,7 +411,7 @@ impl Editor {
                     ui.add_space(5.0);
                     theme::card_frame().show(ui, |ui| {
                         egui::CollapsingHeader::new(
-                            RichText::new("离线视频动作重定向 (.mp4/.mov)").size(11.5).strong(),
+                            RichText::new("视频动作提取（.mp4 / .mov）").size(11.5).strong(),
                         )
                         .id_salt("motion-video-retarget")
                         .default_open(expert_mode || !self.video_path.trim().is_empty())
@@ -350,7 +461,7 @@ impl Editor {
 
                     ui.add_space(6.0);
                     theme::card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("性能片段（内置）").size(12.5).strong());
+                        ui.label(RichText::new("内置动作").size(12.5).strong());
                         ui.add(
                             egui::Slider::new(&mut self.strength, 0.1..=1.0)
                                 .text("幅度")
@@ -412,7 +523,8 @@ impl Editor {
                                         None
                                     };
                                     if let Some(len) = added_len {
-                                        d["Meta"]["CurveCount"] = serde_json::json!(len);
+                                        sync_motion3_meta_counts(d);
+                                        self.revision=self.revision.wrapping_add(1);
                                         self.curve = len.saturating_sub(1);
                                     }
                                 }
@@ -420,7 +532,7 @@ impl Editor {
                         });
                         ui.add(
                             egui::TextEdit::singleline(&mut self.track_search)
-                                .hint_text("搜索轨道 ID…")
+                                .hint_text("搜索眼睛、身体或参数…")
                                 .desired_width(210.0),
                         );
                         let query = self.track_search.trim().to_lowercase();
@@ -429,7 +541,8 @@ impl Editor {
                             .show(ui, |ui| {
                                 for (i, c) in curves.iter().enumerate() {
                                     let name = c["Id"].as_str().unwrap_or("<未命名>");
-                                    if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                                    let label=track_title(name);
+                                    if !query.is_empty() && !name.to_lowercase().contains(&query) && !label.to_lowercase().contains(&query) {
                                         continue;
                                     }
                                     let kf_cnt = c["Segments"]
@@ -437,7 +550,7 @@ impl Editor {
                                         .and_then(|segs| endpoints(segs, f64::MAX).ok())
                                         .map_or(0, |pts| pts.len());
                                     ui.horizontal(|ui| {
-                                        if ui.selectable_label(self.curve == i, name).clicked() {
+                                        if ui.selectable_label(self.curve == i, label).on_hover_text(name).clicked() {
                                             self.curve = i;
                                         }
                                         ui.with_layout(
@@ -454,55 +567,19 @@ impl Editor {
                                 }
                             });
                     }
+                    });
                 });
         }
 
         // Right Panel: Live 2.5D Animated Preview + Clickable Parameter Readout + Collapsible Cubism Preview
-        if show_right {
-            egui::SidePanel::right("motion-right")
-                .default_width(256.0)
-                .min_width(220.0)
-                .max_width(284.0)
-                .frame(panel_frame)
-                .show(ctx, |ui| {
+        if show_right && !self.view.focus {
+            crate::panel_layout::right(ctx,"motion-right",panel_frame,|ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         if live_preview.has_layers() {
-                            live_preview.set_timeline_frame(self.parameter_frame());
-                            live_preview.tick(ctx, self.document.is_some());
                             theme::card_frame().show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("实时 2.5D 角色").size(12.5).strong());
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui
-                                            .selectable_label(self.show_onion_skin, "洋葱皮")
-                                            .on_hover_text("叠加中性正脸半透明轮廓对比动画位移")
-                                            .clicked()
-                                        {
-                                            self.show_onion_skin = !self.show_onion_skin;
-                                        }
-                                    });
-                                });
-                                ui.add_space(4.0);
-                                let (prev_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 204.0),
-                                    egui::Sense::hover(),
-                                );
-                                let painter = ui.painter_at(prev_rect);
-                                theme::draw_atelier_stage_bg(&painter, prev_rect, true);
-                                live_preview.paint_with_overlays(
-                                    &painter,
-                                    prev_rect,
-                                    1.0,
-                                    OverlayOptions {
-                                        show_onion_skin: self.show_onion_skin,
-                                        ..Default::default()
-                                    },
-                                    None,
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("轨道混合:")
+                                        RichText::new("轨道混合")
                                             .size(10.5)
                                             .color(theme::text_secondary()),
                                     );
@@ -528,7 +605,7 @@ impl Editor {
                         // Floating Live Face-Capture PiP Card (Atelier Motion ↔ Live Capture Bridge)
                         theme::card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("实时面捕画中画").size(12.0).strong());
+                                ui.label(RichText::new("当前表情参数").size(12.0).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     theme::badge(
                                         ui,
@@ -607,7 +684,7 @@ impl Editor {
                                     theme::outline_btn("◎ 展开面捕录制工作台 →", true)
                                         .min_size(egui::vec2(ui.available_width(), 24.0)),
                                 )
-                                .on_hover_text("前往全屏面捕工作台启用摄像头/视频追踪并烘焙为 .motion3.json 曲线")
+                                .on_hover_text("打开面捕工作台，录制表情并生成 .motion3.json 动画曲线")
                                 .clicked()
                             {
                                 *jump_stage = Some(crate::Stage::FaceCapture);
@@ -647,7 +724,7 @@ impl Editor {
                                         .color(theme::text_muted()),
                                 );
                             } else {
-                                for (id, val) in frame.iter().take(16) {
+                                for (id, val) in &frame {
                                     let is_active = id == &active_track_id;
                                     ui.horizontal(|ui| {
                                         if ui
@@ -694,7 +771,7 @@ impl Editor {
                         ui.add_space(8.0);
                         theme::card_frame().show(ui, |ui| {
                             egui::CollapsingHeader::new(
-                                RichText::new("联动 Cubism 预览（外部模型）").size(12.0).strong(),
+                                RichText::new("外部模型预览").size(12.0).strong(),
                             )
                             .id_salt("motion-cubism-preview")
                             .default_open(expert_mode || !tools.model.trim().is_empty())
@@ -720,8 +797,16 @@ impl Editor {
                 ui.label(RichText::new(&self.status).size(11.5).color(status_color));
                 ui.add_space(4.0);
 
+                if live_preview.has_layers(){
+                    live_preview.set_timeline_frame(self.parameter_frame());
+                    live_preview.tick(ctx,self.document.is_some());
+                    let available=ui.available_height();
+                    let height=if self.view.focus{available-155.}else{(available*0.48).clamp(152.,520.)};
+                    self.view.draw(ctx,ui,live_preview,height);
+                }
+                egui::ScrollArea::vertical().id_salt("motion_curves_scroll").auto_shrink([false,false]).show(ui,|ui|{
                 let Some(doc) = &mut self.document else {
-                    ui.add_space((ui.available_height() * 0.22).max(20.0));
+                    ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
                         theme::elevated_card_frame(theme::bg_card()).show(ui, |ui| {
                             ui.set_max_width(460.0);
@@ -730,7 +815,7 @@ impl Editor {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(
-                                        "可浏览或直接拖入 .motion3.json，或一键载入内置动作片段实时驱动 2.5D 角色（Space 播放/暂停 · I 插入关键帧）。",
+                                        "拖入 .motion3.json 或选择内置动作即可预览。按空格播放或暂停，按 I 插入关键帧",
                                     )
                                     .size(12.0)
                                     .color(theme::text_muted()),
@@ -773,6 +858,7 @@ impl Editor {
                     self.set_err("动作 Meta.Duration 无效");
                     return;
                 };
+                let fps=doc["Meta"]["Fps"].as_f64().unwrap_or(30.);
                 let mut looping = doc["Meta"]["Loop"].as_bool().unwrap_or(true);
                 let mut pending_loop: Option<bool> = None;
                 let Some(curves) = doc["Curves"].as_array_mut() else {
@@ -788,7 +874,7 @@ impl Editor {
                 if self.curve >= curves.len() {
                     self.curve = 0;
                 }
-                let dopesheet_tracks: Vec<(String, Vec<f64>)> = curves
+                let dopesheet_tracks: Vec<(String, Vec<f64>)> = if self.dopesheet_mode {curves
                     .iter()
                     .map(|c| {
                         let cid = c["Id"].as_str().unwrap_or("<未命名>").to_owned();
@@ -803,7 +889,7 @@ impl Editor {
                             .unwrap_or_default();
                         (cid, times)
                     })
-                    .collect();
+                    .collect()} else {Vec::new()};
                 let mut select_curve: Option<usize> = None;
                 let mut meta_needs_sync = false;
                 let track_id = curves[self.curve]["Id"]
@@ -825,9 +911,9 @@ impl Editor {
                 };
 
                 self.playhead = self.playhead.clamp(0.0, duration);
-                // Transport Bar (Floating Glass Pill)
+                // Transport bar remains usable when both property panels are open.
                 theme::floating_pill_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let play_btn = if self.playing {
                             theme::outline_btn("暂停", true)
@@ -844,24 +930,34 @@ impl Editor {
                             self.playhead = 0.0;
                             self.playing = false;
                         }
+                        for (forward,label) in [(false,"上一帧"),(true,"下一帧")]{
+                            if ui.small_button(label).clicked(){
+                                self.playing=false;
+                                self.playhead=step_time(self.playhead,duration,fps,forward);
+                            }
+                        }
                         if ui.checkbox(&mut looping, "循环").changed() {
                             pending_loop = Some(looping);
                         }
                         ui.separator();
-                        for (lbl, spd) in [("0.5×", 0.5), ("1×", 1.0), ("2×", 2.0)] {
-                            ui.selectable_value(&mut self.speed, spd, lbl);
-                        }
-                        ui.separator();
+                        egui::ComboBox::from_id_salt("motion_rate").width(55.).selected_text(format!("{}×",self.speed))
+                            .show_ui(ui,|ui|{
+                                for spd in [0.25,0.5,1.,1.5,2.] {
+                                    ui.selectable_value(&mut self.speed,spd,format!("{spd}×"));
+                                }
+                            });
+                    });
+                    ui.horizontal_wrapped(|ui|{
                         if ui
                             .selectable_label(!self.dopesheet_mode, "~ 曲线图")
-                            .on_hover_text("Spine/Cubism 贝塞尔函数曲线视图（支持直接拖拽关键帧菱形节点）")
+                            .on_hover_text("拖动菱形关键帧，调整动作曲线")
                             .clicked()
                         {
                             self.dopesheet_mode = false;
                         }
                         if ui
                             .selectable_label(self.dopesheet_mode, "≡ 摄影表")
-                            .on_hover_text("Spine/Cubism 多轨道摄影表 Dope-Sheet（纵览所有参数关键帧）")
+                            .on_hover_text("在时间轴上查看所有轨道的关键帧")
                             .clicked()
                         {
                             self.dopesheet_mode = true;
@@ -877,32 +973,29 @@ impl Editor {
                         ui.add_space(6.0);
                         ui.scope(|ui| {
                             ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(120.0);
-                            ui.add(
+                            if ui.add(
                                 egui::Slider::new(&mut self.playhead, 0.0..=duration)
                                     .show_value(false)
                                     .trailing_fill(true),
-                            );
+                            ).changed(){self.playing=false;ctx.request_repaint();}
                         });
                     });
                 });
 
-                if self.playing {
-                    self.playhead +=
-                        f64::from(ctx.input(|input| input.stable_dt).min(0.1)) * self.speed;
-                    if self.playhead >= duration {
-                        self.playhead = if looping {
-                            self.playhead % duration
-                        } else {
-                            duration
-                        };
-                        self.playing = looping;
-                    }
-                    ctx.request_repaint();
-                }
-
                 ui.add_space(8.0);
                 // Curve Graph / Dope-Sheet Editor Card
                 theme::card_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (next,label) in [(false,"上一关键帧"),(true,"下一关键帧")] {
+                            let target = adjacent_key(segments,&points,self.playhead,next);
+                            if ui.add_enabled(target.is_some(),egui::Button::new(label).small()).clicked()
+                                && let Some(time) = target {
+                                self.playhead = time;
+                                self.playing = false;
+                            }
+                        }
+                        ui.monospace(format!("{:.3} s", self.playhead));
+                    });
                     let current_val = sample(segments, &points, self.playhead).unwrap_or(0.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&track_id).strong());
@@ -929,9 +1022,9 @@ impl Editor {
                                 .color(theme::text_muted()),
                         );
                         for (mode, lbl, tip) in [
-                            (EasingMode::Linear, "线性", "把播放头所在段设为线性插值 (Linear)"),
-                            (EasingMode::EaseInOut, "★ 缓入缓出", "把播放头所在段转为 Cubism/Spine 三次贝塞尔平滑缓动"),
-                            (EasingMode::Stepped, "阶梯", "把播放头所在段转为定格阶梯 (Stepped，适合日式一拍二/三)"),
+                            (EasingMode::Linear, "线性", "让当前片段匀速变化"),
+                            (EasingMode::EaseInOut, "★ 缓入缓出", "让当前片段平滑加速和减速"),
+                            (EasingMode::Stepped, "阶梯", "保持当前姿势，到下一关键帧时直接切换"),
                         ] {
                             if ui.small_button(lbl).on_hover_text(tip).clicked() {
                                 match set_segment_easing(segments, duration, self.playhead, mode) {
@@ -973,14 +1066,14 @@ impl Editor {
                         }
                     } else {
                         let points_now = endpoints(segments, duration).unwrap_or_else(|_| points.clone());
-                        curve_graph_editable(
+                        if curve_graph_editable(
                             ui,
                             segments,
                             &points_now,
                             duration,
                             &mut self.playhead,
                             &mut self.dragging_kf,
-                        );
+                        ){self.revision=self.revision.wrapping_add(1);self.playing=false;}
                     }
                 });
 
@@ -1007,7 +1100,7 @@ impl Editor {
                     });
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
-                        .id_salt("motion-kf-scroll")
+                        .id_salt("motion-kf-scroll").max_height(325.)
                         .show(ui, |ui| {
                             egui::Grid::new("motion-keyframes")
                                 .striped(true)
@@ -1066,12 +1159,14 @@ impl Editor {
                                             .changed()
                                         {
                                             segments[index] = time.into();
+                                            self.revision=self.revision.wrapping_add(1);
                                         }
                                         if ui
                                             .add(egui::DragValue::new(&mut value).speed(0.05))
                                             .changed()
                                         {
                                             segments[index + 1] = value.into();
+                                            self.revision=self.revision.wrapping_add(1);
                                         }
                                         let can_delete = points.len() > 2
                                             && frame > 0
@@ -1089,7 +1184,7 @@ impl Editor {
                                                     egui::Button::new("删").small(),
                                                 )
                                                 .on_disabled_hover_text(
-                                                    "保留首尾端点；Bezier 控制段暂不支持删除",
+                                                    "请保留首尾关键帧。贝塞尔曲线段暂不支持删除",
                                                 )
                                                 .clicked()
                                             {
@@ -1113,6 +1208,7 @@ impl Editor {
                     }
                 }
                 if meta_needs_sync {
+                    self.revision=self.revision.wrapping_add(1);
                     sync_motion3_meta_counts(doc);
                 }
                 if let Some(idx) = select_curve {
@@ -1120,6 +1216,7 @@ impl Editor {
                 }
                 if let Some(l) = pending_loop {
                     doc["Meta"]["Loop"] = l.into();
+                    self.revision=self.revision.wrapping_add(1);
                 }
                 if let Some((is_err, msg)) = pending_notice {
                     if is_err {
@@ -1128,6 +1225,7 @@ impl Editor {
                         self.set_ok(msg);
                     }
                 }
+                });
             });
     }
 
@@ -1143,12 +1241,7 @@ impl Editor {
         let frame = theme::floating_island_frame()
             .outer_margin(Margin::symmetric(8, 6))
             .inner_margin(Margin::symmetric(12, 8));
-        egui::TopBottomPanel::bottom("motion-timeline-drawer")
-            .resizable(true)
-            .default_height(186.0)
-            .height_range(130.0..=320.0)
-            .frame(frame)
-            .show(ctx, |ui| {
+        crate::panel_layout::bottom(ctx,"motion-timeline-drawer",frame,|ui| {
                 let mut load_demo = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1221,25 +1314,11 @@ impl Editor {
                     && let Some(segments) = curve["Segments"].as_array()
                     && let Ok(points) = endpoints(segments, duration)
                 {
-                    let looping = doc["Meta"]["Loop"].as_bool().unwrap_or(true);
-                    if self.playing {
-                        self.playhead +=
-                            f64::from(ctx.input(|input| input.stable_dt).min(0.1)) * self.speed;
-                        if self.playhead >= duration {
-                            self.playhead = if looping {
-                                self.playhead % duration
-                            } else {
-                                duration
-                            };
-                            self.playing = looping;
-                        }
-                        ctx.request_repaint();
-                    }
                     curve_graph(ui, segments, &points, duration, &mut self.playhead);
                 } else {
                     ui.label(
                         RichText::new(lang.pick(
-                            "点击「载入示范动作」或在「3 动画与曲线」打开 .motion3.json，即可在任意模式下联动预览曲线。",
+                            "点击「载入示范动作」，或在「动画」打开 .motion3.json，即可在各工作区查看曲线",
                             "Click 'Load Demo Motion' or open a .motion3.json in Motion mode to scrub curves across any mode.",
                         ))
                         .size(11.5)
@@ -1247,6 +1326,20 @@ impl Editor {
                     );
                 }
             });
+    }
+}
+
+fn track_title(id:&str)->&str{
+    match id{
+        "ParamAngleX"=>"左右转头","ParamAngleY"=>"抬头与低头","ParamAngleZ"=>"歪头",
+        "ParamBodyAngleX"=>"转身","ParamBodyAngleY"=>"身体俯仰","ParamBodyAngleZ"=>"身体倾斜",
+        "ParamEyeLOpen"=>"左眼开合","ParamEyeROpen"=>"右眼开合","ParamEyeBallX"=>"视线左右",
+        "ParamEyeBallY"=>"视线上下","ParamMouthOpenY"=>"嘴巴开合","ParamMouthForm"=>"嘴角",
+        "ParamBreath"=>"呼吸","ParamArmLA"=>"左上臂","ParamArmRA"=>"右上臂",
+        "ParamArmLB"=>"左前臂","ParamArmRB"=>"右前臂",
+        "ParamLegLA"=>"左大腿","ParamLegRA"=>"右大腿",
+        "ParamLegLB"=>"左膝","ParamLegRB"=>"右膝",
+        "ParamBrowLY"=>"左眉","ParamBrowRY"=>"右眉",_=>id
     }
 }
 
@@ -1378,30 +1471,52 @@ pub fn performance_document(kind: &str, strength: f32) -> Result<Value, String> 
         Ok(curve_document(duration, false, curves))
     } else if kind == "dance" {
         let duration = 4.0;
-        let points = 121usize;
-        let wave = |amplitude: f64, delay: f64, cycles: f64| -> Vec<f64> {
-            let last = (points - 1) as f64;
-            (0..points)
-                .map(|i| {
-                    amplitude
-                        * ((i as f64 / last).mul_add(cycles, -delay) * std::f64::consts::TAU).sin()
-                })
-                .collect()
+        // A repeating eight-beat phrase. Anticipate with the eyes and torso;
+        // lead with the upper arm, then let the elbow and knee settle later.
+        // Zero slopes at extrema prevent the planted leg from overshooting.
+        let phrase = |keys: [f64; 8], delay: f64| -> Vec<f64> {
+            let slope = |a: f64, b: f64| if a*b <= 0.0 {0.0} else {2.0*a*b/(a+b)};
+            (0..=120).map(|frame| {
+                let t = (frame as f64 / 15.0 - delay).rem_euclid(8.0);
+                let i = t.floor() as usize % 8;
+                let f = t.fract();
+                let a = keys[i];
+                let b = keys[(i+1)%8];
+                let m = slope(a-keys[(i+7)%8], b-a);
+                let n = slope(b-a, keys[(i+2)%8]-b);
+                a + (b-a)*f*f*(3.0-2.0*f) + f*(1.0-f)*(m*(1.0-f)-n*f)
+            }).collect()
         };
-        add_scaled(&mut curves, "ParamBodyAngleZ", &wave(8.0, 0.0, 2.0), duration, 0.0, strength);
-        add_scaled(&mut curves, "ParamBodyAngleX", &wave(9.0, 0.08, 2.0), duration, 0.0, strength);
-        add_scaled(&mut curves, "ParamAngleZ", &wave(-10.0, 0.13, 2.0), duration, 0.0, strength);
-        add_scaled(&mut curves, "ParamAngleX", &wave(15.0, 0.04, 2.0), duration, 0.0, strength);
-        for side in ["L", "R"] {
-            let phase = if side == "L" { 0.0 } else { 0.5 };
-            add_scaled(&mut curves, &format!("ParamArm{side}A"), &wave(42.0, phase + 0.1, 2.0), duration, 0.0, strength);
-            add_scaled(&mut curves, &format!("ParamArm{side}B"), &wave(24.0, phase + 0.17, 4.0), duration, 0.0, strength);
-            add_scaled(&mut curves, &format!("ParamLeg{side}A"), &wave(13.0, phase, 2.0), duration, 0.0, strength);
-            add_scaled(&mut curves, &format!("ParamLeg{side}B"), &wave(9.0, phase + 0.12, 2.0), duration, 0.0, strength);
+        for (id, keys, delay) in [
+            ("ParamBodyAngleZ",[0.,-5.,-2.,6.,0.,-7.,4.,2.],0.0),
+            ("ParamBodyAngleX",[-2.,8.,4.,-7.,-3.,6.,-8.,-4.],-0.08),
+            ("ParamBodyAngleY",[0.,3.,-4.,2.,-2.,4.,-3.,3.],0.12),
+            ("ParamAngleZ",[1.,7.,-2.,-8.,3.,10.,-6.,-2.],0.19),
+            ("ParamAngleX",[-4.,16.,6.,-14.,-3.,12.,-17.,-6.],-0.16),
+            ("ParamAngleY",[0.,5.,-3.,6.,-4.,7.,-2.,4.],0.21),
+            ("ParamArmLA",[-4.,-33.,-17.,8.,-7.,-30.,-12.,-28.],0.06),
+            ("ParamArmRA",[-5.,7.,-9.,-34.,-8.,-12.,-31.,-26.],0.06),
+            ("ParamArmLB",[7.,-20.,15.,24.,5.,-23.,7.,-13.],0.23),
+            ("ParamArmRB",[8.,22.,10.,-22.,9.,17.,-21.,-14.],0.23),
+            ("ParamLegLA",[0.,-10.,-3.,1.,0.,-12.,0.,-4.],-0.08),
+            ("ParamLegRA",[0.,-1.,3.,10.,0.,1.,11.,3.],-0.08),
+            ("ParamLegLB",[0.,5.,0.,-2.,0.,9.,0.,2.],0.07),
+            ("ParamLegRB",[0.,2.,0.,-6.,0.,-1.,-8.,-2.],0.07),
+            ("ParamEyeBallX",[-0.1,0.45,0.15,-0.5,0.,0.45,-0.5,0.],-0.24),
+            ("ParamMouthForm",[0.1,0.55,0.4,0.65,0.3,0.7,0.6,0.4],0.09),
+        ] {
+            add_scaled(&mut curves,id,&phrase(keys,delay),duration,0.0,strength);
+        }
+        let blink: Vec<f64> = (0..=120).map(|i| {
+            let distance = (i as f64-53.0).abs();
+            (distance / if i < 53 {2.} else {4.}).min(1.)
+        }).collect();
+        for id in ["ParamEyeLOpen","ParamEyeROpen"] {
+            add_scaled(&mut curves,id,&blink,duration,1.0,strength);
         }
         Ok(curve_document(duration, true, curves))
     } else {
-        Err("未知性能片段".into())
+        Err("未知动作片段".into())
     }
 }
 
@@ -1473,8 +1588,8 @@ fn curve_graph_editable(
     duration: f64,
     time: &mut f64,
     dragging_kf: &mut Option<usize>,
-) {
-    curve_graph_impl(ui, values, points, duration, time, dragging_kf, true);
+)->bool {
+    curve_graph_impl(ui, values, points, duration, time, dragging_kf, true)
 }
 
 fn curve_graph_impl(
@@ -1485,7 +1600,8 @@ fn curve_graph_impl(
     time: &mut f64,
     dragging_kf: &mut Option<usize>,
     editable: bool,
-) {
+)->bool {
+    let mut changed=false;
     let height = if editable { 216.0 } else { 126.0 };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
@@ -1558,6 +1674,7 @@ fn curve_graph_impl(
         let u = ((inner.bottom() - pointer.y) / inner.height().max(1.0)).clamp(-0.15, 1.15);
         let new_val = ((min_v + f64::from(u) * (max_v - min_v)) * 100.0).round() / 100.0;
         if let Some(slot) = values.get_mut(index + 1) {
+            changed=slot.as_f64()!=Some(new_val);
             *slot = Value::from(new_val);
         }
     } else if (response.clicked() || response.dragged())
@@ -1678,6 +1795,7 @@ fn curve_graph_impl(
             Color32::from_rgb(251, 113, 133),
         );
     }
+    changed
 }
 
 /// Multi-track Spine/Cubism Dope-Sheet showing every parameter curve's keyframe diamonds.
@@ -1866,7 +1984,7 @@ fn insert_keyframe(
         .and_then(Value::as_f64)
         .ok_or("插值段类型无效")?;
     if seg_type == 1.0 {
-        return Err("Bezier 曲线段暂不支持直接拆分插入");
+        return Err("贝塞尔曲线段暂不支持拆分插入");
     }
     let insert_at = next_idx - 1;
     segments.splice(
@@ -1893,10 +2011,15 @@ fn remove_keyframe(
     let cur_idx = points[frame];
     let next_idx = points[frame + 1];
     if cur_idx - prev_idx == 7 || next_idx - cur_idx == 7 {
-        return Err("Bezier 曲线控制端点暂不支持删除");
+        return Err("贝塞尔曲线的控制端点暂不支持删除");
     }
     segments.drain((cur_idx - 1)..(cur_idx + 2));
     Ok(())
+}
+
+fn adjacent_key(values:&[Value],points:&[usize],time:f64,next:bool)->Option<f64>{
+    let mut times=points.iter().filter_map(|&i|values.get(i)?.as_f64());
+    if next {times.find(|&t| t>time+1e-7)} else {times.rfind(|&t|t<time-1e-7)}
 }
 
 fn sample(values: &[Value], points: &[usize], time: f64) -> Option<f64> {
@@ -2057,13 +2180,68 @@ fn run_offline_video_retarget(
     let dur = doc["Meta"]["Duration"].as_f64().unwrap_or(0.0);
     Ok((
         doc,
-        format!("离线视频动作重定向完成 · {curves} 条轨道 · {dur:.2}s（可直接播放与另存）"),
+        format!("已从视频生成动作 · {curves} 条轨道 · {dur:.2} 秒（可播放或另存）"),
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_and_edit_revision_are_separate_from_playback(){
+        let mut editor=Editor::default();
+        editor.load_demo_motion();
+        let original=editor.snapshot();
+        let version=editor.revision();
+        editor.toggle_play(); editor.advance(0.035);
+        assert_eq!(editor.revision(),version);
+        editor.insert_keyframe_at_playhead();
+        assert!(editor.revision()>version);
+        let edited=editor.snapshot();
+        assert_ne!(edited,original);
+        editor.restore_snapshot(Some(serde_json::json!({"Curves":[]})));
+        assert_eq!(editor.snapshot(),edited);
+        editor.restore_snapshot(None);
+        assert!(editor.snapshot().is_none()&&!editor.is_playing());
+        editor.restore_snapshot(original.clone());
+        assert_eq!(editor.snapshot(),original);
+        assert_eq!(editor.playhead,0.);
+    }
+
+    #[test]
+    fn frame_steps_respect_fps_clip_and_fractional_positions(){
+        assert_eq!(step_time(0.0,4.0,24.0,true),1.0/24.);
+        assert_eq!(step_time(0.0,4.0,24.0,false),0.);
+        assert_eq!(step_time(0.99,1.0,24.0,true),1.);
+        assert_eq!(step_time(0.01,1.,f64::NAN,true),1./30.);
+        assert_eq!(step_time(1.0/24.0,4.,24.,false),0.);
+    }
+
+    #[test]
+    fn playback_advances_outside_editor_and_stops_or_loops(){
+        let mut m=Editor::default();
+        m.load_demo_motion();
+        m.toggle_play();
+        m.advance(0.05);
+        assert!(m.playhead>0.);
+        let doc=m.document.as_mut().unwrap();
+        let len=doc["Meta"]["Duration"].as_f64().unwrap();
+        doc["Meta"]["Loop"]=serde_json::json!(true);
+        m.playhead=len-0.01;m.advance(0.04);assert!(m.playhead<len&&m.is_playing());
+        m.document.as_mut().unwrap()["Meta"]["Loop"]=serde_json::json!(false);
+        m.playhead=len-0.01;m.advance(0.04);assert_eq!(m.playhead,len);assert!(!m.is_playing());
+    }
+
+    #[test]
+    fn navigation_skips_bezier_controls_and_stops_at_ends() {
+        let values=serde_json::json!([0,0,1,0.2,0.1,0.7,0.9,1,1,0,2,0]);
+        let segments=values.as_array().unwrap();
+        let points=endpoints(segments,2.).unwrap();
+        assert_eq!(adjacent_key(segments,&points,0.,true),Some(1.));
+        assert_eq!(adjacent_key(segments,&points,1.,false),Some(0.));
+        assert_eq!(adjacent_key(segments,&points,2.,true),None);
+    }
 
     #[test]
     fn samples_each_motion_segment_type() {
@@ -2164,8 +2342,12 @@ mod tests {
         let dance = performance_document("dance", 1.0).unwrap();
         assert!(validate(&dance).is_ok());
         assert_eq!(dance["Meta"]["Loop"], true);
-        assert_eq!(dance["Curves"].as_array().unwrap().len(), 12);
-        assert_eq!(dance["Meta"]["CurveCount"], 12);
+        assert_eq!(dance["Curves"].as_array().unwrap().len(), 18);
+        for curve in dance["Curves"].as_array().unwrap(){
+            let values=curve["Segments"].as_array().unwrap();
+            assert!((values[1].as_f64().unwrap()-values.last().unwrap().as_f64().unwrap()).abs()<1e-5);
+        }
+        assert_eq!(dance["Meta"]["CurveCount"], 18);
         assert!(performance_document("unknown", 1.0).is_err());
     }
 

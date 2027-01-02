@@ -22,7 +22,10 @@ def test_completion_preserves_visible_rgba(method, monkeypatch, tmp_path):
         monkeypatch.setattr(module, "HAS_CV2", False)
     else:
         monkeypatch.setattr(completer, "LARGE_HOLE_PIXELS", 1 if method == "laplace_harmonic" else 10000)
-    result = np.asarray(completer.complete(Image.fromarray(arr), visible, occluded))
+    # This parametrization checks the three classical backends. Auto mode
+    # may select LaMa when the packaged weights are installed.
+    result = np.asarray(completer.complete(Image.fromarray(arr), visible, occluded,
+                                           strategy="classical"))
     path = tmp_path / f"{method}.png"
     Image.fromarray(result).save(path)
     with Image.open(path) as image:

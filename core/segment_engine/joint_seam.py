@@ -96,6 +96,40 @@ def _contact_columns(mask: np.ndarray, cut_y: float) -> np.ndarray:
     return np.flatnonzero(mask[y0:y1, :].any(axis=0))
 
 
+def raised_elbow(upper, lower, palm):
+    """Infer a bent joint from a shared seam with an upturned wrist.
+
+    Returns a pixel-space centre and radius. Never change ordinary vertical
+    sleeves, missing hands, or disconnected upper and lower masks.
+    """
+    import cv2
+    if any(m is None or not np.any(m) for m in (upper, lower, palm)):
+        return None
+    uy, ux = np.where(upper)
+    ly, lx = np.where(lower)
+    py, px = np.where(palm)
+    span = max(1, int(np.ptp(uy)), int(np.ptp(ly)), int(np.ptp(lx)))
+    if span < 12 or min(uy.max(), ly.max()) - np.median(py) < .16*span:
+        return None
+    radius = max(2, min(6, round(span*.035)))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius*2+1,)*2)
+    near = lambda a: cv2.dilate(np.uint8(a), k) > 0
+    if not (near(lower) & palm).any():
+        return None
+    touch = near(upper) & near(lower) & (upper | lower)
+    n, ids, box, _ = cv2.connectedComponentsWithStats(np.uint8(touch))
+    if n < 2:
+        return None
+    y, x = np.where(ids == 1+int(np.argmax(box[1:, 4])))
+    if len(y) < max(6, .1*span):
+        return None
+    cx, cy = float(np.median(x)), float(np.median(y))
+    if cy < np.median(py)+.16*span or cy < uy.min()+.36*np.ptp(uy):
+        return None
+    half = max(np.ptp(x), np.ptp(y))*.5
+    return (cx,cy), max(2,min(round(.23*span), round(half+1)))
+
+
 def elbow_pivot(mask: np.ndarray, cut_y: float):
     """Measure the contact center at the proposed cut.
 

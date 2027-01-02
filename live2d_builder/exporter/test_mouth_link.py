@@ -73,3 +73,15 @@ def test_thin_lip_opening_keeps_round_floor_and_tapers_near_corners(form, size):
         assert heights[1] > .9 * heights[2]
         previous = heights
     assert .5 < heights[0] / heights[2] < .7
+
+def test_closed_line_yields_to_synthetic_cavity_only():
+    op = "ParamMouthOpenY"
+    params = {op: ParameterSpec(op, 0, 1, 0)}
+    line = [(0, 0), (10, 0), (5, 3)]
+    hidden = {"mouth_cavity": 0}
+    _, keys = _opacity_keyforms("mouth", params, line, hidden)
+    _, cavity = _opacity_keyforms("mouth_cavity", params, line, hidden)
+    assert [a.opacity + b.opacity for a, b in zip(keys, cavity)] == [1.0] * 4
+    assert _opacity_keyforms("mouth", params, line, {}) is None
+    assert _opacity_keyforms("mouth", params, line, {"mouth_cavity": 1}) is None
+    assert _opacity_keyforms("mouth", params, [*line, (0, 14)], hidden) is None

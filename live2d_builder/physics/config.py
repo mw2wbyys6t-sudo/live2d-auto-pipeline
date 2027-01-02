@@ -159,11 +159,16 @@ class PhysicsBuilder:
     ) -> List[Dict[str, float]]:
         """Build a commercial tapered pendulum vertex specification (Radius & Delay taper root -> tip)."""
         chain: List[Dict[str, float]] = []
-        for r, d, m, a in zip(radii, delays, mobilities, accelerations):
+        for index, (r, d, m, a) in enumerate(zip(radii, delays, mobilities, accelerations)):
+            # Tall art increases both radius and momentum. At mobility near 1
+            # the next joint can still be swinging when the root has returned.
+            # Limit retained velocity towards the tip while keeping the original
+            # geometry-dependent damping of shorter / stiffer segments.
+            ceiling = max(0.35, 0.90 - 0.045 * index)
             chain.append({
                 "radius": round(max(2.0, float(r) * float(length_scale)), 3),
                 "delay": round(min(0.99, max(0.55, float(d))), 3),
-                "mobility": round(min(0.99, max(0.35, float(m) - float(stiffness_shift))), 3),
+                "mobility": round(min(ceiling, max(0.35, float(m) - float(stiffness_shift))), 3),
                 "acceleration": round(max(0.8, float(a)), 3),
             })
         return chain
@@ -332,7 +337,10 @@ class PhysicsBuilder:
             groups.append(self._make_pendulum_group(
                 group_id="HairPitch",
                 name="前发纵向回摆 (Hair Pitch)",
-                inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 99.0}],
+                # Pitch is a depth-plane pendulum. Its screen-space source is
+                # head Y, while the pendulum needs transverse (X) excitation.
+                # Axial Y excitation leaves a straight hanging chain at zero.
+                inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 99.0, "type": "X"}],
                 outputs=[{"target": "Parameter", "id": "ParamHairPitch",
                           "weight": 100, "scale": 0.764, "reflect": False}],
                 pendulums=[
@@ -353,7 +361,7 @@ class PhysicsBuilder:
             if active:
                 groups.append(self._make_pendulum_group(
                     group_id=f"HairPitch{suffix}", name=f"Hair Pitch {suffix}",
-                    inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 99.0}],
+                    inputs=[{"target": "Parameter", "id": "ParamAngleY", "weight": 99.0, "type": "X"}],
                     outputs=[{"target": "Parameter", "id": f"ParamHairPitch{suffix}",
                               "weight": 100, "scale": 0.70, "reflect": False}],
                     pendulums=[{"length": length, "damping": 0.91,
@@ -371,8 +379,10 @@ class PhysicsBuilder:
             group_id="BodyBounce",
             name="身体弹跳 (Body Bounce)",
             inputs=[
-                {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 10.0},
-                {"target": "Parameter", "id": "ParamAngleY", "weight": 5.0},
+                # A vertical translation along a resting vertical pendulum
+                # produces zero swing. Project pitch across its local X axis.
+                {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 10.0, "type": "X"},
+                {"target": "Parameter", "id": "ParamAngleY", "weight": 5.0, "type": "X"},
             ],
             outputs=[
                 # 只输出 ParamBodySway。曾经这里还输出 ParamBreath，而
@@ -382,7 +392,7 @@ class PhysicsBuilder:
                 {"target": "Parameter", "id": "ParamBodySway", "weight": 100, "scale": 1.0, "reflect": False},
             ],
             pendulums=[
-                {"length": 0.20, "damping": 0.70, "stiffness": 0.50, "mass": 1.5},
+                {"radius": 6.0, "delay": 0.86, "mobility": 0.79, "acceleration": 1.75},
             ],
             vertices=2,
             normalization_angle=10.0,
@@ -443,7 +453,9 @@ class PhysicsBuilder:
                 inputs=[
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 10.0},
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 5.0},
-                    {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 8.0},
+                    # Lean moves the waist pivot laterally. Rotating gravity
+                    # alone can leave the cloth still during a short lean.
+                    {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 8.0, "type": "X"},
                 ],
                 outputs=[
                     {"target": "Parameter", "id": "ParamSkirtSwing", "weight": 80, "scale": 1.2, "reflect": False},
@@ -468,7 +480,7 @@ class PhysicsBuilder:
                 inputs=[
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 12.0},
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 6.0},
-                    {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 9.0},
+                    {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 9.0, "type": "X"},
                 ],
                 outputs=[
                     {"target": "Parameter", "id": "ParamSkirtHemSwing",
@@ -491,20 +503,24 @@ class PhysicsBuilder:
                  f"-> {len(groups)} group(s)（下摆 {len(hem_layers)} 层独立成链）")
         return {"groups": groups}
 
-    def build_accessory_physics(self, accessory_layers: List[str]) -> Dict[str, Any]:
+    def build_accessory_physics(self, accessory_layers: List[str], *, garment=False, scarf=False) -> Dict[str, Any]:
         """头饰 / 飘带的短摆链。"""
         if not accessory_layers:
             return {"groups": []}
         group = self._make_pendulum_group(
-            group_id="Accessory",
-            name="头饰摇摆 (Accessory Swing)",
+            group_id="Scarf" if scarf else "Accessory",
+            name="围巾摆动 (Scarf Swing)" if scarf else "腰饰摇摆 (Garment Swing)" if garment else "头饰摇摆 (Accessory Swing)",
             inputs=[
+                {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 10.0},
+                {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 8.0},
+                {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 4.0, "type": "X"},
+            ] if garment or scarf else [
                 {"target": "Parameter", "id": "ParamAngleX", "weight": 10.0},
                 {"target": "Parameter", "id": "ParamAngleZ", "weight": 8.0},
-                {"target": "Parameter", "id": "ParamAngleY", "weight": 4.0},
+                {"target": "Parameter", "id": "ParamAngleY", "weight": 4.0, "type": "X"},
             ],
             outputs=[
-                {"target": "Parameter", "id": "ParamAccessorySwing",
+                {"target": "Parameter", "id": "ParamScarfSwing" if scarf else "ParamAccessorySwing",
                  "weight": 100, "scale": 0.8, "reflect": False},
             ],
             pendulums=self._tapered_chain(
@@ -534,7 +550,7 @@ class PhysicsBuilder:
                 name="兽耳 (Animal Ears)",
                 inputs=[
                     {"target": "Parameter", "id": "ParamAngleX", "weight": 8.0},
-                    {"target": "Parameter", "id": "ParamAngleY", "weight": 6.0},
+                    {"target": "Parameter", "id": "ParamAngleY", "weight": 6.0, "type": "X"},
                     {"target": "Parameter", "id": "ParamAngleZ", "weight": 5.0},
                 ],
                 outputs=[
@@ -556,7 +572,7 @@ class PhysicsBuilder:
                 name="尾巴 (Tail)",
                 inputs=[
                     {"target": "Parameter", "id": "ParamBodyAngleX", "weight": 10.0},
-                    {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 8.0},
+                    {"target": "Parameter", "id": "ParamBodyAngleY", "weight": 8.0, "type": "X"},
                     {"target": "Parameter", "id": "ParamBodyAngleZ", "weight": 6.0},
                 ],
                 outputs=[
@@ -726,6 +742,8 @@ class PhysicsBuilder:
         self.build_face_micro_physics(has_eyes=has_eyes, has_cheek=True, has_chest=has_chest)
         if skirt_layers:
             self.build_skirt_physics(skirt_layers, layer_heights=layer_heights)
+        if "scarf_drape" in layer_names:
+            self.build_accessory_physics(["scarf_drape"], scarf=True)
         if accessory_layers:
             self.build_accessory_physics(accessory_layers)
         self.build_ear_tail_physics(has_animal_ears=has_ears, has_tail=has_tail)
