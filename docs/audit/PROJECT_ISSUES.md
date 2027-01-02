@@ -1,5 +1,23 @@
 # 项目问题清单
 
+## 2027-01-02 · 分支归一、MOSS 密钥、融合分层与签名更新链路问题状态
+
+### 本轮已解决（附证据等级）
+
+- **打包与依赖阻断（A）**：`scripts/build_desktop_bundle.py` 重复 `--pose-landmarker` 导致 `--help`/装配失败、`release_policy.py` 重复 `pose_landmarker.task`、C++ `pygmalion_core.dll` 未纳入发布根目录契约、`core/cpp_core` 源码与 CMake 文件漏进 bundle 触发 `audit_release` 4 项 `application data resource` 失败——已在提交 `6e7ae8b` 修复并加真实源码树回归测试。
+- **MOSS 设置页无法保存自定义 Key / 测试默认扣费风险（A）**：此前设置中心无 `moss` 密钥通道、probe 未区分免费本地检查与付费出图。现已打通 Rust 设置中心 → Go `/api/settings` 与 `/api/settings/test`（`confirm_paid`）→ Python `core.settings_ops` → `core.secure_storage` 加密保险库 → `MOSS_API_KEY`；`confirm_paid=False`（默认）零网络请求、`charged_credits=0`，仅 `confirm_paid=True` 才真实扣费生图；留空保留已有 key，错误脱敏、公网强制 HTTPS、拒绝 userinfo。Pollinations 生产代码与 `.env.example` 0 残留。
+- **像素+矢量融合边界质量与部署许可问题（A，局部 tradeoff 见下）**：引入 vendor 的 Clipper2 1.5.4（BSL-1.0）与自研 C++17 ABI v2 矢量几何接口，解决像素硬切边界毛刺/孔洞碎岛 Hausdorff 过大（50.6–89.4 px → 7.0–10.3 px）及多边形自交/重叠拓扑问题，同时保证图层 RGB 100% 来自原图（不一致 0 像素）；Potrace（实测 GPLv2+）与 VTracer 仅在 `/tmp` 研究 venv 隔离对照，不进生产依赖与安装包。
+- **签名与自动更新工程缺口（代码 A / Windows 实机 B）**：修复分片 `.bin` 与单文件更新契约不一致、只签外层安装器导致临时自复制体与卸载器漏签、缺签名密钥或公私钥不配对时发布阶段才失败、C++ DLL 未先签名后打包、GitHub Release 混入多余文件等问题。现 CI tag 流程预检 fail-closed，ISCC 编译期 `SignTool=studio` + `SignedUninstaller=yes`，Release 只含单文件 exe、`SHA256SUMS.txt`、Ed25519 签名 `pygmalion-stable.json` 3 个文件。
+
+### 仍存在的未决项与限制（如实保留，不掩盖）
+
+1. **Windows 真机签名/安装/在线更新未实测（B）**：本机 Linux 环境无法运行 `ISCC.exe`、`pwsh` 与真实 OV/EV 证书签名；需要在用户配置 GitHub Secrets/Variables 并推送 `v*` tag 后，在 `windows-latest` CI 与 Windows 真机上验收安装、卸载器签名、SmartScreen 信誉积累及 `/StudioWait` 覆盖安装。用户尚未提供证书，因此本轮**不打 tag、不发 Release**。
+2. **eframe 仍为 0.33.3（D，0.38 迁移未实施）**：PR #85 只合并了分支祖先历史，0.33 → 0.38 的破坏性 API 迁移需另立专项适配与回归。
+3. **同素材 banana3 对照缺失（D）**：没有同素材 Google banana3 真实分层产物，不做“达到/超越 banana3”的结论；当前学习式遮挡补全与复杂语义拆分在发丝边缘/同色服装处仍有可见差距（C）。
+4. **融合分层已知 tradeoff 与接入范围（C）**：2–3px 极细发丝召回（0.853）略低于 OpenCV `approxPolyDP`（0.865）与 Potrace（0.938，GPLv2+ 不引入）；边界精修耗时高于纯像素/OpenCV（多部件 nona 端到端 5.44s → 6.46s）；`--boundary-refine` 已接入 `studio_segment_52.py` CLI 与 `run_segment_52` API，**桌面 Rust/Go UI 尚未暴露该开关**；`.moc3` 重编译与 Cubism Core/Editor 宿主联调、Photoshop 人工打开 PSD 未在本环境完成。
+5. **历史合规红线保持**：`web/` 目录按纯原生桌面架构冻结，涉及 `web/` 依赖升级的 PR 分支只合祖先不合并文件；本地 `refs/backup/*` 与 `.git/pre-merge-backup-20270102/` bundle 仅作本地恢复保险，不上传 GitHub。
+
+
 ## 2026-12-19 分层与绑定缺陷修复进展（分支 `dev/20261219`）
 
 - **已修复（待 Cubism Core / 宿主复验，B）**：`NeckBand` 被 `head_assembly_bottom()` 纳入长发骨骼（`Hair_Back` 等）导致 `boundary_y >= band_bottom_y` 全域冻结的问题已修复（实测 `demo_input.png` `NeckBand` 最大位移 `0.00 → 77.69 px`；纯净角色 `43.96 px`）；`SkirtHemSway` 已绑定 `skirt_hem_L/R`；`EyeBlink_L/R` 与 `LAYER_BONE_MAP` 补齐 `eye_pupil_*`/`eye_highlight_*`/`tear_*`（实测 41 网格 **`UNBOUND: []`**）；新增无缝循环 `dance` 动作。

@@ -10,6 +10,48 @@
 
 ---
 
+## [0.12.4] — 2027-01-02 — MOSS 默认生图、像素+矢量融合分层、单文件全签名安装包与自动更新验签
+
+> **发布说明**
+>
+> | 项 | 值 |
+> | --- | --- |
+> | 标签 | `v0.12.4`（正式 tag 发布时由推送提交确定；版本号四处固定为 `0.12.4`，未 bump） |
+> | 安装包 | `Pygmalion-Studio-0.12.4-x64.exe`（单文件 Inno Setup，无 `.bin` 分卷；字节数与 SHA-256 以 Release 实际生成的 `SHA256SUMS.txt` 为准，不预填未构建哈希） |
+> | 发布说明 | `docs/release-notes/current.md`（由 `.github/workflows/ci.yml` 的 `release` job `body_path` 读取） |
+>
+> **一句话总览**：合并多条研发分支到 0.12.4，默认云端生图切到内置 MOSS（移除 Pollinations）并接入设置中心密钥保险库；落地像素+矢量融合分层与自研 C++17 内核；发布物收敛为无分卷的干净单文件安装包，配合 ISCC 编译期 SignTool 全签名（含卸载器/自复制体）与 Ed25519 单文件自动更新验签链路，全程 CI fail-closed。
+
+### 主要更新
+
+- **合并分支与版本对齐**：合并远端功能分支历史到 `main`，将 `native/studio/Cargo.toml`、`desktop/studio-preview.iss`（`AppVersion`）、`core/version.py`、`api/handlers/handlers.go` 四处版本统一对齐为 `0.12.4`（tag 必须严格匹配 `v0.12.4` 形式的三段正式版本号）。
+- **MOSS 默认与移除 Pollinations**：代码彻底移除 Pollinations 提供器；默认云端模型为内置 MOSS（`moss-image-sft-1.0`），在设置中心 MOSS 区域支持掩码填写 API Key（加密保险库落盘、留空沿用原 key）、自定义接口地址（根域名或完整 `/v1/images/generations` 均可）与模型名；测试连接默认仅做本地配置检查不扣费，显式勾选付费真实生图测试才真实出图扣费。保留 ComfyUI / SD WebUI / Seedream / SenseNova / OpenAI 兼容端点。
+- **像素+矢量融合分层与 C++17 内核**：语义初始掩膜经自研 C++17 + Clipper2（BSL-1.0）做边界清理、多边形简化、偏移/布尔拓扑与遮挡仲裁、Bézier 拟合与网格布点约束；RGB 纹理始终从原立绘按软 alpha 裁切，不用矢量色块覆盖。C++17 内核编译为 `pygmalion_core.dll` 随安装根目录分发（先签名再入包），缺失或设 `PYGMALION_CPP_CORE=0` 自动回退 Python/NumPy。
+- **干净单文件 Inno Setup 安装包**：不启用 DiskSpanning，只产出 `Pygmalion-Studio-<版本>-x64.exe` 一个文件；保留 `AppId=PygmalionStudio`、`UsePrevious*=no`、`profile/` 用户数据隔离、旧预览注册表清理、`StudioWait` 等待旧进程退出与 `IsolatedCheck` 契约。
+- **编译期全签名与 fail-closed CI**：
+  - 新增 `scripts/windows/inno_sign.ps1` 作为 Inno Setup `SignTool` 包装器，配合 `.iss` 条件块（`/DStudioSign=1` 时启用 `SignTool=studio` 与 `SignedUninstaller=yes`）和 ISCC `--signtool=studio=...`，在编译期给安装器本体、临时自复制体和卸载器一并签名；密码与证书配置全部走环境变量，不进命令行。
+  - `sign_artifacts.ps1` 支持 `L2D_SIGN_TIMESTAMP_URL` 环境变量兜底（未显式传 `-TimestampUrl` 时生效，默认仍为 `http://timestamp.digicert.com`）。
+  - `ci.yml` 的 `windows-installer` job 在编译前执行 fail-closed 预检：Ed25519 公私钥 base64 格式与配对校验、Authenticode 签名配置三选一检查（及 PFX base64 可解码性）、tag 与四处版本一致性；任一不过立即退出 1。
+  - CI 新增 MSVC x64 C++17 内核 CMake 构建、`test_cpp_core.exe` 原生测试与产物存在检查；`Sign native binaries` 覆盖 Go、面捕、工作台与 C++ DLL 四个二进制并逐个验 `Get-AuthenticodeSignature` 为 `Valid`。
+  - 安装包改为 ISCC 编译期签名，移除原先编译后的“再次签名覆盖”步骤，替换为严格验证（`dist/installer` 恰好 1 个合规 `.exe` 且无 `.bin`，安装器与原生二进制签名状态全为 `Valid`）；artifact 名从误导性的 `nsis-installer` 更正为 `windows-installer`（上传与下载两处同步），`release` job 仍只向 GitHub Release 上传 `.exe`、`SHA256SUMS.txt`、`pygmalion-stable.json` 三个文件。
+  - `python-checks` 增加 Linux C++17 内核构建与 C++ 测试二进制执行，pytest 列表加入 `core/cpp_core/test_cpp_core.py`、`tests/unit/test_studio_moss.py` 与 `tests/unit/test_signing_contract.py`。
+- **更新清单与客户端单文件化**：
+  - `scripts/windows/sign_update.py` 的 `collect` 改为只接受恰好一个精确命名的 `{prefix}.exe`（`1..=2_147_483_647` 字节、非软链普通文件），显式拒绝任何 `.bin`（含 `.BIN`）分片及目录内未知文件；payload / envelope / `SHA256SUMS.txt` 格式保持不变，兼容 `local_publisher.py` 调用。
+  - `native/studio/src/updates.rs` 的 `signed_release` 改为仅接受 `files.len() == 1` 且 `name == format!("{prefix}.exe")`、尺寸 `1..=2_147_483_647`、64 位 hex SHA-256 的清单，错误文案去掉“分卷/分片”表述；测试同步改为单文件语义并覆盖拒绝 `.bin`、多余文件、路径穿越、篡改签名与字节不一致时临时目录清空。
+
+### 已知限制（与本次发布一致）
+
+- **eframe 仍为 0.33**：PR #85（eframe 0.38.1）分支历史已合并，但因破坏性 API 变更代码依赖仍为 `0.33`，0.38 迁移另立项。
+- **未实测对照 banana3**：尚未使用同素材 Google banana3 产物做实测对照，不宣称达到 banana3 水平；融合分层实测数字以 `docs/audit/HYBRID_LAYERING_EXPERIMENT.md` 与 `docs/audit/EXECUTION_LOG.md` 为准。
+- **Windows 宿主实机验证待补**：ISCC 实机编译期 SignTool 调用、真实证书 Authenticode 链验证、Windows 真机安装与客户端自动更新端到端需在 Windows CI / 实机环境验收；签名本身是否触发 SmartScreen 提示还与证书类型（OV 信誉积累 / EV 即时信誉）有关。
+- 复杂服装、长后发、领口与极限姿势仍需人工复核；缺前景权重时如实降级 `semantic_hsv_fallback`。
+
+### 安全说明
+
+- 所有测试使用临时生成的 Ed25519 密钥与假字节样本，仓库不含任何真实 PFX、密码或 API Key；证书密码通过环境变量传递，不写入命令行参数。更新私钥只存于 GitHub Secrets，绝不提交到仓库。
+
+---
+
 ## [v0.10.13] — 2026-12-29 — 统一原生工作台、真实帧面捕与分层质量门禁
 
 > **发布信息**

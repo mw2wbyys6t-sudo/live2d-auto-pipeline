@@ -33,21 +33,28 @@ def version_from_tag(tag: str) -> str:
 
 
 def collect(directory: Path, version: str) -> list[dict]:
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise ValueError(f"Release directory does not exist or is not a directory: {directory}")
     prefix = f"Pygmalion-Studio-{version}-x64"
-    found = {p.name for p in directory.iterdir() if p.suffix.lower() in {".exe", ".bin"}}
-    expected = [f"{prefix}.exe", *(f"{prefix}-{i}.bin" for i in range(1, len(found)))]
-    if set(expected) != found or not 2 <= len(found) <= 33:
-        raise ValueError("Need exactly one matching installer and all numbered .bin slices")
-    files = []
-    for name in expected:
-        path = directory / name
-        size = path.stat().st_size
-        if path.is_symlink() or not path.is_file() or not 0 < size <= MAX_FILE:
-            raise ValueError(f"Invalid release asset: {name}")
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        files.append({"name": name, "size": size, "sha256": digest})
-    return files
+    expected_name = f"{prefix}.exe"
+    allowed = {expected_name, "SHA256SUMS.txt", "pygmalion-stable.json"}
+    entries = list(directory.iterdir())
+    if any(p.suffix.lower() == ".bin" for p in entries):
+        raise ValueError("Split .bin installer slices are not allowed; expected a single-file .exe installer")
+    unexpected = sorted(p.name for p in entries if p.name not in allowed)
+    if unexpected:
+        raise ValueError(f"Unexpected entries in release directory: {unexpected}")
+    exes = [p for p in entries if p.suffix.lower() == ".exe"]
+    if len(exes) != 1 or exes[0].name != expected_name:
+        raise ValueError(f"Need exactly one installer named {expected_name}")
+    path = directory / expected_name
+    size = path.stat().st_size
+    if path.is_symlink() or not path.is_file() or not 0 < size <= MAX_FILE:
+        raise ValueError(f"Invalid release asset: {expected_name}")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return [{"name": expected_name, "size": size, "sha256": digest}]
 
 
 def sign(directory: Path, tag: str, seed: str, public: str) -> None:

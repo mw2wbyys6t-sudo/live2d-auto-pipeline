@@ -35,7 +35,13 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libglib2.0-0 libportaudio2 ffmpeg fonts-noto-cjk
+          sudo apt-get install -y libgl1 libglib2.0-0 libportaudio2 ffmpeg fonts-noto-cjk cmake build-essential
+
+      - name: Build C++17 core engine
+        run: |
+          cmake -S core/cpp_core -B core/cpp_core/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build core/cpp_core/build --parallel 2
+          ./core/cpp_core/build/test_cpp_core
 
       - name: Cache pip packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -73,8 +79,13 @@ jobs:
             core/custom_model/test_custom_model_contract.py \
             core/segment_engine/test_segment_custom.py \
             core/segment_engine/test_api_segment_gate.py \
+            core/cpp_core/test_cpp_core.py \
             llm_bridge/tts/test_voice_clone_and_tts.py \
             tests/unit/test_system_voice_delivery.py \
+            tests/unit/test_studio_moss.py \
+            tests/unit/test_moss_custom_key.py \
+            tests/unit/test_hybrid_vector.py \
+            tests/unit/test_signing_contract.py \
             scripts/test_native_delivery.py \
             scripts/test_release_policy.py \
             scripts/test_build_desktop_bundle_prune.py
@@ -262,6 +273,88 @@ jobs:
       - name: Pure-Native Zero-Web Compliance Gate
         run: python scripts/check_native_redlines.py
 
+      # Fail-closed 发布前置门禁：在任何长耗时编译/下载之前验证密钥配对、签名配置与版本一致性。
+      - name: Preflight signing keys and release version (fail-closed)
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
+          PYGMALION_UPDATE_PUBLIC_KEY: ${{ vars.PYGMALION_UPDATE_PUBLIC_KEY }}
+          PYGMALION_UPDATE_PRIVATE_KEY: ${{ secrets.PYGMALION_UPDATE_PRIVATE_KEY }}
+          L2D_SIGN_COMMAND: ${{ secrets.L2D_SIGN_COMMAND }}
+          L2D_SIGN_PFX_BASE64: ${{ secrets.L2D_SIGN_PFX_BASE64 }}
+          L2D_SIGN_THUMBPRINT: ${{ secrets.L2D_SIGN_THUMBPRINT }}
+        run: |
+          python -m pip install --disable-pip-version-check "cryptography>=44,<52"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $preflightScript = @'
+          import base64
+          import os
+          import sys
+
+          sys.path.insert(0, os.getcwd())
+          from scripts.windows.sign_update import version_from_tag
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+          errors = []
+          pub_raw = (os.environ.get("PYGMALION_UPDATE_PUBLIC_KEY") or "").strip()
+          priv_raw = (os.environ.get("PYGMALION_UPDATE_PRIVATE_KEY") or "").strip()
+          pub_bytes = b""
+          if not pub_raw:
+              errors.append("Missing GitHub Variable PYGMALION_UPDATE_PUBLIC_KEY (base64 Ed25519 public key)")
+          else:
+              try:
+                  pub_bytes = base64.b64decode(pub_raw, validate=True)
+                  if len(pub_bytes) != 32:
+                      errors.append(f"PYGMALION_UPDATE_PUBLIC_KEY must decode to 32 bytes, got {len(pub_bytes)}")
+                      pub_bytes = b""
+              except Exception as exc:
+                  pub_bytes = b""
+                  errors.append(f"PYGMALION_UPDATE_PUBLIC_KEY is not valid base64 ({type(exc).__name__})")
+
+          if not priv_raw:
+              errors.append("Missing GitHub Secret PYGMALION_UPDATE_PRIVATE_KEY (base64 Ed25519 private seed)")
+          else:
+              try:
+                  priv = Ed25519PrivateKey.from_private_bytes(base64.b64decode(priv_raw, validate=True))
+                  if pub_bytes and priv.public_key().public_bytes_raw() != pub_bytes:
+                      errors.append("PYGMALION_UPDATE_PRIVATE_KEY does not match PYGMALION_UPDATE_PUBLIC_KEY")
+              except Exception as exc:
+                  errors.append(f"PYGMALION_UPDATE_PRIVATE_KEY is invalid ({type(exc).__name__})")
+
+          signers = {
+              "L2D_SIGN_COMMAND": (os.environ.get("L2D_SIGN_COMMAND") or "").strip(),
+              "L2D_SIGN_PFX_BASE64": (os.environ.get("L2D_SIGN_PFX_BASE64") or "").strip(),
+              "L2D_SIGN_THUMBPRINT": (os.environ.get("L2D_SIGN_THUMBPRINT") or "").strip(),
+          }
+          if not any(signers.values()):
+              errors.append(
+                  "Missing Authenticode signing config: set at least one GitHub Secret among "
+                  "L2D_SIGN_COMMAND, L2D_SIGN_PFX_BASE64, L2D_SIGN_THUMBPRINT"
+              )
+          if signers["L2D_SIGN_PFX_BASE64"]:
+              try:
+                  if not base64.b64decode(signers["L2D_SIGN_PFX_BASE64"], validate=True):
+                      errors.append("L2D_SIGN_PFX_BASE64 decodes to empty bytes")
+              except Exception as exc:
+                  errors.append(f"L2D_SIGN_PFX_BASE64 is not valid base64 ({type(exc).__name__})")
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          try:
+              ver = version_from_tag(ref_name)
+              print(f"[preflight] tag {ref_name} matches all four version sources: {ver}")
+          except Exception as exc:
+              errors.append(f"Release tag/version mismatch for '{ref_name}': {exc}")
+
+          if errors:
+              for item in errors:
+                  print("::error::" + item)
+              sys.exit(1)
+          print("[preflight] OK: Ed25519 keypair matched, Authenticode signer configured, tag version consistent")
+          '@
+          $preflightScript | python -
+          exit $LASTEXITCODE
+
       - name: Build Headless Go Local Compute Engine
         working-directory: api
         run: go build -trimpath -tags nomsgpack -ldflags "-s -w -H windowsgui" -o live2d-api.exe .
@@ -275,6 +368,20 @@ jobs:
           PYGMALION_UPDATE_PUBLIC_KEY: ${{ vars.PYGMALION_UPDATE_PUBLIC_KEY }}
         run: cargo build --release --locked --manifest-path native/studio/Cargo.toml
 
+      - name: Build C++17 core engine (MSVC x64)
+        shell: pwsh
+        run: |
+          cmake -S core/cpp_core -B core/cpp_core/build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build core/cpp_core/build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & core/cpp_core/build/Release/test_cpp_core.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath 'core/cpp_core/build/Release/pygmalion_core.dll' -PathType Leaf)) {
+            Write-Error 'CMake did not produce core/cpp_core/build/Release/pygmalion_core.dll'
+            exit 1
+          }
+
       - name: Sign native binaries (required for release)
         shell: pwsh
         env:
@@ -283,9 +390,10 @@ jobs:
           L2D_SIGN_PFX_BASE64: ${{ secrets.L2D_SIGN_PFX_BASE64 }}
           L2D_SIGN_PFX_PASSWORD: ${{ secrets.L2D_SIGN_PFX_PASSWORD }}
           L2D_SIGN_THUMBPRINT: ${{ secrets.L2D_SIGN_THUMBPRINT }}
+          L2D_SIGN_TIMESTAMP_URL: ${{ vars.L2D_SIGN_TIMESTAMP_URL }}
         run: |
           $params = @{
-            Path        = @('api/live2d-api.exe', 'native/face_tracker/target/release/face_tracker.exe', 'native/studio/target/release/pygmalion-studio.exe')
+            Path        = @('api/live2d-api.exe', 'native/face_tracker/target/release/face_tracker.exe', 'native/studio/target/release/pygmalion-studio.exe', 'core/cpp_core/build/Release/pygmalion_core.dll')
             Mode        = $env:L2D_SIGN_MODE
             SignCommand = $env:L2D_SIGN_COMMAND
             PfxBase64   = $env:L2D_SIGN_PFX_BASE64
@@ -304,7 +412,7 @@ jobs:
 
       - name: Assemble desktop runtime bundle
         run: |
-          python scripts/build_desktop_bundle.py --dest "$env:RUNNER_TEMP\l2d" --go-exe api/live2d-api.exe --face-tracker-exe native/face_tracker/target/release/face_tracker.exe
+          python scripts/build_desktop_bundle.py --dest "$env:RUNNER_TEMP\l2d" --go-exe api/live2d-api.exe --face-tracker-exe native/face_tracker/target/release/face_tracker.exe --cpp-core-dll core/cpp_core/build/Release/pygmalion_core.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path desktop/bundle) { Remove-Item -Recurse -Force desktop/bundle }
           Move-Item "$env:RUNNER_TEMP\l2d" desktop/bundle
@@ -320,39 +428,60 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
-      - name: Build native studio installer (Inno Setup)
-        shell: pwsh
-        run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          $bundle = (Resolve-Path "desktop/bundle").Path
-          $shell = (Resolve-Path "native/studio/target/release/pygmalion-studio.exe").Path
-          & $iscc "/DStudioBundle=$bundle" "/DStudioShell=$shell" "desktop/studio-preview.iss"
-          exit $LASTEXITCODE
-
-      - name: Sign installer and app shell (required for release)
+      # SignTool=studio + SignedUninstaller=yes 由 ISCC 在编译期实时调用 inno_sign.ps1：
+      # 安装器本体、Setup 临时自复制体与卸载器 unins000.exe 全部带签名。
+      # 私钥/密码仅通过环境变量传给子进程，不写入 ISCC 命令行参数。
+      - name: Build native studio installer (Inno Setup, signed at compile time)
         shell: pwsh
         env:
-          L2D_SIGN_MODE: required
           L2D_SIGN_COMMAND: ${{ secrets.L2D_SIGN_COMMAND }}
           L2D_SIGN_PFX_BASE64: ${{ secrets.L2D_SIGN_PFX_BASE64 }}
           L2D_SIGN_PFX_PASSWORD: ${{ secrets.L2D_SIGN_PFX_PASSWORD }}
           L2D_SIGN_THUMBPRINT: ${{ secrets.L2D_SIGN_THUMBPRINT }}
+          L2D_SIGN_TIMESTAMP_URL: ${{ vars.L2D_SIGN_TIMESTAMP_URL }}
         run: |
-          $params = @{
-            Path        = @('native/studio/target/release/pygmalion-studio.exe', 'dist/installer/*.exe')
-            Mode        = $env:L2D_SIGN_MODE
-            SignCommand = $env:L2D_SIGN_COMMAND
-            PfxBase64   = $env:L2D_SIGN_PFX_BASE64
-            PfxPassword = $env:L2D_SIGN_PFX_PASSWORD
-            Thumbprint  = $env:L2D_SIGN_THUMBPRINT
-          }
-          ./scripts/windows/sign_artifacts.ps1 @params
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $bundle = (Resolve-Path "desktop/bundle").Path
+          $shell = (Resolve-Path "native/studio/target/release/pygmalion-studio.exe").Path
+          $helper = (Resolve-Path "scripts/windows/inno_sign.ps1").Path
+          # $q 由 ISCC 展开为双引号；$f 由 ISCC 展开为已带引号的待签文件路径（切勿再外加引号）。
+          $tool = 'studio=powershell.exe -NoProfile -ExecutionPolicy Bypass -File $q' + $helper + '$q $f'
+          $isccArgs = @("/DStudioBundle=$bundle", "/DStudioShell=$shell", "/DStudioSign=1", "--signtool=$tool", "desktop/studio-preview.iss")
+          & $iscc @isccArgs
           exit $LASTEXITCODE
+
+      - name: Verify signed installer and packaged binaries (fail-closed)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargo = Get-Content -Raw 'native/studio/Cargo.toml'
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'cannot read package version from Cargo.toml' }
+          $expectedName = "Pygmalion-Studio-$($Matches[1])-x64.exe"
+          $all = @(Get-ChildItem -Path 'dist/installer' -File)
+          $bins = @($all | Where-Object { $_.Extension -ieq '.bin' })
+          if ($bins.Count -gt 0) { throw "unexpected .bin slices in dist/installer: $($bins.Name -join ', ')" }
+          if ($all.Count -ne 1 -or $all[0].Name -ne $expectedName) {
+            throw "expected exactly one installer '$expectedName' in dist/installer, found: $($all.Name -join ', ')"
+          }
+          $targets = @(
+            $all[0].FullName,
+            (Resolve-Path 'native/studio/target/release/pygmalion-studio.exe').Path,
+            (Resolve-Path 'desktop/bundle/live2d-api.exe').Path,
+            (Resolve-Path 'desktop/bundle/face_tracker.exe').Path,
+            (Resolve-Path 'desktop/bundle/pygmalion_core.dll').Path
+          )
+          foreach ($target in $targets) {
+            $sig = Get-AuthenticodeSignature -FilePath $target
+            if ($null -eq $sig.SignerCertificate -or $sig.Status -ne 'Valid') {
+              throw "Authenticode signature invalid for $target (status=$($sig.Status))"
+            }
+            Write-Host "Verified Valid Authenticode signature: $(Split-Path -Leaf $target) -> $($sig.SignerCertificate.Subject)"
+          }
 
       - name: Upload native studio installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nsis-installer
+          name: windows-installer
           path: dist/installer/*
           if-no-files-found: error
           retention-days: 30
@@ -370,7 +499,7 @@ jobs:
       - name: Download single-file installer
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: nsis-installer
+          name: windows-installer
           path: dist/installer
       - name: Set up Python for release signing
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

@@ -11,6 +11,12 @@
 CloseApplications=no
 AppName=Pygmalion Studio
 AppVersion=0.12.4
+#ifdef StudioSign
+; CI 正式发布传 /DStudioSign=1 与 --signtool=studio=...，编译期签名安装器本体、临时自复制体与卸载器。
+; 本地开发不传 /DStudioSign 时不启用 SignTool，无需证书即可构建。
+SignTool=studio
+SignedUninstaller=yes
+#endif
 AppId=PygmalionStudio
 DefaultDirName={localappdata}\Programs\Pygmalion Studio
 DefaultGroupName=Pygmalion Studio

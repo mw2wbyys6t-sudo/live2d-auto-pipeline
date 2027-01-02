@@ -35,6 +35,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $global:LASTEXITCODE = 0
 
+if (-not $PSBoundParameters.ContainsKey('TimestampUrl') -and -not [string]::IsNullOrWhiteSpace($env:L2D_SIGN_TIMESTAMP_URL)) {
+    $TimestampUrl = $env:L2D_SIGN_TIMESTAMP_URL.Trim()
+}
+
 function Write-Info([string]$Message) { Write-Host "==> $Message" }
 function Write-Warn2([string]$Message) { Write-Host "    [WARN] $Message" -ForegroundColor Yellow }
 function Write-Fail([string]$Message) { Write-Host "    [FAIL] $Message" -ForegroundColor Red }
@@ -112,6 +116,9 @@ if ($signer -ne 'command') {
     }
 
     if ($signTool -eq '') {
+        if (($tempPfx -ne '') -and (Test-Path $tempPfx)) {
+            Remove-Item $tempPfx -Force -ErrorAction SilentlyContinue
+        }
         if ($Mode -eq 'required') {
             Write-Fail 'signtool.exe not found on PATH nor under Windows Kits\10\bin.'
             exit 1

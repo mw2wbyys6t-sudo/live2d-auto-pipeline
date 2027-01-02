@@ -1,5 +1,5 @@
 //! Windows stable channel. Only an installed, explicitly release-keyed build
-//! may contact the channel. A signed manifest covers the installer AND slices.
+//! may contact the channel. A signed manifest covers one single-file installer.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui;
 use ring::{digest, signature};
@@ -75,25 +75,17 @@ fn signed_release(bytes: &[u8], key: &[u8]) -> Result<Release, String> {
         .map_err(|_| "更新签名不匹配，已停止")?;
     let data: Release = serde_json::from_slice(&payload).map_err(|_| "更新内容无法读取")?;
     version(&data.version)?;
-    if data.product != "Pygmalion Studio/windows-x64/stable/v1"
-        || !(2..=33).contains(&data.files.len())
-    {
-        return Err("不支持的发布类型或文件数量".into());
+    if data.product != "Pygmalion Studio/windows-x64/stable/v1" || data.files.len() != 1 {
+        return Err("不支持的发布类型或安装文件数量有误".into());
     }
     let prefix = format!("Pygmalion-Studio-{}-x64", data.version);
-    for (i, asset) in data.files.iter().enumerate() {
-        let expected = if i == 0 {
-            format!("{prefix}.exe")
-        } else {
-            format!("{prefix}-{i}.bin")
-        };
-        if asset.name != expected
-            || !(1..=2_147_483_647).contains(&asset.size)
-            || asset.sha256.len() != 64
-            || !asset.sha256.bytes().all(|x| x.is_ascii_hexdigit())
-        {
-            return Err("安装文件名、分卷顺序或校验信息有误".into());
-        }
+    let asset = &data.files[0];
+    if asset.name != format!("{prefix}.exe")
+        || !(1..=2_147_483_647).contains(&asset.size)
+        || asset.sha256.len() != 64
+        || !asset.sha256.bytes().all(|x| x.is_ascii_hexdigit())
+    {
+        return Err("安装文件名或校验信息有误".into());
     }
     Ok(data)
 }
@@ -584,15 +576,14 @@ mod tests {
         let pair =
             Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("test entropy");
         let key = Ed25519KeyPair::from_pkcs8(pair.as_ref()).expect("test signing key");
-        let mut files = vec![];
-        for (suffix, bytes) in [
-            (".exe", b"setup".as_slice()),
-            ("-1.bin", b"slice".as_slice()),
-        ] {
-            let h = digest::digest(&digest::SHA256, bytes);
-            let sha: String = h.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-            files.push(json!({"name":format!("Pygmalion-Studio-{version}-x64{suffix}"),"sha256":sha,"size":bytes.len()}));
-        }
+        let installer = b"setup".as_slice();
+        let h = digest::digest(&digest::SHA256, installer);
+        let sha: String = h.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let files = vec![json!({
+            "name": format!("Pygmalion-Studio-{version}-x64.exe"),
+            "sha256": sha,
+            "size": installer.len(),
+        })];
         let mut msg = json!({"product":"Pygmalion Studio/windows-x64/stable/v1","version":version,"files":files});
         change(&mut msg);
         let bytes = msg.to_string();
@@ -608,7 +599,29 @@ mod tests {
         let (mut key, envelope) = signed("1.0.0", |_| {});
         key[1] ^= 1;
         assert!(signed_release(&envelope, &key).is_err());
-        let (key, envelope) = signed("1.0.0", |v| v["files"][1]["name"] = json!("../side.bin"));
+        for bad_name in [
+            "../evil.exe",
+            "xxx-1.bin",
+            "Pygmalion-Studio-1.0.0-x64-1.bin",
+            "Pygmalion-Studio-1.0.0-x64.EXE",
+        ] {
+            let (key, envelope) = signed("1.0.0", |v| {
+                v["files"][0]["name"] = json!(bad_name);
+            });
+            assert!(signed_release(&envelope, &key).is_err());
+        }
+        let (key, envelope) = signed("1.0.0", |v| {
+            let extra = v["files"][0].clone();
+            v["files"].as_array_mut().expect("files array").push(extra);
+        });
+        assert!(signed_release(&envelope, &key).is_err());
+        let (key, envelope) = signed("1.0.0", |v| v["files"] = json!([]));
+        assert!(signed_release(&envelope, &key).is_err());
+        let (key, envelope) = signed("1.0.0", |v| v["files"][0]["size"] = json!(0));
+        assert!(signed_release(&envelope, &key).is_err());
+        let (key, envelope) = signed("1.0.0", |v| v["files"][0]["size"] = json!(2_147_483_648_u64));
+        assert!(signed_release(&envelope, &key).is_err());
+        let (key, envelope) = signed("1.0.0", |v| v["files"][0]["sha256"] = json!("not-hex"));
         assert!(signed_release(&envelope, &key).is_err());
         let (key, envelope) = signed("1.0.0-beta.1", |_| {});
         assert!(signed_release(&envelope, &key).is_err());
@@ -639,35 +652,38 @@ mod tests {
     }
 
     #[test]
-    fn only_fully_verified_split_installers_can_be_staged() {
+    fn only_fully_verified_single_installer_is_staged() {
         let (key, bytes) = signed("99.0.1", |_| {});
         let dir = tempfile::tempdir().expect("temp");
         let (tx, _) = mpsc::channel();
-        for slice in [b"slice".as_slice(), b"bad!!".as_slice(), b"bad".as_slice()] {
+        for body in [b"setup".as_slice(), b"bad!!".as_slice(), b"bad".as_slice()] {
             let setup = prepare(
                 dir.path(),
                 &key,
                 |url, path, _| {
                     assert!(url.starts_with(RELEASES));
-                    let data = if url.ends_with(".json") {
+                    let data = if url == format!("{RELEASES}/latest/download/pygmalion-stable.json") {
                         bytes.as_slice()
-                    } else if url.ends_with(".exe") {
-                        b"setup".as_slice()
+                    } else if url
+                        == format!(
+                            "{RELEASES}/download/v99.0.1/Pygmalion-Studio-99.0.1-x64.exe"
+                        )
+                    {
+                        body
                     } else {
-                        assert!(
-                            url.ends_with("/download/v99.0.1/Pygmalion-Studio-99.0.1-x64-1.bin")
-                        );
-                        slice
+                        panic!("unexpected installer slice or URL requested: {url}");
                     };
                     fs::write(path, data).expect("write");
                     Ok(())
                 },
                 &tx,
             );
-            if slice == b"slice" {
+            if body == b"setup" {
                 let p = setup.expect("valid candidate").expect("new release");
                 assert!(p.setup.is_file());
-                assert_eq!(p._handles.len(), 2);
+                assert!(p.setup.ends_with("Pygmalion-Studio-99.0.1-x64.exe"));
+                assert_eq!(p._handles.len(), 1);
+                drop(p);
             } else {
                 assert!(setup.is_err());
             }
@@ -677,7 +693,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a real signed local bundle"]
-    fn publisher_manifest_and_all_inno_slices_are_compatible() {
+    fn publisher_manifest_and_inno_installer_are_compatible() {
         let dir = PathBuf::from(std::env::var_os("STUDIO_SIGNED_FIXTURE").expect("dir"));
         let key = STANDARD
             .decode(std::env::var("STUDIO_FIXTURE_KEY").expect("key"))
@@ -685,8 +701,7 @@ mod tests {
         let bytes = fs::read(dir.join("pygmalion-stable.json")).expect("manifest");
         let data = signed_release(&bytes, &key).expect("signature");
         assert_eq!(VERSION, data.version);
-        for file in data.files {
-            verify(&dir.join(&file.name), &file).expect("actual installer bytes");
-        }
+        assert_eq!(data.files.len(), 1);
+        verify(&dir.join(&data.files[0].name), &data.files[0]).expect("actual installer bytes");
     }
 }

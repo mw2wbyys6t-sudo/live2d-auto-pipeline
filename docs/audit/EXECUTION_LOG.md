@@ -1,5 +1,72 @@
 # 审计执行日志
 
+## 2027-01-02 · 全分支合并归一 main、MOSS 自定义密钥、像素+矢量融合分层与签名自动更新链路
+
+### 1. 分支合并与远端清理（A，远端 git 实测）
+
+- **合并结果**：`main` 最终合并基线 HEAD 为 `e593a45ae1aaefd76e6f9687eef51b920f0dc073`（`origin/main` 同步）。本轮完成了 4 个本地/远端功能分支与 8 个开放 PR（#81–#88）的归一合并，清理了此前 25 + 2 + 4 个已合入的远端分支；合并后 `git ls-remote --heads origin` 只剩 `refs/heads/main`，`gh pr list --state open` 返回 `[]`。
+- **最后 4 个远端分支的处理**：`softprops/action-gh-release-3.1.0`、`web/next-16.5.2`、`opencv-python-gte-5.1.0.95`、`trae/agent-GUChYm` 采用 `git merge -s ours`（提交 `e593a45`）**并入祖先但保留 main 正确文件树**。原因如实记录：
+  - `softprops/action-gh-release-3.1.0`：main 上 pin 的 action SHA 已对应更高版本 `v3.1.1`；
+  - `web/next-16.5.2`：修改 `web/`，违反当前「纯原生桌面、零本地 Web UI」红线；
+  - `opencv-python-gte-5.1.0.95`：依赖降级，main 已是更高约束；
+  - `trae/agent-GUChYm`：旧 README 备份分支，直接合并会覆盖新文档。
+  - 这 4 个分支的原提交均已作为 `origin/main` 的祖先永久保留在 GitHub 提交图中；本地另有双备份 `.git/pre-merge-backup-20270102/`（git bundle）与本地引用 `refs/backup/post-merge-20270102/<branch>`，**备份 bundle 与 `refs/backup/*` 一律不推送 GitHub**。本地保留 `integration/unify-20270102`、`trae/agent-h2YLRR` 分支未动。
+- **打包契约前置修复（提交 `6e7ae8b`，已推送 A）**：修复 `scripts/build_desktop_bundle.py` 重复 `--pose-landmarker` 参数导致 `--help` 退出码 1 的问题；`scripts/release_policy.py` 去除重复 `pose_landmarker.task` 键并把 `pygmalion_core.dll` 纳入 `ROOT_FILES`；装配脚本新增 `--cpp-core-dll` 与 `copy_cpp_core_dll`（校验 `MZ` PE 头、拒绝 symlink、复制到 bundle 根目录并复核 SHA-256 不变）；`release_copy_ignore` 裁剪 `core/cpp_core` 的 C++ 源码/头文件/`CMakeLists.txt`/`build`/`tests`（保留 `bridge.py`/`__init__.py`），修复真实源码树装配后 `audit_release` 报 4 个 `application data resource` 失败的问题。
+
+### 2. MOSS 默认与自定义 API Key（A，本机 Python/Go/Rust 全链路 mock 与隔离保险库实测）
+
+- **实现范围**：`core/settings_ops.py`（`KEY_ENV`/`VAULT_PROVIDER` 增 `moss`）、`core/config.py`（`MOSS_API_KEY` 映射到加密保险库条目 `"moss"`，重启新进程 `_load_encrypted_keys` 自动解密加载）、`core/image_gen/moss.py`（`resolve_token` 优先级：显式 `token` > 环境变量 `MOSS_API_KEY` > 保险库 `_get_secret("MOSS_API_KEY")`；`resolve_endpoint`/`resolve_model` 支持自定义接口与模型，留空回退 `https://api.moss.cn/v1/images/generations` 与 `moss-image-sft-1.0`）、`core/image_gen/probe.py`（`probe(..., confirm_paid=False)` 默认只做本地配置检查，返回 `paid=False, charged_credits=0`、零网络请求；`confirm_paid=True` 才按 512×512 真实出图扣约 4 积分）、Go `api/config/settings.go`、`api/services/{settings_service.go,python_bridge.go}`、`api/handlers/settings.go` 与 Rust `native/studio/src/settings_center.rs`（`MOSS API Key（内置默认生图）`、`MOSS 接口地址（可选，留空用官方默认）`、`MOSS 模型（可选，默认 moss-image-sft-1.0）`，`.password(!self.show_keys)` 默认掩码，按钮 `测试 MOSS（免费检查）` 与勾选框 `付费真实生图测试（约消耗 4 积分）`）。
+- **安全边界**：Key 走 `core/secure_storage.py` 加密保险库落盘，不写 `settings.json`、不进日志、错误信息脱敏（`test_transport_errors_are_redacted_and_redirects_off` 验证 `Authorization: Bearer <token>` 只发给校验后的 endpoint 且禁重定向 `allow_redirects=False`、`trust_env=False`）；留空不覆盖已有 key；自定义 `base_url` 拒绝 userinfo/反斜杠/query/fragment，公网强制 `https`（仅 loopback 允许 `http`）。
+- **Pollinations 清零核验（A）**：`grep -ri pollinations core/ api/ native/ .env.example` 全部 `rc=1`（0 命中），`core/image_gen/pollinations.py` 不存在。
+
+### 3. 像素+矢量融合分层（C++17 + Clipper2，C-ABI v2）与真实产物回读（分层/PSD/mesh 本机范围 A，Cubism 宿主 C）
+
+- **实现范围**：vendor Clipper2 `1.5.4`（commit 前缀 `ef88ee97`，BSL-1.0，附上游 `LICENSE.txt` 原文，`NOTICE` 与 `docs/audit/THIRD_PARTY_LICENSES.md` 登记署名与全文）到 `core/cpp_core/third_party/clipper2`；`core/cpp_core/src/vector_geometry.cpp` 与头文件新增 7 个 C-ABI（`pg_polygon_simplify`、`pg_polygons_boolean`、`pg_polygons_offset`、`pg_polygon_topology`、`pg_fit_bezier`、`pg_points_in_rings`、`pg_filter_mesh_triangles`），ABI 升级为 `2u`；CMake 使用 MSVC `/MT` 静态 CRT。Python 侧 `core/segment_engine/hybrid_vector.py` 只依赖 `numpy`/`cv2`/stdlib/`core.logger` 并提供 C++ 不可用时的回退；`scripts/studio_segment_52.py` 新增可选参数 `--boundary-refine {pixel,pixel_only,opencv,opencv_approx,clipper,clipper_hybrid}` 与 `--export-psd`（默认 `pixel` 与旧版 37 个 PNG 逐像素 0 差异，B 实测记录于 `HYBRID_LAYERING_EXPERIMENT.md`）。
+- **核心红线（A）**：矢量仅用于边界清理、拓扑/遮挡仲裁、Bézier 拟合与网格约束；RGBA 永远从原图裁切，25 组对照运行 `layer_rgb_mismatch_px_on_alpha_gt0 = 0`、`rgb_mae_interior_solid = 0.0`、`degenerate_rest_count = 0`（已主代理直接读取 `/tmp/hybrid_bench_results/results.json` 复核一致）。
+- **实验与产物位置**：
+  - 实验报告：`docs/audit/HYBRID_LAYERING_EXPERIMENT.md`；benchmark 脚本：`scripts/benchmark_hybrid_layering.py`（仅 `--include-research-backends` 时在函数内惰性 import `potrace`/`vtracer`；该脚本不进 `APP_FILES`）。
+  - 原始数据：`/tmp/hybrid_bench_results/results.json`、`summary_tables.md`、`metrics.csv`；真实角色产物 `/tmp/hybrid_nona_clipper/nona_input.psd`、`/tmp/hybrid_nona_default/nona_input.psd`；PSD 回读与 mesh 记录 `/tmp/nona_psd_mesh_audit.json`。
+  - 主代理复核 `/tmp/nona_psd_mesh_audit.json`（`psd-tools` 回读）：画布 `512×768`、`len_psd=37`、`non_empty_layers=37`、可见 32/隐藏 5（`cheek, eyelid_left, eyelid_right, tear_left, tear_right`）与 manifest 一致、`psd_names_match_manifest=true`、`exact_psd_layer_eq_png_count=37`、`source_pixel_rgba_mismatch_psd=0`、`prov_copied_pixels_field_sum=91540`、白底合成 MAE `clipper=0.042`（`pixel=0.0623`）、端到端耗时 `pixel=5.438s` → `clipper=6.456s`。7 个代表层 Live2D mesh 全部非空（`face` 53v/83t、`hair_front` 49v/79t、`hair_back` 268v/442t、`clothes_top` 148v/215t、`sock_L` 103v/157t、`boot_L` 18v/23t、`arm_upper_L` 33v/40t）。
+  - **诚实 tradeoff（C）**：2–3px 极细发丝场景 hybrid 召回 0.8531 略低于 OpenCV `approxPolyDP` 0.8647 与 Potrace 0.9382；边界精修耗时约 59–105 ms（合成单件）/ 468.8 ms（真实 nona 多部件），高于纯 OpenCV 的 4–11 ms / 131–145 ms。VTracer 细发丝召回跌至 0.571、真实 nona `IoU(in)` 0.6936 且有 5,643 px 未认领填补。
+- **许可证与隔离核验（A）**：`potracer 0.0.4` METADATA `License: GPLv2+`（wheel 内 LICENSE 为 GPL-2.0 全文，许可表达式 `GPL-2.0-or-later`，纠正此前猜测的 GPLv3）；`vtracer 1.1.0` METADATA 为 `MIT OR Apache-2.0`（wheel 内无独立 LICENSE 文件，已如实记录）。脚本扫描确认 `core/**/*.py`（排除 `third_party`）与 `scripts/studio_segment_52.py` 中 `import/from potrace|potracer|vtracer` 命中 **0**，所有 `requirements*.txt` 中相关包命中 **0**。
+
+### 4. 软件签名 + 单文件安装包 + 自动更新链路（契约与逻辑 Linux A，Windows 真机签名/安装/在线更新 B）
+
+- **安装包与清单单文件契约（A）**：`scripts/windows/sign_update.py`（拒绝 `.bin`、要求目录恰好为 `Pygmalion-Studio-<ver>-x64.exe`、`SHA256SUMS.txt`、`pygmalion-stable.json` 三个文件，强制 tag 与 4 处版本一致）与 `native/studio/src/updates.rs`（`files.len() == 1`、精确文件名、大小 `1..=2147483647`、64 位 hex SHA-256、Ed25519 验签、`version > current`）双侧同步；`desktop/studio-preview.iss` 无 DiskSpanning、保留 `AppId=PygmalionStudio`、不触碰 `profile/`、支持 `/StudioWait=<pid>`。
+- **全签名闭环（代码 A / Windows 实机 B）**：`desktop/studio-preview.iss` 条件宏 `StudioSign` 开启 `SignTool=studio` 与 `SignedUninstaller=yes`；`scripts/windows/inno_sign.ps1`（纯 ASCII）从继承环境变量读取 `L2D_SIGN_*` 调 `sign_artifacts.ps1 -Mode required`（证书与密码不进命令行）；CI 在装配前签 `live2d-api.exe`、`face_tracker.exe`、`pygmalion-studio.exe`、`pygmalion_core.dll`，编译后用 `Get-AuthenticodeSignature` 断言安装器与 4 个二进制共 5 个文件 `Status -eq 'Valid'` 且 `dist/installer` 恰好 1 个 exe；`release` job 只上传 3 个文件。
+- **fail-closed 预检（代码与本地脚本场景测试 A，CI tag 触发 B）**：`.github/workflows/ci.yml` 的 `windows-installer` job 编译前先校验 `PYGMALION_UPDATE_PUBLIC_KEY`（base64 32B）、`PYGMALION_UPDATE_PRIVATE_KEY`（有效且派生公钥与变量相等）、代码签名三选一配置（`L2D_SIGN_COMMAND`/`L2D_SIGN_PFX_BASE64`/`L2D_SIGN_THUMBPRINT` 至少一项非空且 PFX base64 可解码）以及 `version_from_tag`；任一缺失立即 exit 1。Rust `cargo build --release --locked` 注入 `PYGMALION_UPDATE_PUBLIC_KEY`（`option_env!`）。
+- **未验证边界（如实标 B / D，不宣称已验收）**：本机为 Linux 容器（无 `pwsh`、无 `ISCC.exe`、无真实 OV/EV 代码签名证书），**未执行 Windows Inno Setup 实机编译、PowerShell 真实 Authenticode 签名、Windows 真机安装与 `/StudioWait` 在线自动升级**；未打任何 tag、未发布任何 GitHub Release。Live2D `.moc3` 重编译与 Cubism Editor/ Core 宿主联调未在本环境执行（C）。桌面 Go/Rust UI 暂未透传 `--boundary-refine`（C，当前走 CLI/API）。
+
+### 5. 本轮主代理亲自执行的最新验证命令与结果（2027-01-02，Linux x86_64，2 vCPU）
+
+| 验证项 | 命令（工作目录 `/workspace`，特殊环境另注） | 退出码 | 实测结果与日志位置 |
+|---|---|---|---|
+| 纯原生红线门禁 | `python3 scripts/check_native_redlines.py` | 0 | `RED-LINE CHECK PASSED: 57 Rust files & 60 Go files ... 0 production .unwrap()`（`/tmp/verify_redlines.log`） |
+| C++17 ABI v2 构建与测试 | `cmake -S core/cpp_core -B core/cpp_core/build -DCMAKE_BUILD_TYPE=Release && cmake --build core/cpp_core/build --parallel 2 && ./core/cpp_core/build/test_cpp_core` | 0 / 0 / 0 | `ALL C++17 CORE TESTS PASSED (ABI v2, Release CHECK active)`（`/tmp/verify_cpp_test.log`） |
+| Python 全量单测与发布契约 | `PYTHONPATH=. /tmp/venv-research312/bin/python -m pytest -q tests/unit/ core/cpp_core/test_cpp_core.py scripts/test_native_delivery.py scripts/test_release_policy.py scripts/test_build_desktop_bundle_prune.py scripts/test_release_versions.py` | 0 | **282 passed, 9 skipped, 12 subtests passed**（跳过均为环境缺 torch/pygame/soundfile、已编译二进制或 Windows DPAPI；日志 `/tmp/verify_pytest_all.log`） |
+| Go 静态检查与全量测试 | `cd api && GOROOT=/tmp/go1.26.12 PATH=/tmp/go1.26.12/bin:$PATH GOTOOLCHAIN=local go vet ./...` 及 `LIVE2D_TEST_PYTHON=/tmp/venv-research312/bin/python go test ./... -count=1`（Go 1.26.12） | 0 / 0 | `ok live2d-api (0.247s) / config (0.056s) / handlers (4.155s) / services (11.412s)`（`/tmp/verify_go_test.log`） |
+| Rust Linux 单测 | `CARGO_BUILD_JOBS=1 RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld -C debuginfo=0" cargo test --locked --offline --manifest-path native/studio/Cargo.toml` | 0 | **254 passed, 0 failed, 8 ignored**（`/tmp/verify_rust_linux.log`） |
+| Windows MSVC 交叉 check | `CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc -I/tmp/win-shim/include -Wno-everything" RUSTFLAGS="-C linker=clang-cl -C debuginfo=0" cargo check --target x86_64-pc-windows-msvc --locked --offline --manifest-path native/studio/Cargo.toml` | 0 | Finished `dev` profile（17 个既有 warning，0 error；`/tmp/verify_rust_msvc.log`）。**不等于 Windows 真机运行** |
+| CI 与敏感信息一致性 | Python `yaml.safe_load` 解析 `ci.yml` 并比对 `${{ secrets.* }}`/`${{ vars.* }}` 集合与 README 表格；grep `pollinations`、研究库 import、硬编码 `sk-` 密钥 | 0 | YAML 解析通过（6 个 job）；5 Secrets + 2 Variables 与 README **100% 一致**；生产目录与 `.env.example` Pollinations 0 命中；改动源码 0 硬编码密钥 |
+
+### 6. 本轮 A/B/C/D 汇总
+
+| 功能项 | 等级 | 说明 |
+|---|---|---|
+| 全部分支/PR 归一合并、远端只留 `main`、开放 PR 清零 | A | 远端 `git ls-remote` 与 `gh pr list` 实测 |
+| 打包参数冲突、DLL 随包与源码树审计清理 | A | 提交 `6e7ae8b`；真实源码树装配 + `audit_release` 单测通过 |
+| MOSS 自定义 API Key 加密保险库、自定义 base_url/model、免费/付费测试隔离 | A | Python 子进程重读保险库、Go 测试、Rust 测试全过（mock，未真实扣费） |
+| 生产零 Pollinations | A | grep 0 命中，`pollinations.py` 不存在 |
+| 融合分层内核（ABI v2）与 `studio_segment_52` 兼容、原图 RGB 0 偏差 | A | C++ 原生测试 + 单测 + 25 组实验指标复核 |
+| 分层 PSD 导出与 `psd-tools` 回读、Live2D mesh 生成 | A（文件层）/ C（宿主层） | 37/37 层逐字节相等、源像素 0 偏差、mesh 非空；未在 Photoshop/Cubism Editor 人工验收 |
+| Clipper2 许可与署名 | A | BSL-1.0 原文 vendor、`LICENSE.txt` 与 `NOTICE` 齐备 |
+| 单文件清单 Ed25519 签名/验签、fail-closed CI 预检、ISCC SignTool 接线代码 | A（代码/脚本）/ B（Windows CI 实跑） | 单测与本地预检场景通过；尚未在 GitHub Actions tag 环境真实触发 |
+| Windows 安装包真实签名（本体/自复制体/卸载器）与客户端在线自动更新真机闭环 | B | 代码就绪、MSVC 交叉 check 通过；未在本 Linux 环境跑 ISCC/证书签名/真机安装 |
+| eframe 0.38 升级 | D（保留 0.33.3） | PR #85 仅合并历史祖先（`a0d3637`），依赖仍锁 `0.33.3` |
+| 同素材对标 Google banana3 | D（未验证） | 无同素材 banana3 真实产物，不宣称达标 |
+| 桌面 Go/Rust 面板透传 `--boundary-refine` | C | 当前 CLI 与 `run_segment_52` API 可用，UI 开关未接 |
+
+
 ## 2027-01-02 · 移除 Pollinations 并默认内置 MOSS、通用分层 v3 精修、多角色项目库卡片视图及中/英/日三语界面
 
 - **四项需求落实情况**：
