@@ -1,5 +1,22 @@
 # 项目问题清单
 
+## 2027-01-03 · README 与 CI `go-build` 问题状态更新
+
+### 本轮已解决（附证据等级）
+
+- **`CI/CD Pipeline` `Go API Build & Test` 红灯（A，本机等价环境复现并通过；线上待本次推送后确认）**：线上 run `53316525594` 中 `python-checks`（3.11/3.12）、`native-studio-checks`、`package-pet` 均 success，仅 `go-build` 在 `TestMossVaultSaveAndFreeProbeEndToEnd` 报 `ModuleNotFoundError: No module named 'requests'`。根因是该用例真实调用 Python 子进程做 Fernet 保险库读写（`cryptography`）并导入 `core.image_gen.base`（`requests`），而 `ci.yml` `go-build` 只安装了 `Pillow numpy`。已最小修改 `.github/workflows/ci.yml` 安装行为 `Pillow numpy requests cryptography`，本地按 CI 同等环境变量运行 `cd api && GOTOOLCHAIN=auto LIVE2D_TEST_PYTHON=... go test ./...` 全部 `ok`（exit 0）。
+- **README 过时与口径失真问题（A，文档事实核查 + 实验验收通过）**：旧 README 仍标 `0.10.x` 徽章、把早期 WebView/浏览器链路当成主架构。现中英文 README 已全量重写并对齐 `main` `0.12.4`：明确三条交付路线（PSD→Cubism Editor 官方精修 A、原生 Rust 2.5D 直驱 A、实验 `.moc3` C 且默认关闭、绝不生成 `.cmo3`），写明 GitHub 最新 Release 仍为 `v0.10.13` 且不含 `pygmalion-stable.json`、CI Artifact 中 `native-standalone-exe` 只是外壳不可单跑、`eframe` 实际锁定 `0.33.3`（PR #85 只合祖先未升 0.38）、`tauri-build.yml` 文件名遗留但内容纯原生、9 个 `motion3` 为程序关键帧模板非学习式动作、`pix2gestalt` 为占位桩、Potrace `potracer` 实测 `GPL-2.0-or-later` 仅研究隔离、banana3 无同素材对照标 D。
+- **新证据纠正的易误导表述（A）**：`core.workflow --deploy-desktop` 实测产物文件名为 `pet_config.json`（非 `pet.json`），且在本机返回 `artifact_type: "preparation_bundle"`、`deployment_ready: false` 与具体 `deployment_blockers`，README 已按真实返回写入并优先推荐原生工作台「`5 桌宠中心`」悬浮桌宠；`mouth_form` 元音着色公式按 `param_mixer.rs` 源码更正；`--boundary-refine` 默认 `pixel` 与 UI 未透传开关如实说明。
+
+### 仍存在的未决项与限制（如实保留，不掩盖）
+
+1. **`.moc3` 官方宿主 GL 渲染/动作/物理播放未在本机验收（C / 待验证）**：`verify_moc3_consistency` 已通过（A），但 `verify_moc3_load` / `verify_motion_playback` / `verify_physics_playback` 在无 X11 与缺 `libEGL` 的本机容器返回 `windows not available` / `Could not load EGL library`，需在 Windows 桌面或配好 EGL/Xvfb 的环境复跑。CI 默认不装 Cubism Core，CI 绿不等于 VTube Studio 验收绿。
+2. **大幅度抬臂肘部接缝仍有错位（C）**：本轮原生 `--render-motion wave` 第 ~120 帧（约 2.0 s）仍可见肘部局部缝隙；当前交付为局部 `ElbowBend` warp（`ParamArmLB/RB`），旧硬拆 `ForearmRotation` 代码不作为交付路径。极限抬臂仍需 PSD/Cubism 人工精修。
+3. **无权重 `self_split` 复杂姿态需人工复核（C）**：53 层 SVG 分层 `review_required: true`（肘部 `gap95`、单侧臂/手、后发分束）；CLI 桌宠工作流另报 `eyebrow:L/R` 未达 `rig_ready`。
+4. **模型权重未内置与主观/长时验收未完成（B）**：Kokoro TTS 与 OpenVoice V2 克隆权重不随基础包内置（需 `scripts/download_models.py` 下载），本轮未真声试听或转换试听（对应 2 项单测按设计 skip）；面捕长时真人直播与多画风主观精度未做硬件联调（B）。2–3px 极细丝 `clipper` 召回（0.853）略低于 `opencv`（0.865）且单件耗时更高（A 已量化）。
+5. **工程与发版既有未决项不变（B / C / D）**：Windows 真机签名/安装/在线升级仍需证书密钥与正式 tag 验收（B，本轮不打 tag 不发 Release）；eframe 0.38 未迁移（D）；FF-1 8 处历史反向依赖仍 warn-only（C）；FOSSA 免费计划历史 Flagged/Denied 不宣称零问题；`docs/` 下 `ARCHITECTURE.md`/`FAQ.md`/`LIMITATIONS.md`/`ROADMAP.md` 等仍残留早期 WebView 文案（C，已列入 README 路线图 P1 并在 README 底部声明优先级）。
+6. **CI 线上绿灯待推送后核验**：本地已验证修复后 `go test ./...` 通过，但 GitHub Actions 远端新 run 结果须在本次非 force 推送 `main` 后回读确认，确认前不预写为远端已通过。
+
 ## 2027-01-02 · 分支归一、MOSS 密钥、融合分层与签名更新链路问题状态
 
 ### 本轮已解决（附证据等级）

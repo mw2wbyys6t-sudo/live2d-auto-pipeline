@@ -172,7 +172,9 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python deps probed by the Go health check
-        run: python -m pip install --upgrade pip Pillow numpy
+        # requests: MOSS 免费探针导入 core.image_gen.base；
+        # cryptography: 加密保险库 Fernet 存取（settings_moss_test.go 真实 Python 子进程路径）。
+        run: python -m pip install --upgrade pip Pillow numpy requests cryptography
 
       - name: Go test
         working-directory: api

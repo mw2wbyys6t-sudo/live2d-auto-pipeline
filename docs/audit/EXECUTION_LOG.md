@@ -1,5 +1,58 @@
 # 审计执行日志
 
+## 2027-01-03 · 主分支 README/README.en 全面重写、真实产物实验验收与 CI `go-build` 缺依赖修复
+
+### 1. 范围、基线与环境
+
+- **基线**：分支 `main`，改动前 HEAD `7d99fd41ba11fb7486a637289820abfef5e85cab`（与 `origin/main` 一致），版本 `0.12.4`（`native/studio/Cargo.toml` 与 `python -m core.workflow --version` 一致）。
+- **改动边界**：仅修改 `README.md`（中文主文档全量重写，1,099 行）、`README.en.md`（英文完整对应版全量重写，1,107 行）、`.github/workflows/ci.yml`（`go-build` 的 `Install Python deps probed by the Go health check` 步骤补装 `requests cryptography`，未削弱任何测试或门禁）、新增 `docs/assets/readme/` 下 5 个真实实验配图文件，以及本审计台账两份文件。**未改动任何算法/运行时业务源码、未改动 `requirements.txt`、未打 tag、未发 Release。**
+- **本机环境**：Linux x86_64 容器（2 vCPU、内存约 3.9 GB、无 swap、无 GPU、无 X11/Xvfb、无 libEGL），Python 3.12.16（`/tmp/venv-readme`），NumPy 2.5.3 / SciPy 1.18.0 / OpenCV 4.13.0 / Pillow 13.1.0 / `psd-tools 1.29.0` / `psd-tools 1.18.0`（交叉核对）/ `live2d-py==0.8.1`（CubismNativeSDK 5-r.5）/ `pygame 2.6.1` / `py-moc3`。部分镜像（火山 PyPI 镜像）`psd-tools` 仅同步到 1.18.0、`resvg-py` 仅到 0.2.4，装包统一显式加 `-i https://pypi.org/simple`，未改 `requirements.txt` 下限。
+- **编译产物**：C++17 内核 `/workspace/core/cpp_core/build/libpygmalion_core.so`（Release，C-ABI v2）；Rust 原生工作台 `/workspace/native/studio/target/release/pygmalion-studio`（`CARGO_BUILD_JOBS=2 cargo build --locked --release --manifest-path native/studio/Cargo.toml`，exit 0，17 个既有 warning、0 error，用时 4m34s）。Rust `cargo test` 本机未重跑测试 profile（本轮未改 Rust 源码；线上 `CI/CD Pipeline` run `53316525594` 的 `Native Studio (Rust) Checks & Tests` 为 success，区分记录）。
+
+### 2. 真实命令、退出码、数量与产物路径
+
+| 验证项 | 命令 / 输入（工作目录 `/workspace`） | 退出码 | 实测结果与日志 / 产物位置 |
+|---|---|---|---|
+| 52 槽位 SVG 分层 + Clipper2 + PSD | `PYTHONPATH=. python scripts/studio_segment_52.py --image docs/assets/demos/atelier-courier.svg --output /tmp/atelier_readme/clipper_svg --mode auto --boundary-refine clipper --export-psd` | 0 | 53 层（`summary.json` 口径 `hidden_part_count=5`，PSD `is_visible()` 与 `layers.json visible` 均为 47 可见）；总耗时 13.80 s，边界精修 747.39 ms（28/30 `cpp_clipper2`、2 个 2px/6px 碎片回退 OpenCV，`engine: mixed`）；重叠 `349 px → 0 px`，未认领填补 891 px；`review_required: true`（肘部 gap95、单侧臂/手、后单侧发）。产物 `/tmp/atelier_readme/clipper_svg/atelier-courier.psd`（3,439,218 B）与 `layers.json` |
+| PSD 逐层像素回读 | Python `psd-tools 1.29.0` 与 `1.18.0` 用 `l.topil(apply_icc=False).convert('RGBA')` 按 `bbox` 贴到全透明画布逐层比对 | 0 | 两个版本下均 **53/53 层与导出 PNG 逐字节相等（maxdiff=0）**，名称顺序 53/53 匹配；`composite()` 默认 ICC/背景差异已查明为 API 默认参数而非写入器缺陷，写入器未改 |
+| 一体化模型构建 | `PYTHONPATH=. python scripts/studio_build_deploy.py build --input /tmp/atelier_readme/atelier_input.png --out /tmp/atelier_readme/build_full --name Atelier --check-motion --quiet` | 0 | `elapsed_seconds: 10.01`；39 层（33 可见 + 6 隐藏）/ 39 网格 / 5,259 顶点 / 6,989 三角形；未覆盖像素 0、退化三角形 0、非流形边 0、最大长宽比 12.16（阈值 12.5）；25 变形器、51 参数、11 组 `physics3`（24 入/12 出）、28 `exp3`、9 `motion3`（`all_valid: true`）；`peel_test` 10px 露底率 2.26%、`recompose_psnr_db: 26.56`、`layer_qa.contract_passed: true`；`dynamic_mesh_audit` `flipped_before: 5 → flipped_after: 0`（自动修 5 处 `NeckBand` warp），`passed: true`；`native_25d_ready: true`、`validation_valid: true`。产物 `/tmp/atelier_readme/build_full/`（`build_deploy_report.json`、`model/`、`studio-graph.json`） |
+| 原生 2.5D 无头导入与 2.5D 审计 | `pygmalion-studio --import-psd .../atelier-courier.psd /tmp/atelier_readme/native_doc`；`--audit-25d /tmp/atelier_readme/native_doc/pygmalion-JOMcs4/layers.json /tmp/atelier_readme/audit25d` | 0 | `--import-psd` 写出 `layers.json` 与 53 张 PNG；`build_adaptive_mesh` 实时网格生成 **4,472 顶点 / 6,984 三角形**（与离线 5,259/6,989 属不同优化器），静息翻转 0，42 帧累计翻转 **0**，512×512 CPU 光栅峰值 **6.21 ms/帧**（各姿态 6.13–8.39 ms）；9 条 XPBD 链 3,600 帧（每 600 帧注入 `dt=5s`）**NaN 0**，最大 front_sway 0.121。报告 `/tmp/atelier_readme/audit25d/audit_25d_report.json` |
+| 原生 `--render-motion` 回放 | 对 `/tmp/atelier_readme/build_full/model/motions/` 下 `idle/wave/talk/look/nod` 5 个 `.motion3.json` 执行 `--render-motion` | 0 | `idle` 240 帧（3727 ms）、`wave` 228 帧（3630 ms）、`talk` 240 帧（3721 ms）、`look` 192 帧、`nod` 144 帧全部 `total_inverted_triangles: 0`、`frames_touching_edge: 0`、`frames_with_mesh_outside_source: 0`；连通域（3×3 close，≥60px）0 脱离部件。**目视发现**：`wave` 约第 120 帧（~2.0 s）肘部局部错位缝隙 → 记入 README 客观限制 C 级，不作精美展示图。产物 `/tmp/atelier_readme/motion_{idle,wave,talk,look,nod}/` |
+| 融合边界基准（C++ 激活） | `PYTHONPATH=. python scripts/benchmark_hybrid_layering.py --output /tmp/hybrid_readme_cpp` | 0 | `environment.cpp_core_available: true`，总耗时 2.42 s，15 组合 `ok`，Potrace/VTracer `skipped` 且 `sys.modules` 0 加载。平均 Chamfer `pixel 2.730 / opencv 0.937 / clipper 0.880 px`（-67.7%）；Hausdorff 范围 `50.6–89.4` → `7.0–10.3 px`；非补全源像素 RGB 不一致 0、实心内部 RGB MAE 0.0、最终重叠像素 0。tradeoff：2–3px 细丝召回 `0.86017 / 0.86473 / 0.85311`，单件精修 `2.54–6.12 / 1.85–4.55 / 34.08–61.65 ms`。注意早期 `/tmp/hybrid_readme_verify` 是 C++ 未编译时的 Python 回退 run，README **未采用**，只用 `/tmp/hybrid_readme_cpp` |
+| 官方 Core 一致性探针 | 安装 `live2d-py==0.8.1` 后调用 `verify_moc3_consistency` 对 `/tmp/atelier_readme/build_full/model/Atelier.moc3` | 0 | `ok: True`（文件 366,720 B），记录 `/tmp/atelier_readme/cubism_verify.json` |
+| 官方 Core GL/播放探针 | `verify_moc3_load` / `verify_motion_playback` / `verify_physics_playback` 分别在 `SDL_VIDEODRIVER=default/offscreen/dummy` | 非 0（环境阻塞） | 分别返回 `windows not available` / `Could not load EGL library` / `OpenGL support is either not configured...`。判为**环境缺 OpenGL 窗口阻塞（待验证）**，既不算通过也不误判模型损坏。记录 `/tmp/atelier_readme/cubism_probes_{default,offscreen,dummy}.json`。安装教训：`live2d-py` 1.1.1 无 `live2d.v3` 会触发假阴性，已按 ADR-007 钉死 `0.8.1` |
+| 命令行桌宠工作流 | `PYTHONPATH=. python -m core.workflow "苍穹邮差测试" --input /tmp/atelier_readme/atelier_input.png --output /tmp/pet_readme_verify --deploy-desktop --json` | 0 | 产出 `/tmp/pet_readme_verify/pet_packages/live2d_pet/`（文件名 **`pet_config.json`**，非 `pet.json`，另有 `run_pet.py/.bat/.sh`、`layers/`）及 44 层 `character.psd`；JSON 如实返回 `artifact_type: "preparation_bundle"`、`deployment_ready: false`、`runtime_verified: false`、`deployment_blockers: ["motion 未被官方内核播放: error: Could not load EGL library", "分层未达到 rig_ready（eyebrow:L、eyebrow:R）"]`。日志 `/tmp/pet_workflow_run.log` |
+| C++ 松弛加速比与 Delaunay 对照 | 独立子进程 `PYGMALION_CPP_CORE=1/0` 调 `MeshGenerator._relax_interior`（5,320v/10,610t/60 轮）；20,000 随机点 Delaunay | 0 | 松弛 C++ **40.2 ms** vs Python **78.3 ms**（约 1.95×，采样坐标完全一致）；Delaunay C++ `pg_delaunay_triangulate` **0.702 s** vs SciPy Qhull **0.056 s**（SciPy 更快，README 如实写出不虚报加速） |
+| C++17 自测 | `./core/cpp_core/build/test_cpp_core` | 0 | `ALL C++17 CORE TESTS PASSED (ABI v2, Release CHECK active)` |
+| CI 原样 15 目标非 GPU pytest | 按 `ci.yml` 列表执行 `/tmp/venv-readme/bin/python -B -m pytest -q ...` | 0 | **367 passed, 3 skipped, 12 subtests passed（18.12 s）**；skip 原因为未下载 Kokoro（2 项）与 Linux 无 Windows DPAPI（1 项）。`psd-tools 1.29` 下有非阻断 `DeprecationWarning: PSDImage._record is deprecated`（`core/psd/creator.py:214`）。日志 `/tmp/pytest_ci_suite.log` |
+| CI 红灯根因复现与修复验证 | `ci.yml` `go-build` 线上 run `53316525594` 报 `ModuleNotFoundError: No module named 'requests'`；本地按 CI 条件（不设 `LIVE2D_TEST_ROOT`，仅 `GOTOOLCHAIN=auto LIVE2D_TEST_PYTHON=/tmp/venv-readme/bin/python`）执行 `cd api && go test ./...` | 0 | 根因：`TestMossVaultSaveAndFreeProbeEndToEnd` 真实 Python 子进程需 `requests`（`core.image_gen.base`）与 `cryptography`（Fernet 保险库），而 `ci.yml` 只 pip 装了 `Pillow numpy`。修复：`.github/workflows/ci.yml` 该行改为 `python -m pip install --upgrade pip Pillow numpy requests cryptography`。修复后本机全量 `go test ./...` 全包 `ok`（`services` 5.170 s）。日志 `/tmp/go_test_ci_repro.log` |
+| 纯原生合规红线门禁 | `python3 scripts/check_native_redlines.py` | 0 | `RED-LINE CHECK PASSED: 57 Rust files & 60 Go files scanned ... 5/5 consent gates verified, 0 production .unwrap() in 15 guarded native modules` |
+
+### 3. README 配图生成与版权核验
+
+- 新增文件（位于 `docs/assets/readme/`，均为原创或合成数据真实渲染，无第三方角色 IP）：
+  - `atelier_layering_showcase.png`（486,657 B，自绘原创 SVG「苍穹邮差」输入 → 12 代表部件浅灰棋盘格切片 → PSD 回读指标）；
+  - `atelier_mesh_overlay.png`（753,486 B，原图 vs 青色三角网格叠加 + `face`/`clothes_bottom` 局部顶点放大 + 质量指标）；
+  - `boundary_hybrid_benchmark.png`（543,954 B，4 个合成用例 GT 绿轮廓 vs 3 后端蓝轮廓叠合 + Chamfer 条形图；生成时直接调 `benchmark_hybrid_layering` 的 `_run_backend_on_part` 与 `_shared_arbitrate` 重算，12 格 IoU 与 `/tmp/hybrid_readme_cpp/results.json` 误差 `< 2e-4`）；
+  - `atelier_rig_poses.png`（457,248 B，原生 `--audit-25d` 真实渲染帧排版成 3×3 九向转头 + 3×2 表情口型大图与指标胶囊）；
+  - `atelier_talk_motion.gif`（1,399,193 B，320×480，48 帧 80ms 无限循环，取自原生 `--render-motion talk` 真实帧，统一 256 色全局调色板防闪烁；第 0 帧睁眼闭嘴与第 24 帧眯眼张嘴目视确认）。
+- 生成脚本与迭代补丁仅留在 `/tmp`（`/tmp/make_readme_static_figures.py`、`/tmp/make_rust_figures.py`、`/tmp/patch_static.py`、`/tmp/patch_polish.py`），**不入库**以保持最小 diff。生成后经 `Read` 工具目视审查并修正了浅灰棋盘格对比度、正方形放大裁切、指标格式化、标题重叠与卡片留白等问题。
+- 旧图 `nona_live_motion.gif` 仅作历史展示标注；早期 Q 版角色的 `cubism-5.3.png` 与 `vtube-studio.png` 有可见接缝/眼眶瑕疵，放入 `<details>` 并明确标注“历史溯源、非当前画质承诺”。
+
+### 4. README 文档与 GitHub 渲染校验（A，本机可执行范围）
+
+- **链接 / 锚点 / 图片 / 表格 / 空白**（Node `/tmp/mdcheck/verify_both.mjs`：`marked` 同款围栏解析 + `github-slugger`）：
+  - `README.md` 与 `README.en.md` 均为：`badLocal: []`（所有相对文件链接存在）、`badAnchor: []`（顶部 HTML `<a href="#...">`、内文 Markdown 链接与跨文件锚点经 `github-slugger` 全命中）、`badImg: []`、`badTables: []`（所有表格列数一致）、`trailingWsCount: 0`、无 `APPEND_HERE` 残留、`$$` 成对且块前后留空行。
+- **数学公式 KaTeX 严格模式校验**（修正列表内缩进 ```` ``` ```` 围栏识别后重跑）：
+  - `README.md`：17 个块级 + 84 个行内，`leftover $ = 0`，KaTeX `throwOnError: true` **0 错误**。
+  - `README.en.md`：17 个块级 + 82 个行内，`leftover $ = 0`，KaTeX **0 错误**（82 vs 84 差异来自英文用 "closer than $0.25s$" 替代中文 "$< 0.25s$"、以及 `dt`/`sym` 用 code span 表达等措辞差异，非漏检）。
+  - 表格内数学一律用 `\lvert`/`\rVert` 避免竖线切分表格列；`mouth_form` 公式按 `param_mixer.rs:514-515` 原文校正为元音着色软提示；周长比 `0.9798` 明确表述为净收缩 2.02% 削毛刺冗余周长而非“更接近 1”。
+- **Mermaid v11 真实渲染**（headless Chrome + `/tmp/mdcheck/node_modules/mermaid/dist/mermaid.min.js`，解构 `const r = await mermaid.render(id, code)` 取 `r.svg`）：
+  - 中文 4 张与英文 4 张全部 `ok: true`（英文 SVG 长度 8252–15913）；架构图已去掉重复的 `PY --> CPP` 未标边与错误的 `PYB -> CPP` 假设，`C-ABI v2` 调用标在 Python 侧。
+- **GitHub 风格页面截图目视验收**（`marked` + 官方 `github-markdown-css` + `katex` CSS/JS + Mermaid 在 Chrome 中真实渲染并 `--screenshot`，`<base href="file:///workspace/">` 解析本地图片）：
+  - 中英文 Hero/对比表/徽章（外链实测 HTTP 200：`ci.yml` 徽章、`tauri-build.yml`、Releases、shields.io 均 200）、§3.1–3.3 分层/网格/GIF/九向转头图、§3.4 基准图与表格、§4.0–4.6 全部公式与 Mermaid、§5.1 数据流图均截图目视检查通过，无破图、无裸公式、表格对齐、SVG 文字不溢出。预览 HTML 与截图均存于 `/tmp/mdcheck/`，未写入仓库。
+- **GitHub 线上渲染的最终说明**：本地已用 GitHub CSS + KaTeX + Mermaid v11 等价链路验证通过；线上 `github.com` 页面 HTML 渲染将在推送 `main` 后用远端原始文件与提交状态复核（GitHub 页面内嵌 React 渲染无法在无登录沙箱直接 DOM 断言的部分如实保留说明）。
+
 ## 2027-01-02 · 全分支合并归一 main、MOSS 自定义密钥、像素+矢量融合分层与签名自动更新链路
 
 ### 1. 分支合并与远端清理（A，远端 git 实测）
